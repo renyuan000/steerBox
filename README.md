@@ -31,6 +31,13 @@ validation; other providers, live writes, generic editing/Bash and background re
 remain unverified or unfinished. This is not a complete coding agent. See the
 [protocol matrix](./docs/PROVIDER_PROTOCOL_MATRIX.md) for multi-backend configuration and limits.
 
+`loop provider` remains single-call by default. Explicitly adding
+`--recover-once --total-timeout-ms <1..120000>` permits at most one audited observation-only
+retry/repair, sharing the run's budget and deadline across Chat, Responses or Messages.
+`loop preflight-provider` accepts the same arguments but only prepares offline: no credential
+resolution, network calls, history checks or runtime store creation.
+See the [observation CLI contract](./docs/PROVIDER_OBSERVATION_CLI.md); this does not enable tool/write recovery.
+
 `loop preflight-markdown` checks the existing bounded Markdown runner's model binding,
 authorized files and runtime destinations offline. Runtime must already exist and
 must not overlap the workspace; this command does not resolve credentials, read

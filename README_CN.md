@@ -82,6 +82,11 @@
 - resolved 错误契约为 `ResolvedCallFailure`：wire 成功后决策解析或 actionless/bounded Markdown 门禁失败，可保留精确请求 hash、已知逐字段 usage 与白名单 finish reason，不保存原始响应正文/identity。未知保持 `None`，没有额外调用；本失败证据切片自身不实现累计 token/成本预算或自动升档，见自适应路由设计中的失败调用证据契约。
 - 纯观察 foreground 的 `prepare_upgrade()` 升档库入口要求 profile 的 `effect.automatic_upgrade=true` 和可信宿主 evaluator；同一 TaskRun 最多调用两次、升相邻一档，共享次数和已报告 token 预算。旧 one-shot、CLI、Markdown 和 Anthropic 不接入自动升档，不代表 live provider 或完整 Phase 1 已验收。见 [升档入口契约](./docs/FOREGROUND_EFFECT_UPGRADE_CONTRACT.md)。
 - provider runner 启动前检查同一日志集合中的历史 loop/task 身份及成功、失败调用身份；串行重用会在发送前拒绝，坏历史固定安全失败。它不恢复 TaskRun/累计预算，不保证并发只执行一次，见 [历史身份门禁边界](./docs/PROVIDER_RUN_IDENTITY_GUARD_CONTRACT.md)。
+
+`loop provider` 默认仍单次；显式加 `--recover-once --total-timeout-ms <1..120000>`
+才允许三协议纯观察的一次有界恢复，共享原预算与总期限，不重放工具/写入。
+`loop preflight-provider` 接受相同参数但只做离线准备，不查凭据、网络或历史、不创建运行日志。
+见[纯观察 CLI 合同](./docs/PROVIDER_OBSERVATION_CLI.md)；不表示生产流式或后台恢复已交付。
 - StateStore 以 loop＋step 双身份投影步骤，不同运行的同名 `step-1` 不再冲突；查询接口为 `step(loop_run_id, step_id)`。投影 JSON 的 `steps` 改为嵌套布局，旧非空扁平投影须由宿主从原 EventLog 重建，不自动迁移或重新执行任务，见 [步骤投影边界](./docs/LOOP_SCOPED_STEP_PROJECTION_CONTRACT.md)。
 - 候选记忆已有 JSONL metadata 持久化、`read_catalog()` 和 controller project/goal/task 范围检索；requested/filtered/used 事件不包含摘要正文，used 仅表示返回候选 metadata。尚不注入 prompt、提升为 active memory、授予权限或形成 Wiki/EvidencePack 完整链
 - 历史查询支持 metadata-only `execution list/show/page`，分页是读取全量事件后的 detached snapshot，不是流式读取或 live cursor；CLI 生命周期输出仅在真实完成时报告 loop completed

@@ -19,7 +19,6 @@ use steerbox::loop_controller::ReadOnlyLoopController;
 use steerbox::model_adapter::{LocalFixtureModelAdapter, ModelDecision};
 use steerbox::model_call_store::ModelCallStore;
 use steerbox::policy_gate::{PolicyDecision, PolicyGate, PolicyRequest};
-use steerbox::provider_runner::{ForegroundProviderRun, ProviderRunRequest};
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::StreamReporter;
@@ -28,6 +27,7 @@ use steerbox::tool_registry::{SideEffectClass, ToolProfile, ToolRegistry};
 use steerbox::user_command_inbox::{UserCommand, UserCommandEntry, UserCommandInbox};
 use steerbox::workspace_edit::{edit_markdown, verify_markdown_links};
 
+mod provider_cli;
 mod provider_markdown_cli;
 mod provider_readonly_cli;
 mod recovery_inspect_cli;
@@ -468,52 +468,10 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{}", provider_readonly_cli::run(args)?);
         }
         (Some("loop"), Some("provider")) => {
-            let config_path = args.next().ok_or("missing config path")?;
-            let request = ProviderRunRequest {
-                project_id: args.next().ok_or("missing project_id")?,
-                goal_id: args.next().ok_or("missing goal_id")?,
-                loop_run_id: args.next().ok_or("missing loop_run_id")?,
-                task_run_id: args.next().ok_or("missing task_run_id")?,
-                model_id: args.next().ok_or("missing model_id")?,
-                objective: args.next().ok_or("missing objective")?,
-                observation: args.next().ok_or("missing observation")?,
-            };
-            let credential_source = match args.next() {
-                None => CliCredentialResolver::Unconfigured,
-                Some(flag) if flag == "--credential-source" => match args.next().as_deref() {
-                    Some("env") => CliCredentialResolver::Environment,
-                    Some(_) => {
-                        return Err(
-                            "credential source must be `env`; inline credentials are not accepted"
-                                .into(),
-                        )
-                    }
-                    None => return Err("missing credential source after --credential-source".into()),
-                },
-                Some(_) => {
-                    return Err(
-                        "unexpected provider argument; use --credential-source env; inline credentials are not accepted".into(),
-                    )
-                }
-            };
-            if args.next().is_some() {
-                return Err("unexpected provider argument after credential source".into());
-            }
-            let config = RuntimeConfig::load(config_path)?;
-            let prepared = ForegroundProviderRun::prepare(&config, request)?;
-            let result = prepared.run_with_resolver(
-                credential_source,
-                EventLog::open(config.events_path())?,
-                ModelCallStore::open(config.model_calls_path())?,
-                StreamReporter::new(std::io::stdout()),
-            );
-            let events = EventLog::open(config.events_path())?.read_all()?;
-            StateStore::rebuild(&events)?.persist(config.state_path())?;
-            let outcome = result?;
-            println!(
-                "decision={:?} loop_status={:?}",
-                outcome.decision, outcome.loop_status
-            );
+            println!("{}", provider_cli::run(args)?);
+        }
+        (Some("loop"), Some("preflight-provider")) => {
+            println!("{}", provider_cli::preflight(args)?);
         }
         (Some("dev"), Some("markdown")) => {
             let config_path = args.next().ok_or("missing config path")?;
@@ -818,7 +776,9 @@ fn print_usage() {
     eprintln!("  steerbox board list <config.json>");
     eprintln!("  steerbox loop readonly <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <objective> <observation>");
     eprintln!("  steerbox loop fixture <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> [continue_observation|complete_loop|request_human] <observation> [summary]");
-    eprintln!("  steerbox loop provider <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> [--credential-source env]");
+    eprintln!("  steerbox loop provider <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> [--credential-source env] [--recover-once --total-timeout-ms <1..120000>]");
+    eprintln!("  steerbox loop preflight-provider <same arguments as provider; offline only>");
+    eprintln!("    Recovery permits at most two observation-only model calls sharing one deadline/budget; no tools or writes.");
     eprintln!("  steerbox loop provider-readonly <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --max-iterations <1..16> --path <relative.md>... [--credential-source env]");
     eprintln!("  steerbox loop preflight-readonly <same arguments as provider-readonly>");
     eprintln!("    Default credential source is fail-closed; `--credential-source env` resolves only opaque env:NAME references.");

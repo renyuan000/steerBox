@@ -1,0 +1,490 @@
+//! Explicit pure-observation CLI. No tools, implicit retries or credential lookup in preflight.
+use super::CliCredentialResolver;
+use std::error::Error;
+use steerbox::event_log::EventLog;
+use steerbox::model_call_store::ModelCallStore;
+use steerbox::provider_runner::{
+    ForegroundProviderRun, ForegroundRecoveryProviderRun, ProviderRunError, ProviderRunOutcome,
+    ProviderRunRequest,
+};
+use steerbox::runtime_config::RuntimeConfig;
+use steerbox::state_store::StateStore;
+use steerbox::stream_reporter::StreamReporter;
+
+const INVALID: &str = "invalid provider options; use [--credential-source env] [--recover-once --total-timeout-ms <1..120000>]; no inline credentials";
+
+struct Arguments {
+    config_path: String,
+    request: ProviderRunRequest,
+    credentials: CliCredentialResolver,
+    recovery_timeout_ms: Option<u64>,
+}
+
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static str> {
+    let config_path = args.next().ok_or("missing config path")?;
+    let request = ProviderRunRequest {
+        project_id: args.next().ok_or("missing project_id")?,
+        goal_id: args.next().ok_or("missing goal_id")?,
+        loop_run_id: args.next().ok_or("missing loop_run_id")?,
+        task_run_id: args.next().ok_or("missing task_run_id")?,
+        model_id: args.next().ok_or("missing model_id")?,
+        objective: args.next().ok_or("missing objective")?,
+        observation: args.next().ok_or("missing observation")?,
+    };
+    let mut credentials = None;
+    let mut recover_once = false;
+    let mut recovery_timeout_ms = None;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--credential-source" if credentials.is_none() => {
+                if args.next().as_deref() != Some("env") {
+                    return Err(
+                        "credential source must be `env`; inline credentials are not accepted",
+                    );
+                }
+                credentials = Some(CliCredentialResolver::Environment);
+            }
+            "--recover-once" if !recover_once => recover_once = true,
+            "--total-timeout-ms" if recovery_timeout_ms.is_none() => {
+                let value = args.next().ok_or(INVALID)?;
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(INVALID);
+                }
+                let value = value.parse::<u64>().map_err(|_| INVALID)?;
+                if !(1..=120_000).contains(&value) {
+                    return Err(INVALID);
+                }
+                recovery_timeout_ms = Some(value);
+            }
+            _ => return Err(INVALID),
+        }
+    }
+    if recover_once != recovery_timeout_ms.is_some() {
+        return Err(INVALID);
+    }
+    Ok(Arguments {
+        config_path,
+        request,
+        credentials: credentials.unwrap_or(CliCredentialResolver::Unconfigured),
+        recovery_timeout_ms,
+    })
+}
+
+enum Prepared {
+    Single(Box<ForegroundProviderRun>),
+    Recovering(Box<ForegroundRecoveryProviderRun>),
+}
+
+fn prepare(config: &RuntimeConfig, args: &Arguments) -> Result<Prepared, ProviderRunError> {
+    match args.recovery_timeout_ms {
+        Some(timeout) => Ok(Prepared::Recovering(Box::new(
+            ForegroundProviderRun::prepare_recovering(config, args.request.clone(), timeout)?,
+        ))),
+        None => Ok(Prepared::Single(Box::new(ForegroundProviderRun::prepare(
+            config,
+            args.request.clone(),
+        )?))),
+    }
+}
+
+/// Offline only: do not construct a transport or open any runtime store.
+pub fn preflight(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>> {
+    let args = parse(args)?;
+    let config = RuntimeConfig::load(&args.config_path)?;
+    let _prepared = prepare(&config, &args)?;
+    let recovery = match args.recovery_timeout_ms {
+        Some(timeout) => format!("once total_timeout_ms={timeout}"),
+        None => "disabled".into(),
+    };
+    Ok(format!("preflight=passed scope=observation recovery={recovery} credentials=not_checked transport=not_checked history=not_checked"))
+}
+
+pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>> {
+    run_with(
+        args,
+        |prepared, credentials, events, calls| match prepared {
+            Prepared::Single(run) => run.run_with_resolver(
+                credentials,
+                events,
+                calls,
+                StreamReporter::new(std::io::stdout()),
+            ),
+            Prepared::Recovering(run) => run.run_with_resolver(
+                credentials,
+                events,
+                calls,
+                StreamReporter::new(std::io::stdout()),
+            ),
+        },
+    )
+}
+
+// Same private test seam as the bounded read-only CLI; production has no fixture bypass.
+fn run_with(
+    args: impl Iterator<Item = String>,
+    execute: impl FnOnce(
+        Prepared,
+        CliCredentialResolver,
+        EventLog,
+        ModelCallStore,
+    ) -> Result<ProviderRunOutcome, ProviderRunError>,
+) -> Result<String, Box<dyn Error>> {
+    let args = parse(args)?;
+    let config = RuntimeConfig::load(&args.config_path)?;
+    let prepared = prepare(&config, &args)?;
+    let events = EventLog::open(config.events_path())?;
+    let calls = ModelCallStore::open(config.model_calls_path())?;
+    let result = execute(prepared, args.credentials, events, calls);
+    let projection = (|| -> Result<(), Box<dyn Error>> {
+        let events = EventLog::open(config.events_path())?.read_all()?;
+        StateStore::rebuild(&events)?.persist(config.state_path())?;
+        Ok(())
+    })();
+    let outcome = match (result, projection) {
+        (Err(original), _) => return Err(original.into()),
+        (Ok(_), Err(projection)) => return Err(projection),
+        (Ok(outcome), Ok(())) => outcome,
+    };
+    Ok(format!(
+        "decision={:?} loop_status={:?}",
+        outcome.decision, outcome.loop_status
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        fs,
+        rc::Rc,
+        time::Duration,
+    };
+    use steerbox::anthropic_adapter::{
+        AnthropicHeaders, AnthropicTransport, AnthropicTransportError,
+    };
+    use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
+
+    const PROTOCOLS: [&str; 3] = [
+        "openai-compatible-chat",
+        "openai-responses",
+        "anthropic-messages",
+    ];
+
+    struct Fixture {
+        _directory: tempfile::TempDir,
+        config: RuntimeConfig,
+        protocol: &'static str,
+    }
+
+    impl Fixture {
+        fn new(protocol: &'static str) -> Self {
+            fs::create_dir_all("/temp/steerbox").unwrap();
+            let directory = tempfile::Builder::new()
+                .prefix("observation-execution-")
+                .tempdir_in("/temp/steerbox")
+                .unwrap();
+            let config = RuntimeConfig::from_json_str(&serde_json::json!({
+                "schema_version":1,"project_ref":directory.path().file_name().unwrap().to_str().unwrap(),
+                "data_root":directory.path(),"model_profiles":[{"model_id":"fixture-model","provider":"relay",
+                    "endpoint_protocol":protocol,"endpoint":"https://fixture.example.test/v1",
+                    "auth_ref":"secret-ref:synthetic","capabilities":["text"]}]
+            }).to_string()).unwrap();
+            config.write_json(config.config_path()).unwrap();
+            fs::create_dir(config.events_path().parent().unwrap()).unwrap();
+            Self {
+                _directory: directory,
+                config,
+                protocol,
+            }
+        }
+
+        fn args(&self, recovering: bool) -> std::vec::IntoIter<String> {
+            let mut args = vec![
+                self.config.config_path().display().to_string(),
+                "project".into(),
+                "goal".into(),
+                "loop".into(),
+                "task".into(),
+                "fixture-model".into(),
+                "Inspect".into(),
+                "Synthetic observation".into(),
+            ];
+            if recovering {
+                args.extend([
+                    "--recover-once".into(),
+                    "--total-timeout-ms".into(),
+                    "5000".into(),
+                ]);
+            }
+            args.into_iter()
+        }
+
+        fn calls(&self) -> ModelCallStore {
+            ModelCallStore::open(self.config.model_calls_path()).unwrap()
+        }
+
+        fn events(&self) -> Vec<steerbox::domain::EventEnvelope> {
+            EventLog::open(self.config.events_path())
+                .unwrap()
+                .read_all()
+                .unwrap()
+        }
+
+        fn execute(
+            &self,
+            recovering: bool,
+            transport: Transport,
+        ) -> Result<String, Box<dyn Error>> {
+            run_with(
+                self.args(recovering),
+                |prepared, credentials, events, calls| {
+                    assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
+                    execute(prepared, self.protocol, transport, events, calls)
+                },
+            )
+        }
+    }
+
+    struct Transport {
+        replies: RefCell<VecDeque<Result<TransportResponse, TransportError>>>,
+        sends: Rc<Cell<usize>>,
+    }
+
+    impl Transport {
+        fn new(replies: Vec<Result<TransportResponse, TransportError>>) -> (Self, Rc<Cell<usize>>) {
+            let sends = Rc::new(Cell::new(0));
+            (
+                Self {
+                    replies: RefCell::new(replies.into()),
+                    sends: sends.clone(),
+                },
+                sends,
+            )
+        }
+    }
+
+    impl ProviderTransport for Transport {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            body: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert!(!streaming);
+            assert!(!body.contains("secret-ref:synthetic"));
+            self.sends.set(self.sends.get() + 1);
+            self.replies
+                .borrow_mut()
+                .pop_front()
+                .expect("no hidden extra requests")
+        }
+    }
+
+    impl AnthropicTransport for Transport {
+        fn send(
+            &self,
+            endpoint: &str,
+            _: &AnthropicHeaders,
+            body: &str,
+            timeout: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, AnthropicTransportError> {
+            ProviderTransport::send(self, endpoint, None, body, timeout, streaming).map_err(
+                |error| match error {
+                    TransportError::Timeout => AnthropicTransportError::Timeout,
+                    TransportError::UnsafeResponse => AnthropicTransportError::UnsafeResponse,
+                    _ => AnthropicTransportError::Other,
+                },
+            )
+        }
+    }
+
+    fn execute(
+        prepared: Prepared,
+        protocol: &str,
+        transport: Transport,
+        events: EventLog,
+        calls: ModelCallStore,
+    ) -> Result<ProviderRunOutcome, ProviderRunError> {
+        let sink = StreamReporter::new(Vec::new());
+        match (prepared, protocol == "anthropic-messages") {
+            (Prepared::Single(run), false) => {
+                run.run_with_transport(transport, events, calls, sink)
+            }
+            (Prepared::Single(run), true) => {
+                run.run_anthropic_with_transport(transport, events, calls, sink)
+            }
+            (Prepared::Recovering(run), false) => {
+                run.run_with_transport(transport, events, calls, sink)
+            }
+            (Prepared::Recovering(run), true) => {
+                run.run_anthropic_with_transport(transport, events, calls, sink)
+            }
+        }
+    }
+
+    fn answer(protocol: &str, decision: &str) -> Result<TransportResponse, TransportError> {
+        let text =
+            serde_json::json!({"decision":decision,"summary":"Synthetic result"}).to_string();
+        let wire = match protocol {
+            "anthropic-messages" => {
+                serde_json::json!({"id":"r","type":"message","role":"assistant",
+                "model":"fixture-model","content":[{"type":"text","text":text}],
+                "stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}})
+            }
+            "openai-responses" => {
+                serde_json::json!({"object":"response","id":"r","model":"fixture-model",
+                "status":"completed","output":[{"type":"message","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":text}]}],
+                "usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}})
+            }
+            _ => {
+                serde_json::json!({"id":"r","model":"fixture-model","choices":[{"message":{"content":text},
+                "finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})
+            }
+        };
+        Ok(TransportResponse::body(200, wire.to_string()))
+    }
+
+    #[test]
+    fn healthy_observation_uses_one_call_even_with_recovery_enabled() {
+        for protocol in PROTOCOLS {
+            for recovering in [false, true] {
+                let fixture = Fixture::new(protocol);
+                let (transport, sends) = Transport::new(vec![answer(protocol, "complete_loop")]);
+                let output = fixture.execute(recovering, transport).unwrap();
+                assert_eq!(output, "decision=CompleteLoop loop_status=Completed");
+                assert_eq!(sends.get(), 1);
+                assert_eq!(fixture.calls().read_all().unwrap().len(), 1);
+                assert!(fixture.calls().read_failures().unwrap().is_empty());
+                assert!(fixture.config.state_path().is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn only_explicit_opt_in_authorizes_a_second_audited_call() {
+        for protocol in PROTOCOLS {
+            for recovering in [false, true] {
+                let fixture = Fixture::new(protocol);
+                let (transport, sends) = Transport::new(vec![
+                    Err(TransportError::Timeout),
+                    answer(protocol, "complete_loop"),
+                ]);
+                let result = fixture.execute(recovering, transport);
+                assert_eq!(result.is_ok(), recovering);
+                assert_eq!(sends.get(), if recovering { 2 } else { 1 });
+                assert_eq!(fixture.calls().read_failures().unwrap().len(), 1);
+                assert_eq!(
+                    fixture.calls().read_all().unwrap().len(),
+                    usize::from(recovering)
+                );
+                let events = fixture.events();
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| event.event_type == "model_recovery_planned")
+                        .count(),
+                    usize::from(recovering)
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .any(|event| event.event_type == "loop_completed"),
+                    recovering
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refusal_and_repeated_outage_stop_without_false_completion() {
+        for protocol in PROTOCOLS {
+            for unsafe_signal in [false, true] {
+                let fixture = Fixture::new(protocol);
+                let replies = if unsafe_signal {
+                    vec![
+                        Err(TransportError::UnsafeResponse),
+                        answer(protocol, "complete_loop"),
+                    ]
+                } else {
+                    vec![Err(TransportError::Timeout), Err(TransportError::Timeout)]
+                };
+                let (transport, sends) = Transport::new(replies);
+                assert!(fixture.execute(true, transport).is_err());
+                assert_eq!(sends.get(), if unsafe_signal { 1 } else { 2 });
+                assert!(fixture.calls().read_all().unwrap().is_empty());
+                assert_eq!(fixture.calls().read_failures().unwrap().len(), sends.get());
+                assert!(!fixture
+                    .events()
+                    .iter()
+                    .any(|event| event.event_type == "loop_completed"));
+            }
+        }
+    }
+
+    #[test]
+    fn human_request_and_continue_are_not_retried_or_reported_completed() {
+        for protocol in PROTOCOLS {
+            for decision in ["request_human", "continue_observation"] {
+                let fixture = Fixture::new(protocol);
+                let (transport, sends) = Transport::new(vec![answer(protocol, decision)]);
+                let output = fixture.execute(true, transport).unwrap();
+                assert!(output.ends_with("loop_status=Running"));
+                assert_eq!(sends.get(), 1);
+                assert!(!fixture
+                    .events()
+                    .iter()
+                    .any(|event| event.event_type == "loop_completed"));
+            }
+        }
+    }
+
+    #[test]
+    fn reused_run_identity_cannot_start_another_call() {
+        for recovering in [false, true] {
+            let fixture = Fixture::new(PROTOCOLS[0]);
+            let (transport, _) = Transport::new(vec![answer(fixture.protocol, "complete_loop")]);
+            fixture.execute(recovering, transport).unwrap();
+            let before = fs::read(fixture.config.events_path()).unwrap();
+            let (transport, sends) = Transport::new(vec![]);
+            let error = fixture.execute(recovering, transport).unwrap_err();
+            assert!(error.to_string().contains("identity already exists"));
+            assert_eq!(sends.get(), 0);
+            assert_eq!(fs::read(fixture.config.events_path()).unwrap(), before);
+            assert_eq!(fixture.calls().read_all().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn projection_failure_neither_masks_original_error_nor_reports_success() {
+        for failure in [false, true] {
+            let fixture = Fixture::new(PROTOCOLS[0]);
+            fs::create_dir(fixture.config.state_path()).unwrap();
+            let replies = if failure {
+                vec![Err(TransportError::Timeout)]
+            } else {
+                vec![answer(fixture.protocol, "complete_loop")]
+            };
+            let (transport, _) = Transport::new(replies);
+            let original = RefCell::new(None);
+            let error = run_with(fixture.args(false), |prepared, _, events, calls| {
+                let result = execute(prepared, fixture.protocol, transport, events, calls);
+                *original.borrow_mut() = result.as_ref().err().map(ToString::to_string);
+                result
+            })
+            .unwrap_err();
+            if failure {
+                assert_eq!(Some(error.to_string()), *original.borrow());
+            } else {
+                assert!(original.borrow().is_none());
+                assert!(!error.to_string().contains("loop_status=Completed"));
+            }
+            assert!(fixture.config.state_path().is_dir());
+        }
+    }
+}

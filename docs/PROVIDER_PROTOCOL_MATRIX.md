@@ -1,6 +1,6 @@
 # Provider Protocol Matrix
 
-状态：设计基线及受限实现更新（2026-11-27；Chat 已有单一第三方的限定 live 验收，不代表其它协议或 Phase 1 全部完成）
+状态：设计基线及受限实现更新（2026-11-30；Chat 已有单一第三方的限定 live 验收，不代表其它协议或 Phase 1 全部完成）
 
 ## 结论
 
@@ -27,6 +27,12 @@ Anthropic Messages 已作为独立协议接入。协议差异必须由 provider-
 | Agent-to-Agent / tool protocol | MCP、A2A 等 | 非模型推理协议 | 作为能力/任务边界接入，不替代 provider adapter、PolicyGate 或审计链 |
 
 ## 多后端配置规则与本轮接入审核
+
+2026-11-30 纯观察 CLI 增量：`loop provider` 默认单次；显式
+`--recover-once --total-timeout-ms <1..120000>` 允许最多两次共享预算/总期限的纯观察调用，
+不引入工具或写入。`loop preflight-provider` 仅离线解析/prepare，不查凭据、网络或历史。
+普通单次 resolver 修正为按三协议分派 Messages/Chat transport；没有新增 wire 协议、
+流式、跨后端调度或 live 证据。合同见 `PROVIDER_OBSERVATION_CLI.md`。
 
 2026-11-27 恢复复审修复：三协议 EOF 与 HTTP 成功 body 读取中断时保留已收到的
 拒绝/工具/过滤证据，不能因后续截断而触发修复请求；transport 新增 `UnsafeResponse`。

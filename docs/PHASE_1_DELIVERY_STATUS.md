@@ -2,6 +2,14 @@
 
 ## 定位与证据边界
 
+2026-11-30 纯观察 CLI 恢复接线：`loop provider` 默认仍单次，显式
+`--recover-once --total-timeout-ms <1..120000>` 才使用三协议的有界恢复入口。
+新增 `loop preflight-provider` 仅离线解析/prepare，不解析凭据、构造 transport 或创建 store。
+普通单次 resolver 同时修正 Messages 的 transport 分派；执行错误不被后续 state 投影错误覆盖。
+合同与本轮验收见 `PROVIDER_OBSERVATION_CLI.md`；本片不新增工具/写入或真实模型验收。
+最终全量 98 个 harness / 1,404 项通过、0 失败/忽略；严格 all-targets Clippy、实际
+lib/bin build、fmt/diff 与独立只读质量审核通过。完整 Phase 1 门禁仍未解除。
+
 2026-11-27 恢复边界复审修复：EOF/HTTP body 读取失败不再覆盖此前收到的拒绝、
 工具或过滤信号；非 2xx 的状态优先于错误正文读取，晚到明确错误优先于 deadline。
 超限/非法响应/重定向/未知传输失败不再取得恢复或 routed fallback 权限。
@@ -13,7 +21,7 @@ lib/bin build、fmt/diff 通过，独立只读质量复审无剩余阻断。
 
 1. 接入验收：Chat 已有单一第三方纯观察/只读工具 live 证据；Responses、Messages
    尚缺真实服务验收。三种协议配置支持不等于所有后端/中转已验收，原生 Gemini/Bedrock 未实现。
-2. 恢复落地：显式纯观察恢复仍是宿主库入口，CLI 尚未接入；生产 token streaming、
+2. 恢复落地：显式纯观察恢复已有宿主库与 opt-in CLI；生产 token streaming、
    语义进展 watchdog 与跨后端安全切换/并行调度未完成。
 3. 开发闭环：受限 Markdown 写入已有离线执行 CLI；仍缺 live mutation 验收、通用文件/Bash
    与真实多步开发任务 E2E，不能将只读成功称作完整编码 Agent。
@@ -29,7 +37,8 @@ lib/bin build、fmt/diff 通过，独立只读质量复审无剩余阻断。
 生成截断、未确认收尾、拒绝/工具/过滤信号；失败仅保留安全 usage/hash，不用合法 decision
 JSON 覆盖不完整协议状态。新增显式 `ForegroundProviderRun::prepare_recovering` 宿主库入口，
 最多两次纯观察调用，复用同一 TaskRun/预算/token 账本并记录 child Retry；不提供工具或
-副作用重放。普通单次入口不隐式重试，CLI 未接入该恢复选项。合同、验收结果和剩余边界
+副作用重放。普通单次入口不隐式重试；截至该次验收 CLI 未接入恢复选项，11-30 增量见上。
+合同、验收结果和剩余边界
 见 `PROVIDER_RESPONSE_RECOVERY.md`。最终全量 97 个 harness/1,384 项通过，0 失败/忽略；
 严格 all-targets Clippy、实际 lib/bin 构建、fmt/diff 与独立规格/质量审核通过。
 不代表生产流式、后台续跑、跨后端恢复或 Phase 1 完成；本轮未进行真实模型验收或性能基准。

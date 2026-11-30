@@ -457,9 +457,19 @@ impl ForegroundProviderRun {
         model_calls: ModelCallStore,
         sink: S,
     ) -> Result<ProviderRunOutcome, ProviderRunError> {
-        let transport =
-            HttpProviderTransport::new(resolver).map_err(|_| ProviderRunError::TransportBuild)?;
-        self.run_with_transport(transport, events, model_calls, sink)
+        match self.profile.endpoint_protocol.as_str() {
+            OPENAI_COMPATIBLE_CHAT_PROTOCOL | OPENAI_RESPONSES_PROTOCOL => {
+                let transport = HttpProviderTransport::new(resolver)
+                    .map_err(|_| ProviderRunError::TransportBuild)?;
+                self.run_with_transport(transport, events, model_calls, sink)
+            }
+            ANTHROPIC_MESSAGES_PROTOCOL => {
+                let transport = crate::http_transport::HttpAnthropicTransport::new(resolver)
+                    .map_err(|_| ProviderRunError::TransportBuild)?;
+                self.run_anthropic_with_transport(transport, events, model_calls, sink)
+            }
+            _ => Err(ProviderRunError::UnsupportedProtocol),
+        }
     }
 
     /// Injection seam for controlled transports, including local HTTP fixture
@@ -532,8 +542,8 @@ impl ForegroundProviderRun {
     }
 
     /// Library-only injection seam for Anthropic's independent wire protocol.
-    /// The standalone CLI intentionally has no credential resolver and remains
-    /// fail-closed.
+    /// Credential resolution is caller-injected; the standalone CLI defaults
+    /// to an unconfigured, fail-closed resolver.
     pub fn run_anthropic_with_transport<T: AnthropicTransport, S: ProgressSink + 'static>(
         self,
         transport: T,
