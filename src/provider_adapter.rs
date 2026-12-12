@@ -762,74 +762,112 @@ fn parse_stream_response(body: &str) -> Result<Vec<ProviderStreamEvent>, Provide
     let mut finished = false;
     let mut done = false;
     let mut has_text = false;
-    for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with(':') {
-            continue;
-        }
-        if done {
-            return Err(ProviderAdapterError::ResponseParse);
-        }
-        let data = line
-            .strip_prefix("data:")
-            .map(str::trim)
-            .ok_or(ProviderAdapterError::ResponseParse)?;
-        if data == "[DONE]" {
-            done = true;
-            continue;
-        }
-        let chunk = serde_json::from_str::<WireCompletionResponse>(data)
-            .map_err(|_| ProviderAdapterError::ResponseParse)?;
-        if chunk.id.trim().is_empty() || chunk.model.trim().is_empty() {
-            return Err(ProviderAdapterError::ResponseParse);
-        }
-        match &identity {
-            Some((id, model)) if id != &chunk.id || model != &chunk.model => {
+    let mut event_data = String::new();
+    let bytes = body.as_bytes();
+    let mut offset = 0;
+    {
+        let mut process_event = |data: &str| -> Result<(), ProviderAdapterError> {
+            if done {
                 return Err(ProviderAdapterError::ResponseParse);
             }
-            None => identity = Some((chunk.id.clone(), chunk.model.clone())),
-            _ => {}
-        }
-        // OpenAI may send a usage-only tail after the terminal choice. It is
-        // metadata, not new model output or evidence of turn completion.
-        if chunk.choices.is_empty() && chunk.usage.is_some() && finished {
-            continue;
-        }
-        if finished || chunk.choices.len() != 1 {
-            return Err(ProviderAdapterError::ResponseParse);
-        }
-        let choice = chunk
-            .choices
-            .first()
-            .ok_or(ProviderAdapterError::ResponseParse)?;
-        if choice
-            .delta
-            .as_ref()
-            .is_some_and(|message| message.refusal.is_some())
-        {
-            return Err(ProviderAdapterError::Permission);
-        }
-        if let Some(text) = choice
-            .delta
-            .as_ref()
-            .and_then(|message| message.content.as_deref())
-        {
-            if !text.is_empty() {
-                has_text |= !text.trim().is_empty();
-                events.push(ProviderStreamEvent::delta(&chunk.id, &chunk.model, text));
+            if data == "[DONE]" {
+                done = true;
+                return Ok(());
             }
-        }
-        if let Some(reason) = choice.finish_reason.as_deref() {
-            if reason.trim().is_empty() {
+            let chunk = serde_json::from_str::<WireCompletionResponse>(data)
+                .map_err(|_| ProviderAdapterError::ResponseParse)?;
+            if chunk.id.trim().is_empty() || chunk.model.trim().is_empty() {
                 return Err(ProviderAdapterError::ResponseParse);
             }
-            finished = true;
-            events.push(ProviderStreamEvent::completed(
-                &chunk.id,
-                &chunk.model,
-                reason,
-            ));
+            match &identity {
+                Some((id, model)) if id != &chunk.id || model != &chunk.model => {
+                    return Err(ProviderAdapterError::ResponseParse);
+                }
+                None => identity = Some((chunk.id.clone(), chunk.model.clone())),
+                _ => {}
+            }
+            // OpenAI may send a usage-only tail after the terminal choice. It is
+            // metadata, not new model output or evidence of turn completion.
+            if chunk.choices.is_empty() && chunk.usage.is_some() && finished {
+                return Ok(());
+            }
+            if finished || chunk.choices.len() != 1 {
+                return Err(ProviderAdapterError::ResponseParse);
+            }
+            let choice = chunk
+                .choices
+                .first()
+                .ok_or(ProviderAdapterError::ResponseParse)?;
+            if choice
+                .delta
+                .as_ref()
+                .is_some_and(|message| message.refusal.is_some())
+            {
+                return Err(ProviderAdapterError::Permission);
+            }
+            if let Some(text) = choice
+                .delta
+                .as_ref()
+                .and_then(|message| message.content.as_deref())
+            {
+                if !text.is_empty() {
+                    has_text |= !text.trim().is_empty();
+                    events.push(ProviderStreamEvent::delta(&chunk.id, &chunk.model, text));
+                }
+            }
+            if let Some(reason) = choice.finish_reason.as_deref() {
+                if reason.trim().is_empty() {
+                    return Err(ProviderAdapterError::ResponseParse);
+                }
+                finished = true;
+                events.push(ProviderStreamEvent::completed(
+                    &chunk.id,
+                    &chunk.model,
+                    reason,
+                ));
+            }
+            Ok(())
+        };
+
+        while offset < bytes.len() {
+            let start = offset;
+            while offset < bytes.len() && !matches!(bytes[offset], b'\r' | b'\n') {
+                offset += 1;
+            }
+            let line = &body[start..offset];
+            if offset < bytes.len() {
+                let line_ending = bytes[offset];
+                offset += 1;
+                if line_ending == b'\r' && bytes.get(offset) == Some(&b'\n') {
+                    offset += 1;
+                }
+            }
+
+            if line.is_empty() {
+                if !event_data.is_empty() {
+                    event_data.pop(); // Remove the LF appended after the final data field.
+                    process_event(&event_data)?;
+                    event_data.clear();
+                }
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            let (field, value) = line.split_once(':').unwrap_or((line, ""));
+            if field == "data" {
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                event_data.push_str(value);
+                event_data.push('\n');
+            }
+            // `event`, `id`, `retry`, and unknown SSE fields are metadata and do
+            // not alter provider JSON or count as model progress.
         }
+    }
+    if !event_data.is_empty() {
+        // SSE dispatch requires a blank-line frame terminator. Do not accept
+        // a complete-looking JSON object at EOF as a dispatched event.
+        return Err(ProviderAdapterError::IncompleteStream);
     }
     // Return no partial events when EOF arrives before both terminal markers.
     // The caller must not execute a decision derived from an unconfirmed turn.

@@ -1,6 +1,7 @@
 # Provider 中断防护与验收边界
 
-状态：2026-11-27，受限解析及 HTTP 超时修复；不是生产流式接入或自动恢复交付。
+状态：截至 2026-12-13，受限解析、缓冲 SSE framing 及 HTTP 超时修复；不是生产流式接入
+或自动恢复交付。
 
 后续同日纯观察有界恢复切片见 `PROVIDER_RESPONSE_RECOVERY.md`。本文件保留 `63913ab`
 中断防护验收的历史范围，下文“没有新增重试”仅指该切片，不覆盖后续显式宿主库 API。
@@ -25,18 +26,22 @@
 
 ## 本轮实现
 
-`src/provider_adapter.rs` 的基础、已缓冲 Chat SSE 解析新增成功确认：
+`src/provider_adapter.rs` 的基础、已缓冲 Chat SSE 解析新增成功确认及标准事件 framing：
 
 - 要求非空且一致的 request ID/model、单 choice、非空 finish reason 和 `[DONE]`。
 - 必须有非空白正文；reasoning-only 加终止事件不能作为可用答案。
+- 按空行派发 SSE 事件，支持 LF/CRLF/CR、多条 `data:` 以换行连接，以及注释和
+  `event`/`id`/`retry`/未知元数据字段；EOF 未遇空行闭合的 data frame 返回
+  `IncompleteStream`，不解析或派发其中看似完整的 JSON。
 - 缺任一终止标志返回 `ProviderAdapterError::IncompleteStream`，归一化审计仍是
   `response_parse`，错误不携带原始正文。失败时不返回局部事件。
 - finish 后拒绝新 choice，DONE 后拒绝数据，不能吞掉后置错误；允许 finish 后、DONE 前的
   usage-only 尾块和保活注释。usage 不算正文进展。
 
-这是**已缓冲、逐行 SSE 子集**的收尾验证，不是完整多行 SSE framing、实时 token 输出或
-原生工具调用。finish reason 只是协议终止原因，动作 schema、策略、输出截断和任务完成
-仍须由后续门禁判断，不能把协议完成等同任务完成。
+这是**已缓冲的 SSE framing 子集**及收尾验证，不是增量 HTTP 读取、实时 token 输出或
+原生工具调用。尚未声明支持 SSE BOM 处理或完整 provider 扩展语义。finish reason 只是
+协议终止原因，动作 schema、策略、输出截断和任务完成仍须由后续门禁判断，不能把协议
+完成等同任务完成。
 
 `src/http_transport.rs` 的共享 Chat/Responses transport 和独立 Messages transport
 仍只支持非流式。已有总 timeout 包含响应体，心跳不会延长总期限。本轮修复响应体超时
@@ -49,7 +54,7 @@
 
 ## 验证与回滚
 
-`tests/provider_interruption.rs` 七项测试覆盖缺终止帧、reasoning-only、终止顺序、身份变化、
+2026-11-27 基线中，`tests/provider_interruption.rs` 七项测试覆盖缺终止帧、reasoning-only、终止顺序、身份变化、
 usage 尾块、中文正文、两种 transport 心跳超时、Unicode 审计目录。仅用合成数据和
 localhost，无真实模型请求或凭据读取。
 
@@ -66,6 +71,12 @@ cargo test --locked --offline --jobs 1 --test provider_interruption \
 
 本轮证据：`/temp/codex/steerbox-validation/provider-interruption-20261127/` 下的
 `red.log`、`green.log`、`full-test.log`、`clippy.log`、`build.log`。构建产物均在项目外。
+
+2026-12-13 framing 增量：新增回归覆盖多行 `data:`、LF/CRLF/CR、SSE 元数据与 EOF 未闭合
+frame；旧 fixture 补齐空行终止符。定向 `provider_interruption` 9 项、`provider_adapter` 13 项、
+`provider_model_adapter` 14 项通过；完整 all-targets 验证记录以本次最终复验为准。仅为缓冲
+Parser 和合成响应，不是 HTTP streaming/live-provider 验收。构建产物位于
+`/temp/codex/steerbox-validation/foreground-upgrade-20261102/master-target`。
 
 ## 后续流式门禁（尚未交付）
 

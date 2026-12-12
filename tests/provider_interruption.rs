@@ -46,6 +46,18 @@ fn chunk(content: Option<&str>, reason: Option<&str>) -> String {
     )
 }
 
+fn sse_event(payload: &serde_json::Value) -> String {
+    let json = serde_json::to_string_pretty(payload).unwrap();
+    let mut event = String::from("event: message\r\n");
+    for line in json.lines() {
+        event.push_str("data: ");
+        event.push_str(line);
+        event.push_str("\r\n");
+    }
+    event.push_str("\r\n");
+    event
+}
+
 fn parse_stream(body: String) -> Result<Vec<ProviderStreamEvent>, ProviderAdapterError> {
     let transport = ScriptedTransport {
         body,
@@ -134,6 +146,47 @@ fn completed_unicode_stream_accepts_comments_and_trailing_usage_chunk() {
             ProviderStreamEvent::delta("fixture-id", "fixture-model", "中文项目检查完成"),
             ProviderStreamEvent::completed("fixture-id", "fixture-model", "stop"),
         ]
+    );
+}
+
+#[test]
+fn sse_framing_combines_multiline_data_and_accepts_crlf_and_metadata_fields() {
+    let body = format!(
+        ": ping\r\nretry: 1000\r\n{}{}data: [DONE]\r\n\r\n",
+        sse_event(&json!({
+            "id": "fixture-id",
+            "model": "fixture-model",
+            "choices": [{"delta": {"content": "中文多行事件"}, "finish_reason": null}]
+        })),
+        sse_event(&json!({
+            "id": "fixture-id",
+            "model": "fixture-model",
+            "choices": [{"delta": {}, "finish_reason": "stop"}]
+        }))
+    );
+
+    let expected = vec![
+        ProviderStreamEvent::delta("fixture-id", "fixture-model", "中文多行事件"),
+        ProviderStreamEvent::completed("fixture-id", "fixture-model", "stop"),
+    ];
+    let carriage_return_body = body.replace("\r\n", "\r");
+
+    assert_eq!(parse_stream(body).unwrap(), expected);
+    assert_eq!(parse_stream(carriage_return_body).unwrap(), expected);
+}
+
+#[test]
+fn sse_frame_without_blank_line_terminator_is_not_dispatched_at_eof() {
+    let terminal = sse_event(&json!({
+        "id": "fixture-id",
+        "model": "fixture-model",
+        "choices": [{"delta": {"content": "complete-looking"}, "finish_reason": "stop"}]
+    }));
+    let body = format!("{terminal}data: [DONE]");
+
+    assert_eq!(
+        parse_stream(body).unwrap_err(),
+        ProviderAdapterError::IncompleteStream
     );
 }
 

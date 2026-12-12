@@ -130,7 +130,7 @@ fn completion_accepts_upstream_usage_extensions_without_retaining_them() {
 #[test]
 fn stream_accepts_usage_extensions_on_completion_chunk() {
     let transport = FakeTransport::stream(
-        "data: {\"id\":\"chatcmpl-usage\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6,\"completion_tokens_details\":{\"reasoning_tokens\":1}}}\n\ndata: [DONE]\n",
+        "data: {\"id\":\"chatcmpl-usage\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6,\"completion_tokens_details\":{\"reasoning_tokens\":1}}}\n\ndata: [DONE]\n\n",
     );
     let adapter = OpenAiCompatibleAdapter::new("provider-a", "https://example.test/v1", transport);
     let mut request = usage_test_request();
@@ -195,7 +195,7 @@ fn usage_test_request() -> ProviderRequest {
 #[test]
 fn streaming_body_becomes_secret_free_events() {
     let transport = FakeTransport::stream(
-        "data: {\"id\":\"chatcmpl-2\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-2\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n",
+        "data: {\"id\":\"chatcmpl-2\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-2\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
     );
     let adapter = OpenAiCompatibleAdapter::new("provider-a", "https://example.test/v1", transport);
     let events = adapter

@@ -251,7 +251,7 @@ fn verification_rejections_keep_empty_summary_precedence_and_safe_errors() {
 #[test]
 fn provider_stream_preserves_delta_and_completed_order_with_strict_request_layers() {
     let transport = FakeTransport::response(
-        "data: {\"id\":\"chatcmpl-stream\",\"model\":\"provider-model\",\"choices\":[{\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-stream\",\"model\":\"provider-model\",\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-stream\",\"model\":\"provider-model\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n",
+        "data: {\"id\":\"chatcmpl-stream\",\"model\":\"provider-model\",\"choices\":[{\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-stream\",\"model\":\"provider-model\",\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-stream\",\"model\":\"provider-model\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
     );
     let bodies = Arc::clone(&transport.bodies);
     let adapter = ProviderModelAdapter::new(
