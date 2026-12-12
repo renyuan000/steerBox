@@ -1785,7 +1785,9 @@ impl ReadOnlyLoopController {
                 "model_adaptation_stopped",
                 &format!("{child_step}:upgrade_exhausted"),
                 json!({"route_decision_id": child.route.route_decision_id,
-                    "action": "stop", "reason": "upgrade_exhausted", "signal": assessment.signal}),
+                    "step_id": child_step,
+                    "action": "stop", "reason": "upgrade_exhausted",
+                    "status": assessment.status, "signal": assessment.signal}),
             )?;
             return Err(LoopControllerError::ModelAdapter(
                 ModelAdapterError::ResolvedBindingMismatch {

@@ -1410,6 +1410,75 @@ fn resolved_effect_upgrade_exhausted_budgets_stop_before_second_resolution() {
 }
 
 #[test]
+fn resolved_effect_upgrade_audits_quality_failure_after_upgrade() {
+    use steerbox::adaptive_routing::QualityObservation;
+    let directory = TestDirectory::new();
+    let config = effect_upgrade_config(true);
+    let transport = FakeTransport::valid();
+    let sends = transport.sends.clone();
+    let mut controller = upgrade_controller(&directory, LoopBudget::new(4, 0, 4, 4, 0, 4, 4, 4))
+        .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+    let mut evaluations = 0;
+
+    let result = controller.run_resolved_upgrade_model_step(
+        primary_upgrade_candidate(&config, transport.clone()),
+        "step-upgrade",
+        |_| {
+            evaluations += 1;
+            if evaluations == 1 {
+                QualityObservation {
+                    low_quality: true,
+                    ..QualityObservation::default()
+                }
+            } else {
+                QualityObservation::default()
+            }
+        },
+        |child_route, level| {
+            let (pack, route) =
+                resolved_fixture_for("wire-model", &child_route.route_decision_id, vec![]);
+            Ok(config
+                .build_effect_bound_candidate(
+                    "wire-model",
+                    level,
+                    transport.clone(),
+                    upgrade_request(&pack),
+                    pack,
+                    route,
+                )
+                .unwrap())
+        },
+    );
+
+    assert!(result.is_err());
+    assert_eq!(sends.lock().unwrap().len(), 2);
+    assert_eq!(controller.task_run().attempts.len(), 2);
+    assert_eq!(controller.status(), steerbox::domain::LoopStatus::Failed);
+    let events = EventLog::open(directory.events())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let stopped = events
+        .iter()
+        .find(|event| {
+            event.event_type == "model_adaptation_stopped"
+                && event.payload["reason"] == "upgrade_exhausted"
+        })
+        .unwrap();
+    assert_eq!(
+        stopped.payload,
+        json!({
+            "route_decision_id": "route-upgrade-primary:upgrade:1",
+            "step_id": "step-upgrade:upgrade:1",
+            "action": "stop",
+            "reason": "upgrade_exhausted",
+            "status": "failed",
+            "signal": "insufficient_evidence",
+        })
+    );
+}
+
+#[test]
 fn resolved_effect_upgrade_enforces_goal_model_allowlist_before_send() {
     let directory = TestDirectory::new();
     let config = effect_upgrade_config(true);
