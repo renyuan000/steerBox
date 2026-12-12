@@ -4609,6 +4609,63 @@ fn resolved_routed_retryable_failure_creates_child_and_keeps_failure_jsonl() {
 }
 
 #[test]
+fn resolved_routed_retryable_failure_without_fallback_is_audited() {
+    let directory = TestDirectory::new();
+    let (pack, route) = resolved_fixture_for("logical-model", "route-no-fallback", vec![]);
+    let transport = FakeTransport::failing();
+    let sends = transport.sends.clone();
+    let mut controller = controller_with_budget(
+        &directory,
+        vec![".".into()],
+        LoopBudget::new(4, 0, 2, 2, 0, 2, 2, 2),
+    )
+    .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+
+    let result = controller.run_resolved_routed_model_step(
+        &route,
+        "step-no-fallback",
+        |candidate_route, model_id| {
+            assert_eq!(model_id, "logical-model");
+            Ok(allowlist_resolved_candidate(
+                pack.clone(),
+                candidate_route.clone(),
+                transport.clone(),
+            ))
+        },
+    );
+
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::ModelAdapter(
+            ModelAdapterError::Provider {
+                class: steerbox::provider_adapter::ProviderErrorClass::Transport,
+            }
+        ))
+    ));
+    assert_eq!(sends.lock().unwrap().len(), 1);
+    assert_eq!(controller.status(), steerbox::domain::LoopStatus::Failed);
+    let events = EventLog::open(directory.events())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let stopped = events
+        .iter()
+        .find(|event| event.event_type == "model_adaptation_stopped")
+        .expect("exhausted fallback chain records a stop event");
+    assert_eq!(
+        stopped.payload,
+        json!({
+            "route_decision_id": "route-no-fallback",
+            "step_id": "step-no-fallback",
+            "action": "stop",
+            "reason": "fallback_chain_exhausted",
+            "status": "retryable",
+            "signal": "provider_unavailable",
+        })
+    );
+}
+
+#[test]
 fn resolved_routed_decision_rejection_keeps_failure_audit_without_fallback_or_upgrade() {
     for (content, reason) in [
         (

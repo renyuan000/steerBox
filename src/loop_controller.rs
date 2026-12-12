@@ -1861,6 +1861,24 @@ impl ReadOnlyLoopController {
                 return Err(error);
             }
             let Some(next_candidate) = next_fallback_model(route, &attempted_models) else {
+                let context = retryable_adaptation_context(
+                    &self.task_run.budget,
+                    route,
+                    &attempted_models,
+                    &error,
+                );
+                self.append_model_event(
+                    "model_adaptation_stopped",
+                    &format!("{}:adaptation_stopped", route.route_decision_id),
+                    json!({
+                        "route_decision_id": route.route_decision_id,
+                        "step_id": step_id,
+                        "action": "stop",
+                        "reason": "fallback_chain_exhausted",
+                        "status": context.assessment.status,
+                        "signal": context.assessment.signal,
+                    }),
+                )?;
                 self.close_failed_routed_run()?;
                 return Err(error);
             };
