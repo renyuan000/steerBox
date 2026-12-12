@@ -6,6 +6,9 @@ use steerbox::domain::LoopStatus;
 use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
 use steerbox::stream_reporter::{ProgressStatus, ProgressSubject};
 
+#[path = "provider_markdown_http_tests.rs"]
+mod http_tests;
+
 struct Fixture {
     _directory: tempfile::TempDir,
     config: RuntimeConfig,

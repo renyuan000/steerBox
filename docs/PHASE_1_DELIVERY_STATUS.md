@@ -2,6 +2,9 @@
 
 ## 定位与证据边界
 
+2026-12-13 受限 Markdown 本机 HTTP 验收增量：新增测试通过真实 `HttpProviderTransport`/`HttpAnthropicTransport`、本机 loopback HTTP、三种显式协议、中文带空格 workspace，走实际 CLI 私有执行链，完成编辑、同文件验证、审计与 State 投影。异常覆盖 Responses/Messages/Chat 的生成截断、HTTP Content-Length 中断、验证失败和重复身份；写入最多一次且不自动重试。全量 98 个 harness / 1,408 项通过，0 失败/忽略，fmt/diff 通过。
+本片仅为合成凭据、本机 HTTP 测试；不等同于独立进程 CLI、TLS、真实供应商、真实凭据或 live mutation 验收，不解除通用文件/Bash、后台控制、跨进程恢复和 Phase 1 总门禁。
+
 2026-11-30 纯观察 CLI 恢复接线：`loop provider` 默认仍单次，显式
 `--recover-once --total-timeout-ms <1..120000>` 才使用三协议的有界恢复入口。
 新增 `loop preflight-provider` 仅离线解析/prepare，不解析凭据、构造 transport 或创建 store。

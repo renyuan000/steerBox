@@ -94,6 +94,17 @@ decision=CompleteLoop loop_status=Completed scope=markdown
 失败 exit1，可能已经输出 lifecycle 行，但不输出成功摘要；main 在固定分类错误之后
 附静态 usage。精确输出及退出码的实测状态由本片结果登记，不将本段源码合同当作测试通过。
 
+## 追加验收记录（2026-12-13）
+
+新增 `src/provider_markdown_http_tests.rs`，在测试专用 loopback HTTP 服务器上通过真实
+`HttpProviderTransport` / `HttpAnthropicTransport` 运行三种显式协议。测试实际经过 CLI 私有
+`run_with`、路径门禁、协议适配器、controller、workspace 编辑、Markdown 同文件验证、
+EventLog/ModelCall/Checkpoint/SideEffect 审计和 State 投影；使用合成 bearer/x-api-key，
+凭据不进入请求 body 或审计。覆盖中文带空格 workspace、成功编辑、重复身份零重放、
+生成截断、声明长度大于正文的 HTTP 中断、验证失败后保留已发生编辑且不报成功。
+本片仍不是独立进程 CLI、TLS、真实供应商、真实凭据或 live mutation 验收；loopback
+明文 HTTP 仅由测试专用 transport builder 显式开启，生产 HTTPS 校验未放宽。
+
 ## 验证与未交付边界
 
 本片验收须使用合成配置、注入式响应及临时授权 workspace，核对参数/授权先拒绝、
