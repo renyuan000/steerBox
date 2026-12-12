@@ -1673,6 +1673,18 @@ impl ReadOnlyLoopController {
             ),
         ] {
             if used >= maximum {
+                self.append_model_event(
+                    "model_adaptation_stopped",
+                    &format!("{step_id}:upgrade_budget_exhausted"),
+                    json!({
+                        "route_decision_id": candidate.route.route_decision_id,
+                        "step_id": step_id,
+                        "action": "stop",
+                        "reason": "budget_exhausted",
+                        "budget_kind": format!("{kind:?}"),
+                        "signal": assessment.signal,
+                    }),
+                )?;
                 return Err(LoopControllerError::BudgetExhausted(kind));
             }
         }

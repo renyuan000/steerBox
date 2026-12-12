@@ -1276,7 +1276,11 @@ fn resolved_effect_upgrade_requires_positive_host_acceptance_before_completion()
 #[test]
 fn resolved_effect_upgrade_exhausted_budgets_stop_before_second_resolution() {
     use steerbox::adaptive_routing::QualityObservation;
-    for (steps, calls, attempts) in [(1, 2, 2), (2, 1, 2), (2, 2, 1)] {
+    for (steps, calls, attempts, expected_budget_kind) in [
+        (1, 2, 2, "Steps"),
+        (2, 1, 2, "ModelCalls"),
+        (2, 2, 1, "Attempts"),
+    ] {
         let directory = TestDirectory::new();
         let config = effect_upgrade_config(true);
         let transport = FakeTransport::valid();
@@ -1303,6 +1307,25 @@ fn resolved_effect_upgrade_exhausted_budgets_stop_before_second_resolution() {
         assert_eq!(controller.budget().steps_used, 1);
         assert_eq!(controller.budget().model_calls_used, 1);
         assert_eq!(controller.budget().attempts_used, 1);
+
+        let events = EventLog::open(directory.events())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let stopped: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "model_adaptation_stopped")
+            .collect();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(
+            stopped[0].payload["route_decision_id"],
+            "route-upgrade-primary"
+        );
+        assert_eq!(stopped[0].payload["step_id"], "step-upgrade");
+        assert_eq!(stopped[0].payload["action"], "stop");
+        assert_eq!(stopped[0].payload["reason"], "budget_exhausted");
+        assert_eq!(stopped[0].payload["budget_kind"], expected_budget_kind);
+        assert_eq!(stopped[0].payload["signal"], "low_quality");
     }
 }
 
