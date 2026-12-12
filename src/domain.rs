@@ -1056,6 +1056,14 @@ impl LoopStep {
         }
     }
 
+    pub fn fail(&mut self, summary: impl Into<String>) {
+        if self.status == LoopStepStatus::Running {
+            self.status = LoopStepStatus::Failed;
+            self.summary = Some(summary.into());
+            self.finished_at = Some(now());
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.status,

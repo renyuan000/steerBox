@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use steerbox::domain::{
     BoardColumn, BudgetKind, EventEnvelope, EventEnvelopeError, FailureCategory, GoalContract,
     GoalRevision, HumanSteeringMode, LessonCandidate, LoopBudget, LoopRun, LoopStep,
-    NoProgressTracker, PlanRevision, RevisionError, RevisionStatus, RiskLevel, Task, TaskState,
-    ToolCallRecord, ToolUseErrorEvent,
+    LoopStepStatus, NoProgressTracker, PlanRevision, RevisionError, RevisionStatus, RiskLevel,
+    Task, TaskState, ToolCallRecord, ToolUseErrorEvent,
 };
 use steerbox::event_log::EventLog;
 use steerbox::runtime_config::{ConfigError, RuntimeConfig};
@@ -220,8 +220,39 @@ fn loop_run_and_step_have_terminal_state_rules() {
     assert!(!step.is_terminal());
     step.complete("observed");
     assert!(step.is_terminal());
+    let completed_at = step.finished_at.clone();
+    step.fail("late failure");
+    assert_eq!(step.status, LoopStepStatus::Completed);
+    assert_eq!(step.summary.as_deref(), Some("observed"));
+    assert_eq!(step.finished_at, completed_at);
     run.complete();
     assert!(run.is_terminal());
+}
+
+#[test]
+fn loop_step_failure_records_terminal_summary_and_is_idempotent() {
+    let mut step = LoopStep::new("step-fail", "loop-fail", 1, "execute");
+
+    step.fail("provider stream ended before completion");
+
+    assert_eq!(step.status, LoopStepStatus::Failed);
+    assert_eq!(
+        step.summary.as_deref(),
+        Some("provider stream ended before completion")
+    );
+    assert!(step.finished_at.is_some());
+    assert!(step.is_terminal());
+
+    let finished_at = step.finished_at.clone();
+    step.complete("late completion");
+    step.fail("duplicate failure");
+
+    assert_eq!(step.status, LoopStepStatus::Failed);
+    assert_eq!(
+        step.summary.as_deref(),
+        Some("provider stream ended before completion")
+    );
+    assert_eq!(step.finished_at, finished_at);
 }
 
 #[test]

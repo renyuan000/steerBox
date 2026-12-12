@@ -230,12 +230,12 @@ Memory 最小实现：
 
 ### P6. LoopController
 
-- [ ] 支持 Task 状态合法迁移和非法迁移拒绝
+- [x] 支持 Task 状态合法迁移和非法迁移拒绝（领域状态机与成功前置条件已有 `tests/domain_contracts.rs` 回归；TaskRun/Attempt 命令 lineage 与持久恢复仍待完成）
 
 - [x] 实现 `single_agent_loop` skeleton（只读 observation loop；无模型、工具和文件副作用）
 - [x] 实现 `react_tool_loop` 的最小 step 流程（策略检查 + 受控只读 `git status` 执行）
 - [ ] 实现 `plan_execute_loop` 的最小阶段状态
-- [ ] 支持统一的 step start / complete / fail（model step 已有 start/complete/fail 事件，observation path 只有 start/complete；plan_execute 和统一失败状态接线仍待完成）
+- [ ] 支持统一的 step start / complete / fail（`LoopStep` 领域对象现有 complete/fail 终态方法；model step 有 start/complete/fail 事件，observation path 只有 start/complete；plan_execute 与统一 controller 失败状态接线仍待完成）
 - [ ] 支持 stop condition
 - [ ] 支持失败后 reflection summary
 - [x] 实现 LoopBudget 与 NoProgressTracker 的领域级停止规则
