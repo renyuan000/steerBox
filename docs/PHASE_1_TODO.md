@@ -235,7 +235,7 @@ Memory 最小实现：
 - [x] 实现 `single_agent_loop` skeleton（只读 observation loop；无模型、工具和文件副作用）
 - [x] 实现 `react_tool_loop` 的最小 step 流程（策略检查 + 受控只读 `git status` 执行）
 - [ ] 实现 `plan_execute_loop` 的最小阶段状态
-- [ ] 支持统一的 step start / complete / fail（`LoopStep` 领域对象现有 complete/fail 终态方法；model step 有 start/complete/fail 事件，observation path 只有 start/complete；plan_execute 与统一 controller 失败状态接线仍待完成）
+- [ ] 支持统一的 step start / complete / fail（`LoopStep` 领域对象已有 complete/fail 终态方法；model step 有 start/complete/fail 事件，observation 已补进度/审计错误的运行终态封口，不以 step_failed 覆盖已尝试记录的完成事件；审计不可写时仅保证进程内封口，不代表持久恢复；plan_execute 的统一接线仍待完成）
 - [ ] 支持 stop condition
 - [ ] 支持失败后 reflection summary
 - [x] 实现 LoopBudget 与 NoProgressTracker 的领域级停止规则

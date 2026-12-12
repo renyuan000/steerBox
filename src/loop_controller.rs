@@ -1263,42 +1263,74 @@ impl ReadOnlyLoopController {
             "observe",
         );
         self.next_step_no += 1;
-        append_step_event(
-            &mut self.event_log,
-            &self.goal,
-            &self.loop_run,
-            &step,
-            "step_started",
-            &format!("{}:started", step.step_id),
-            json!({"phase": step.phase, "step_no": step.step_no}),
-            self.task_run.current_attempt_id.clone(),
-        )?;
-        self.report_progress(
-            ProgressSubject::Step,
-            step.step_id.clone(),
-            ProgressStatus::Started,
-            Some("step started"),
-            None,
-        )?;
-        let observation = redact_audit_text(&observation.into());
-        step.complete(observation.clone());
-        append_step_event(
-            &mut self.event_log,
-            &self.goal,
-            &self.loop_run,
-            &step,
-            "step_completed",
-            &format!("{}:completed", step.step_id),
-            json!({"summary": observation}),
-            self.task_run.current_attempt_id.clone(),
-        )?;
-        self.report_progress(
-            ProgressSubject::Step,
-            step.step_id.clone(),
-            ProgressStatus::Completed,
-            Some("step completed"),
-            None,
-        )?;
+        let mut start_audited = false;
+        let result = (|| {
+            append_step_event(
+                &mut self.event_log,
+                &self.goal,
+                &self.loop_run,
+                &step,
+                "step_started",
+                &format!("{}:started", step.step_id),
+                json!({"phase": step.phase, "step_no": step.step_no}),
+                self.task_run.current_attempt_id.clone(),
+            )?;
+            start_audited = true;
+            self.report_progress(
+                ProgressSubject::Step,
+                step.step_id.clone(),
+                ProgressStatus::Started,
+                Some("step started"),
+                None,
+            )?;
+            let observation = redact_audit_text(&observation.into());
+            // An append error can follow a completed write. Mark completion
+            // before appending so failure cleanup never contradicts its bytes.
+            step.complete(observation.clone());
+            append_step_event(
+                &mut self.event_log,
+                &self.goal,
+                &self.loop_run,
+                &step,
+                "step_completed",
+                &format!("{}:completed", step.step_id),
+                json!({"summary": observation}),
+                self.task_run.current_attempt_id.clone(),
+            )?;
+            self.report_progress(
+                ProgressSubject::Step,
+                step.step_id.clone(),
+                ProgressStatus::Completed,
+                Some("step completed"),
+                None,
+            )
+        })();
+        if let Err(error) = result {
+            // Seal state before further I/O so an unwritable audit cannot leave
+            // this run executable. Completed steps keep their audited outcome.
+            self.close_failed_state("observation_step_failed")?;
+            if !step.is_terminal() {
+                step.fail("observation step failed");
+                if start_audited {
+                    append_step_event(
+                        &mut self.event_log,
+                        &self.goal,
+                        &self.loop_run,
+                        &step,
+                        "step_failed",
+                        &format!("{}:failed", step.step_id),
+                        json!({"summary": step.summary}),
+                        self.task_run.current_attempt_id.clone(),
+                    )?;
+                }
+            }
+            self.append_model_event(
+                "loop_failed",
+                &format!("{}:failed", self.loop_run.loop_run_id),
+                json!({"status": "failed", "summary": "observation step failed"}),
+            )?;
+            return Err(error);
+        }
         Ok(step)
     }
 
@@ -3466,6 +3498,13 @@ impl ReadOnlyLoopController {
     }
 
     fn close_failed_routed_state(&mut self) -> Result<(), LoopControllerError> {
+        self.close_failed_state("model_step_failed")
+    }
+
+    fn close_failed_state(
+        &mut self,
+        verification_status: &'static str,
+    ) -> Result<(), LoopControllerError> {
         if self.loop_run.status != LoopStatus::Running {
             return Ok(());
         }
@@ -3482,7 +3521,7 @@ impl ReadOnlyLoopController {
             self.task_run.finish_attempt(
                 &attempt_id,
                 AttemptStatus::Failed,
-                "model_step_failed",
+                verification_status,
                 attempt.artifact_refs.clone(),
                 attempt.evidence_refs.clone(),
             )?;

@@ -96,6 +96,29 @@ impl ProgressSink for FailInitialAndTerminalLoopProgressSink {
     }
 }
 
+struct FailStepProgressSink(ProgressStatus);
+
+impl ProgressSink for FailStepProgressSink {
+    fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+        if event.subject == ProgressSubject::Step && event.status == self.0 {
+            return Err(std::io::Error::other("synthetic step progress failure"));
+        }
+        Ok(())
+    }
+}
+
+struct BlockObservationCompletionAudit(PathBuf);
+
+impl ProgressSink for BlockObservationCompletionAudit {
+    fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+        if event.subject == ProgressSubject::Step && event.status == ProgressStatus::Started {
+            fs::rename(&self.0, self.0.with_extension("saved"))?;
+            fs::create_dir(&self.0)?;
+        }
+        Ok(())
+    }
+}
+
 struct ActionFixtureAdapter {
     action: ModelActionEnvelope,
 }
@@ -236,6 +259,183 @@ fn initial_progress_failure_closes_the_persisted_loop_lifecycle() {
     let audit_json = serde_json::to_string(&events).expect("events serialize");
     assert!(!audit_json.contains("synthetic initial progress failure"));
     assert!(!audit_json.contains("synthetic terminal progress failure"));
+}
+
+#[test]
+fn observation_progress_failure_closes_run_without_rewriting_completed_step() {
+    for failed_status in [ProgressStatus::Started, ProgressStatus::Completed] {
+        let directory = tempfile::tempdir().expect("test directory creates");
+        let event_path = directory.path().join("events.jsonl");
+        let mut controller = ReadOnlyLoopController::start_with_progress_sink(
+            EventLog::open(&event_path).expect("event log opens"),
+            GoalContract::new(
+                "goal-observation-failure",
+                "project-observation-failure",
+                "inspect repository",
+                vec![".".into()],
+                Vec::new(),
+                vec!["completed".into()],
+            ),
+            "loop-observation-failure",
+            "task-run-observation-failure",
+            LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+            FailStepProgressSink(failed_status),
+        )
+        .expect("loop starts");
+
+        assert!(matches!(
+            controller.run_observation("step-observation-failure", "password=synthetic-secret"),
+            Err(LoopControllerError::ProgressReport(message))
+                if message.contains("synthetic step progress failure")
+        ));
+        assert_eq!(controller.status(), LoopStatus::Failed);
+        assert_eq!(controller.task_run().status, TaskRunStatus::Failed);
+        assert!(controller.task_run().finished_at.is_some());
+        let attempt = controller
+            .task_run()
+            .attempts
+            .last()
+            .expect("attempt exists");
+        assert_eq!(attempt.status, AttemptStatus::Failed);
+        assert!(attempt.finished_at.is_some());
+        assert_eq!(attempt.verification_status, "observation_step_failed");
+        assert_eq!(controller.budget().steps_used, 1);
+        assert!(matches!(
+            controller.run_observation("late-step", "must not run"),
+            Err(LoopControllerError::Terminal)
+        ));
+        assert!(matches!(
+            controller.complete(),
+            Err(LoopControllerError::Terminal)
+        ));
+
+        let events = EventLog::open(event_path)
+            .expect("event log reopens")
+            .read_all()
+            .expect("events read");
+        let step_terminal = if failed_status == ProgressStatus::Started {
+            "step_failed"
+        } else {
+            "step_completed"
+        };
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            vec!["loop_started", "step_started", step_terminal, "loop_failed"]
+        );
+        let audit_json = serde_json::to_string(&events).expect("events serialize");
+        assert!(!audit_json.contains("synthetic-secret"));
+        assert!(!audit_json.contains("synthetic step progress failure"));
+    }
+}
+
+#[test]
+fn observation_audit_failure_seals_in_memory_run_even_if_failure_audit_is_unwritable() {
+    for block_completion in [false, true] {
+        let directory = tempfile::tempdir().expect("test directory creates");
+        let event_path = directory.path().join("events.jsonl");
+        let mut controller = ReadOnlyLoopController::start_with_progress_sink(
+            EventLog::open(&event_path).expect("event log opens"),
+            GoalContract::new(
+                "goal-observation-audit-failure",
+                "project-observation-audit-failure",
+                "inspect repository",
+                vec![".".into()],
+                Vec::new(),
+                vec!["completed".into()],
+            ),
+            "loop-observation-audit-failure",
+            "task-run-observation-audit-failure",
+            LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+            BlockObservationCompletionAudit(event_path.clone()),
+        )
+        .expect("loop starts");
+        if !block_completion {
+            fs::rename(&event_path, event_path.with_extension("saved")).expect("audit moves");
+            fs::create_dir(&event_path).expect("audit path blocked");
+        }
+
+        assert!(matches!(
+            controller.run_observation("step-observation-audit-failure", "not completed"),
+            Err(LoopControllerError::EventLog(_))
+        ));
+        assert_eq!(controller.status(), LoopStatus::Failed);
+        assert_eq!(controller.task_run().status, TaskRunStatus::Failed);
+        assert_eq!(
+            controller.task_run().attempts.last().unwrap().status,
+            AttemptStatus::Failed
+        );
+        assert_eq!(controller.budget().steps_used, 1);
+
+        // Restoring audit availability must not allow the same run to resume.
+        fs::remove_dir(&event_path).expect("empty blocking directory removes");
+        fs::rename(event_path.with_extension("saved"), &event_path).expect("audit restores");
+        assert!(matches!(
+            controller.run_observation("late-step", "must not run"),
+            Err(LoopControllerError::Terminal)
+        ));
+        assert!(matches!(
+            controller.complete(),
+            Err(LoopControllerError::Terminal)
+        ));
+        let events = EventLog::open(event_path).unwrap().read_all().unwrap();
+        assert_eq!(events.len(), if block_completion { 2 } else { 1 });
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "step_completed"));
+    }
+}
+
+#[test]
+fn observation_does_not_contradict_completion_when_append_fails_after_write() {
+    let directory = tempfile::tempdir().expect("test directory creates");
+    let event_path = directory.path().join("events.jsonl");
+    let mut seed = steerbox::domain::EventEnvelope::new(
+        "test",
+        "seed",
+        "seed",
+        "seed",
+        "seed",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    // The completion append writes MAX, then fails advancing its sequence.
+    seed.sequence_no = Some(u64::MAX - 3);
+    fs::write(
+        &event_path,
+        format!("{}\n", serde_json::to_string(&seed).unwrap()),
+    )
+    .unwrap();
+    let log_reader = EventLog::open(&event_path).unwrap();
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&event_path).unwrap(),
+        GoalContract::new(
+            "goal-uncertain-completion",
+            "project-uncertain-completion",
+            "inspect repository",
+            vec![".".into()],
+            Vec::new(),
+            vec!["completed".into()],
+        ),
+        "loop-uncertain-completion",
+        "task-run-uncertain-completion",
+        LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        controller.run_observation("step-uncertain-completion", "observed"),
+        Err(LoopControllerError::EventLog(_))
+    ));
+    assert_eq!(controller.status(), LoopStatus::Failed);
+    // Read through the existing handle: reopening deliberately rejects overflow.
+    let events = log_reader.read_all().unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "step_completed"));
+    assert!(!events.iter().any(|event| event.event_type == "step_failed"));
 }
 
 #[test]
