@@ -73,6 +73,29 @@ impl ProgressSink for RecordingSink {
     }
 }
 
+struct FailInitialAndTerminalLoopProgressSink(Arc<Mutex<Vec<ProgressStatus>>>);
+
+impl ProgressSink for FailInitialAndTerminalLoopProgressSink {
+    fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+        if event.subject == ProgressSubject::Loop {
+            self.0
+                .lock()
+                .expect("progress status lock")
+                .push(event.status);
+            match event.status {
+                ProgressStatus::Started => {
+                    return Err(std::io::Error::other("synthetic initial progress failure"));
+                }
+                ProgressStatus::Failed => {
+                    return Err(std::io::Error::other("synthetic terminal progress failure"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 struct ActionFixtureAdapter {
     action: ModelActionEnvelope,
 }
@@ -156,6 +179,63 @@ fn controller_reports_safe_lifecycle_metadata_without_payloads() {
     assert!(events
         .iter()
         .all(|event| { event.summary.as_deref() != Some("secret observation must not stream") }));
+}
+
+#[test]
+fn initial_progress_failure_closes_the_persisted_loop_lifecycle() {
+    let directory = test_data_dir();
+    fs::create_dir_all(&directory).expect("test directory creates");
+    let event_path = directory.join("events.jsonl");
+    let reported_statuses = Arc::new(Mutex::new(Vec::new()));
+
+    let result = ReadOnlyLoopController::start_with_progress_sink(
+        EventLog::open(&event_path).expect("event log opens"),
+        GoalContract::new(
+            "goal-initial-progress-failure",
+            "project-initial-progress-failure",
+            "inspect repository",
+            vec![".".into()],
+            Vec::new(),
+            vec!["completed".into()],
+        ),
+        "loop-initial-progress-failure",
+        "task-run-initial-progress-failure",
+        LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+        FailInitialAndTerminalLoopProgressSink(reported_statuses.clone()),
+    );
+
+    match result {
+        Err(LoopControllerError::ProgressReport(message)) => {
+            assert!(message.contains("synthetic initial progress failure"));
+            assert!(!message.contains("synthetic terminal progress failure"));
+        }
+        Err(error) => panic!("initial callback error should be preserved, got {error}"),
+        Ok(_) => panic!("initial callback failure should prevent controller creation"),
+    }
+
+    assert_eq!(
+        *reported_statuses.lock().expect("progress status lock"),
+        vec![ProgressStatus::Started, ProgressStatus::Failed]
+    );
+    let events = EventLog::open(event_path)
+        .expect("event log reopens")
+        .read_all()
+        .expect("lifecycle events read");
+    let started_position = events
+        .iter()
+        .position(|event| event.event_type == "loop_started")
+        .expect("loop start is audited");
+    let failed_position = events
+        .iter()
+        .position(|event| event.event_type == "loop_failed")
+        .expect("failed loop closure is audited");
+    assert!(started_position < failed_position);
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "loop_completed"));
+    let audit_json = serde_json::to_string(&events).expect("events serialize");
+    assert!(!audit_json.contains("synthetic initial progress failure"));
+    assert!(!audit_json.contains("synthetic terminal progress failure"));
 }
 
 #[test]

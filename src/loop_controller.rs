@@ -422,13 +422,19 @@ impl ReadOnlyLoopController {
         controller.progress_sink = Some(ProgressSinkHolder {
             sink: Box::new(sink),
         });
-        controller.report_progress(
+        if let Err(progress_error) = controller.report_progress(
             ProgressSubject::Loop,
             controller.loop_run.loop_run_id.clone(),
             ProgressStatus::Started,
             Some("loop started"),
             None,
-        )?;
+        ) {
+            match controller.fail("initial progress reporting failed") {
+                Ok(_) | Err(LoopControllerError::ProgressReport(_)) => {}
+                Err(closure_error) => return Err(closure_error),
+            }
+            return Err(progress_error);
+        }
         Ok(controller)
     }
 
