@@ -1649,6 +1649,18 @@ impl ReadOnlyLoopController {
                 QualitySignal::LowQuality | QualitySignal::NoProgress
             )
         {
+            self.append_model_event(
+                "model_adaptation_stopped",
+                &format!("{step_id}:upgrade_quality_stopped"),
+                json!({
+                    "route_decision_id": candidate.route.route_decision_id,
+                    "step_id": step_id,
+                    "action": "stop",
+                    "reason": "quality_status_not_upgradeable",
+                    "status": assessment.status,
+                    "signal": assessment.signal,
+                }),
+            )?;
             return Err(LoopControllerError::ModelAdapter(
                 ModelAdapterError::ResolvedBindingMismatch {
                     field: "upgrade_quality_not_accepted",
@@ -4384,6 +4396,18 @@ impl ReadOnlyLoopController {
             || observation.output_truncated
             || observation.latency_budget_exceeded
         {
+            self.append_model_event(
+                "model_adaptation_stopped",
+                &format!("{step_id}:upgrade_observation_not_authorized"),
+                json!({
+                    "route_decision_id": route_decision_id,
+                    "step_id": step_id,
+                    "action": "stop",
+                    "reason": "upgrade_observation_not_authorized",
+                    "status": assessment.status,
+                    "signal": assessment.signal,
+                }),
+            )?;
             return Err(LoopControllerError::ModelAdapter(
                 ModelAdapterError::ResolvedBindingMismatch {
                     field: "upgrade_observation",

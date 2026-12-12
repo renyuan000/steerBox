@@ -1209,6 +1209,86 @@ fn resolved_effect_upgrade_rejects_non_whitelisted_host_observations() {
 }
 
 #[test]
+fn resolved_effect_upgrade_audits_non_upgradeable_quality_without_another_call() {
+    use steerbox::adaptive_routing::QualityObservation;
+    for (observation, expected_status, expected_signal, expected_reason) in [
+        (
+            QualityObservation {
+                security_boundary: true,
+                low_quality: true,
+                ..QualityObservation::default()
+            },
+            "blocked",
+            "security_boundary",
+            "upgrade_observation_not_authorized",
+        ),
+        (
+            QualityObservation::default(),
+            "failed",
+            "insufficient_evidence",
+            "quality_status_not_upgradeable",
+        ),
+    ] {
+        let directory = TestDirectory::new();
+        let config = effect_upgrade_config(true);
+        let transport = FakeTransport::valid();
+        let sends = transport.sends.clone();
+        let mut controller =
+            upgrade_controller(&directory, LoopBudget::new(4, 0, 4, 4, 0, 4, 4, 4))
+                .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+
+        let result = controller.run_resolved_upgrade_model_step(
+            primary_upgrade_candidate(&config, transport),
+            "step-upgrade",
+            |_| observation,
+            |_, _| panic!("non-upgradeable observations cannot resolve an upgrade"),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert_eq!(controller.status(), steerbox::domain::LoopStatus::Failed);
+        let events = EventLog::open(directory.events())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let quality_index = events
+            .iter()
+            .position(|event| {
+                event.event_type == "model_quality_assessed"
+                    && event.payload["evidence_kind"] == "host_quality"
+            })
+            .unwrap();
+        let stopped_index = events
+            .iter()
+            .position(|event| event.event_type == "model_adaptation_stopped")
+            .unwrap();
+        let failed_index = events
+            .iter()
+            .position(|event| event.event_type == "loop_failed")
+            .unwrap();
+        assert!(quality_index < stopped_index && stopped_index < failed_index);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "model_adaptation_stopped")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events[stopped_index].payload,
+            json!({
+                "route_decision_id": "route-upgrade-primary",
+                "step_id": "step-upgrade",
+                "action": "stop",
+                "reason": expected_reason,
+                "status": expected_status,
+                "signal": expected_signal,
+            })
+        );
+    }
+}
+
+#[test]
 fn resolved_effect_upgrade_does_not_evaluate_parser_provider_or_action_failure() {
     use steerbox::adaptive_routing::QualityObservation;
     for transport in [
