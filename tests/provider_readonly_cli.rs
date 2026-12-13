@@ -256,6 +256,7 @@ fn readonly_cli_requires_initialized_store_parent_without_creating_it() {
 fn readonly_cli_rejects_each_directory_destination_before_creating_events() {
     for filename in [
         "events.jsonl",
+        "commands.jsonl",
         "model-calls.jsonl",
         "model-calls.failures.jsonl",
         "model-calls.jsonl.lock",
@@ -286,6 +287,7 @@ fn readonly_cli_rejects_all_symlink_and_hardlink_destinations_without_writes() {
     use std::os::unix::fs::symlink;
     for filename in [
         "events.jsonl",
+        "commands.jsonl",
         "model-calls.jsonl",
         "model-calls.failures.jsonl",
         "model-calls.jsonl.lock",
