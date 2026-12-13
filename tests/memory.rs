@@ -1,7 +1,8 @@
 use steerbox::domain::EventEnvelope;
+use steerbox::event_log::EventLog;
 use steerbox::memory::{
     MemoryCandidate, MemoryCandidateState, MemoryCatalog, MemoryConfidence, MemoryError,
-    MemoryProvenance, MemoryQuery, MemoryScope,
+    MemoryProvenance, MemoryQuery, MemoryReviewError, MemoryScope,
 };
 use steerbox::redaction::DEFAULT_MAX_INPUT_BYTES;
 
@@ -845,4 +846,209 @@ fn memory_source_validation_does_not_change_catalog_or_promote_candidates() {
     assert_eq!(candidate.lifecycle_state, MemoryCandidateState::New);
     let query = MemoryQuery::new("project-a", None, None).unwrap();
     assert_eq!(catalog.retrieve(&query), vec![candidate]);
+}
+
+fn review_candidate() -> MemoryCandidate {
+    candidate(
+        "review",
+        MemoryScope::Project,
+        "project-a",
+        None,
+        None,
+        MemoryCandidateState::Reviewing,
+    )
+}
+
+#[test]
+fn candidate_fingerprint_covers_every_serialized_field() {
+    let mut candidate = review_candidate();
+    candidate.source_event_refs.push("event:second".into());
+    let original = serde_json::to_value(&candidate).unwrap();
+    let fingerprint = candidate.fingerprint().unwrap();
+    let round_trip: MemoryCandidate = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(round_trip.fingerprint().unwrap(), fingerprint);
+    assert_eq!(fingerprint.len(), 71);
+    assert!(fingerprint.starts_with("sha256:"));
+    let changes = serde_json::json!({
+        "schema_version": 2,
+        "candidate_id": "different-id",
+        "scope": "goal",
+        "project_id": "project-b",
+        "goal_id": "goal-a",
+        "task_id": "task-a",
+        "claim_summary": "different claim",
+        "provenance": {"producer": "another-host", "source_kind": "verification"},
+        "source_event_refs": ["event:second", "event:review"],
+        "confidence": "high",
+        "lifecycle_state": "new"
+    });
+    let changes = changes.as_object().unwrap();
+    assert_eq!(changes.len(), original.as_object().unwrap().len());
+    for (field, value) in changes {
+        let mut changed = original.clone();
+        changed[field] = value.clone();
+        let changed: MemoryCandidate = serde_json::from_value(changed).unwrap();
+        assert_ne!(changed.fingerprint().unwrap(), fingerprint, "{field}");
+    }
+    candidate.provenance.source_kind = "another-source".into();
+    assert_ne!(candidate.fingerprint().unwrap(), fingerprint);
+}
+
+#[test]
+fn host_passing_review_round_trips_and_binds_the_candidate_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let mut log = EventLog::open(&path).unwrap();
+    let candidate = review_candidate();
+    log.append(source_event("event:review", Some("project-a"), None, None))
+        .unwrap();
+    let sequence = candidate
+        .record_passing_review("project-a", "review-1", &mut log)
+        .unwrap();
+    let reopened = EventLog::open(&path).unwrap();
+    assert_eq!(
+        candidate.validate_passing_review("project-a", "review-1", &reopened),
+        Ok(sequence)
+    );
+    assert_eq!(candidate.lifecycle_state, MemoryCandidateState::Reviewing);
+    let events = reopened.read_all().unwrap();
+    let review = &events[1];
+    assert_eq!(review.event_type, "memory_candidate_reviewed");
+    assert_eq!(review.producer, "steerbox-host-memory-review");
+    assert_eq!(review.payload["status"], "passed");
+    assert_eq!(
+        review.payload["candidate_fingerprint"],
+        candidate.fingerprint().unwrap()
+    );
+    assert!(!review
+        .payload
+        .to_string()
+        .contains(&candidate.claim_summary));
+    assert_eq!(
+        candidate.record_passing_review("project-a", "review-1", &mut log),
+        Err(MemoryReviewError::InvalidReviewId)
+    );
+    let mut stale = candidate.clone();
+    stale.claim_summary = "a different claim using the same sources".into();
+    assert_eq!(
+        stale.validate_passing_review("project-a", "review-1", &reopened),
+        Err(MemoryReviewError::InvalidEvidence)
+    );
+    assert_eq!(reopened.read_all().unwrap(), events);
+}
+
+#[test]
+fn review_validation_rejects_missing_ambiguous_and_mismatched_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
+    let candidate = review_candidate();
+    log.append(source_event("event:review", Some("project-a"), None, None))
+        .unwrap();
+    candidate
+        .record_passing_review("project-a", "review-1", &mut log)
+        .unwrap();
+    let valid = log.read_all().unwrap().pop().unwrap();
+    assert_eq!(
+        candidate.validate_passing_review("project-a", "missing", &log),
+        Err(MemoryReviewError::InvalidReviewId)
+    );
+
+    type Change = fn(&mut EventEnvelope);
+    let variants: [(&str, Change); 7] = [
+        ("foreign-loop", |event| {
+            event.loop_run_id = Some("other".into())
+        }),
+        ("wrong-correlation", |event| {
+            event.correlation_id = "other".into()
+        }),
+        ("negative", |event| {
+            event.payload["status"] = "failed".into()
+        }),
+        ("foreign", |event| {
+            event.project_id = Some("project-b".into())
+        }),
+        ("different-candidate", |event| {
+            event.aggregate_id = "another".into()
+        }),
+        ("wrong-type", |event| {
+            event.event_type = "verification_completed".into()
+        }),
+        ("wrong-producer", |event| event.producer = "provider".into()),
+    ];
+    for (id, change) in variants {
+        let mut event = valid.clone();
+        event.event_id = id.into();
+        event.correlation_id = id.into();
+        change(&mut event);
+        log.append(event).unwrap();
+        assert_eq!(
+            candidate.validate_passing_review("project-a", id, &log),
+            Err(MemoryReviewError::InvalidEvidence),
+            "{id}"
+        );
+    }
+    log.append(valid).unwrap();
+    assert_eq!(
+        candidate.validate_passing_review("project-a", "review-1", &log),
+        Err(MemoryReviewError::InvalidReviewId)
+    );
+}
+
+#[test]
+fn review_requires_project_candidate_and_unique_in_scope_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
+    let candidate = review_candidate();
+    let record = |candidate: &MemoryCandidate, project, log: &mut EventLog| {
+        candidate.record_passing_review(project, "review-1", log)
+    };
+    assert_eq!(
+        record(&candidate, "project-b", &mut log),
+        Err(MemoryReviewError::Ineligible)
+    );
+    assert!(matches!(
+        record(&candidate, "project-a", &mut log),
+        Err(MemoryReviewError::Candidate(_))
+    ));
+    log.append(source_event("event:review", Some("project-b"), None, None))
+        .unwrap();
+    assert!(matches!(
+        record(&candidate, "project-a", &mut log),
+        Err(MemoryReviewError::Candidate(_))
+    ));
+    log.append(source_event("event:review", Some("project-a"), None, None))
+        .unwrap();
+    assert!(matches!(
+        record(&candidate, "project-a", &mut log),
+        Err(MemoryReviewError::Candidate(_))
+    ));
+    let mut goal_candidate = candidate;
+    goal_candidate.scope = MemoryScope::Goal;
+    goal_candidate.goal_id = Some("goal-a".into());
+    assert_eq!(
+        record(&goal_candidate, "project-a", &mut log),
+        Err(MemoryReviewError::Ineligible)
+    );
+    assert_eq!(log.read_all().unwrap().len(), 2);
+}
+
+#[test]
+fn passing_review_cannot_cite_a_source_appended_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut original = EventLog::open(dir.path().join("original.jsonl")).unwrap();
+    let mut reordered = EventLog::open(dir.path().join("reordered.jsonl")).unwrap();
+    let candidate = review_candidate();
+    original
+        .append(source_event("event:review", Some("project-a"), None, None))
+        .unwrap();
+    candidate
+        .record_passing_review("project-a", "review-1", &mut original)
+        .unwrap();
+    let mut events = original.read_all().unwrap();
+    reordered.append(events.pop().unwrap()).unwrap();
+    reordered.append(events.pop().unwrap()).unwrap();
+    assert_eq!(
+        candidate.validate_passing_review("project-a", "review-1", &reordered),
+        Err(MemoryReviewError::InvalidEvidence)
+    );
 }

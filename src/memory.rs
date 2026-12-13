@@ -1,9 +1,28 @@
 use crate::domain::EventEnvelope;
+use crate::event_log::EventLog;
 use crate::redaction::Redactor;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const MEMORY_SCHEMA_VERSION: u32 = 1;
+const REVIEW_PRODUCER: &str = "steerbox-host-memory-review";
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum MemoryReviewError {
+    #[error("invalid review candidate: {0}")]
+    Candidate(#[from] MemoryError),
+    #[error("candidate is not eligible for this project review")]
+    Ineligible,
+    #[error("review event ID is blank, missing, or ambiguous")]
+    InvalidReviewId,
+    #[error("review does not attest to this candidate and its sources")]
+    InvalidEvidence,
+    #[error("project review log read failed")]
+    Read,
+    #[error("project review log append failed")]
+    Append,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -219,6 +238,114 @@ impl MemoryCandidate {
             }
         }
         Ok(())
+    }
+
+    /// SHA-256 of the complete compact JSON struct, including schema, lifecycle,
+    /// optional fields and source order. Keep the v1 field order stable.
+    pub fn fingerprint(&self) -> Result<String, MemoryError> {
+        let encoded = serde_json::to_vec(self).map_err(|_| MemoryError::InvalidField {
+            field: "candidate".into(),
+            reason: "cannot encode fingerprint".into(),
+        })?;
+        Ok(format!("sha256:{:x}", Sha256::digest(encoded)))
+    }
+
+    /// Trusted host only, after independently reviewing this exact candidate.
+    /// The caller owns the authorized project log and serializes its writers.
+    /// This records evidence without changing lifecycle or granting approval.
+    pub fn record_passing_review(
+        &self,
+        project_id: &str,
+        review_id: &str,
+        log: &mut EventLog,
+    ) -> Result<u64, MemoryReviewError> {
+        let events = log.read_all().map_err(|_| MemoryReviewError::Read)?;
+        if events.iter().any(|event| event.event_id == review_id) {
+            return Err(MemoryReviewError::InvalidReviewId);
+        }
+        let event = self.review_event(project_id, review_id, &events)?;
+        log.append(event).map_err(|_| MemoryReviewError::Append)
+    }
+
+    /// Resolve one review in the trusted project log. Producer identity is a
+    /// host convention, not authentication of an untrusted log.
+    pub fn validate_passing_review(
+        &self,
+        project_id: &str,
+        review_id: &str,
+        log: &EventLog,
+    ) -> Result<u64, MemoryReviewError> {
+        let events = log.read_all().map_err(|_| MemoryReviewError::Read)?;
+        let mut matches = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.event_id == review_id);
+        let (index, event) = matches.next().ok_or(MemoryReviewError::InvalidReviewId)?;
+        if matches.next().is_some() {
+            return Err(MemoryReviewError::InvalidReviewId);
+        }
+        let expected = self.review_event(project_id, review_id, &events)?;
+        if event.schema_version != expected.schema_version
+            || event.producer != expected.producer
+            || event.event_type != expected.event_type
+            || event.aggregate_type != expected.aggregate_type
+            || event.aggregate_id != expected.aggregate_id
+            || event.project_id != expected.project_id
+            || event.correlation_id != expected.correlation_id
+            || event.portfolio_id.is_some()
+            || event.goal_id.is_some()
+            || event.task_id.is_some()
+            || event.task_run_id.is_some()
+            || event.attempt_id.is_some()
+            || event.loop_run_id.is_some()
+            || event.step_id.is_some()
+            || event.causation_id.is_some()
+            || event.payload != expected.payload
+            || events[index..]
+                .iter()
+                .any(|e| self.source_event_refs.contains(&e.event_id))
+        {
+            return Err(MemoryReviewError::InvalidEvidence);
+        }
+        event.sequence_no.ok_or(MemoryReviewError::InvalidEvidence)
+    }
+
+    fn review_event(
+        &self,
+        project_id: &str,
+        review_id: &str,
+        events: &[EventEnvelope],
+    ) -> Result<EventEnvelope, MemoryReviewError> {
+        if review_id.trim().is_empty() {
+            return Err(MemoryReviewError::InvalidReviewId);
+        }
+        if self.scope != MemoryScope::Project
+            || self.project_id != project_id
+            || !matches!(
+                self.lifecycle_state,
+                MemoryCandidateState::New | MemoryCandidateState::Reviewing
+            )
+        {
+            return Err(MemoryReviewError::Ineligible);
+        }
+        self.validate_source_events(events)?;
+        let mut event = EventEnvelope::new(
+            "memory_candidate",
+            review_id,
+            "memory_candidate_reviewed",
+            &self.candidate_id,
+            review_id,
+            serde_json::json!({
+                "candidate_id": self.candidate_id,
+                "candidate_fingerprint": self.fingerprint()?,
+                "scope": self.scope,
+                "status": "passed",
+            }),
+        )
+        .map_err(|_| MemoryReviewError::InvalidEvidence)?;
+        event.project_id = Some(project_id.to_owned());
+        event.producer = REVIEW_PRODUCER.into();
+        Ok(event)
     }
 
     fn visible_to(&self, query: &MemoryQuery) -> bool {
