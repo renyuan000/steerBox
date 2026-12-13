@@ -3794,7 +3794,7 @@ impl ReadOnlyLoopController {
         step_id: impl Into<String>,
     ) -> Result<ToolCallOutput, LoopControllerError> {
         self.execute_read_only_tool_recorded(
-            registry, gate, executor, workspace, input, step_id, None,
+            registry, gate, executor, workspace, input, step_id, None, None,
         )
     }
 
@@ -3808,6 +3808,7 @@ impl ReadOnlyLoopController {
         input: ToolCallInput,
         step_id: impl Into<String>,
         progress: Option<(&mut WorkspaceActionProgress, bool)>,
+        written_markdown: Option<&str>,
     ) -> Result<ToolCallOutput, LoopControllerError> {
         let step_id = step_id.into();
         let recipe_ref = tool_recipe_ref(registry, &input.tool_id);
@@ -3831,7 +3832,12 @@ impl ReadOnlyLoopController {
         } else {
             None
         };
-        let output = match executor.execute(registry, workspace, input.clone()) {
+        let output = match executor.execute_with_markdown_version(
+            registry,
+            workspace,
+            input.clone(),
+            written_markdown,
+        ) {
             Ok(output) => output,
             Err(error) => {
                 let failure_event_id = format!("{step_id}:tool_failed");
@@ -3973,6 +3979,14 @@ impl ReadOnlyLoopController {
         workspace_executor
             .map_action(registry, workspace, action)
             .map_err(|error| LoopControllerError::WorkspaceToolExecution(error.to_string()))?;
+        if tool_recipe_ref(registry, &action.verification.verifier_tool_id).as_deref()
+            != Some("markdown-link-check")
+            || action.verification.parameters != json!({"path": action.parameters["path"]})
+        {
+            return Err(LoopControllerError::WorkspaceToolExecution(
+                "Markdown verification must target the edited file".into(),
+            ));
+        }
         let step_id = step_id.into();
         validate_tool_call_identity_inputs(&self.loop_run.loop_run_id, &step_id, &action.tool_id)?;
         let request = PolicyRequest {
@@ -4052,6 +4066,9 @@ impl ReadOnlyLoopController {
             .ok_or_else(|| {
                 LoopControllerError::WorkspaceToolExecution("missing edit path".into())
             })?;
+        let replacement = action.parameters["replacement"].as_str().ok_or_else(|| {
+            LoopControllerError::WorkspaceToolExecution("missing edit replacement".into())
+        })?;
         // Reject oversized input before capture, audit checkpoints or mutation:
         // a replacement must fit the same complete post-edit verification budget.
         if ["expected", "replacement"].iter().any(|key| {
@@ -4268,6 +4285,7 @@ impl ReadOnlyLoopController {
             },
             format!("{step_id}:verification"),
             Some((progress, enforce_budget)),
+            Some(replacement),
         ) {
             Ok(output) => output,
             Err(error) => {
@@ -4907,6 +4925,7 @@ impl ReadOnlyLoopController {
             },
             format!("{}:plan-verify", self.loop_run.loop_run_id),
             Some((&mut progress, true)),
+            None,
         )?;
         let stage = match output.result["missing_local_links"].as_array() {
             Some(missing) if missing.is_empty() => PlanExecutionStage::Completed,
@@ -5616,7 +5635,8 @@ fn tool_failure_payload(
         | ToolExecutionError::InvalidArguments
         | ToolExecutionError::StartFailed
         | ToolExecutionError::WaitFailed
-        | ToolExecutionError::OutputCollectionFailed => FailureCategory::Tool,
+        | ToolExecutionError::OutputCollectionFailed
+        | ToolExecutionError::VerificationContentMismatch => FailureCategory::Tool,
     };
     json!({
         "tool_id": tool_id,

@@ -94,6 +94,8 @@ pub enum ToolExecutionError {
     WaitFailed,
     #[error("failed to collect git status output")]
     OutputCollectionFailed,
+    #[error("Markdown changed before verification")]
+    VerificationContentMismatch,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -191,10 +193,25 @@ impl ReadOnlyToolExecutor {
         workspace: &Path,
         input: ToolCallInput,
     ) -> Result<ToolCallOutput, ToolExecutionError> {
+        self.execute_with_markdown_version(registry, workspace, input, None)
+    }
+
+    pub(crate) fn execute_with_markdown_version(
+        &self,
+        registry: &ToolRegistry,
+        workspace: &Path,
+        input: ToolCallInput,
+        written_markdown: Option<&str>,
+    ) -> Result<ToolCallOutput, ToolExecutionError> {
         let profile = registry
             .get(&input.tool_id)
             .ok_or_else(|| ToolExecutionError::NotRegistered(input.tool_id.clone()))?;
         ensure_read_only_profile(profile)?;
+        if written_markdown.is_some()
+            && profile.recipe_ref.as_deref() != Some("markdown-link-check")
+        {
+            return Err(ToolExecutionError::InvalidArguments);
+        }
         if !input.arguments.is_object() {
             return Err(ToolExecutionError::InvalidArguments);
         }
@@ -341,6 +358,9 @@ impl ReadOnlyToolExecutor {
                 .map_err(|_| ToolExecutionError::OutputCollectionFailed)?;
             let content =
                 String::from_utf8(bytes).map_err(|_| ToolExecutionError::OutputCollectionFailed)?;
+            if written_markdown.is_some_and(|written| written != content) {
+                return Err(ToolExecutionError::VerificationContentMismatch);
+            }
             let missing = crate::workspace_edit::check_markdown_link_targets(
                 workspace,
                 &workspace.join(&relative_path),

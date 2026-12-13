@@ -20,6 +20,8 @@ pub enum WorkspaceEditError {
     Io { message: String },
     #[error("expected file content did not match")]
     ExpectedContentMismatch,
+    #[error("Markdown changed before verification")]
+    VerificationContentMismatch,
     #[error("workspace path crosses a symbolic link: {0}")]
     SymbolicLink(String),
     #[error("workspace path resolves outside workspace: {0}")]
@@ -181,6 +183,22 @@ pub fn verify_markdown_links(
     workspace: &Path,
     relative_path: &str,
 ) -> Result<LinkVerification, WorkspaceEditError> {
+    verify_markdown_snapshot(workspace, relative_path, None)
+}
+
+pub fn verify_written_markdown(
+    workspace: &Path,
+    relative_path: &str,
+    written_content: &str,
+) -> Result<LinkVerification, WorkspaceEditError> {
+    verify_markdown_snapshot(workspace, relative_path, Some(written_content))
+}
+
+fn verify_markdown_snapshot(
+    workspace: &Path,
+    relative_path: &str,
+    written_content: Option<&str>,
+) -> Result<LinkVerification, WorkspaceEditError> {
     let relative = safe_relative_path(relative_path)
         .ok_or_else(|| WorkspaceEditError::InvalidPath(relative_path.into()))?;
     if !relative.ends_with(".md") && !relative.ends_with(".markdown") {
@@ -188,6 +206,9 @@ pub fn verify_markdown_links(
     }
     let source = checked_existing_file(workspace, &relative)?;
     let contents = fs::read_to_string(&source).map_err(io_error)?;
+    if written_content.is_some_and(|written| written != contents) {
+        return Err(WorkspaceEditError::VerificationContentMismatch);
+    }
     Ok(check_markdown_link_targets(workspace, &source, &contents))
 }
 

@@ -26,7 +26,7 @@ use steerbox::stream_reporter::StreamReporter;
 use steerbox::tool_call_store::{ToolCallRecordStore, ToolCallStoreError};
 use steerbox::tool_registry::{SideEffectClass, ToolProfile, ToolRegistry};
 use steerbox::user_command_inbox::{UserCommand, UserCommandEntry, UserCommandInbox};
-use steerbox::workspace_edit::{edit_markdown, verify_markdown_links, WorkspaceEditError};
+use steerbox::workspace_edit::{edit_markdown, verify_written_markdown, WorkspaceEditError};
 
 mod approval_cli;
 mod provider_cli;
@@ -659,7 +659,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                         WorkspaceEditError::OutsideWorkspaceResolved(_) => "outside_workspace",
                         WorkspaceEditError::NotRegularFile(_) => "not_regular_file",
                         // Publication may already have happened, or approval is pending.
-                        WorkspaceEditError::Io { .. } | WorkspaceEditError::ApprovalRequired => {
+                        WorkspaceEditError::Io { .. }
+                        | WorkspaceEditError::ApprovalRequired
+                        | WorkspaceEditError::VerificationContentMismatch => {
                             return Err(error.into());
                         }
                     };
@@ -720,7 +722,21 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 serde_json::json!({"path":edit.relative_path,"changed":edit.changed,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after}),
             )?;
             plan.advance(PlanExecutionStage::Verifying)?;
-            let verification = verify_markdown_links(&config.data_root, &relative_path)?;
+            let verification =
+                verify_written_markdown(&config.data_root, &relative_path, &replacement);
+            let verification_passed = verification.as_ref().is_ok_and(|result| result.passed);
+            let (verification_status, verification_reason, missing_links) = match &verification {
+                Ok(result) if result.passed => ("passed", None, result.missing_links.as_slice()),
+                Ok(result) => (
+                    "failed",
+                    Some("missing_links"),
+                    result.missing_links.as_slice(),
+                ),
+                Err(WorkspaceEditError::VerificationContentMismatch) => {
+                    ("error", Some("content_changed"), &[][..])
+                }
+                Err(_) => ("error", Some("verification_unavailable"), &[][..]),
+            };
             let verification_sequence = append_runtime_event(
                 &mut log,
                 "verification",
@@ -730,18 +746,13 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 &goal_id,
                 &loop_run_id,
                 Some(&step_id),
-                serde_json::json!({"check_type":"markdown_links","status":if verification.passed {"passed"} else {"failed"},"missing_links":verification.missing_links,"plan":plan}),
+                serde_json::json!({"check_type":"markdown_links","status":verification_status,"reason":verification_reason,"missing_links":missing_links,"plan":plan}),
             )?;
-            let verification_status = if verification.passed {
-                "passed"
-            } else {
-                "failed"
-            };
             append_runtime_event(
                 &mut log,
                 "loop_step",
                 &step_id,
-                if verification.passed {
+                if verification_passed {
                     "step_completed"
                 } else {
                     "step_failed"
@@ -752,7 +763,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 Some(&step_id),
                 serde_json::json!({"phase":"verify","verification":verification_status}),
             )?;
-            plan.advance(if verification.passed {
+            plan.advance(if verification_passed {
                 PlanExecutionStage::Completed
             } else {
                 PlanExecutionStage::Failed
@@ -786,14 +797,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 loop_run_id: Some(loop_run_id.clone()),
                 step_id: Some(step_id.clone()),
                 kind: "verification".into(),
-                summary: format!(
-                    "markdown links {}",
-                    if verification.passed {
-                        "passed"
-                    } else {
-                        "failed"
-                    }
-                ),
+                summary: format!("markdown links {verification_status}"),
                 occurred_at: chrono::Utc::now().to_rfc3339(),
             })?;
             RunSummary {
@@ -826,15 +830,8 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 generated_at: chrono::Utc::now().to_rfc3339(),
             }
             .write_json(config.run_summary_path(&loop_run_id))?;
-            println!(
-                "edited={} verification={}",
-                relative_path,
-                if verification.passed {
-                    "passed"
-                } else {
-                    "failed"
-                }
-            );
+            println!("edited={relative_path} verification={verification_status}");
+            let verification = verification?;
             if !verification.passed {
                 return Err("markdown verification failed".into());
             }

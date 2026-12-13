@@ -1,4 +1,4 @@
-//! Pre-mutation gates only: no rollback guarantee, Bash expansion, or second
+//! Workspace edit audit gates: no rollback guarantee, Bash expansion, or second
 //! EventLog append fault injection is claimed by these tests.
 use std::fs;
 use std::path::Path;
@@ -78,6 +78,23 @@ fn edit(
     root: &Path,
     approved: bool,
 ) -> Result<ToolCallOutput, LoopControllerError> {
+    edit_with_verification(
+        controller,
+        root,
+        approved,
+        VerificationContract {
+            verifier_tool_id: "markdown_link_check".into(),
+            parameters: serde_json::json!({"path":"README.md"}),
+        },
+    )
+}
+
+fn edit_with_verification(
+    controller: &mut ReadOnlyLoopController,
+    root: &Path,
+    approved: bool,
+    verification: VerificationContract,
+) -> Result<ToolCallOutput, LoopControllerError> {
     let action = ModelActionEnvelope {
         schema_version: 1,
         action_id: "action-gates".into(),
@@ -91,10 +108,7 @@ fn edit(
             root: root.display().to_string(),
             allowed_paths: vec!["README.md".into()],
         },
-        verification: VerificationContract {
-            verifier_tool_id: "markdown_link_check".into(),
-            parameters: serde_json::json!({"path":"README.md"}),
-        },
+        verification,
     };
     controller.execute_workspace_edit_action(
         &ToolRegistry::baseline().unwrap(),
@@ -204,6 +218,86 @@ fn exact_verification_budget_edit_is_accepted_and_verified() {
     );
     let events = fs::read_to_string(root.join("events.jsonl")).unwrap();
     assert!(events.contains("\"event_type\":\"model_action_verified\""));
+}
+
+#[test]
+fn invalid_verification_contract_is_rejected_before_writing() {
+    for (tool, parameters) in [
+        (
+            "markdown_link_check",
+            serde_json::json!({"path":"other.md"}),
+        ),
+        (
+            "markdown_link_check",
+            serde_json::json!({"path":"README.md","extra":true}),
+        ),
+        ("read_file", serde_json::json!({"path":"README.md"})),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut controller = controller(root, true, true, true);
+        let result = edit_with_verification(
+            &mut controller,
+            root,
+            false,
+            VerificationContract {
+                verifier_tool_id: tool.into(),
+                parameters,
+            },
+        );
+        assert!(result.is_err());
+        assert_original(root);
+        assert_no_workspace_audit_files(root);
+        assert_no_mutation_events(&root.join("events.jsonl"), true);
+    }
+}
+
+#[test]
+fn valid_replacement_after_mutation_requires_recovery_without_rollback() {
+    use steerbox::stream_reporter::{ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject};
+
+    const REPLACEMENT: &str = "[doc](guide.md)\n";
+    struct ReplaceAfterWrite(std::path::PathBuf);
+
+    impl ProgressSink for ReplaceAfterWrite {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Tool
+                && event.status == ProgressStatus::Completed
+                && event.summary.as_deref() == Some("workspace mutation completed")
+            {
+                assert_eq!(fs::read_to_string(&self.0)?, "# Changed\nafter\n");
+                fs::write(&self.0, REPLACEMENT)?;
+            }
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let target = root.join("README.md");
+    fs::write(root.join("guide.md"), "guide\n").unwrap();
+    let mut controller =
+        controller(root, true, true, true).with_progress_sink(ReplaceAfterWrite(target.clone()));
+
+    let result = edit(&mut controller, root, false);
+
+    assert_eq!(fs::read_to_string(target).unwrap(), REPLACEMENT);
+    let events = EventLog::open(root.join("events.jsonl"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let recovery = events.iter().any(|event| {
+        event.event_type == "workspace_recovery_required"
+            && event.payload["relative_path"] == "README.md"
+    });
+    let verified = events
+        .iter()
+        .any(|event| event.event_type == "model_action_verified");
+    assert_eq!(
+        (result.is_err(), recovery, verified),
+        (true, true, false),
+        "expected error, recovery for README.md, and no verified action"
+    );
 }
 
 fn assert_no_workspace_audit_files(root: &Path) {

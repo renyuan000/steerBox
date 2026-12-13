@@ -219,6 +219,32 @@ fn markdown_edit_preserves_a_preexisting_temporary_regular_file() {
 }
 
 #[test]
+fn verification_requires_the_content_written_by_the_plan() {
+    use steerbox::workspace_edit::verify_written_markdown;
+
+    let fixture = SecurityFixture::new();
+    let source = fixture.workspace.join("README.md");
+    let written = "[self](README.md)\n";
+    fs::write(&source, written).unwrap();
+    assert!(
+        verify_written_markdown(&fixture.workspace, "README.md", written)
+            .unwrap()
+            .passed
+    );
+
+    fs::write(&source, "different content with [valid links](README.md)\n").unwrap();
+    assert!(
+        verify_markdown_links(&fixture.workspace, "README.md")
+            .unwrap()
+            .passed
+    );
+    assert_eq!(
+        verify_written_markdown(&fixture.workspace, "README.md", written),
+        Err(WorkspaceEditError::VerificationContentMismatch)
+    );
+}
+
+#[test]
 fn markdown_link_verification_agrees_between_cli_and_tool_executor() {
     use steerbox::tool_executor::{ReadOnlyToolExecutor, ToolCallInput};
     use steerbox::tool_registry::ToolRegistry;
