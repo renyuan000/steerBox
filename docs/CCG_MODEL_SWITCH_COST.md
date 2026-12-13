@@ -2,9 +2,11 @@
 
 2026-12-13 静态调研。下文的路由策略为 steerBox 设计建议，费用为算例，尚未用真实中转账单验证。
 
+2026-12-14 复核时，本地工作树已更新到下述 v3.8.1 快照，与上游 main 一致。并发调度、团队交接和成本归集见[研发团队设计](HARNESS_DELIVERY_TEAMS.md)。
+
 ## 源码核对
 
-本地 `/home/renyuan/ccg-workflow` 工作树为 v3.6.7（`f349e3d`），与已有调研稿一致。
+首次调研时本地 `/home/renyuan/ccg-workflow` 工作树为 v3.6.7（`f349e3d`），与已有调研稿一致。
 本次 GitHub main 和本地 origin/main 均指向 [v3.8.1 源码快照](https://github.com/fengshao1227/ccg-workflow/tree/7710502f949f646e6c58a19f7f770043e8343212)。
 以下路径和行号以该快照为准，可用 `git -C /home/renyuan/ccg-workflow show 7710502:templates/engine/strategies/full-collaborate.md` 复核。
 

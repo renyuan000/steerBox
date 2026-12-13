@@ -2,6 +2,8 @@
 
 本文记录候选设计。状态为调研，实际收益待验证。
 
+2026-12-14 复核 main 仍为下列快照。对协作分歧、独立验收与失败用例的进一步分析见[研发团队设计](HARNESS_DELIVERY_TEAMS.md)。
+
 上游快照为 `58398393c88e2a4e46cce563070455b4e745276f`。仓库 README 把提示词、框架和评测等资源编成索引，并列出 Agent Harness Designer 和 Agent Cooperation Designer 等条目。库说明列出了条目 ID、分类、语言、来源和许可，也标记了机器翻译。索引描述可以用来提出实验假设，条目的实际效果需要单独验证。[仓库 README](https://github.com/ai-boost/awesome-prompts/blob/58398393c88e2a4e46cce563070455b4e745276f/README.md) · [库说明](https://github.com/ai-boost/awesome-prompts/blob/58398393c88e2a4e46cce563070455b4e745276f/library/README.md)
 
 ## 借鉴方向
