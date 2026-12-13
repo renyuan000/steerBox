@@ -25,7 +25,9 @@ use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::StreamReporter;
 use steerbox::tool_call_store::{ToolCallRecordStore, ToolCallStoreError};
 use steerbox::tool_registry::{SideEffectClass, ToolProfile, ToolRegistry};
-use steerbox::user_command_inbox::{UserCommand, UserCommandEntry, UserCommandInbox};
+use steerbox::user_command_inbox::{
+    CommandKind, UserCommand, UserCommandEntry, UserCommandInbox, UserCommandInboxError,
+};
 use steerbox::workspace_edit::{edit_markdown, verify_written_markdown, WorkspaceEditError};
 
 mod approval_cli;
@@ -284,6 +286,49 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             let command = serde_json::from_str::<UserCommand>(&command_json)
                 .map_err(|error| format!("invalid command JSON: {error}"))?;
             let inbox = UserCommandInbox::open(config.commands_path());
+            let entry = inbox.submit(command)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&command_metadata(&entry))?
+            );
+        }
+        (Some("command"), Some("cancel")) => {
+            let path = args.next().ok_or("missing config path")?;
+            let loop_run_id = args.next().ok_or("missing loop_run_id")?;
+            let command_id = args.next().ok_or("missing command_id")?;
+            let actor_ref = args.next().ok_or("missing actor_ref")?;
+            if args.next().is_some() {
+                return Err("unexpected command cancel argument".into());
+            }
+            let config = RuntimeConfig::load(path)?;
+            let log = EventLog::open(config.events_path())?;
+            let query = ExecutionQuery::from_event_log(&log)?;
+            let run = query
+                .record(&loop_run_id)
+                .ok_or_else(|| format!("execution not found: {loop_run_id}"))?;
+            let project_id = run.project_id.ok_or("execution has no project identity")?;
+            let command = UserCommand::new(
+                &command_id,
+                actor_ref,
+                project_id,
+                run.goal_id,
+                run.task_run_id,
+                loop_run_id,
+                CommandKind::Cancel,
+                &command_id,
+                serde_json::json!({}),
+            )?;
+            let inbox = UserCommandInbox::open(config.commands_path());
+            if !matches!(run.status, LoopStatus::Running | LoopStatus::Paused) {
+                match inbox.latest(&command_id) {
+                    Err(UserCommandInboxError::CommandNotFound { .. }) => {
+                        return Err("execution is already terminal".into());
+                    }
+                    result => {
+                        result?;
+                    }
+                }
+            }
             let entry = inbox.submit(command)?;
             println!(
                 "{}",
@@ -925,6 +970,7 @@ fn print_usage() {
     eprintln!("  steerbox model-call page <config.json> <offset> <limit>");
     eprintln!("  steerbox tool-call page <config.json> <offset> <limit>");
     eprintln!("  steerbox command submit <config.json> <command-json>");
+    eprintln!("  steerbox command cancel <config.json> <loop_run_id> <command_id> <actor_ref>");
     eprintln!("  steerbox command show <config.json> <command_id>");
     eprintln!("  steerbox board list <config.json>");
     eprintln!("  steerbox loop readonly <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <objective> <observation>");

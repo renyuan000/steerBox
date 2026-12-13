@@ -92,6 +92,28 @@ Git、工具或模型请求。同一身份可重复预检，不代表该身份�
 当前路径身份保护依赖 Unix；不宣称 Windows/macOS 已完成实测，也不宣称可抵御
 恶意同用户进程并发替换文件的 OS 级隔离。
 
+## 查询与取消
+
+运行上面的只读示例时，可在另一个终端使用同一配置和运行 ID。
+
+```bash
+config=/temp/steerbox/demo-project/config.json
+steerbox execution show "$config" review-loop-1
+steerbox command cancel "$config" review-loop-1 cancel-1 local-user
+steerbox command show "$config" cancel-1
+steerbox execution show "$config" review-loop-1
+```
+
+`command cancel` 从事件历史取得项目、目标和 TaskRun 身份。未知运行和终态上的新命令会被拒绝。
+重试时保持命令 ID、运行和操作者一致，可查询同一命令的最新结果。相同 ID 换操作者会被拒绝。
+启动前还没有运行记录，此时可用 `command submit` 指定完整目标身份，示例见
+[CLI 测试](../tests/provider_readonly_cli.rs)。
+
+`pending` 仅表示已排队。只读循环在安全边界处理命令，不能中断正在等待的 HTTP 请求。
+生效后可分别看到命令 `applied` 和执行 `cancelled`，被取消的运行以非零状态退出。
+历史快照无法证明有进程在消费命令。若提交时运行恰好结束、同步入口已经返回，或入口未接入收件箱，
+命令可能一直处于 `pending`。此时核对执行事件，不要用新 ID 重复提交。
+
 ## 验证及性能边界
 
 自动化验证使用合成配置与注入式 provider 响应，不读取真实账号。

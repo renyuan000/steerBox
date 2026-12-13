@@ -2701,6 +2701,49 @@ fn pause_command_is_applied_at_next_safe_boundary_and_resume_reopens_loop() {
 }
 
 #[test]
+fn command_transition_requires_a_durable_event_before_changing_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    let saved = dir.path().join("saved.jsonl");
+    let inbox = UserCommandInbox::open(dir.path().join("commands.jsonl"));
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&events).unwrap(),
+        GoalContract::new("goal", "project", "inspect", vec![], vec![], vec![]),
+        "loop",
+        "task",
+        LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+    )
+    .unwrap()
+    .with_command_inbox(inbox.clone());
+    for (id, kind, expected) in [
+        ("pause", CommandKind::Pause, LoopStatus::Paused),
+        ("resume", CommandKind::Resume, LoopStatus::Running),
+        ("cancel", CommandKind::Cancel, LoopStatus::Cancelled),
+    ] {
+        let command = steering_command(id, "project", "goal", "task", "loop", kind);
+        let before = controller.status();
+        let task = controller.task_run().clone();
+        fs::rename(&events, &saved).unwrap();
+        fs::create_dir(&events).unwrap();
+        assert!(matches!(
+            controller.poll_and_apply_commands(&mut command_poller(&command), 1),
+            Err(LoopControllerError::EventLog(_))
+        ));
+        assert_eq!(controller.status(), before);
+        assert_eq!(controller.task_run(), &task);
+        assert_eq!(inbox.latest(id).unwrap().status, CommandStatus::Pending);
+        fs::remove_dir(&events).unwrap();
+        fs::rename(&saved, &events).unwrap();
+        let tick = controller
+            .poll_and_apply_commands(&mut command_poller(&command), 1)
+            .unwrap();
+        assert_eq!(tick.applied_count, 1);
+        assert_eq!(controller.status(), expected);
+        assert_eq!(inbox.latest(id).unwrap().status, CommandStatus::Applied);
+    }
+}
+
+#[test]
 fn cancel_command_stops_loop_at_safe_boundary_without_logging_payload() {
     let directory = test_data_dir();
     fs::create_dir_all(&directory).expect("test directory creates");

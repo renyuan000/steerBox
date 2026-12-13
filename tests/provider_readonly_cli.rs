@@ -126,6 +126,121 @@ impl Fixture {
 }
 
 #[test]
+fn cancel_cli_queues_once_and_replays_the_applied_result() {
+    use steerbox::domain::{GoalContract, LoopBudget};
+    use steerbox::event_log::EventLog;
+    use steerbox::loop_controller::ReadOnlyLoopController;
+    use steerbox::user_command_inbox::{CommandPoller, ReadCommandReader, UserCommandInbox};
+
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.config.events_path().parent().unwrap()).unwrap();
+    let inbox = UserCommandInbox::open(fixture.config.commands_path());
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(fixture.config.events_path()).unwrap(),
+        GoalContract::new("goal", "project", "inspect", vec![], vec![], vec![]),
+        "loop",
+        "task",
+        LoopBudget::new(2, 4, 2, 1, 0, 3, 2, 1),
+    )
+    .unwrap()
+    .with_command_inbox(inbox.clone());
+    let cancel = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .current_dir(&fixture.workspace)
+            .args(["command", "cancel"])
+            .arg(fixture.config.config_path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["unknown", "c1", "user"][..],
+        &["loop", "c1"],
+        &["loop", "c1", "user", "extra"],
+    ] {
+        assert!(!cancel(args).status.success());
+    }
+    assert!(!fixture.config.commands_path().exists());
+    let submit = || {
+        let output = cancel(&["loop", "c1", "user"]);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(submit()["status"], "pending");
+    assert_eq!(submit()["status"], "pending");
+    assert!(!cancel(&["loop", "c1", "other"]).status.success());
+    assert_eq!(inbox.read_all().unwrap().len(), 1);
+
+    let mut poller = CommandPoller::new(ReadCommandReader::new(std::io::empty()));
+    let tick = controller.poll_and_apply_commands(&mut poller, 1).unwrap();
+    assert_eq!(tick.applied_count, 1);
+    assert_eq!(submit()["status"], "applied");
+    assert!(!cancel(&["loop", "c1", "other"]).status.success());
+    let terminal = cancel(&["loop", "c2", "user"]);
+    assert!(!terminal.status.success());
+    assert!(String::from_utf8_lossy(&terminal.stderr).contains("already terminal"));
+    assert_eq!(inbox.read_all().unwrap().len(), 2);
+}
+
+#[test]
+fn readonly_cli_applies_prestart_cancel_before_any_model_or_tool_call() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.config.events_path().parent().unwrap()).unwrap();
+    let config = fixture.config.config_path();
+    let cli = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+        command.env_clear().current_dir(&fixture.workspace);
+        command
+    };
+    let query = |args: [&str; 2], value: &str| -> serde_json::Value {
+        let output = cli().args(args).arg(&config).arg(value).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {:?}", output.status);
+        serde_json::from_slice(&output.stdout).expect("CLI returns JSON")
+    };
+    let cancel = serde_json::json!({
+        "command_id": "cancel-1", "actor_ref": "fixture-user",
+        "project_id": "project", "goal_id": "goal",
+        "loop_run_id": "loop", "task_run_id": "task",
+        "command_kind": "cancel", "correlation_id": "cancel-1",
+        "requested_at": "2026-12-14T00:00:00Z", "payload": {}
+    });
+    let submitted = query(["command", "submit"], &cancel.to_string());
+    assert_eq!(submitted["status"], "pending");
+
+    let mut args = arguments();
+    args[2] = config.display().to_string();
+    let run = cli()
+        .args(args)
+        .arg("--workspace")
+        .arg(&fixture.workspace)
+        .args(["--max-iterations", "1", "--path", "README.md"])
+        .output()
+        .unwrap();
+    let shown = query(["command", "show"], "cancel-1");
+    let snapshot = query(["execution", "show"], "loop");
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("cancelled at a safe boundary"));
+    assert_eq!(shown["command_id"], "cancel-1");
+    assert_eq!(shown["status"], "applied");
+    assert_eq!(snapshot["execution"]["loop_run_id"], "loop");
+    assert_eq!(snapshot["execution"]["status"], "cancelled");
+    let events: Vec<_> = snapshot["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["event_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(events.iter().filter(|&&e| e == "loop_cancelled").count(), 1);
+    assert!(events.contains(&"user_command_applied"));
+    assert!(!events.iter().any(|event| {
+        event.starts_with("model_call_")
+            || event.starts_with("tool_call_")
+            || matches!(*event, "loop_completed" | "loop_failed")
+    }));
+}
+
+#[test]
 fn readonly_cli_requires_initialized_store_parent_without_creating_it() {
     let fixture = Fixture::new();
     let parent = fixture.config.events_path().parent().unwrap().to_owned();

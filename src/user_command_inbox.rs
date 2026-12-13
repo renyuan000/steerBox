@@ -453,7 +453,10 @@ impl UserCommandInbox {
 
     pub fn submit(&self, command: UserCommand) -> Result<UserCommandEntry, UserCommandInboxError> {
         command.validate()?;
-        let records = self.read_records()?;
+        let (parent, lock) = self
+            .locked_history(true)?
+            .ok_or_else(|| inbox_io_error("append open", std::io::ErrorKind::NotFound.into()))?;
+        let records = Self::read_history(&lock)?;
         if let Some(existing) = latest_record(&records, &command.command_id) {
             if !existing.command.same_intent(&command) {
                 return Err(UserCommandInboxError::CommandIdConflict {
@@ -463,11 +466,11 @@ impl UserCommandInbox {
             return Ok(existing.clone());
         }
         let entry = UserCommandEntry {
-            command: command.clone(),
+            command,
             status: CommandStatus::Pending,
             updated_at: Utc::now().to_rfc3339(),
         };
-        self.append_record(&entry)?;
+        Self::append_locked(&parent, &lock, &entry, &mut InboxDisk)?;
         Ok(entry)
     }
 
@@ -476,18 +479,18 @@ impl UserCommandInbox {
         command_id: &str,
         status: CommandStatus,
     ) -> Result<UserCommandEntry, UserCommandInboxError> {
-        let records = self.read_records()?;
-        let Some(existing) = latest_record(&records, command_id) else {
-            return Err(UserCommandInboxError::CommandNotFound {
-                command_id: command_id.into(),
-            });
+        let missing = || UserCommandInboxError::CommandNotFound {
+            command_id: command_id.into(),
         };
+        let (parent, lock) = self.locked_history(false)?.ok_or_else(missing)?;
+        let records = Self::read_history(&lock)?;
+        let existing = latest_record(&records, command_id).ok_or_else(missing)?;
         let entry = UserCommandEntry {
             command: existing.command.clone(),
             status,
             updated_at: Utc::now().to_rfc3339(),
         };
-        self.append_record(&entry)?;
+        Self::append_locked(&parent, &lock, &entry, &mut InboxDisk)?;
         Ok(entry)
     }
 
@@ -533,17 +536,37 @@ impl UserCommandInbox {
     }
 
     fn read_records(&self) -> Result<Vec<UserCommandEntry>, UserCommandInboxError> {
-        let Some(parent) = AuditParent::open(&self.path, false)
+        let Some((_parent, lock)) = self.locked_history(false)? else {
+            return Ok(Vec::new());
+        };
+        Self::read_history(&lock)
+    }
+
+    // Lock the history itself: existing read-only retries need no writable sidecar.
+    fn locked_history(
+        &self,
+        create: bool,
+    ) -> Result<Option<(AuditParent, File)>, UserCommandInboxError> {
+        let Some(parent) = AuditParent::open(&self.path, create)
             .map_err(|error| inbox_io_error("read parent", error))?
         else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        let Some(file) = parent
+        let file = match parent
             .open_read()
             .map_err(|error| inbox_io_error("read open", error))?
-        else {
-            return Ok(Vec::new());
+        {
+            Some(file) => file,
+            None if create => parent
+                .open_lock()
+                .map_err(|error| inbox_io_error("create history", error))?,
+            None => return Ok(None),
         };
+        file.lock().map_err(|error| inbox_io_error("lock", error))?;
+        Ok(Some((parent, file)))
+    }
+
+    fn read_history(file: &File) -> Result<Vec<UserCommandEntry>, UserCommandInboxError> {
         let reader = BufReader::new(file);
         reader
             .lines()
@@ -564,14 +587,25 @@ impl UserCommandInbox {
             .collect()
     }
 
+    #[cfg(all(test, unix))]
     fn append_record(&self, record: &UserCommandEntry) -> Result<(), UserCommandInboxError> {
         self.append_record_with_io(record, &mut InboxDisk)
     }
 
-    // No lock or atomic read/compare/append transaction. A failure can leave
-    // partial or complete bytes; neither this layer nor its callers roll back.
+    #[cfg(all(test, unix))]
     fn append_record_with_io(
         &self,
+        record: &UserCommandEntry,
+        io: &mut impl InboxIo,
+    ) -> Result<(), UserCommandInboxError> {
+        let (parent, lock) = self.locked_history(true)?.expect("history created");
+        Self::append_locked(&parent, &lock, record, io)
+    }
+
+    // A failed append may leave partial or complete bytes. Never truncate on retry.
+    fn append_locked(
+        parent: &AuditParent,
+        lock: &File,
         record: &UserCommandEntry,
         io: &mut impl InboxIo,
     ) -> Result<(), UserCommandInboxError> {
@@ -581,12 +615,24 @@ impl UserCommandInbox {
                 message: error.to_string(),
             })?;
         encoded.push(b'\n');
-        let parent = AuditParent::open(&self.path, true)
-            .map_err(|error| inbox_io_error("append parent", error))?
-            .ok_or_else(|| inbox_io_error("append parent", std::io::ErrorKind::NotFound.into()))?;
         let mut file = parent
             .open_append()
             .map_err(|error| inbox_io_error("append open", error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |file: &File| {
+                file.metadata()
+                    .map(|metadata| (metadata.dev(), metadata.ino()))
+                    .map_err(|error| inbox_io_error("file identity", error))
+            };
+            if identity(lock)? != identity(&file)? {
+                return Err(inbox_io_error(
+                    "history changed",
+                    std::io::ErrorKind::InvalidData.into(),
+                ));
+            }
+        }
         #[cfg(test)]
         io.after_open(&file)
             .map_err(|error| inbox_io_error("append opened hook", error))?;
@@ -594,7 +640,7 @@ impl UserCommandInbox {
             .map_err(|error| inbox_io_error("append write", error))?;
         io.sync_file(&file)
             .map_err(|error| inbox_io_error("append file sync", error))?;
-        io.sync_directory(&parent)
+        io.sync_directory(parent)
             .map_err(|error| inbox_io_error("append directory sync", error))?;
         Ok(())
     }

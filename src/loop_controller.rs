@@ -5266,12 +5266,12 @@ impl ReadOnlyLoopController {
 
             let applied = match command.command_kind {
                 CommandKind::Pause => {
-                    self.loop_run.pause();
                     self.append_model_event(
                         "loop_paused",
                         &format!("{}:paused", command.command_id),
                         json!({"command_id": command.command_id}),
                     )?;
+                    self.loop_run.pause();
                     self.report_progress(
                         ProgressSubject::Loop,
                         self.loop_run.loop_run_id.clone(),
@@ -5282,18 +5282,13 @@ impl ReadOnlyLoopController {
                     true
                 }
                 CommandKind::Resume => {
-                    let was_paused = self.loop_run.status == LoopStatus::Paused;
-                    self.loop_run.resume();
-                    // A real pause -> running transition ends the prior stop episode.
-                    // A no-op resume must not clear another active stop condition.
-                    if was_paused && self.loop_run.status == LoopStatus::Running {
-                        self.last_recorded_stop_condition = None;
-                    }
                     self.append_model_event(
                         "loop_resumed",
                         &format!("{}:resumed", command.command_id),
                         json!({"command_id": command.command_id}),
                     )?;
+                    self.loop_run.resume();
+                    self.last_recorded_stop_condition = None;
                     self.report_progress(
                         ProgressSubject::Loop,
                         self.loop_run.loop_run_id.clone(),
@@ -5304,6 +5299,8 @@ impl ReadOnlyLoopController {
                     true
                 }
                 CommandKind::Cancel => {
+                    // Stage the fallible attempt transition until the loop event is durable.
+                    let mut cancelled = self.task_run.clone();
                     let attempt = self
                         .current_attempt_id()
                         .and_then(|id| self.task_run.attempt(id))
@@ -5311,7 +5308,7 @@ impl ReadOnlyLoopController {
                             AttemptLineageError::AttemptNotFound("current_attempt_id".into())
                         })?;
                     if !attempt.status.is_terminal() {
-                        self.task_run.finish_attempt(
+                        cancelled.finish_attempt(
                             &attempt.attempt_id.clone(),
                             AttemptStatus::Cancelled,
                             attempt.verification_status.clone(),
@@ -5319,15 +5316,16 @@ impl ReadOnlyLoopController {
                             attempt.evidence_refs.clone(),
                         )?;
                     }
-                    self.loop_run.cancel();
-                    self.task_run.status = TaskRunStatus::Cancelled;
-                    self.task_run.finished_at = self.loop_run.finished_at.clone();
-                    self.sync_task_run_budget();
                     self.append_model_event(
                         "loop_cancelled",
                         &format!("{}:cancelled", command.command_id),
                         json!({"command_id": command.command_id}),
                     )?;
+                    self.loop_run.cancel();
+                    cancelled.status = TaskRunStatus::Cancelled;
+                    cancelled.finished_at = self.loop_run.finished_at.clone();
+                    self.task_run = cancelled;
+                    self.sync_task_run_budget();
                     self.report_progress(
                         ProgressSubject::Loop,
                         self.loop_run.loop_run_id.clone(),

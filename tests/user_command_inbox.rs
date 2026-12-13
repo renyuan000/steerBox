@@ -179,6 +179,96 @@ fn duplicate_command_id_with_different_payload_is_rejected() {
     fs::remove_file(path).expect("temporary inbox removes");
 }
 
+fn race_inbox<T: Send>(
+    path: &std::path::Path,
+    operation: impl Fn(UserCommandInbox, usize) -> T + Sync,
+) -> Vec<T> {
+    const WORKERS: usize = 8;
+    let start = std::sync::Barrier::new(WORKERS);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|index| {
+                let inbox = UserCommandInbox::open(path);
+                let start = &start;
+                let operation = &operation;
+                scope.spawn(move || {
+                    start.wait();
+                    operation(inbox, index)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    })
+}
+
+#[test]
+fn parallel_identical_submits_return_one_persisted_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let results = race_inbox(&path, |inbox, _| {
+        inbox
+            .submit(command("same", serde_json::json!({})))
+            .unwrap()
+    });
+    let records = UserCommandInbox::open(path).read_all().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status, CommandStatus::Pending);
+    assert!(results.iter().all(|entry| entry == &records[0]));
+}
+
+#[test]
+fn parallel_conflicting_submits_have_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let results = race_inbox(&path, |inbox, index| {
+        inbox.submit(command("same", serde_json::json!({"writer": index})))
+    });
+    let records = UserCommandInbox::open(path).read_all().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    for (index, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(entry) => {
+                assert_eq!(entry, records[0]);
+                assert_eq!(entry.command.payload["writer"], index);
+            }
+            Err(UserCommandInboxError::CommandIdConflict { command_id }) => {
+                assert_eq!(command_id, "same");
+            }
+            Err(error) => panic!("unexpected submit failure: {error}"),
+        }
+    }
+}
+
+#[test]
+fn parallel_status_updates_and_retries_preserve_append_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    let original = inbox
+        .submit(command("same", serde_json::json!({})))
+        .unwrap();
+    let results = race_inbox(&path, |inbox, index| {
+        if index % 2 == 0 {
+            inbox
+                .update_status("same", CommandStatus::Classified)
+                .unwrap()
+        } else {
+            inbox.submit(original.command.clone()).unwrap()
+        }
+    });
+    let records = inbox.read_all().unwrap();
+    assert_eq!(records.len(), 1 + results.len() / 2);
+    assert_eq!(records[0], original);
+    assert!(records[1..].iter().all(|entry| {
+        entry.command == original.command && entry.status == CommandStatus::Classified
+    }));
+    assert!(results.iter().all(|entry| records.contains(entry)));
+}
+
 #[test]
 fn sensitive_command_payload_is_rejected_before_persistence() {
     let path = std::env::temp_dir().join(format!(
