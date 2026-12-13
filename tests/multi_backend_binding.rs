@@ -95,6 +95,78 @@ impl AnthropicTransport for &Fixture {
 }
 
 #[test]
+fn selected_reviewer_resolves_to_its_own_wire_model_endpoint_and_audit_id() {
+    use steerbox::approval_model::{current, select};
+    std::fs::create_dir_all("/temp/steerbox").unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("review-selection-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = root.path().file_name().unwrap().to_str().unwrap();
+    let relays = [
+        (
+            "review-a",
+            "relay-a",
+            "wire-a",
+            "https://a.example.test/infer",
+        ),
+        (
+            "review-b",
+            "relay-b",
+            "wire-b",
+            "https://b.example.test/infer",
+        ),
+    ];
+    let config = RuntimeConfig::from_json_str(
+        &json!({
+            "schema_version":1, "project_ref":project, "data_root":root.path(),
+            "model_profiles":relays.iter().map(|(id, relay, wire, url)| json!({
+                "model_id":id, "provider":relay, "wire_model":wire, "endpoint":url,
+                "endpoint_mode":"full_url", "auth_ref":"env:REVIEW_FIXTURE", "capabilities":["text"]
+            })).collect::<Vec<_>>()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for (id, relay, wire, endpoint) in relays {
+        select(&config, Some(id)).unwrap();
+        let selected = current(&config).unwrap().unwrap();
+        let fixture = Fixture {
+            protocol: "openai-compatible-chat",
+            model: wire,
+            endpoint,
+            auth_ref: "env:REVIEW_FIXTURE",
+            calls: Cell::new(0),
+        };
+        let run = ForegroundProviderRun::prepare(
+            &config,
+            ProviderRunRequest {
+                project_id: project.into(),
+                goal_id: format!("fixture-goal-{id}"),
+                loop_run_id: format!("fixture-loop-{id}"),
+                task_run_id: format!("fixture-task-{id}"),
+                model_id: selected.model_id.clone(),
+                objective: "Inspect synthetic input".into(),
+                observation: "Offline fixture".into(),
+            },
+        )
+        .unwrap();
+        let calls = ModelCallStore::open(config.model_calls_path()).unwrap();
+        run.run_with_transport(
+            &fixture,
+            EventLog::open(config.events_path()).unwrap(),
+            calls.clone(),
+            StreamReporter::new(Vec::new()),
+        )
+        .unwrap();
+        assert_eq!(fixture.calls.get(), 1);
+        let record = calls.read_all().unwrap().pop().unwrap();
+        assert_eq!(record.model_id, id);
+        assert_eq!(record.provider_id, relay);
+    }
+}
+
+#[test]
 fn mixed_protocol_config_keeps_model_endpoint_auth_and_audit_bound_to_selected_backend() {
     const SHARED_MODEL: &str = "Vendor/Shared-Model:v2";
     let profiles = [
