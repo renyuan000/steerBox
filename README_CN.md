@@ -98,6 +98,14 @@ runtime 须已存在，且与 workspace 不相等、不相互包含。它不解�
 不联网、不编辑文件，也不代表模型驱动 Markdown 执行 CLI 或 live 验收完成。
 命令和边界见 [Markdown 预检合同](./docs/BOUNDED_MARKDOWN_PREFLIGHT_CLI.md)。
 
+独立的 `loop provider-markdown` 是已实现的受限执行入口：必须显式指定
+`--authorize-markdown once`、workspace 和现存 Markdown 路径，至多执行一次模型提出的
+编辑及同文件链接验证。它不是通用编码循环、Bash 或可恢复后台 worker；真实写入验收
+仍待完成。见 [Markdown 执行 CLI 合同](./docs/BOUNDED_MARKDOWN_EXECUTION_CLI.md)。
+
+`tool search <关键词>` 在本地按已注册工具的 ID、名称和描述搜索。命中不授予权限，
+实际调用仍受当前 goal 与 PolicyGate 约束；不代表远程 MCP 发现或模型按需加载工具。
+
 最小验证命令：
 
 新增 `loop provider-readonly` 双协议多步只读入口，要求显式 workspace、Markdown

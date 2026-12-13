@@ -44,6 +44,16 @@ must not overlap the workspace; this command does not resolve credentials, read
 runtime history, call providers or edit files. See the [preflight contract](./docs/BOUNDED_MARKDOWN_PREFLIGHT_CLI.md).
 It is not a Markdown execution command or live-provider acceptance.
 
+`loop provider-markdown` is the separate, bounded execution entry: explicitly pass
+`--authorize-markdown once`, a workspace and existing Markdown paths to permit at most
+one model-proposed edit with same-file link verification. It is not a general coding
+loop, Bash executor or recoverable background worker; live-write acceptance is pending.
+See the [execution CLI contract](./docs/BOUNDED_MARKDOWN_EXECUTION_CLI.md).
+
+`tool search <query>` searches registered tool IDs, names and descriptions locally.
+Discovery does not grant execution permission: calls still pass the goal and PolicyGate.
+This is not remote MCP discovery or model-driven lazy tool loading.
+
 The repository currently contains a verified Rust domain and local runtime slice, including EventLog/StateStore, trace/checkpoint metadata, a read-only board fixture, and an approved Markdown edit-and-verify development slice. A verification failure is persisted and returns a non-zero exit code. The bounded `loop provider` CLI rejects credential resolution by default; explicitly passing `--credential-source env` enables profile `auth_ref` values in `env:NAME` form. Limited Chat live validation has passed; end-to-end autonomous coding acceptance remains pending. The reproducible commands are:
 
 ```bash

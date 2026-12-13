@@ -84,6 +84,26 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 "\n运行说明\n- ✅ 启用表示允许路由选择，不代表自动批准。\n- 按需能力不会因展示而启动；详细调用记录进入 EventLog。"
             );
         }
+        (Some("tool"), Some("search")) => {
+            let query = args.collect::<Vec<_>>().join(" ");
+            let registry = ToolRegistry::baseline()?;
+            let matches = registry.search(&query);
+            if matches.is_empty() {
+                println!("no matching tools");
+            } else {
+                for profile in matches {
+                    println!(
+                        "{} — {} — {} — side_effect_class={} risk_level={:?}",
+                        profile.tool_id,
+                        profile.name,
+                        profile.description,
+                        profile.side_effect_class.audit_label(),
+                        profile.risk_level
+                    );
+                }
+            }
+            println!("\n发现结果不授予调用权限；实际调用仍须经过 PolicyGate。");
+        }
         (Some("event"), Some("list")) => {
             let path = args.next().ok_or("missing config path")?;
             let offset = args
@@ -764,6 +784,7 @@ fn print_usage() {
     eprintln!("  steerbox runtime init <project_ref>");
     eprintln!("  steerbox config validate <config.json>");
     eprintln!("  steerbox tool list");
+    eprintln!("  steerbox tool search <query>");
     eprintln!("  steerbox event list <config.json> [offset limit]");
     eprintln!("  steerbox event append <config.json> <event_type> <aggregate_type> <aggregate_id> <event_id> <correlation_id> [payload_json]");
     eprintln!("  steerbox execution list <config.json>");

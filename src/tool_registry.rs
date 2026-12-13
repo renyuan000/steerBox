@@ -154,6 +154,24 @@ impl ToolRegistry {
         self.profiles.get(tool_id)
     }
 
+    /// Search registered tool metadata by id, name, or description.
+    /// Results follow the registry's stable tool-id ordering. A blank query
+    /// deliberately returns no matches rather than listing the full registry.
+    pub fn search(&self, query: &str) -> Vec<&ToolProfile> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.profiles
+            .values()
+            .filter(|profile| {
+                profile.tool_id.to_lowercase().contains(&query)
+                    || profile.name.to_lowercase().contains(&query)
+                    || profile.description.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
     pub fn capability_views(&self) -> Vec<ToolCapabilityView> {
         self.profiles
             .values()
