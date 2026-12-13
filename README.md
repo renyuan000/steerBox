@@ -2,6 +2,19 @@
 
 [简体中文](#简体中文) | [English](#english) | [README_CN.md](./README_CN.md) | [README_EN.md](./README_EN.md)
 
+## 本地安装与初始化
+
+在仓库根目录执行。需要 Rust、Cargo 和对 `/temp/steerbox` 的写入权限。
+
+```bash
+cargo install --locked --path . --root "$HOME/.local"
+"$HOME/.local/bin/steerbox" init my-first-project
+"$HOME/.local/bin/steerbox" config validate /temp/steerbox/my-first-project/config.json
+```
+
+`setup` 和 `runtime init` 也可初始化项目，三者选一个即可。已有配置不会被覆盖。
+初始化只创建本地运行数据，不配置模型凭据。远程 Git 安装需先确认目标提交已推送且可访问。
+
 ## English
 
 Practice Harness Engineering through four professional agent directions in a safe, steered environment: software development, continuous operations, security assessment and vulnerability research, and security operations.

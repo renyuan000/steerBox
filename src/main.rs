@@ -8,7 +8,8 @@ use steerbox::audit_store::{
 };
 use steerbox::board_projection::BoardProjection;
 use steerbox::domain::{
-    EventEnvelope, GoalContract, HumanSteeringMode, LoopBudget, LoopStatus, RiskLevel,
+    EventEnvelope, GoalContract, HumanSteeringMode, LoopBudget, LoopStatus, PlanExecutionStage,
+    PlanExecutionState, PlanRevision, RiskLevel,
 };
 use steerbox::event_log::EventLog;
 use steerbox::execution_query::ExecutionQuery;
@@ -48,25 +49,13 @@ fn main() {
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     match (args.next().as_deref(), args.next().as_deref()) {
         (Some("recovery"), Some("inspect")) => recovery_inspect_cli::run(args)?,
-        (Some("runtime"), Some("init")) => {
-            let project_ref = args.next().ok_or("missing project_ref")?;
-            let config = RuntimeConfig::default_for_project(project_ref)?;
-            if config.config_path().exists() {
-                return Err(format!(
-                    "configuration already exists: {}",
-                    config.config_path().display()
-                )
-                .into());
+        (Some("runtime"), Some("init")) => init_project(args.next().ok_or("missing project_ref")?)?,
+        (Some("init" | "setup"), project) => {
+            let project_ref = project.ok_or("missing project_ref")?;
+            if args.next().is_some() || project_ref.starts_with('-') {
+                return Err("unexpected init argument".into());
             }
-            config.write_json(config.config_path())?;
-            let log = EventLog::open(config.events_path())?;
-            println!(
-                "initialized project={} data_root={}",
-                config.project_ref,
-                config.data_root.display()
-            );
-            println!("config={}", config.config_path().display());
-            println!("event_log={}", log.path().display());
+            init_project(project_ref.to_owned())?;
         }
         (Some("config"), Some("validate")) => {
             let path = args.next().ok_or("missing config path")?;
@@ -551,6 +540,11 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 vec!["markdown_link_check".into()],
             );
             goal.allowed_tools = vec!["write_file".into()];
+            let mut plan = PlanExecutionState::new(PlanRevision::initial(
+                format!("{loop_run_id}:markdown"),
+                &goal_id,
+                1,
+            ))?;
             append_runtime_event(
                 &mut log,
                 "loop_run",
@@ -560,7 +554,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 &goal_id,
                 &loop_run_id,
                 None,
-                serde_json::json!({"status":"running","task_run_id":task_run_id.clone()}),
+                serde_json::json!({"status":"running","task_run_id":task_run_id.clone(),"plan":plan}),
             )?;
             append_runtime_event(
                 &mut log,
@@ -622,6 +616,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             }
 
             let checkpoint_id = format!("{step_id}:checkpoint:before-write");
+            plan.advance(PlanExecutionStage::Executing)?;
             CheckpointStore::open(config.checkpoints_path()).append(&CheckpointMetadata {
                 checkpoint_id: checkpoint_id.clone(),
                 goal_id: goal_id.clone(),
@@ -642,7 +637,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 &goal_id,
                 &loop_run_id,
                 Some(&step_id),
-                serde_json::json!({"files":[relative_path],"recoverability":"original-content-captured-by-expected-input"}),
+                serde_json::json!({"files":[relative_path],"recoverability":"original-content-captured-by-expected-input","plan":plan}),
             )?;
 
             let edit = edit_markdown(
@@ -675,6 +670,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 Some(&step_id),
                 serde_json::json!({"path":edit.relative_path,"changed":edit.changed,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after}),
             )?;
+            plan.advance(PlanExecutionStage::Verifying)?;
             let verification = verify_markdown_links(&config.data_root, &relative_path)?;
             append_runtime_event(
                 &mut log,
@@ -685,7 +681,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 &goal_id,
                 &loop_run_id,
                 Some(&step_id),
-                serde_json::json!({"check_type":"markdown_links","status":if verification.passed {"passed"} else {"failed"},"missing_links":verification.missing_links}),
+                serde_json::json!({"check_type":"markdown_links","status":if verification.passed {"passed"} else {"failed"},"missing_links":verification.missing_links,"plan":plan}),
             )?;
             let verification_status = if verification.passed {
                 "passed"
@@ -707,25 +703,26 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 Some(&step_id),
                 serde_json::json!({"phase":"verify","verification":verification_status}),
             )?;
-            let final_status = if verification.passed {
-                "completed"
+            plan.advance(if verification.passed {
+                PlanExecutionStage::Completed
             } else {
-                "failed"
+                PlanExecutionStage::Failed
+            })?;
+            let (final_status, terminal_event) = match plan.stage {
+                PlanExecutionStage::Completed => ("completed", "loop_completed"),
+                PlanExecutionStage::Failed => ("failed", "loop_failed"),
+                _ => return Err("markdown plan has no terminal result".into()),
             };
             append_runtime_event(
                 &mut log,
                 "loop_run",
                 &loop_run_id,
-                if verification.passed {
-                    "loop_completed"
-                } else {
-                    "loop_failed"
-                },
+                terminal_event,
                 &project_id,
                 &goal_id,
                 &loop_run_id,
                 None,
-                serde_json::json!({"status":final_status,"verification":verification_status}),
+                serde_json::json!({"status":final_status,"verification":verification_status,"plan":plan}),
             )?;
             let events = EventLog::open(config.events_path())?.read_all()?;
             StateStore::rebuild(&events)?.persist(config.state_path())?;
@@ -800,9 +797,41 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn init_project(project_ref: String) -> Result<(), Box<dyn Error>> {
+    use std::io::Write;
+
+    let config = RuntimeConfig::default_for_project(project_ref)?;
+    let path = config.config_path();
+    let encoded = serde_json::to_vec_pretty(&config)?;
+    std::fs::create_dir_all(&config.data_root)?;
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("configuration already exists: {}", path.display()).into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    file.write_all(&encoded)?;
+    let log = EventLog::open(config.events_path())?;
+    println!(
+        "initialized project={} data_root={}",
+        config.project_ref,
+        config.data_root.display()
+    );
+    println!("config={}", config.config_path().display());
+    println!("event_log={}", log.path().display());
+    Ok(())
+}
+
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  steerbox recovery inspect <events.jsonl> [--state <state.json>] [--tools <tools.jsonl>] [--side-effects <side-effects.jsonl>]");
+    eprintln!("  steerbox init <project_ref>");
+    eprintln!("  steerbox setup <project_ref> (alias for init)");
     eprintln!("  steerbox runtime init <project_ref>");
     eprintln!("  steerbox config validate <config.json>");
     eprintln!("  steerbox tool list");

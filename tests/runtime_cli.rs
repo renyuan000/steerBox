@@ -745,6 +745,11 @@ fn dev_markdown_cli_runs_guarded_edit_and_persists_verification() {
     assert!(events
         .iter()
         .any(|event| event.event_type == "verification_completed"));
+    let stages: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.payload["plan"]["stage"].as_str())
+        .collect();
+    assert_eq!(stages, ["planning", "executing", "verifying", "failed"]);
     assert_eq!(
         StateStore::load(config.state_path())
             .expect("state reopens")
@@ -834,6 +839,24 @@ fn dev_markdown_cli_completes_and_writes_run_summary_when_verification_passes() 
     assert_eq!(summary.step_ids, vec!["step-dev-pass"]);
     assert_eq!(summary.file_changes, vec!["README.md"]);
     assert_eq!(summary.event_count, 8);
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let plans: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.payload.get("plan"))
+        .collect();
+    assert_eq!(plans.len(), 4);
+    for (i, stage) in ["planning", "executing", "verifying", "completed"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(plans[i]["stage"], *stage);
+        assert_eq!(plans[i]["object_version"], i + 1);
+        assert_eq!(plans[i]["plan_revision"], plans[0]["plan_revision"]);
+    }
+    assert_eq!(plans[0]["plan_revision"]["goal_id"], "goal-dev-pass");
     assert_eq!(summary.event_ids.len(), summary.event_count);
     assert_eq!(
         summary.verification_event_ids,
