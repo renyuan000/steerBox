@@ -23,6 +23,13 @@ fn run(command: &[&str], args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn assert_no_staged_config(config: &RuntimeConfig) {
+    for entry in fs::read_dir(&config.data_root).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(!name.to_string_lossy().starts_with(".config-"), "{name:?}");
+    }
+}
+
 #[test]
 fn all_init_commands_create_the_same_runtime_layout() {
     for command in COMMANDS {
@@ -72,6 +79,41 @@ fn failed_event_log_open_preserves_history_and_allows_retry() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_config_write_leaves_no_config_and_allows_retry() {
+    use std::os::unix::process::CommandExt;
+
+    let (_dir, config) = project();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+    child.args(["init", &config.project_ref]);
+    // SAFETY: only async-signal-safe calls in the child. Return EFBIG on the
+    // second write instead of terminating the process with SIGXFSZ.
+    unsafe {
+        child.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 16,
+                rlim_max: 16,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let failed = child.output().unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(config.events_path().is_file());
+    assert!(!config.config_path().exists());
+    assert_no_staged_config(&config);
+
+    let retry = run(&["setup"], &[&config.project_ref]);
+    assert!(retry.status.success(), "{retry:?}");
+    RuntimeConfig::load(config.config_path()).unwrap();
+}
+
 #[test]
 fn concurrent_initializers_have_one_winner() {
     let (_dir, config) = project();
@@ -87,6 +129,7 @@ fn concurrent_initializers_have_one_winner() {
     assert_eq!(results.iter().filter(|r| r.status.success()).count(), 1);
     let failed = results.iter().find(|r| !r.status.success()).unwrap();
     assert!(String::from_utf8_lossy(&failed.stderr).contains("configuration already exists"));
+    assert_no_staged_config(&config);
     assert_eq!(
         RuntimeConfig::load(config.config_path())
             .unwrap()

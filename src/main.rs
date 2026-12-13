@@ -848,30 +848,56 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
 
 fn init_project(project_ref: String) -> Result<(), Box<dyn Error>> {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let config = RuntimeConfig::default_for_project(project_ref)?;
     let path = config.config_path();
     let encoded = serde_json::to_vec_pretty(&config)?;
     std::fs::create_dir_all(&config.data_root)?;
-    // Leave existing projects untouched. create_new below still decides concurrent races.
+    // Avoid touching an existing project's log. Publication decides races.
     match std::fs::symlink_metadata(&path) {
         Ok(_) => return Err(format!("configuration already exists: {}", path.display()).into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     let log = EventLog::open(config.events_path())?;
-    let mut file = match std::fs::OpenOptions::new()
+    let directory = std::fs::File::open(&config.data_root)?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let staged = config
+        .data_root
+        .join(format!(".config-{}-{nonce}.tmp", process::id()));
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
-    {
-        Ok(file) => file,
+        .mode(0o600)
+        .open(&staged)?;
+    // Only the exclusive creator reaches cleanup. Never unlink the final path.
+    let published = (|| -> std::io::Result<()> {
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        // Linking the complete inode fails atomically if another init won.
+        std::fs::hard_link(&staged, &path)
+    })();
+    if let Err(cleanup) = std::fs::remove_file(&staged) {
+        let outcome = match published {
+            Ok(()) => "configuration published".to_owned(),
+            Err(error) => format!("configuration publication failed: {error}"),
+        };
+        return Err(format!(
+            "{outcome}; cleanup failed for {}: {cleanup}",
+            staged.display()
+        )
+        .into());
+    }
+    match published {
+        Ok(()) => directory.sync_all()?,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(format!("configuration already exists: {}", path.display()).into());
         }
         Err(error) => return Err(error.into()),
-    };
-    file.write_all(&encoded)?;
+    }
     println!(
         "initialized project={} data_root={}",
         config.project_ref,
