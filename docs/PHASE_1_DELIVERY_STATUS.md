@@ -2,7 +2,7 @@
 
 ## 定位与证据边界
 
-2026-12-14 R04 局部接入。固定单步 `dev markdown` 在启动、写前检查点、链接验证和循环终态事件中保存同一计划的四个阶段快照。链接验证失败产生失败终态，写入或审计异常提前返回时不得推断计划完成。仍缺通用计划调度、异常续跑与跨步骤验证。初始化命令见 [README](../README.md)。
+2026-12-14 R04 局部接入。固定单步 `dev markdown` 在启动、写前检查点、链接验证和循环终态事件中保存同一计划的阶段快照。原文不匹配时记录步骤和计划失败，验证状态为 `not_run`。链接验证失败产生失败终态，写入或审计异常提前返回时不得推断计划完成。仍缺通用计划调度、异常续跑与跨步骤验证。初始化命令见 [README](../README.md)。
 
 2026-12-13 LoopController stop-condition 审计切片（代码提交 `e92915b`，后续补入 tool-call 预算检查）：增加显式条件评估，覆盖 loop 终态、策略审批标记、step/tool/model-call 预算耗尽及 no-progress；连续相同条件只记一次，条件解除后再出现会以新事件 ID 重新记录。新增 pause→resume→pause 回归，先复现漏记、再验证修复。最终 focused `loop_controller` 53 项、`loop_strategy_controls` 7 项、全量离线测试、构建、定向严格 Clippy、fmt/diff 均通过。该入口只报告/审计，不自动终止或迁移 loop，也未接入所有执行入口；stop-condition 整项仍未完成。
 

@@ -686,6 +686,57 @@ fn dev_markdown_cli_explains_that_ask_mode_needs_a_resolver() {
 }
 
 #[test]
+fn markdown_stale_input_fails_the_plan_before_writing() {
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("plan-stale-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = dir.path().file_name().unwrap().to_str().unwrap();
+    let config = RuntimeConfig::default_for_project(project).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let target = dir.path().join("README.md");
+    fs::write(&target, "current").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .args([
+            "dev",
+            "markdown",
+            config.config_path().to_str().unwrap(),
+            project,
+            "goal",
+            "loop",
+            "task",
+            "step",
+            "README.md",
+            "stale",
+            "replacement",
+            "auto",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected file content did not match"));
+    assert_eq!(fs::read_to_string(target).unwrap(), "current");
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert!(!events.iter().any(|e| matches!(
+        e.event_type.as_str(),
+        "file_change_recorded" | "verification_completed" | "loop_completed"
+    )));
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal.event_type, "loop_failed");
+    assert_eq!(terminal.payload["plan"]["stage"], "failed");
+    assert_eq!(terminal.payload["verification"], "not_run");
+    let state = StateStore::load(config.state_path()).unwrap();
+    assert_eq!(
+        state.loop_run("loop").unwrap().status,
+        steerbox::domain::LoopStatus::Failed
+    );
+}
+
+#[test]
 fn dev_markdown_cli_runs_guarded_edit_and_persists_verification() {
     let project_ref = project_ref();
     let config = RuntimeConfig::default_for_project(project_ref.clone()).expect("config builds");

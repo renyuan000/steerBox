@@ -640,14 +640,54 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 serde_json::json!({"files":[relative_path],"recoverability":"original-content-captured-by-expected-input","plan":plan}),
             )?;
 
-            let edit = edit_markdown(
+            let edit = match edit_markdown(
                 &config.data_root,
                 &goal,
                 &relative_path,
                 &expected,
                 &replacement,
                 approved,
-            )?;
+            ) {
+                Ok(edit) => edit,
+                Err(
+                    error @ steerbox::workspace_edit::WorkspaceEditError::ExpectedContentMismatch,
+                ) => {
+                    // The comparison precedes publication. An I/O error may not.
+                    let close = (|| -> Result<(), Box<dyn Error>> {
+                        plan.advance(PlanExecutionStage::Failed)?;
+                        append_runtime_event(
+                            &mut log,
+                            "loop_step",
+                            &step_id,
+                            "step_failed",
+                            &project_id,
+                            &goal_id,
+                            &loop_run_id,
+                            Some(&step_id),
+                            serde_json::json!({"phase":"act","reason":"expected_content_mismatch"}),
+                        )?;
+                        append_runtime_event(
+                            &mut log,
+                            "loop_run",
+                            &loop_run_id,
+                            "loop_failed",
+                            &project_id,
+                            &goal_id,
+                            &loop_run_id,
+                            None,
+                            serde_json::json!({"status":"failed","verification":"not_run","plan":plan}),
+                        )?;
+                        let events = EventLog::open(config.events_path())?.read_all()?;
+                        StateStore::rebuild(&events)?.persist(config.state_path())?;
+                        Ok(())
+                    })();
+                    if let Err(close_error) = close {
+                        return Err(format!("{error}; closing failed plan: {close_error}").into());
+                    }
+                    return Err(error.into());
+                }
+                Err(error) => return Err(error.into()),
+            };
             let side_effect_id = format!("{step_id}:side-effect");
             SideEffectLedger::open(config.side_effects_path()).append(&SideEffectRecord {
                 side_effect_id: side_effect_id.clone(),
