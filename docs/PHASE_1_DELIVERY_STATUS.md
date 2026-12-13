@@ -9,7 +9,7 @@
 | [用户取消](BOUNDED_READONLY_PROVIDER_CLI.md#查询与取消) | 只读循环、[单次观察和一次恢复](PROVIDER_OBSERVATION_CLI.md#取消纯观察任务)、[受限 Markdown 编辑](BOUNDED_MARKDOWN_EXECUTION_CLI.md#动作验证与结果)在安全边界处理排队命令 | HTTP 等待期间的即时响应、进程退出后的命令处理、跨文件崩溃一致性 |
 | [写入核对](RECOVERY_INPUT_CONTRACT.md#markdown-write-comparison) | `recovery compare-markdown` 用明确指定的工作区和文件核对写前哈希与预期哈希，结果始终保留 `resume_authorized: false` | 关联审批和副作用历史、跨进程续跑 |
 | 计划修订 | 宿主调用 `revise_plan_objective` 校验目标和计划版本，保留累计预算和原工作区范围。审计成功后进入新规划阶段。已解析请求引用旧目标时在发送前拒绝 | 从用户指令判断是否属于原任务、自动分流和重排、跨进程恢复计划 |
-| 项目记忆 | 宿主可对同项目候选及其来源记录审核。显式发布需重新验证候选指纹和审核证据，通过策略检查并消费匹配的一次性审批。项目日志保留 `memory_promoted` 记录 | 读取时的完整证据复核、检索激活、Wiki 和配套验证 |
+| 项目记忆 | 显式发布校验候选指纹、审核、策略和一次性审批。宿主可用原目标、可信项目日志和审批记录通过 [reconstruct_project_memory](../src/memory_store/reconstruction.rs) 只读重建接受证据 | 跨存储一致快照、检索激活、Wiki 和配套验证 |
 
 宿主使用 `begin_markdown_plan` 后，先进入 `Executing`，再调用
 `begin_markdown_verification(expected_content)` 进入验证阶段。原先直接调用
