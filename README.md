@@ -13,6 +13,7 @@ cargo install --locked --path . --root "$HOME/.local"
 ```
 
 `setup` 和 `runtime init` 也可初始化项目，三者选一个即可。已有配置不会被覆盖。
+项目数据目录所在的文件系统须支持硬链接。初始化先写完配置，再发布 `config.json`。
 初始化只创建本地运行数据，不配置模型凭据。远程 Git 安装需先确认目标提交已推送且可访问。
 
 ## English
