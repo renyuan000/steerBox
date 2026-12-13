@@ -236,7 +236,7 @@ Memory 最小实现：
 - [x] 实现 `react_tool_loop` 的最小 step 流程（策略检查 + 受控只读 `git status` 执行）
 - [x] 实现 `plan_execute_loop` 的最小阶段状态（显式 `Planning -> Executing -> Verifying -> Completed` 生命周期；活动阶段可失败，阶段推进先通过审计再更新 controller 内存状态；不执行计划内容、不自动重规划、不代表持久恢复）
 - [ ] 支持统一的 step start / complete / fail（`LoopStep` 领域对象已有 complete/fail 终态方法；model step 有 start/complete/fail 事件，observation 已补进度/审计错误的运行终态封口，不以 step_failed 覆盖已尝试记录的完成事件；审计不可写时仅保证进程内封口，不代表持久恢复；plan_execute 的统一接线仍待完成）
-- [ ] 支持 stop condition
+- [ ] 支持 stop condition（controller 已提供显式评估 API：识别 loop 终态、策略审批标记、step/model-call 预算耗尽及 no-progress，并为连续相同条件去重写入 metadata-only 事件；解除后重现的条件会重新审计且使用不同事件 ID。该 API 不自动停止/迁移 loop，也未统一接入所有执行入口；human-required/side-effect-uncertain、审计失败后的恢复与整体 stop 闭环仍待完成）
 - [ ] 支持失败后 reflection summary
 - [x] 实现 LoopBudget 与 NoProgressTracker 的领域级停止规则
 - [x] 实现 `UserCommandInbox` 持久化、command_id 幂等和按 loop 的 pending 读取；LoopController 已在安全边界应用 `pause` / `resume` / `cancel`，`takeover` 和 side-effect 不确定分支仍待完成

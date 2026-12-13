@@ -205,6 +205,7 @@ pub struct ReadOnlyLoopController {
     progress_sink: Option<ProgressSinkHolder>,
     command_inbox: Option<UserCommandInbox>,
     plan_execution: Option<PlanExecutionState>,
+    last_recorded_stop_condition: Option<String>,
     strategy: Option<StrategyDecision>,
     strategy_revision: u64,
 }
@@ -231,6 +232,31 @@ pub enum ResolvedModelLoopStopReason {
     CompleteLoop,
     RequestHuman,
     ContinueObservationWithoutAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopStopCondition {
+    Completed,
+    Paused,
+    Cancelled,
+    Failed,
+    HumanRequired,
+    BudgetExhausted(BudgetKind),
+    NoProgress,
+}
+
+impl LoopStopCondition {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Paused => "paused",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::HumanRequired => "human_required",
+            Self::BudgetExhausted(_) => "budget_exhausted",
+            Self::NoProgress => "no_progress",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -414,6 +440,7 @@ impl ReadOnlyLoopController {
             progress_sink: None,
             command_inbox: None,
             plan_execution: None,
+            last_recorded_stop_condition: None,
             strategy: None,
             strategy_revision: 0,
         })
@@ -4567,6 +4594,7 @@ impl ReadOnlyLoopController {
                 | "plan_execution_stage_changed"
                 | "plan_execution_completed"
                 | "plan_execution_failed"
+                | "loop_stop_condition"
                 | "loop_failed"
         ) {
             if let Some(attempt) = self.task_run.attempts.iter_mut().find(|attempt| {
@@ -4590,6 +4618,67 @@ impl ReadOnlyLoopController {
 
     pub fn status(&self) -> LoopStatus {
         self.loop_run.status
+    }
+
+    pub fn evaluate_stop_condition(
+        &mut self,
+    ) -> Result<Option<LoopStopCondition>, LoopControllerError> {
+        let condition = match self.loop_run.status {
+            LoopStatus::Completed => Some(LoopStopCondition::Completed),
+            LoopStatus::Cancelled => Some(LoopStopCondition::Cancelled),
+            LoopStatus::Failed => Some(LoopStopCondition::Failed),
+            LoopStatus::Paused => Some(LoopStopCondition::Paused),
+            LoopStatus::Running => {
+                if self
+                    .strategy
+                    .as_ref()
+                    .is_some_and(|decision| decision.approval_required)
+                {
+                    Some(LoopStopCondition::HumanRequired)
+                } else if self.budget.steps_used >= self.budget.max_steps {
+                    Some(LoopStopCondition::BudgetExhausted(BudgetKind::Steps))
+                } else if self.budget.model_calls_used >= self.budget.max_model_calls {
+                    Some(LoopStopCondition::BudgetExhausted(BudgetKind::ModelCalls))
+                } else if self.no_progress.no_progress_steps
+                    >= self.no_progress.max_no_progress_steps
+                    || self.no_progress.same_action_repetitions
+                        >= self.no_progress.max_same_action_repetitions
+                {
+                    Some(LoopStopCondition::NoProgress)
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(condition) = condition else {
+            self.last_recorded_stop_condition = None;
+            return Ok(None);
+        };
+        let key = match condition {
+            LoopStopCondition::BudgetExhausted(kind) => {
+                format!("{}:{kind:?}", condition.as_str())
+            }
+            _ => condition.as_str().to_owned(),
+        };
+        if self.last_recorded_stop_condition.as_deref() != Some(key.as_str()) {
+            self.append_model_event(
+                "loop_stop_condition",
+                &format!(
+                    "{}:stop:{key}:loop-v{}:strategy-v{}",
+                    self.loop_run.loop_run_id, self.loop_run.object_version, self.strategy_revision
+                ),
+                json!({
+                    "condition": condition.as_str(),
+                    "budget_kind": match condition {
+                        LoopStopCondition::BudgetExhausted(kind) => Some(format!("{kind:?}")),
+                        _ => None,
+                    },
+                    "status": self.loop_run.status,
+                }),
+            )?;
+            self.last_recorded_stop_condition = Some(key);
+        }
+        Ok(Some(condition))
     }
 
     pub fn plan_execution(&self) -> Option<&PlanExecutionState> {

@@ -9,7 +9,9 @@ use steerbox::domain::{
     PlanExecutionStage, PlanRevision, TaskRunStatus,
 };
 use steerbox::event_log::EventLog;
-use steerbox::loop_controller::{LoopControllerError, ModelActionRuntime, ReadOnlyLoopController};
+use steerbox::loop_controller::{
+    LoopControllerError, LoopStopCondition, ModelActionRuntime, ReadOnlyLoopController,
+};
 use steerbox::memory::{
     MemoryCandidate, MemoryCandidateState, MemoryConfidence, MemoryPromotionDecision,
     MemoryProvenance, MemoryQuery, MemoryScope,
@@ -276,6 +278,95 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
         .evidence_refs
         .iter()
         .any(|reference| reference.contains("plan_execution")));
+}
+
+#[test]
+fn controller_evaluates_and_deduplicates_stop_condition_audit() {
+    let directory = test_data_dir();
+    fs::create_dir_all(&directory).expect("test directory creates");
+    let event_path = directory.join("events.jsonl");
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&event_path).expect("event log opens"),
+        GoalContract::new(
+            "goal-stop-condition",
+            "project-stop-condition",
+            "inspect repository",
+            vec![".".into()],
+            Vec::new(),
+            vec!["completed".into()],
+        ),
+        "loop-stop-condition",
+        "task-run-stop-condition",
+        LoopBudget::new(2, 0, 1, 1, 0, 1, 1, 1),
+    )
+    .expect("loop starts");
+
+    assert_eq!(controller.evaluate_stop_condition().unwrap(), None);
+    controller
+        .run_observation("step-stop-condition", "observed")
+        .expect("observation completes");
+    controller.complete().expect("loop completes");
+    assert_eq!(
+        controller.evaluate_stop_condition().unwrap(),
+        Some(LoopStopCondition::Completed)
+    );
+    assert_eq!(
+        controller.evaluate_stop_condition().unwrap(),
+        Some(LoopStopCondition::Completed)
+    );
+    let events = EventLog::open(event_path)
+        .expect("event log reopens")
+        .read_all()
+        .expect("events read");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "loop_stop_condition")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn controller_reports_step_budget_stop_without_changing_loop_state() {
+    let directory = test_data_dir();
+    fs::create_dir_all(&directory).expect("test directory creates");
+    let event_path = directory.join("events.jsonl");
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&event_path).expect("event log opens"),
+        GoalContract::new(
+            "goal-stop-budget",
+            "project-stop-budget",
+            "inspect repository",
+            vec![".".into()],
+            Vec::new(),
+            vec!["completed".into()],
+        ),
+        "loop-stop-budget",
+        "task-run-stop-budget",
+        LoopBudget::new(0, 0, 0, 1, 0, 1, 1, 1),
+    )
+    .expect("loop starts");
+
+    assert!(matches!(
+        controller.run_observation("step-stop-budget", "not executed"),
+        Err(LoopControllerError::BudgetExhausted(BudgetKind::Steps))
+    ));
+    assert_eq!(
+        controller.evaluate_stop_condition().unwrap(),
+        Some(LoopStopCondition::BudgetExhausted(BudgetKind::Steps))
+    );
+    assert_eq!(controller.status(), LoopStatus::Running);
+    let events = EventLog::open(event_path)
+        .expect("event log reopens")
+        .read_all()
+        .expect("events read");
+    let stop_event = events
+        .iter()
+        .find(|event| event.event_type == "loop_stop_condition")
+        .expect("stop condition is audited");
+    assert_eq!(stop_event.payload["condition"], "budget_exhausted");
+    assert_eq!(stop_event.payload["budget_kind"], "Steps");
 }
 
 #[test]
@@ -2506,7 +2597,7 @@ fn pause_command_is_applied_at_next_safe_boundary_and_resume_reopens_loop() {
         Vec::new(),
         vec!["manual_review".into()],
     );
-    let budget = LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1);
+    let budget = LoopBudget::new(2, 0, 1, 1, 0, 1, 1, 1);
     let mut controller = ReadOnlyLoopController::start(
         EventLog::open(&events_path).expect("event log opens"),
         goal,
@@ -2522,6 +2613,10 @@ fn pause_command_is_applied_at_next_safe_boundary_and_resume_reopens_loop() {
         Err(LoopControllerError::Paused)
     ));
     assert_eq!(controller.status(), LoopStatus::Paused);
+    assert_eq!(
+        controller.evaluate_stop_condition().unwrap(),
+        Some(LoopStopCondition::Paused)
+    );
     assert_eq!(
         inbox.latest("pause-1").expect("pause status exists").status,
         CommandStatus::Applied
@@ -2541,12 +2636,42 @@ fn pause_command_is_applied_at_next_safe_boundary_and_resume_reopens_loop() {
         .run_observation("step-resumed", "resumed safely")
         .expect("resume command applies before step");
     assert_eq!(controller.status(), LoopStatus::Running);
+    assert_eq!(controller.evaluate_stop_condition().unwrap(), None);
+
+    inbox
+        .submit(steering_command(
+            "pause-2",
+            "project-steering",
+            "goal-steering",
+            "task-run-steering",
+            "loop-steering",
+            CommandKind::Pause,
+        ))
+        .expect("second pause command submits");
+    assert!(matches!(
+        controller.run_observation("step-paused-again", "not executed"),
+        Err(LoopControllerError::Paused)
+    ));
+    assert_eq!(controller.status(), LoopStatus::Paused);
+    assert_eq!(
+        controller.evaluate_stop_condition().unwrap(),
+        Some(LoopStopCondition::Paused)
+    );
 
     let events = EventLog::open(events_path)
         .expect("event log reopens")
         .read_all()
         .expect("events read");
     assert!(events.iter().any(|event| event.event_type == "loop_paused"));
+    let stop_condition_events = events
+        .iter()
+        .filter(|event| event.event_type == "loop_stop_condition")
+        .collect::<Vec<_>>();
+    assert_eq!(stop_condition_events.len(), 2);
+    assert_ne!(
+        stop_condition_events[0].event_id,
+        stop_condition_events[1].event_id
+    );
     assert!(events
         .iter()
         .any(|event| event.event_type == "loop_resumed"));
@@ -2903,6 +3028,10 @@ fn fixture_model_stops_repeated_no_progress_actions() {
     assert_eq!(
         events.last().expect("no-progress event exists").event_type,
         "no_progress_detected"
+    );
+    assert_eq!(
+        controller.evaluate_stop_condition().unwrap(),
+        Some(LoopStopCondition::NoProgress)
     );
 }
 
