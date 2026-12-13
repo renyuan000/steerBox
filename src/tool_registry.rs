@@ -134,6 +134,8 @@ pub struct ToolRegistry {
     profiles: std::collections::BTreeMap<String, ToolProfile>,
 }
 
+pub const PROJECT_MEMORY_PROMOTION_TOOL: &str = "promote_project_memory";
+
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -203,6 +205,28 @@ impl ToolRegistry {
 
     pub fn render_capability_table(&self) -> String {
         render_capability_table(&self.capability_views())
+    }
+
+    /// Host-only opt-in. Do not expose project memory writes to baseline tool selection.
+    pub fn project_memory_promotion() -> Result<Self, ToolRegistryError> {
+        let mut registry = Self::new();
+        registry.register(ToolProfile {
+            tool_id: PROJECT_MEMORY_PROMOTION_TOOL.into(),
+            name: "Promote project memory".into(),
+            description: "Accept one reviewed project candidate with one-time approval".into(),
+            input_schema: serde_json::json!({"candidate_id":"string","review_id":"string"}),
+            output_schema: serde_json::json!({"memory_id":"string"}),
+            side_effect_class: SideEffectClass::WorkspaceWrite,
+            risk_level: RiskLevel::High,
+            allowed_in_modes: vec![
+                HumanSteeringMode::HumanSteerableLoop,
+                HumanSteeringMode::HumanInTheLoop,
+                HumanSteeringMode::ManualTakeover,
+            ],
+            recipe_ref: Some("project-memory-promotion".into()),
+            version: 1,
+        })?;
+        Ok(registry)
     }
 
     pub fn baseline() -> Result<Self, ToolRegistryError> {

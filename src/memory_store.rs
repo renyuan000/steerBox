@@ -1,9 +1,53 @@
-use crate::memory::{MemoryCandidate, MemoryCatalog, MemoryError};
-use serde_json::from_str;
+use crate::approval_contract::{ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStore};
+use crate::domain::{EventEnvelope, GoalContract};
+use crate::event_log::EventLog;
+use crate::memory::{MemoryCandidate, MemoryCatalog, MemoryError, MemoryReviewError};
+use crate::policy_gate::{PolicyDecision, PolicyGate, PolicyRequest};
+use crate::tool_registry::ToolRegistry;
+use chrono::{DateTime, Utc};
+use serde_json::{from_str, json};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use thiserror::Error;
+
+pub use crate::tool_registry::PROJECT_MEMORY_PROMOTION_TOOL;
+const PROMOTION_APPROVAL_SUMMARY: &str = "Accept one reviewed project memory candidate";
+
+/// IDs supplied by the trusted host for one explicit promotion.
+pub struct ProjectMemoryPromotion<'a> {
+    pub promotion_id: &'a str,
+    pub candidate_id: &'a str,
+    pub review_id: &'a str,
+    pub approval_request_id: &'a str,
+}
+
+#[derive(Debug, Error)]
+pub enum MemoryPromotionError {
+    #[error("candidate store failed: {0}")]
+    Store(#[from] MemoryStoreError),
+    #[error("candidate review failed: {0}")]
+    Review(#[from] MemoryReviewError),
+    #[error("invalid project promotion scope or identity")]
+    InvalidScope,
+    #[error("candidate is missing from the project store")]
+    CandidateNotFound,
+    #[error("promotion, candidate, or audit identity was already used")]
+    Replay,
+    #[error("project promotion policy denied the operation")]
+    PolicyDenied,
+    #[error("a matching one-time approval is required")]
+    ApprovalRequired,
+    #[error("approval storage or consumption failed")]
+    ApprovalStorage,
+    #[error("project promotion audit failed")]
+    Audit,
+    #[error(
+        "approval was consumed but publication was not acknowledged; reconcile the project log"
+    )]
+    PublicationUncertain,
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum MemoryStoreError {
@@ -72,6 +116,237 @@ impl MemoryStore {
         }
         let _lock = self.acquire_lock()?;
         self.read_catalog_unlocked()
+    }
+
+    /// Builds the exact request the host must submit for human review.
+    /// The host supplies the trusted project stores and current goal context.
+    pub fn prepare_project_promotion(
+        &self,
+        promotion: &ProjectMemoryPromotion<'_>,
+        goal: &GoalContract,
+        request: &PolicyRequest,
+        log: &EventLog,
+        created_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<ApprovalRequest, MemoryPromotionError> {
+        let _lock = self.acquire_lock()?;
+        let (_, _, capability) = self.promotion_binding(promotion, goal, request, log)?;
+        ApprovalRequest::at(
+            promotion.approval_request_id,
+            &goal.project_id,
+            &request.loop_run_id,
+            &request.task_run_id,
+            PROJECT_MEMORY_PROMOTION_TOOL,
+            capability,
+            "metadata_only",
+            PROMOTION_APPROVAL_SUMMARY,
+            created_at,
+            expires_at,
+        )
+        .map_err(|_| MemoryPromotionError::ApprovalRequired)
+    }
+
+    /// Publishes a metadata-only accepted record in the trusted project log.
+    /// The store lock serializes promotions through this store. The host must
+    /// serialize other EventLog writers and use one canonical store per project.
+    pub fn promote_project_candidate(
+        &self,
+        promotion: &ProjectMemoryPromotion<'_>,
+        goal: &GoalContract,
+        request: &PolicyRequest,
+        log: &mut EventLog,
+        approvals: &ApprovalStore,
+    ) -> Result<u64, MemoryPromotionError> {
+        let _lock = self.acquire_lock()?;
+        *log = EventLog::open_for_append(log.path()).map_err(|_| MemoryPromotionError::Audit)?;
+        let (fingerprint, review_sequence, capability) =
+            self.promotion_binding(promotion, goal, request, log)?;
+        let registry = ToolRegistry::project_memory_promotion()
+            .map_err(|_| MemoryPromotionError::PolicyDenied)?;
+        let gate = PolicyGate::new();
+        let policy = gate.evaluate(&registry, goal, request);
+        if policy.decision != PolicyDecision::RequireHumanApproval {
+            gate.record_decision(log, request, &policy)
+                .map_err(|_| MemoryPromotionError::Audit)?;
+            return Err(MemoryPromotionError::PolicyDenied);
+        }
+
+        let records = approvals
+            .read_all()
+            .map_err(|_| MemoryPromotionError::ApprovalStorage)?;
+        let record = records
+            .iter()
+            .find(|record| record.request.request_id == promotion.approval_request_id)
+            .ok_or(MemoryPromotionError::ApprovalRequired)?;
+        let bound = &record.request;
+        let matches_action = |r: &ApprovalRequest| {
+            r.project_id == goal.project_id
+                && r.tool_id == PROJECT_MEMORY_PROMOTION_TOOL
+                && r.capability == capability
+                && r.data_class == "metadata_only"
+                && r.summary == PROMOTION_APPROVAL_SUMMARY
+        };
+        if record.status != ApprovalStatus::Approved
+            || record.scope != Some(ApprovalScope::Once)
+            || !matches_action(bound)
+            || bound.session_id != request.loop_run_id
+            || bound.task_run_id != request.task_run_id
+            || records.iter().any(|other| {
+                other.status == ApprovalStatus::Approved
+                    && matches!(
+                        other.scope,
+                        Some(ApprovalScope::Task | ApprovalScope::Session)
+                    )
+                    && matches_action(&other.request)
+                    && other.request.session_id == bound.session_id
+                    && (other.scope == Some(ApprovalScope::Session)
+                        || other.request.task_run_id == bound.task_run_id)
+            })
+        {
+            return Err(MemoryPromotionError::ApprovalRequired);
+        }
+
+        let mut intent = EventEnvelope::new(
+            "memory_promotion",
+            format!("{}:memory_promotion_requested", promotion.promotion_id),
+            "memory_promotion_requested",
+            promotion.promotion_id,
+            &request.correlation_id,
+            json!({
+                "candidate_id": promotion.candidate_id,
+                "candidate_fingerprint": fingerprint,
+                "review_event_id": promotion.review_id,
+                "review_sequence": review_sequence,
+                "approval_request_id": promotion.approval_request_id,
+                "capability": capability,
+            }),
+        )
+        .map_err(|_| MemoryPromotionError::Audit)?;
+        intent.project_id = Some(goal.project_id.clone());
+        intent.goal_id = Some(goal.goal_id.clone());
+        intent.task_run_id = Some(request.task_run_id.clone());
+        intent.loop_run_id = Some(request.loop_run_id.clone());
+        intent.step_id = Some(request.step_id.clone());
+        intent.causation_id = Some(request.policy_event_id.clone());
+
+        let mut event = EventEnvelope::new(
+            "memory_record",
+            format!("{}:memory_promoted", promotion.promotion_id),
+            "memory_promoted",
+            promotion.promotion_id,
+            &request.correlation_id,
+            json!({
+                "memory_id": promotion.promotion_id,
+                "promotion_id": promotion.promotion_id,
+                "candidate_id": promotion.candidate_id,
+                "candidate_fingerprint": fingerprint,
+                "scope": "project",
+                "lifecycle_state": "accepted",
+                "review_event_id": promotion.review_id,
+                "review_sequence": review_sequence,
+                "policy_event_id": request.policy_event_id,
+                "approval_request_id": promotion.approval_request_id,
+            }),
+        )
+        .map_err(|_| MemoryPromotionError::Audit)?;
+        event.project_id = Some(goal.project_id.clone());
+        event.causation_id = Some(intent.event_id.clone());
+
+        // Keep a pending request retryable. Persist the policy gate before spending the grant.
+        gate.record_decision(log, request, &policy)
+            .map_err(|_| MemoryPromotionError::Audit)?;
+        log.append(intent)
+            .map_err(|_| MemoryPromotionError::Audit)?;
+        if !approvals
+            .consume(bound)
+            .map_err(|_| MemoryPromotionError::ApprovalStorage)?
+        {
+            return Err(MemoryPromotionError::ApprovalRequired);
+        }
+        let consumed = approvals
+            .read_all()
+            .map_err(|_| MemoryPromotionError::PublicationUncertain)?;
+        if !consumed.iter().any(|current| {
+            current.request == *bound
+                && current.scope == Some(ApprovalScope::Once)
+                && current.status == ApprovalStatus::Consumed
+        }) {
+            return Err(MemoryPromotionError::ApprovalRequired);
+        }
+        log.append(event)
+            .map_err(|_| MemoryPromotionError::PublicationUncertain)
+    }
+
+    fn promotion_binding(
+        &self,
+        promotion: &ProjectMemoryPromotion<'_>,
+        goal: &GoalContract,
+        request: &PolicyRequest,
+        log: &EventLog,
+    ) -> Result<(String, u64, String), MemoryPromotionError> {
+        if request.project_id != goal.project_id
+            || request.goal_id != goal.goal_id
+            || request.human_steering_mode != goal.human_steering_mode
+            || request.tool_id != PROJECT_MEMORY_PROMOTION_TOOL
+            || [
+                goal.project_id.as_str(),
+                goal.goal_id.as_str(),
+                request.loop_run_id.as_str(),
+                request.task_run_id.as_str(),
+                request.step_id.as_str(),
+                request.correlation_id.as_str(),
+                request.policy_event_id.as_str(),
+                promotion.promotion_id,
+                promotion.candidate_id,
+                promotion.review_id,
+                promotion.approval_request_id,
+            ]
+            .iter()
+            .any(|id| id.trim().is_empty())
+        {
+            return Err(MemoryPromotionError::InvalidScope);
+        }
+        let candidate = self
+            .read_all_unlocked()?
+            .into_iter()
+            .find(|candidate| {
+                candidate.candidate_id == promotion.candidate_id
+                    && candidate.project_id == goal.project_id
+            })
+            .ok_or(MemoryPromotionError::CandidateNotFound)?;
+        let promoted_id = format!("{}:memory_promoted", promotion.promotion_id);
+        let intent_id = format!("{}:memory_promotion_requested", promotion.promotion_id);
+        if request.policy_event_id == promoted_id
+            || request.policy_event_id == intent_id
+            || log
+                .read_all()
+                .map_err(|_| MemoryPromotionError::Audit)?
+                .iter()
+                .any(|event| {
+                    event.event_id == request.policy_event_id
+                        || event.event_id == intent_id
+                        || event.event_id == promoted_id
+                        || (event.event_type == "memory_promoted"
+                            && event.project_id.as_deref() == Some(goal.project_id.as_str())
+                            && event.payload["candidate_id"] == promotion.candidate_id)
+                })
+        {
+            return Err(MemoryPromotionError::Replay);
+        }
+        let review_sequence =
+            candidate.validate_passing_review(&goal.project_id, promotion.review_id, log)?;
+        let fingerprint = candidate.fingerprint().map_err(MemoryReviewError::from)?;
+        let binding = serde_json::to_vec(&json!({
+            "request": request,
+            "promotion_id": promotion.promotion_id,
+            "approval_request_id": promotion.approval_request_id,
+            "candidate_fingerprint": fingerprint,
+            "review_id": promotion.review_id,
+            "review_sequence": review_sequence,
+        }))
+        .map_err(|_| MemoryPromotionError::InvalidScope)?;
+        let capability = format!("project-memory-promotion-v1:{:x}", Sha256::digest(binding));
+        Ok((fingerprint, review_sequence, capability))
     }
 
     fn read_all_unlocked(&self) -> Result<Vec<MemoryCandidate>, MemoryStoreError> {

@@ -1,13 +1,336 @@
 use std::fs;
 
+use chrono::{Duration, Utc};
+use steerbox::approval_contract::{
+    ApprovalDecision, ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStore,
+};
+use steerbox::domain::{EventEnvelope, GoalContract};
+use steerbox::event_log::EventLog;
 use steerbox::memory::{
     MemoryCandidate, MemoryCandidateState, MemoryConfidence, MemoryProvenance, MemoryQuery,
     MemoryScope,
 };
-use steerbox::memory_store::{MemoryStore, MemoryStoreError};
+use steerbox::memory_store::{
+    MemoryPromotionError, MemoryStore, MemoryStoreError, ProjectMemoryPromotion,
+    PROJECT_MEMORY_PROMOTION_TOOL,
+};
+use steerbox::policy_gate::PolicyRequest;
+use steerbox::tool_registry::ToolRegistry;
 
 fn test_directory() -> tempfile::TempDir {
     tempfile::tempdir().expect("memory store test directory creates")
+}
+
+struct PromotionFixture {
+    dir: tempfile::TempDir,
+    store: MemoryStore,
+    log: EventLog,
+    approvals: ApprovalStore,
+    goal: GoalContract,
+    request: PolicyRequest,
+    promotion: ProjectMemoryPromotion<'static>,
+}
+
+impl PromotionFixture {
+    fn new() -> Self {
+        let dir = test_directory();
+        let store = MemoryStore::open(dir.path().join("memory.jsonl"));
+        let mut log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
+        let approvals = ApprovalStore::open(dir.path().join("approvals.jsonl"));
+        let item = candidate("one", "private fixture claim");
+        store.append(&item).unwrap();
+        let mut source = EventEnvelope::new(
+            "verification",
+            "event:one",
+            "verification_completed",
+            "source",
+            "source",
+            serde_json::json!({"status":"passed"}),
+        )
+        .unwrap();
+        source.project_id = Some(item.project_id.clone());
+        log.append(source).unwrap();
+        item.record_passing_review(&item.project_id, "review", &mut log)
+            .unwrap();
+        let mut goal = GoalContract::new(
+            "goal",
+            &item.project_id,
+            "review project evidence",
+            vec![],
+            vec![],
+            vec![],
+        );
+        goal.allowed_tools = vec![PROJECT_MEMORY_PROMOTION_TOOL.into()];
+        let request = PolicyRequest {
+            project_id: item.project_id,
+            goal_id: goal.goal_id.clone(),
+            tool_id: PROJECT_MEMORY_PROMOTION_TOOL.into(),
+            human_steering_mode: goal.human_steering_mode,
+            policy_event_id: "policy".into(),
+            task_run_id: "task".into(),
+            loop_run_id: "loop".into(),
+            step_id: "step".into(),
+            correlation_id: "correlation".into(),
+        };
+        let promotion = ProjectMemoryPromotion {
+            candidate_id: "one",
+            review_id: "review",
+            promotion_id: "promotion",
+            approval_request_id: "approval",
+        };
+        Self {
+            dir,
+            store,
+            log,
+            approvals,
+            goal,
+            request,
+            promotion,
+        }
+    }
+
+    fn prepare(&self) -> ApprovalRequest {
+        let now = Utc::now();
+        self.store
+            .prepare_project_promotion(
+                &self.promotion,
+                &self.goal,
+                &self.request,
+                &self.log,
+                now,
+                now + Duration::minutes(5),
+            )
+            .unwrap()
+    }
+
+    fn approve(&self, scope: ApprovalScope) {
+        self.approvals.submit(self.prepare()).unwrap();
+        self.approvals
+            .resolve("approval", ApprovalDecision::Approve(scope))
+            .unwrap();
+    }
+
+    fn promote(&mut self) -> Result<u64, MemoryPromotionError> {
+        self.store.promote_project_candidate(
+            &self.promotion,
+            &self.goal,
+            &self.request,
+            &mut self.log,
+            &self.approvals,
+        )
+    }
+
+    fn assert_unpublished(&self, status: ApprovalStatus) {
+        assert_eq!(self.approvals.latest("approval").unwrap().status, status);
+        assert!(!self
+            .log
+            .read_all()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "memory_promoted"));
+    }
+}
+
+#[test]
+fn project_promotion_is_explicit_durable_and_replay_safe() {
+    let mut f = PromotionFixture::new();
+    assert!(ToolRegistry::baseline()
+        .unwrap()
+        .get(PROJECT_MEMORY_PROMOTION_TOOL)
+        .is_none());
+    let path = f.dir.path().join("memory.jsonl");
+    let original = fs::read(&path).unwrap();
+    assert!(matches!(
+        f.promote(),
+        Err(MemoryPromotionError::ApprovalRequired)
+    ));
+    f.approvals.submit(f.prepare()).unwrap();
+    assert!(matches!(
+        f.promote(),
+        Err(MemoryPromotionError::ApprovalRequired)
+    ));
+    f.assert_unpublished(ApprovalStatus::Pending);
+    f.approve(ApprovalScope::Once);
+    let sequence = f.promote().unwrap();
+    assert_eq!(
+        f.approvals.latest("approval").unwrap().status,
+        ApprovalStatus::Consumed
+    );
+    let reopened = EventLog::open(f.log.path()).unwrap();
+    let events = reopened.read_all().unwrap();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[2].event_type, "policy_decision");
+    assert_eq!(events[2].payload["decision"], "require_human_approval");
+    let intent = &events[3];
+    assert_eq!(intent.event_type, "memory_promotion_requested");
+    assert_eq!(intent.causation_id.as_deref(), Some("policy"));
+    assert_eq!(intent.task_run_id.as_deref(), Some("task"));
+    assert_eq!(intent.payload["approval_request_id"], "approval");
+    let record = &events[4];
+    assert_eq!(record.causation_id.as_ref(), Some(&intent.event_id));
+    assert_eq!(record.event_type, "memory_promoted");
+    assert_eq!(record.sequence_no, Some(sequence));
+    assert_eq!(record.project_id.as_ref(), Some(&f.goal.project_id));
+    assert_eq!(record.payload["policy_event_id"], events[2].event_id);
+    assert_eq!(record.payload["review_event_id"], events[1].event_id);
+    assert_eq!(
+        record.payload["review_sequence"],
+        events[1].sequence_no.unwrap()
+    );
+    assert_eq!(
+        record.payload["candidate_fingerprint"],
+        events[1].payload["candidate_fingerprint"]
+    );
+    assert_eq!(record.payload["approval_request_id"], "approval");
+    assert_eq!(record.payload["lifecycle_state"], "accepted");
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("private fixture claim"));
+    assert!(matches!(f.promote(), Err(MemoryPromotionError::Replay)));
+    f.promotion.promotion_id = "second";
+    f.request.policy_event_id = "policy-2".into();
+    assert!(matches!(f.promote(), Err(MemoryPromotionError::Replay)));
+    assert_eq!(reopened.read_all().unwrap(), events);
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn promotion_denial_is_audited_before_spending_approval() {
+    let mut f = PromotionFixture::new();
+    f.approve(ApprovalScope::Once);
+    f.goal
+        .forbidden_tools
+        .push(PROJECT_MEMORY_PROMOTION_TOOL.into());
+    assert!(matches!(
+        f.promote(),
+        Err(MemoryPromotionError::PolicyDenied)
+    ));
+    f.assert_unpublished(ApprovalStatus::Approved);
+    assert_eq!(
+        f.log.read_all().unwrap().last().unwrap().payload["decision"],
+        "block"
+    );
+}
+
+#[test]
+fn promotion_rejects_broad_consumed_and_mismatched_grants() {
+    for scope in [ApprovalScope::Task, ApprovalScope::Session] {
+        let mut f = PromotionFixture::new();
+        f.approve(scope);
+        assert!(matches!(
+            f.promote(),
+            Err(MemoryPromotionError::ApprovalRequired)
+        ));
+        f.assert_unpublished(ApprovalStatus::Approved);
+    }
+    let mut f = PromotionFixture::new();
+    f.approve(ApprovalScope::Once);
+    f.request.task_run_id = "other".into();
+    assert!(matches!(
+        f.promote(),
+        Err(MemoryPromotionError::ApprovalRequired)
+    ));
+    f.assert_unpublished(ApprovalStatus::Approved);
+    f.request.task_run_id = "task".into();
+    assert!(f.approvals.consume(&f.prepare()).unwrap());
+    assert!(matches!(
+        f.promote(),
+        Err(MemoryPromotionError::ApprovalRequired)
+    ));
+    f.assert_unpublished(ApprovalStatus::Consumed);
+}
+
+#[test]
+fn promotion_rechecks_exact_review_and_scope_before_consumption() {
+    let mut f = PromotionFixture::new();
+    f.approve(ApprovalScope::Once);
+    f.request.project_id = "other".into();
+    assert!(matches!(
+        f.promote(),
+        Err(MemoryPromotionError::InvalidScope)
+    ));
+    f.request.project_id = f.goal.project_id.clone();
+    f.promotion.review_id = "event:one";
+    assert!(matches!(f.promote(), Err(MemoryPromotionError::Review(_))));
+    let item = f.store.read_all().unwrap().pop().unwrap();
+    item.record_passing_review(&item.project_id, "second", &mut f.log)
+        .unwrap();
+    f.promotion.review_id = "second";
+    assert!(matches!(
+        f.promote(),
+        Err(MemoryPromotionError::ApprovalRequired)
+    ));
+    f.promotion.review_id = "review";
+    let duplicate = f.log.read_all().unwrap()[1].clone();
+    f.log.append(duplicate).unwrap();
+    assert!(matches!(f.promote(), Err(MemoryPromotionError::Review(_))));
+    f.assert_unpublished(ApprovalStatus::Approved);
+}
+
+#[test]
+fn overlapping_session_approval_cannot_substitute_for_once() {
+    let mut f = PromotionFixture::new();
+    f.approve(ApprovalScope::Once);
+    let mut other = f.prepare();
+    other.request_id = "another".into();
+    f.approvals.submit(other).unwrap();
+    f.approvals
+        .resolve("another", ApprovalDecision::Approve(ApprovalScope::Session))
+        .unwrap();
+    assert!(matches!(
+        f.promote(),
+        Err(MemoryPromotionError::ApprovalRequired)
+    ));
+    f.assert_unpublished(ApprovalStatus::Approved);
+}
+
+#[test]
+fn expired_request_cannot_publish() {
+    let mut f = PromotionFixture::new();
+    let mut request = f.prepare();
+    request.created_at -= Duration::hours(1);
+    request.expires_at -= Duration::hours(1);
+    f.approvals.submit(request).unwrap();
+    assert!(f
+        .approvals
+        .resolve("approval", ApprovalDecision::Approve(ApprovalScope::Once))
+        .is_err());
+    assert!(matches!(
+        f.promote(),
+        Err(MemoryPromotionError::ApprovalRequired)
+    ));
+    f.assert_unpublished(ApprovalStatus::Expired);
+}
+
+#[test]
+fn changed_stored_candidate_invalidates_review_before_consumption() {
+    let mut f = PromotionFixture::new();
+    f.approve(ApprovalScope::Once);
+    f.store = MemoryStore::open(f.dir.path().join("changed.jsonl"));
+    f.store.append(&candidate("one", "changed claim")).unwrap();
+    assert!(matches!(f.promote(), Err(MemoryPromotionError::Review(_))));
+    f.assert_unpublished(ApprovalStatus::Approved);
+}
+
+#[test]
+fn damaged_project_log_preserves_evidence_and_approval() {
+    use std::io::Write;
+
+    let mut f = PromotionFixture::new();
+    f.approve(ApprovalScope::Once);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(f.log.path())
+        .unwrap()
+        .write_all(b"{")
+        .unwrap();
+    let before = fs::read(f.log.path()).unwrap();
+    assert!(matches!(f.promote(), Err(MemoryPromotionError::Audit)));
+    assert_eq!(fs::read(f.log.path()).unwrap(), before);
+    assert_eq!(
+        f.approvals.latest("approval").unwrap().status,
+        ApprovalStatus::Approved
+    );
 }
 
 fn candidate(candidate_id: &str, summary: &str) -> MemoryCandidate {
