@@ -90,6 +90,10 @@ pub struct ProviderUsage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -258,6 +262,23 @@ pub struct GenerationRejectionEvidence {
     pub reason: crate::model_adapter::DecisionOutputRejection,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
+impl GenerationRejectionEvidence {
+    pub(crate) fn from_usage(
+        reason: crate::model_adapter::DecisionOutputRejection,
+        usage: Option<&ProviderUsage>,
+    ) -> Self {
+        Self {
+            reason,
+            input_tokens: usage.and_then(|usage| usage.prompt_tokens),
+            output_tokens: usage.and_then(|usage| usage.completion_tokens),
+            cache_read_tokens: usage.and_then(|usage| usage.cache_read_tokens),
+            cache_write_tokens: usage.and_then(|usage| usage.cache_write_tokens),
+        }
+    }
 }
 
 impl ProviderAdapterError {
@@ -557,6 +578,8 @@ impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
                         reason: crate::model_adapter::DecisionOutputRejection::UnsafeTermination,
                         input_tokens: None,
                         output_tokens: None,
+                        cache_read_tokens: None,
+                        cache_write_tokens: None,
                     })
                 }
                 TransportError::ResponseTooLarge
@@ -597,21 +620,40 @@ struct WireCompletionResponse {
     usage: Option<WireUsage>,
 }
 
-// Upstream providers may extend usage independently. Discard those extensions
-// at the wire boundary; keep the normalized audit contract strict.
+// Decode cache extensions separately so malformed metadata cannot reject a reply.
 #[derive(Debug, Deserialize)]
 struct WireUsage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     total_tokens: Option<u64>,
+    prompt_tokens_details: Option<serde_json::Value>,
+    prompt_cache_hit_tokens: Option<serde_json::Value>,
 }
 
 impl From<WireUsage> for ProviderUsage {
     fn from(usage: WireUsage) -> Self {
+        let within_prompt = |count: &u64| usage.prompt_tokens.is_none_or(|total| *count <= total);
+        let cached = usage
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(within_prompt);
+        let relay_hit = usage
+            .prompt_cache_hit_tokens
+            .as_ref()
+            .and_then(serde_json::Value::as_u64)
+            .filter(within_prompt);
+        let cache_read_tokens = match (cached, relay_hit) {
+            (Some(standard), Some(relay)) if standard != relay => None,
+            (standard, relay) => standard.or(relay),
+        };
         Self {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
+            cache_read_tokens,
+            cache_write_tokens: None,
         }
     }
 }
@@ -686,6 +728,8 @@ fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAda
                 reason: crate::provider_recovery::wire_eof_reason(body),
                 input_tokens: None,
                 output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             })
         } else {
             ProviderAdapterError::ResponseParse
@@ -695,6 +739,13 @@ fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAda
         .choices
         .first()
         .ok_or(ProviderAdapterError::ResponseParse)?;
+    let usage = response.usage.map(ProviderUsage::from);
+    let rejection = |reason| {
+        ProviderAdapterError::GenerationRejected(GenerationRejectionEvidence::from_usage(
+            reason,
+            usage.as_ref(),
+        ))
+    };
     if choice.message.as_ref().is_some_and(|message| {
         message.refusal.is_some()
             || message
@@ -707,18 +758,8 @@ fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAda
         .as_deref()
         .is_some_and(|reason| !matches!(reason, "stop" | "length" | ""))
     {
-        return Err(ProviderAdapterError::GenerationRejected(
-            GenerationRejectionEvidence {
-                reason: crate::model_adapter::DecisionOutputRejection::UnsafeTermination,
-                input_tokens: response
-                    .usage
-                    .as_ref()
-                    .and_then(|usage| usage.prompt_tokens),
-                output_tokens: response
-                    .usage
-                    .as_ref()
-                    .and_then(|usage| usage.completion_tokens),
-            },
+        return Err(rejection(
+            crate::model_adapter::DecisionOutputRejection::UnsafeTermination,
         ));
     }
     if choice.finish_reason.as_deref() == Some("length")
@@ -728,18 +769,8 @@ fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAda
             .and_then(|message| message.content.as_deref())
             .is_none_or(|text| text.trim().is_empty())
     {
-        return Err(ProviderAdapterError::GenerationRejected(
-            GenerationRejectionEvidence {
-                reason: crate::model_adapter::DecisionOutputRejection::OutputTruncated,
-                input_tokens: response
-                    .usage
-                    .as_ref()
-                    .and_then(|usage| usage.prompt_tokens),
-                output_tokens: response
-                    .usage
-                    .as_ref()
-                    .and_then(|usage| usage.completion_tokens),
-            },
+        return Err(rejection(
+            crate::model_adapter::DecisionOutputRejection::OutputTruncated,
         ));
     }
     let text = choice
@@ -752,7 +783,7 @@ fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAda
         model: response.model,
         text: text.to_owned(),
         finish_reason: choice.finish_reason.clone(),
-        usage: response.usage.map(ProviderUsage::from),
+        usage,
     })
 }
 

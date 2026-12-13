@@ -2710,6 +2710,12 @@ impl ReadOnlyLoopController {
                     output_tokens: evidence
                         .as_ref()
                         .and_then(|evidence| evidence.output_tokens()),
+                    cache_read_tokens: evidence
+                        .as_ref()
+                        .and_then(|evidence| evidence.cache_read_tokens()),
+                    cache_write_tokens: evidence
+                        .as_ref()
+                        .and_then(|evidence| evidence.cache_write_tokens()),
                     estimated_cost: None,
                 };
                 if let Err(store_error) = store.append_failure(&failure_record) {
@@ -2905,6 +2911,16 @@ impl ReadOnlyLoopController {
                 .usage
                 .as_ref()
                 .and_then(|usage| usage.completion_tokens),
+            cache_read_tokens: resolved
+                .provider_response
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.cache_read_tokens),
+            cache_write_tokens: resolved
+                .provider_response
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.cache_write_tokens),
             estimated_cost: None,
             streaming: false,
             finish_reason: resolved

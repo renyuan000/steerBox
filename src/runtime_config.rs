@@ -49,6 +49,8 @@ pub enum ConfigError {
     ModelProfileNotFound { model_id: String },
     #[error("duplicate model profile ID: {model_id}")]
     DuplicateModelProfile { model_id: String },
+    #[error("model profile wire_model cannot be blank")]
+    EmptyWireModel,
     #[error("HTTP provider transport could not be constructed")]
     HttpTransportBuild,
     #[error("Anthropic adapter requires capability `{capability}`")]
@@ -89,6 +91,8 @@ where
 #[serde(deny_unknown_fields)]
 pub struct ModelProfileConfig {
     pub model_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire_model: Option<String>,
     pub provider: String,
     pub endpoint: String,
     /// Explicit wire protocol. Missing values are normalized only while
@@ -175,6 +179,8 @@ where
 #[serde(deny_unknown_fields)]
 struct ModelProfileConfigWire {
     model_id: String,
+    #[serde(default)]
+    wire_model: Option<String>,
     provider: String,
     endpoint: String,
     #[serde(default)]
@@ -207,6 +213,7 @@ impl<'de> Deserialize<'de> for ModelProfileConfig {
         });
         Ok(Self {
             model_id: wire.model_id,
+            wire_model: wire.wire_model,
             provider: wire.provider,
             endpoint: wire.endpoint,
             endpoint_protocol,
@@ -219,6 +226,10 @@ impl<'de> Deserialize<'de> for ModelProfileConfig {
 }
 
 impl ModelProfileConfig {
+    pub fn wire_model_name(&self) -> &str {
+        self.wire_model.as_deref().unwrap_or(&self.model_id)
+    }
+
     fn effect_policy(&self) -> Result<Option<(ModelEffectPolicy, EffectLevel)>, ConfigError> {
         let Some(effect) = &self.effect else {
             return Ok(None);
@@ -236,7 +247,7 @@ impl ModelProfileConfig {
                 reason: "automatic upgrade requires openai-compatible-chat",
             });
         }
-        let policy = ModelEffectPolicy::new(&self.model_id, effect.mapping.clone()).map_err(|_| {
+        let policy = ModelEffectPolicy::new(self.wire_model_name(), effect.mapping.clone()).map_err(|_| {
             ConfigError::InvalidModelEffect {
                 reason: "effect policy requires a nonempty model and strictly increasing declared levels",
             }
@@ -368,7 +379,7 @@ impl RuntimeConfig {
         }
         if profile.provider != pack.provider_id()
             || profile.endpoint != pack.endpoint_base_url()
-            || profile.model_id != pack.model_name()
+            || profile.wire_model_name() != pack.model_name()
             || profile.model_id != pack.model_id()
             || request.model_id != profile.model_id
             || route.selected_model != profile.model_id
@@ -611,6 +622,13 @@ impl RuntimeConfig {
         }
         let mut model_ids = BTreeSet::new();
         for profile in &self.model_profiles {
+            if profile
+                .wire_model
+                .as_ref()
+                .is_some_and(|name| name.trim().is_empty())
+            {
+                return Err(ConfigError::EmptyWireModel);
+            }
             if !model_ids.insert(&profile.model_id) {
                 return Err(ConfigError::DuplicateModelProfile {
                     model_id: profile.model_id.clone(),
@@ -733,7 +751,7 @@ mod tests {
                     &profile.model_id,
                     &profile.provider,
                     "fixture-api",
-                    &profile.model_id,
+                    profile.wire_model_name(),
                     vec![],
                 )
                 .unwrap(),

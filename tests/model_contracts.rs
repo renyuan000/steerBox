@@ -40,6 +40,8 @@ fn model_call_record() -> ModelCallRecord {
         latency_ms: Some(10),
         input_tokens: Some(20),
         output_tokens: Some(30),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
         estimated_cost: Some(0.0),
         streaming: true,
         finish_reason: "stop".into(),
@@ -73,8 +75,84 @@ fn model_call_failure_record() -> ModelCallFailureRecord {
         finish_reason: None,
         input_tokens: None,
         output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
         estimated_cost: None,
     }
+}
+
+#[test]
+fn cache_report_excludes_unknowns_and_counts_priced_failures_once() {
+    use steerbox::model_economics::{usage_by_model, ModelIdentity, ModelPrice};
+    let mut hit = model_call_record();
+    hit.cache_read_tokens = Some(10);
+    let mut failure = model_call_failure_record();
+    failure.model_id = hit.model_id.clone();
+    failure.input_tokens = Some(80);
+    failure.output_tokens = Some(0);
+    failure.cache_read_tokens = Some(0);
+    let mut unknown = model_call_record();
+    unknown.model_call_id = "unmeasured".into();
+    let mut other = model_call_record();
+    other.model_call_id = "other".into();
+    other.endpoint_id = "second-relay".into();
+    other.input_tokens = Some(10);
+    other.cache_read_tokens = Some(8);
+    other.cache_write_tokens = Some(3);
+    let prices = [ModelPrice {
+        identity: ModelIdentity {
+            provider_id: hit.provider_id.clone(),
+            endpoint_id: hit.endpoint_id.clone(),
+            model_id: hit.model_id.clone(),
+        },
+        input_usd_per_million: 2.0,
+        output_usd_per_million: 3.0,
+        cache_read_usd_per_million: Some(1.0),
+        cache_write_usd_per_million: None,
+    }];
+    assert!(usage_by_model(&[hit.clone(), hit.clone()], &[], &prices).is_err());
+    let report = usage_by_model(&[hit, unknown, other], &[failure], &prices).unwrap();
+    assert_eq!(report.len(), 2);
+    let (key, stats) = &report[0];
+    assert_eq!(key, &prices[0].identity);
+    assert_eq!((stats.successful_calls, stats.failed_calls), (2, 1));
+    assert_eq!(stats.cache_measured_calls, 2);
+    assert_eq!(stats.cache_hit_rate_by_call, Some(0.5));
+    assert_eq!(stats.cache_hit_rate_by_input_token, Some(0.1));
+    assert_eq!(stats.priced_calls, 2);
+    assert!((stats.estimated_usd.unwrap() - 0.00028).abs() < 1e-12);
+    assert_eq!(report[1].1.estimated_usd, None);
+    assert_eq!(report[1].1.cache_measured_calls, 0);
+    assert_eq!(report[1].1.cache_hit_rate_by_call, None);
+}
+
+#[test]
+fn audit_cache_counts_distinguish_missing_from_zero() {
+    let mut success = model_call_record();
+    let mut failure = model_call_failure_record();
+    let old_success = serde_json::to_value(&success).unwrap();
+    let old_failure = serde_json::to_value(&failure).unwrap();
+    for value in [&old_success, &old_failure] {
+        assert!(value.get("cache_read_tokens").is_none());
+        assert!(value.get("cache_write_tokens").is_none());
+    }
+    assert_eq!(
+        serde_json::from_value::<ModelCallRecord>(old_success).unwrap(),
+        success
+    );
+    assert_eq!(
+        serde_json::from_value::<ModelCallFailureRecord>(old_failure).unwrap(),
+        failure
+    );
+
+    success.cache_read_tokens = Some(0);
+    failure.cache_write_tokens = Some(0);
+    let success = serde_json::to_value(success).unwrap();
+    let failure = serde_json::to_value(failure).unwrap();
+    assert_eq!(success["cache_read_tokens"], 0);
+    assert!(success.get("cache_write_tokens").is_none());
+    assert_eq!(failure["cache_write_tokens"], 0);
+    assert!(failure.get("cache_read_tokens").is_none());
 }
 
 #[test]

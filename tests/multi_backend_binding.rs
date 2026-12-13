@@ -96,6 +96,7 @@ impl AnthropicTransport for &Fixture {
 
 #[test]
 fn mixed_protocol_config_keeps_model_endpoint_auth_and_audit_bound_to_selected_backend() {
+    const SHARED_MODEL: &str = "Vendor/Shared-Model:v2";
     let profiles = [
         (
             "chat-model",
@@ -124,21 +125,40 @@ fn mixed_protocol_config_keeps_model_endpoint_auth_and_audit_bound_to_selected_b
             "https://messages.example.test/v1/messages",
             "env:MESSAGES_FIXTURE",
         ),
+        (
+            "backup-chat-model",
+            "relay-backup",
+            "openai-compatible-chat",
+            "full_url",
+            "https://backup.example.test/infer",
+            "https://backup.example.test/infer",
+            "env:BACKUP_FIXTURE",
+        ),
     ];
-    let config = RuntimeConfig::from_json_str(&json!({
+    let mut input = json!({
         "schema_version": 1, "project_ref": "multi-backend-fixture", "data_root": "/temp/steerbox/multi-backend-fixture",
         "model_profiles": profiles.iter().map(|(model, provider, protocol, mode, base, _, auth)| json!({
             "model_id": model, "provider": provider, "endpoint_protocol": protocol,
             "endpoint_mode": mode, "endpoint": base, "auth_ref": auth, "capabilities": ["text"]
         })).collect::<Vec<_>>()
-    }).to_string()).unwrap();
+    });
+    input["model_profiles"][0]["wire_model"] = json!(SHARED_MODEL);
+    input["model_profiles"][3]["wire_model"] = json!(SHARED_MODEL);
+    let config = RuntimeConfig::from_json_str(&input.to_string()).unwrap();
+    let serialized = serde_json::to_value(&config).unwrap();
+    assert_eq!(serialized["model_profiles"][0]["wire_model"], SHARED_MODEL);
+    assert!(serialized["model_profiles"][1].get("wire_model").is_none());
 
     // Select in a different order from the configuration to detect first-profile routing.
-    for index in [2, 0, 1] {
+    for index in [3, 2, 0, 1] {
         let (model, provider, protocol, _, _, endpoint, auth_ref) = profiles[index];
         let fixture = Fixture {
             protocol,
-            model,
+            model: if matches!(index, 0 | 3) {
+                SHARED_MODEL
+            } else {
+                model
+            },
             endpoint,
             auth_ref,
             calls: Cell::new(0),

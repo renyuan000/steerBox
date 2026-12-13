@@ -37,6 +37,8 @@ fn model_call_record(id: &str) -> ModelCallRecord {
         latency_ms: Some(5),
         input_tokens: Some(10),
         output_tokens: Some(12),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
         estimated_cost: Some(0.0),
         streaming: false,
         finish_reason: "stop".into(),

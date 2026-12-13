@@ -190,7 +190,12 @@ fn opt_in_foreground_upgrades_once_and_preserves_wire_audit_and_projection() {
         response("complete_loop", true),
     ]);
     let mut evaluations = 0;
-    let outcome = ForegroundProviderRun::prepare_upgrade(&config(), request())
+    let mut config = config();
+    config.model_profiles[0].wire_model = Some("upgrade-model".into());
+    config.model_profiles[0].model_id = "local-upgrade".into();
+    let mut request = request();
+    request.model_id = "local-upgrade".into();
+    let outcome = ForegroundProviderRun::prepare_upgrade(&config, request)
         .unwrap()
         .run_with_transport(
             transport.clone(),
@@ -215,9 +220,13 @@ fn opt_in_foreground_upgrades_once_and_preserves_wire_audit_and_projection() {
     assert_eq!(bodies[0]["reasoning_effort"], "low");
     assert_eq!(bodies[1]["reasoning_effort"], "medium");
     assert_eq!(bodies[0]["messages"], bodies[1]["messages"]);
+    assert_eq!(bodies[0]["model"], "upgrade-model");
     assert_eq!(bodies[0]["model"], bodies[1]["model"]);
     let records = calls.read_all().unwrap();
     assert_eq!(records.len(), 2);
+    assert!(records
+        .iter()
+        .all(|record| record.model_id == "local-upgrade"));
     assert_eq!(records[0].model_call_id, "call-loop-upgrade-step-1");
     assert_eq!(
         records[1].model_call_id,

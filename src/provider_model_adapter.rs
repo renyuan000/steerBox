@@ -43,6 +43,8 @@ pub struct ResolvedCallEvidence {
     input_context_hash: String,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
     finish_reason: Option<&'static str>,
 }
 
@@ -66,6 +68,14 @@ impl ResolvedCallEvidence {
                 .usage
                 .as_ref()
                 .and_then(|usage| usage.completion_tokens),
+            cache_read_tokens: response
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.cache_read_tokens),
+            cache_write_tokens: response
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.cache_write_tokens),
             finish_reason: match response.finish_reason.as_deref() {
                 Some("stop") => Some("stop"),
                 Some("length") => Some("length"),
@@ -88,6 +98,14 @@ impl ResolvedCallEvidence {
         self.output_tokens
     }
 
+    pub fn cache_read_tokens(&self) -> Option<u64> {
+        self.cache_read_tokens
+    }
+
+    pub fn cache_write_tokens(&self) -> Option<u64> {
+        self.cache_write_tokens
+    }
+
     pub fn finish_reason(&self) -> Option<&str> {
         self.finish_reason
     }
@@ -98,7 +116,7 @@ impl ResolvedCallEvidence {
 pub struct ResolvedCallFailure {
     #[source]
     cause: ModelAdapterError,
-    evidence: Option<ResolvedCallEvidence>,
+    evidence: Option<Box<ResolvedCallEvidence>>,
 }
 
 impl ResolvedCallFailure {
@@ -110,12 +128,14 @@ impl ResolvedCallFailure {
             cause: ModelAdapterError::DecisionOutputRejected {
                 reason: evidence.reason,
             },
-            evidence: Some(ResolvedCallEvidence {
+            evidence: Some(Box::new(ResolvedCallEvidence {
                 input_context_hash: input_context_hash.to_owned(),
                 input_tokens: evidence.input_tokens,
                 output_tokens: evidence.output_tokens,
+                cache_read_tokens: evidence.cache_read_tokens,
+                cache_write_tokens: evidence.cache_write_tokens,
                 finish_reason: None,
-            }),
+            })),
         }
     }
 
@@ -133,7 +153,8 @@ impl ResolvedCallFailure {
     ) -> Self {
         Self {
             cause,
-            evidence: ResolvedCallEvidence::from_response(input_context_hash, response),
+            evidence: ResolvedCallEvidence::from_response(input_context_hash, response)
+                .map(Box::new),
         }
     }
 
@@ -142,11 +163,11 @@ impl ResolvedCallFailure {
     }
 
     pub fn evidence(&self) -> Option<&ResolvedCallEvidence> {
-        self.evidence.as_ref()
+        self.evidence.as_deref()
     }
 
     pub fn into_parts(self) -> (ModelAdapterError, Option<ResolvedCallEvidence>) {
-        (self.cause, self.evidence)
+        (self.cause, self.evidence.map(|evidence| *evidence))
     }
 }
 

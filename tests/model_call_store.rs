@@ -59,6 +59,8 @@ fn record(id: &str) -> ModelCallRecord {
         latency_ms: Some(12),
         input_tokens: Some(20),
         output_tokens: Some(30),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
         estimated_cost: Some(0.0),
         streaming: false,
         finish_reason: "stop".into(),
@@ -92,6 +94,8 @@ fn failure_record(id: &str) -> ModelCallFailureRecord {
         finish_reason: None,
         input_tokens: None,
         output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
         estimated_cost: None,
     }
 }

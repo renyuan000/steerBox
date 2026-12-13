@@ -122,7 +122,8 @@ fn completion_accepts_upstream_usage_extensions_without_retaining_them() {
     assert_eq!(
         serde_json::to_value(response.usage.expect("usage")).unwrap(),
         serde_json::json!({
-            "prompt_tokens": 305, "completion_tokens": 93, "total_tokens": 398
+            "prompt_tokens": 305, "completion_tokens": 93, "total_tokens": 398,
+            "cache_read_tokens": 0
         })
     );
 }

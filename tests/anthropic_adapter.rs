@@ -132,6 +132,8 @@ fn messages_wire_eof_is_unconfirmed_but_duplicate_block_type_is_not_recoverable(
             reason: DecisionOutputRejection::TerminationUnconfirmed,
             input_tokens: None,
             output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         })
     );
     let duplicate = r#"{"id":"fixture","type":"message","role":"assistant","model":"fixture","content":[{"type":"tool_use","type":"text","text":"private-wire-fixture"}],"stop_reason":"end_turn"}"#;

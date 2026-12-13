@@ -79,6 +79,7 @@ struct Usage {
     input_tokens: u64,
     output_tokens: u64,
     total_tokens: u64,
+    input_tokens_details: Option<serde_json::Value>,
 }
 
 pub(crate) fn parse(body: &str) -> Result<ProviderResponse, ProviderAdapterError> {
@@ -88,6 +89,8 @@ pub(crate) fn parse(body: &str) -> Result<ProviderResponse, ProviderAdapterError
                 reason: crate::provider_recovery::wire_eof_reason(body),
                 input_tokens: None,
                 output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             })
         } else {
             ProviderAdapterError::ResponseParse
@@ -99,12 +102,23 @@ pub(crate) fn parse(body: &str) -> Result<ProviderResponse, ProviderAdapterError
     {
         return Err(ProviderAdapterError::ResponseParse);
     }
+    let usage = response.usage.map(|usage| ProviderUsage {
+        prompt_tokens: Some(usage.input_tokens),
+        completion_tokens: Some(usage.output_tokens),
+        total_tokens: Some(usage.total_tokens),
+        cache_read_tokens: usage
+            .input_tokens_details
+            .as_ref()
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|count| *count <= usage.input_tokens),
+        cache_write_tokens: None,
+    });
     let rejection = |reason| {
-        ProviderAdapterError::GenerationRejected(GenerationRejectionEvidence {
+        ProviderAdapterError::GenerationRejected(GenerationRejectionEvidence::from_usage(
             reason,
-            input_tokens: response.usage.as_ref().map(|usage| usage.input_tokens),
-            output_tokens: response.usage.as_ref().map(|usage| usage.output_tokens),
-        })
+            usage.as_ref(),
+        ))
     };
     if response.error.is_some() {
         return Err(rejection(DecisionOutputRejection::UnsafeTermination));
@@ -169,10 +183,6 @@ pub(crate) fn parse(body: &str) -> Result<ProviderResponse, ProviderAdapterError
         model: response.model,
         text: text.ok_or(ProviderAdapterError::ResponseParse)?,
         finish_reason: Some("stop".to_owned()),
-        usage: response.usage.map(|usage| ProviderUsage {
-            prompt_tokens: Some(usage.input_tokens),
-            completion_tokens: Some(usage.output_tokens),
-            total_tokens: Some(usage.total_tokens),
-        }),
+        usage,
     })
 }

@@ -204,12 +204,12 @@ impl<T: AnthropicTransport> AnthropicAdapter<T> {
             return Err(AnthropicAdapterError::StreamingUnsupported);
         }
         let parsed = parse_response(&response.body)?;
+        let usage = parsed.usage.map(ProviderUsage::from);
         let rejection = |reason| {
-            AnthropicAdapterError::GenerationRejected(GenerationRejectionEvidence {
+            AnthropicAdapterError::GenerationRejected(GenerationRejectionEvidence::from_usage(
                 reason,
-                input_tokens: parsed.usage.as_ref().and_then(|usage| usage.input_tokens),
-                output_tokens: parsed.usage.as_ref().and_then(|usage| usage.output_tokens),
-            })
+                usage.as_ref(),
+            ))
         };
         if parsed.content.iter().any(|block| block.kind != "text")
             || !matches!(
@@ -233,14 +233,6 @@ impl<T: AnthropicTransport> AnthropicAdapter<T> {
         if !parsed.content[0].other.is_empty() {
             return Err(AnthropicAdapterError::ResponseParse);
         }
-        let usage = parsed.usage.map(|usage| ProviderUsage {
-            prompt_tokens: usage.input_tokens,
-            completion_tokens: usage.output_tokens,
-            total_tokens: usage
-                .input_tokens
-                .zip(usage.output_tokens)
-                .and_then(|(input, output)| input.checked_add(output)),
-        });
         Ok(ProviderResponse {
             request_id: parsed.id,
             model: parsed.model,
@@ -523,10 +515,44 @@ struct AnthropicResponseBlock {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AnthropicUsage {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: serde_json::Value,
+    #[serde(default)]
+    cache_creation_input_tokens: serde_json::Value,
+}
+
+impl From<AnthropicUsage> for ProviderUsage {
+    fn from(usage: AnthropicUsage) -> Self {
+        fn cache_component(value: &serde_json::Value) -> Option<u64> {
+            if value.is_null() {
+                Some(0)
+            } else {
+                value.as_u64()
+            }
+        }
+
+        let cache_read_tokens = usage.cache_read_input_tokens.as_u64();
+        let cache_write_tokens = usage.cache_creation_input_tokens.as_u64();
+        // Messages reports uncached input separately. A malformed component invalidates the sum.
+        let prompt_tokens = usage
+            .input_tokens
+            .and_then(|base| base.checked_add(cache_component(&usage.cache_read_input_tokens)?))
+            .and_then(|input| {
+                input.checked_add(cache_component(&usage.cache_creation_input_tokens)?)
+            });
+        Self {
+            prompt_tokens,
+            completion_tokens: usage.output_tokens,
+            total_tokens: prompt_tokens
+                .zip(usage.output_tokens)
+                .and_then(|(input, output)| input.checked_add(output)),
+            cache_read_tokens,
+            cache_write_tokens,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -552,6 +578,8 @@ fn parse_response(body: &str) -> Result<AnthropicResponse, AnthropicAdapterError
                 reason: crate::provider_recovery::wire_eof_reason(body),
                 input_tokens: None,
                 output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             })
         } else {
             AnthropicAdapterError::ResponseParse
@@ -662,6 +690,8 @@ fn map_transport_error(error: AnthropicTransportError) -> AnthropicAdapterError 
                 reason: DecisionOutputRejection::UnsafeTermination,
                 input_tokens: None,
                 output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             })
         }
         AnthropicTransportError::Timeout => AnthropicAdapterError::Timeout,

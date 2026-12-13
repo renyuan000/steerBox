@@ -362,7 +362,7 @@ impl ForegroundProviderRun {
                     &profile.model_id,
                     &profile.provider,
                     &endpoint_id,
-                    &profile.model_id,
+                    profile.wire_model_name(),
                     profile.capabilities.clone(),
                 )
                 .map_err(|_| ProviderRunError::InvalidRequest)?,

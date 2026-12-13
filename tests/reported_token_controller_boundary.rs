@@ -59,6 +59,8 @@ impl ResolvedModelAdapter for KnownUsageAdapter {
                     prompt_tokens: Some(7),
                     completion_tokens: Some(3),
                     total_tokens: Some(10),
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
                 }),
             },
             input_context_hash: pack.metadata().rendered_messages_hash.clone(),

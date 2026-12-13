@@ -3423,6 +3423,72 @@ fn parsed_wire_failure_keeps_exact_input_hash_and_known_usage() {
 }
 
 #[test]
+fn anthropic_cache_counts_persist_on_success_and_failure_without_double_counting() {
+    let directory = TestDirectory::new();
+    let (pack, route) =
+        resolved_fixture_for_protocol("logical-model", "route-fixture", vec![], "anthropic");
+    let mut controller = controller_with_budget(
+        &directory,
+        vec![".".into()],
+        LoopBudget::new(6, 0, 6, 1, 0, 6, 6, 1),
+    )
+    .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+    controller.enable_reported_token_budget(22).unwrap();
+    for (step, content, read, write) in [
+        (
+            "success",
+            r#"{"decision":"continue_observation","summary":"fixture observed"}"#,
+            2,
+            3,
+        ),
+        ("failed", "invalid decision", 5, 0),
+    ] {
+        let transport = FakeTransport {
+            result: Ok(TransportResponse::body(
+                200,
+                json!({
+                    "type": "message", "role": "assistant", "id": "fixture-response",
+                    "model": "wire-model", "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": content}],
+                    "usage": {
+                        "input_tokens": 4, "output_tokens": 2,
+                        "cache_read_input_tokens": read, "cache_creation_input_tokens": write
+                    }
+                })
+                .to_string(),
+            )),
+            sends: Arc::new(Mutex::new(Vec::new())),
+        };
+        let adapter = AnthropicAdapter::new("fixture-provider", BASE_URL, transport, None);
+        let result = controller.run_resolved_model_step(
+            &adapter,
+            token_budget_request(&pack, step),
+            &pack,
+            &route,
+            step,
+        );
+        if step == "success" {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(LoopControllerError::ModelAdapter(_))));
+        }
+    }
+    let store = ModelCallStore::open(directory.model_calls()).unwrap();
+    let successes = store.read_all().unwrap();
+    let failures = store.read_failures().unwrap();
+    assert_eq!(successes.len(), 1);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(successes[0].input_tokens, Some(9));
+    assert_eq!(successes[0].cache_read_tokens, Some(2));
+    assert_eq!(successes[0].cache_write_tokens, Some(3));
+    assert_eq!(failures[0].input_tokens, Some(9));
+    assert_eq!(failures[0].cache_read_tokens, Some(5));
+    assert_eq!(failures[0].cache_write_tokens, Some(0));
+    let budget = controller.task_run().reported_token_budget().unwrap();
+    assert_eq!(budget.known_total_tokens(), 22);
+}
+
+#[test]
 fn anthropic_parse_failure_preserves_partial_usage_and_filters_finish_before_audit() {
     use sha2::{Digest, Sha256};
 

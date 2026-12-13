@@ -324,6 +324,8 @@ fn responses_wire_eof_has_no_invented_usage_and_truncation_cannot_mask_tools() {
             reason: DecisionOutputRejection::TerminationUnconfirmed,
             input_tokens: None,
             output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         })
     );
     let mut body = response_body();
@@ -339,6 +341,8 @@ fn responses_wire_eof_has_no_invented_usage_and_truncation_cannot_mask_tools() {
             reason: DecisionOutputRejection::UnsafeTermination,
             input_tokens: None,
             output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         })
     );
     assert!(!format!("{error:?}").contains("private-wire-fixture"));
@@ -470,6 +474,8 @@ fn responses_reject_partial_refusal_tools_unknown_and_ambiguous_outputs() {
                 reason,
                 input_tokens: Some(11),
                 output_tokens: Some(7),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             }),
             None => ProviderAdapterError::ResponseParse,
         };

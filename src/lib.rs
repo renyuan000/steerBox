@@ -17,6 +17,7 @@ pub mod memory_store;
 pub mod model_adapter;
 pub mod model_call_store;
 pub mod model_contracts;
+pub mod model_economics;
 pub mod model_registry;
 pub mod model_router;
 pub mod policy_gate;

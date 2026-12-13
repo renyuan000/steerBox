@@ -66,8 +66,9 @@ Chat/Responses 与 Messages 的 HTTP 响应体超时现在保留 `Timeout` 分�
 - 当前运行入口按 `model_id` 选择 profile，因此该 ID 在一个配置内必须唯一。
   JSON 加载与三个公开适配器工厂现在都会拒绝重复 ID，包括直接修改公开结构后的重复项；
   在解析凭据或发送请求前返回 `ConfigError::DuplicateModelProfile`，不再静默取第一个后端。
-  当前 `model_id` 同时作为上游模型名；同名模型跨中转的独立 profile ID/wire name 配置尚未接通，
-  不可通过给上游模型随意改名来绕过此限制。
+  可选 `wire_model` 指定实际发送的上游模型名，省略时沿用 `model_id`。两个中转可以分别使用
+  `relay-a/sonnet` 与 `relay-b/sonnet` 作为本地 ID，而 `wire_model` 使用同一个上游名称。
+  路由、调用审计和报价使用本地 ID，请求体与 effect 策略使用上游名称。
 - 删除不再适用的公开错误项 `UnsupportedAnthropicProvider`；调用方应处理实际的
   `UnsupportedEndpointProtocol`。协议不匹配、能力不足、非法 effect/auth/endpoint 仍拒绝。
 - 混合协议回归按与配置不同的顺序选取三个模型，分别核对实际请求地址、wire 结构、
@@ -88,6 +89,25 @@ Chat/Responses 使用 Bearer，Messages 使用 `x-api-key`；自定义认证头/
 全量测试、Clippy 和构建日志在 `/temp/codex/steerbox-validation/multi-backend-20261125/`。
 两类缺陷均实际先失败再修复通过；审核为主代理源码/diff 自审，不是独立模型审核。
 本轮回滚依据为精确 Git diff/提交，不另复制受版本控制的源文件。
+
+## 中转成本与缓存计量
+
+- `model_economics::usage_by_model` 按 `(provider_id, endpoint_id, model_id)` 汇总成功和失败调用，
+  拒绝重复的 `model_call_id`。Chat 支持 `prompt_tokens_details.cached_tokens` 和中转字段
+  `prompt_cache_hit_tokens`，两者冲突时读缓存量未知。Responses 读取 `input_tokens_details.cached_tokens`。
+  Messages 的总输入包含普通输入、缓存读取和缓存写入。非空畸形分项或加总溢出使总输入未知。
+- 按调用命中率的分母是具有有效总输入和缓存读取量的调用数，显式读取零计为未命中。
+  按 Token 命中率用同一批样本的缓存读取量除以总输入 Token 数。无可用分母时返回空值。
+  报告同时给出样本数和有报价的调用数，方便判断统计覆盖率。
+- 报价由调用方按同一三元组提供，单位为 USD／百万 Token。估价需要已知总输入和输出，按普通输入、
+  输出、缓存读取和缓存写入分项计价。对单个缓存分项，数量和费率都缺失时沿用普通输入费率；
+  报了费率但数量未知，或有正数用量却缺费率时，该调用不纳入估价。结果适用于给定报价下的估算，
+  `estimated_usd` 仅为 `priced_calls` 的小计。相同身份的历史记录统一套用传入价表，
+  改绑中转或上游时应分配新的本地 ID，费率变更时应按生效期分批传入记录与报价。
+- `route_with_cold_cache_quote` 用调用方提供的预估输入和输出按缓存零读取、零写入报价。
+  未能匹配完整三元组的 profile 不参与选择。`RouteRequest.budget_limit` 在此入口以 USD 为单位，
+  既有路由规则仍检查能力、风险和隐私并综合评分。预算只约束单次报价，额外缓存写费和多次调用可使
+  实际费用超过报价。该入口目前供宿主库调用，CLI 运行仍按显式 `model_id` 选取。
 
 ## steerBox 的统一抽象
 
