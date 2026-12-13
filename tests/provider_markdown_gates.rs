@@ -153,8 +153,9 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     entries
 }
 
-const DESTINATIONS: [&str; 11] = [
+const DESTINATIONS: [&str; 12] = [
     "events.jsonl",
+    "commands.jsonl",
     "checkpoints.jsonl",
     "traces.jsonl",
     "effects.jsonl",
@@ -610,6 +611,96 @@ impl ProviderTransport for &Transport<'_> {
             "usage":{"prompt_tokens":3,"completion_tokens":2}})
             .to_string(),
         ))
+    }
+}
+
+#[test]
+fn markdown_cancel_before_send_or_after_response_never_starts_edit() {
+    use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
+    struct CancellingTransport<'a> {
+        transport: Transport<'a>,
+        submit: &'a dyn Fn(),
+    }
+    impl ProviderTransport for &CancellingTransport<'_> {
+        fn send(
+            &self,
+            endpoint: &str,
+            auth: Option<&str>,
+            body: &str,
+            timeout: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            let reply = ProviderTransport::send(
+                &&self.transport,
+                endpoint,
+                auth,
+                body,
+                timeout,
+                streaming,
+            )?;
+            (self.submit)();
+            Ok(reply)
+        }
+    }
+    for prestart in [true, false] {
+        let fixture = Fixture::new();
+        let inbox = UserCommandInbox::open(fixture.runtime.join("commands.jsonl"));
+        let submit = || {
+            let command = UserCommand::new(
+                "cancel",
+                "actor",
+                "project",
+                "goal",
+                "task",
+                "loop",
+                CommandKind::Cancel,
+                "cancel",
+                json!({}),
+            )
+            .unwrap();
+            inbox.submit(command).unwrap();
+        };
+        if prestart {
+            submit();
+        }
+        let transport = CancellingTransport {
+            transport: Transport {
+                fixture: &fixture,
+                calls: Cell::new(0),
+                replace_during_response: false,
+            },
+            submit: &submit,
+        };
+        let events = fixture.runtime.join("events.jsonl");
+        let calls = ModelCallStore::open(fixture.runtime.join("calls.jsonl")).unwrap();
+        let result = fixture.prepare().run_with_transport(
+            &transport,
+            EventLog::open(&events).unwrap(),
+            calls.clone(),
+            StreamReporter::new(Vec::new()),
+        );
+        assert!(
+            matches!(result, Err(ProviderRunError::Cancelled)),
+            "{result:?}"
+        );
+        assert_eq!(transport.transport.calls.get(), usize::from(!prestart));
+        assert_eq!(
+            inbox.latest("cancel").unwrap().status,
+            CommandStatus::Applied
+        );
+        assert_eq!(
+            fs::read(fixture.workspace.join("README.md")).unwrap(),
+            b"before\n"
+        );
+        assert!(!fixture.run().checkpoint_path.exists());
+        assert!(!fixture.run().side_effect_path.exists());
+        let history = EventLog::open(&events).unwrap().read_all().unwrap();
+        assert!(history.iter().any(|e| e.event_type == "loop_cancelled"));
+        assert!(!history.iter().any(|e| matches!(
+            e.event_type.as_str(),
+            "model_action_started" | "loop_completed" | "loop_failed"
+        )));
+        assert_eq!(calls.read_all().unwrap().len(), usize::from(!prestart));
     }
 }
 

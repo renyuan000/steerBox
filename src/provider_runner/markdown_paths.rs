@@ -30,6 +30,7 @@ impl MarkdownRuntimePathCheck {
         tool_lock.push(".lock");
         let mut paths = vec![
             self.events.clone(),
+            self.events.with_file_name("commands.jsonl"),
             self.run.checkpoint_path.clone(),
             self.run.trace_path.clone(),
             self.run.side_effect_path.clone(),

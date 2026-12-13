@@ -4,8 +4,9 @@ use std::{fs, os::unix::fs::MetadataExt, path::PathBuf, process::Command};
 use steerbox::runtime_config::{RuntimeConfig, OPENAI_COMPATIBLE_CHAT_PROTOCOL};
 
 const SUCCESS: &str = "preflight=passed scope=markdown execution=disabled credentials=not_checked transport=not_checked history=not_checked\n";
-const STORES: [&str; 11] = [
+const STORES: [&str; 12] = [
     "events.jsonl",
+    "commands.jsonl",
     "model-calls.jsonl",
     "model-calls.failures.jsonl",
     "model-calls.jsonl.lock",

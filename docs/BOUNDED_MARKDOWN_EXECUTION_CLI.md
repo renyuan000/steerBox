@@ -41,8 +41,8 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   OpenAI-compatible/Anthropic 分派，不降低 HTTPS、重定向或重试限制。
 - workspace 必须绝对；授权目标沿用 scope、普通文件、single-link 和 no-symlink
   门禁。runtime `.steerbox` 及必要父目录须已存在，不为运行自动初始化。
-- 打开 stores 前检查 events、model 成功/失败及两锁、tool 及其锁、checkpoint、trace、
-  side-effect 和 state 共十一条目的地。canonical runtime 与 workspace 不相等，
+- 打开 stores 前检查 events、commands、model 成功/失败及两锁、tool 及其锁、checkpoint、
+  trace、side-effect 和 state 共十二条目的地。canonical runtime 与 workspace 不相等，
   双向不嵌套；可使用 `data_root/workspace` 与 `data_root/.steerbox` 兄弟布局。
 - 实际运行必须重查门禁，不能把另一次 `preflight-markdown` 的通过结果当执行许可。
   library 的共址兼容不变；双向目录隔离是 CLI 的额外要求，不是原子 OS sandbox。
@@ -54,6 +54,11 @@ store 打开或锁查询可能产生运行文件，故实际 run 不承诺零磁
 完整身份规则及并发限制见 `PROVIDER_RUN_IDENTITY_GUARD_CONTRACT.md`。
 
 ## 动作、验证与结果
+
+运行期间可用 `steerbox command cancel <config.json> <loop_run_id> <command_id> <actor_ref>`
+请求取消。控制器在模型调用和 Markdown 编辑前处理收件箱。测试分别验证启动前取消使
+模型发送次数为零，以及模型返回时排队的取消保留模型审计、原文件和零写入检查点。
+已开始的编辑不会被异步中断。通过 `command show` 和 `execution show` 复查生效情况。
 
 本命令至多调用一次模型，接受至多一次授权范围内的 `edit_markdown`，并要求同文件
 `markdown_link_check`。成功必须到达 `CompleteLoop`/`Completed`；`RequestHuman`、

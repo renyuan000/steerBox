@@ -24,7 +24,7 @@ steerbox loop preflight-markdown <config.json> <project_id> <goal_id> <loop_run_
 3. 用 `approved=false`、`HumanSteerableLoop` 构造 `BoundedMarkdownRunConfig`，
    复用 `prepare_markdown`。scope 只检查真实文件元数据，不读取文件正文。
 4. 用 `validate_runtime_paths` 检查 events、model 成败/lock、tool/lock、checkpoint、
-   trace、side-effect 和 state 的全部十一条目的地，保留 no-symlink、single-link、
+   trace、side-effect、commands 和 state 的全部十二条目的地，保留 no-symlink、single-link、
    常规文件类型和别名拒绝。父目录须已存在；预检不自动初始化。
 5. CLI 额外要求 canonical workspace 与 canonical runtime `.steerbox` 双向不嵌套、
    不相等。workspace 可放在 `data_root/workspace`，与 `.steerbox` 为兄弟目录；

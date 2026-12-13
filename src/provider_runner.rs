@@ -897,6 +897,7 @@ impl BoundedMarkdownProviderRun {
             self.validate_runtime_paths(events.path(), &model_calls.storage_paths()[0], None)?;
         let Self { inner, run, .. } = self;
         let tool_calls_path = tool_call_store_path(events.path());
+        let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         paths.revalidate()?;
         reject_reused_run_identity(&events, &model_calls, &inner.request)?;
         let tool_calls = ToolCallRecordStore::open(&tool_calls_path)?;
@@ -921,6 +922,7 @@ impl BoundedMarkdownProviderRun {
         )?
         .with_model_call_store(model_calls)
         .with_tool_call_store(tool_calls)
+        .with_command_inbox(inbox)
         .with_checkpoint_store(&run.checkpoint_path)
         .with_audit_stores(&run.trace_path, &run.side_effect_path);
         configure_reported_token_budget(&mut controller, inner.reported_token_limit)?;
@@ -961,6 +963,9 @@ impl BoundedMarkdownProviderRun {
                     controller.fail("bounded Markdown run ended without a completed decision")?;
                 }
                 return Err(ProviderRunError::IncompleteMarkdownRun);
+            }
+            Err(LoopControllerError::Terminal) if controller.status() == LoopStatus::Cancelled => {
+                return Err(ProviderRunError::Cancelled);
             }
             Err(error) => {
                 if controller.status() == LoopStatus::Running {
