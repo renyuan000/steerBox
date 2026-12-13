@@ -127,6 +127,40 @@ fn cache_report_excludes_unknowns_and_counts_priced_failures_once() {
 }
 
 #[test]
+fn historical_rates_are_bound_to_each_call_and_its_relay() {
+    use steerbox::model_economics::{usage_with_call_prices, ModelIdentity, ModelPrice};
+    let mut first = model_call_record();
+    first.input_tokens = Some(100);
+    first.output_tokens = Some(0);
+    let mut second = first.clone();
+    second.model_call_id = "second".into();
+    let mut missing = first.clone();
+    missing.model_call_id = "missing".into();
+    let rate = |input_usd_per_million| ModelPrice {
+        identity: ModelIdentity {
+            provider_id: first.provider_id.clone(),
+            endpoint_id: first.endpoint_id.clone(),
+            model_id: first.model_id.clone(),
+        },
+        input_usd_per_million,
+        output_usd_per_million: 0.0,
+        cache_read_usd_per_million: None,
+        cache_write_usd_per_million: None,
+    };
+    let mut prices = std::collections::BTreeMap::from([
+        (first.model_call_id.clone(), rate(1.0)),
+        (second.model_call_id.clone(), rate(3.0)),
+    ]);
+    let calls = [first, second, missing];
+    let report = usage_with_call_prices(&calls, &[], &prices).unwrap();
+    let stats = &report[0].1;
+    assert_eq!((stats.successful_calls, stats.priced_calls), (3, 2));
+    assert!((stats.estimated_usd.unwrap() - 0.0004).abs() < 1e-12);
+    prices.get_mut("second").unwrap().identity.endpoint_id = "other-relay".into();
+    assert!(usage_with_call_prices(&calls, &[], &prices).is_err());
+}
+
+#[test]
 fn audit_cache_counts_distinguish_missing_from_zero() {
     let mut success = model_call_record();
     let mut failure = model_call_failure_record();

@@ -48,35 +48,40 @@ impl ModelPrice {
     }
 }
 
+fn validate_price(price: &ModelPrice) -> Result<(), &'static str> {
+    let identity = &price.identity;
+    if [
+        &identity.provider_id,
+        &identity.endpoint_id,
+        &identity.model_id,
+    ]
+    .iter()
+    .any(|id| id.trim().is_empty())
+    {
+        return Err("price identity must have a provider, endpoint and model");
+    }
+    if [
+        Some(price.input_usd_per_million),
+        Some(price.output_usd_per_million),
+        price.cache_read_usd_per_million,
+        price.cache_write_usd_per_million,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|rate| !rate.is_finite() || rate < 0.0)
+    {
+        return Err("price rates must be finite and nonnegative");
+    }
+    Ok(())
+}
+
 fn price_index(
     prices: &[ModelPrice],
 ) -> Result<BTreeMap<ModelIdentity, &ModelPrice>, &'static str> {
     let mut index = BTreeMap::new();
     for price in prices {
-        let identity = &price.identity;
-        if [
-            &identity.provider_id,
-            &identity.endpoint_id,
-            &identity.model_id,
-        ]
-        .iter()
-        .any(|id| id.trim().is_empty())
-        {
-            return Err("price identity must have a provider, endpoint and model");
-        }
-        if [
-            Some(price.input_usd_per_million),
-            Some(price.output_usd_per_million),
-            price.cache_read_usd_per_million,
-            price.cache_write_usd_per_million,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|rate| !rate.is_finite() || rate < 0.0)
-        {
-            return Err("price rates must be finite and nonnegative");
-        }
-        if index.insert(identity.clone(), price).is_some() {
+        validate_price(price)?;
+        if index.insert(price.identity.clone(), price).is_some() {
             return Err("duplicate price identity");
         }
     }
@@ -141,6 +146,35 @@ pub fn usage_by_model(
     prices: &[ModelPrice],
 ) -> Result<Vec<(ModelIdentity, UsageTotals)>, &'static str> {
     let prices = price_index(prices)?;
+    aggregate_usage(calls, failures, |_, identity| {
+        Ok(prices.get(identity).copied())
+    })
+}
+
+/// Apply caller-supplied historical rates by model_call_id. Missing snapshots
+/// leave the call unpriced, even if another call used the same model.
+pub fn usage_with_call_prices(
+    calls: &[ModelCallRecord],
+    failures: &[ModelCallFailureRecord],
+    prices: &BTreeMap<String, ModelPrice>,
+) -> Result<Vec<(ModelIdentity, UsageTotals)>, &'static str> {
+    aggregate_usage(calls, failures, |id, identity| {
+        let Some(price) = prices.get(id) else {
+            return Ok(None);
+        };
+        validate_price(price)?;
+        if &price.identity != identity {
+            return Err("call price does not match recorded model identity");
+        }
+        Ok(Some(price))
+    })
+}
+
+fn aggregate_usage<'a>(
+    calls: &[ModelCallRecord],
+    failures: &[ModelCallFailureRecord],
+    lookup: impl Fn(&str, &ModelIdentity) -> Result<Option<&'a ModelPrice>, &'static str>,
+) -> Result<Vec<(ModelIdentity, UsageTotals)>, &'static str> {
     let mut groups = BTreeMap::<_, UsageTotals>::new();
     let mut observed_ids = BTreeSet::new();
     let success = calls.iter().map(|call| {
@@ -180,7 +214,7 @@ pub fn usage_by_model(
             endpoint_id: endpoint.clone(),
             model_id: model.clone(),
         };
-        let price = prices.get(&identity);
+        let price = lookup(id, &identity)?;
         let group = groups.entry(identity).or_default();
         if success {
             group.successful_calls += 1;

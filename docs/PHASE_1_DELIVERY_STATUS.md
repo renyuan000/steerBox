@@ -4,6 +4,12 @@
 
 2026-12-13 LoopController stop-condition 审计切片（代码提交 `e92915b`，后续补入 tool-call 预算检查）：增加显式条件评估，覆盖 loop 终态、策略审批标记、step/tool/model-call 预算耗尽及 no-progress；连续相同条件只记一次，条件解除后再出现会以新事件 ID 重新记录。新增 pause→resume→pause 回归，先复现漏记、再验证修复。最终 focused `loop_controller` 53 项、`loop_strategy_controls` 7 项、全量离线测试、构建、定向严格 Clippy、fmt/diff 均通过。该入口只报告/审计，不自动终止或迁移 loop，也未接入所有执行入口；stop-condition 整项仍未完成。
 
+2026-12-13 bounded resolved loop stop-condition 接线：`run_resolved_model_loop` 在 CompleteLoop 终态、已有 typed budget/pause/terminal/strategy-approval 错误及迭代预算结束出口调用既有 evaluator，追加 metadata-only `loop_stop_condition` 事件；审计成功时保留原有执行决策与 typed 错误，不把 evaluator 的判断扩展成新的工具/模型授权门禁。两协议真实 transport 适配路径（合成响应）验证完成与预算停止；`readonly_provider_loop` 20 项通过。仍未统一接入其它执行入口、处理 side-effect-uncertain、自动迁移所有 loop 状态或实现审计失败后的安全恢复；无真实供应商/live 验收，stop-condition 整项仍未完成。
+
+2026-12-13 独立审核 R01–R05 收口：预算停止事件关联最后实际执行的 step/prompt pack，零次迭代与 caller 迭代上限低于共享 step 预算时也记录停止条件；真实 pause→resume 转换清除旧暂停去重标记，无需调用方中间手动评估。R02 已在 bounded resolved loop 的预算、暂停、终态和策略审批错误出口保留原停止错误和审计错误。只读 Provider 收尾再次失败时也保留这两项和收尾错误（`122d897`）。R04 仍只是阶段状态机，不是实际计划执行闭环；三份 README 已补受限 Markdown 执行入口（R05）。本地 `tool search` 只搜索已注册元数据，不授予执行权限，也不代表 MCP 发现或模型驱动延迟加载已实现。
+
+中转模型和用量分析（`eb5259b`）支持本地模型别名、非流式缓存读写审计、按供应商和端点统计命中率及单次冷缓存报价。宿主可另按调用 ID 传入历史价格。CLI 仍显式选模型，自动选路、费率快照落盘和真实账单对账仍待完成。详见[协议与计量](PROVIDER_PROTOCOL_MATRIX.md#中转成本与缓存计量)。
+
 2026-12-13 受限 Markdown 本机 HTTP 验收增量：新增测试通过真实 `HttpProviderTransport`/`HttpAnthropicTransport`、本机 loopback HTTP、三种显式协议、中文带空格 workspace，走实际 CLI 私有执行链，完成编辑、同文件验证、审计与 State 投影。异常覆盖 Responses/Messages/Chat 的生成截断、HTTP Content-Length 中断、验证失败和重复身份；写入最多一次且不自动重试。全量 98 个 harness / 1,408 项通过，0 失败/忽略，fmt/diff 通过。
 本片仅为合成凭据、本机 HTTP 测试；不等同于独立进程 CLI、TLS、真实供应商、真实凭据或 live mutation 验收，不解除通用文件/Bash、后台控制、跨进程恢复和 Phase 1 总门禁。
 

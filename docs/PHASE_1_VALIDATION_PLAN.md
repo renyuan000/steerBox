@@ -1,5 +1,56 @@
 # Phase 1 Validation Plan
 
+## 中转计量与历史报价验收
+
+2026-12-13 最终组合工作树使用 `CARGO_TARGET_DIR=/tmp/steerbox-r02-target cargo test --locked --offline --jobs 2 --quiet`，
+101 个 harness 共 1,451 项通过，失败和忽略均为零。严格 Clippy（lib、bins、tests）通过。
+`tests/model_contracts.rs` 验证两次各 100 输入 Token 按 1 和 3 USD/百万 Token 估价合计
+0.0004 USD，第三次缺报价仍计调用数。端点不匹配时拒绝报告。未调用真实中转。
+
+## R02 故障回归补充
+
+暂停生效后再注入审计失败，验证 Paused 保留且不增加模型调用。迭代上限的第二、第三笔
+审计分别注入序号耗尽，验证原预算错误与审计错误均保留。只读 Provider 终态收尾再失败时，
+验证停止原因、首次审计错误和收尾错误均可通过 typed 错误取得。CLI 展示安全的错误类别。
+整体停止协议和审计失败后的恢复仍单独验收。以下记录保留各次历史验证的原始范围。
+
+## 2026-12-13 independent review follow-up
+
+R01 回归分别复现了首轮 step ID 错关联和 caller 上限低于共享预算时漏写停止条件；
+修复后核对 `resolved_loop_stopped` 的 step ID 与实际 ModelCallRecord 的 prompt pack ID。
+零次迭代要求停止条件审计且不发送模型请求。R03 回归移除 resume 后的手动 evaluator，
+先复现再次暂停只有一条停止事件，再通过真实状态转换修复。
+
+R02 的隔离目录测试先用已打开的 EventLog 验证 append 确实失败，再验证零次迭代入口
+同时返回原 `BudgetExhausted(Steps)` 和审计错误；未覆盖 pause/terminal 等其它错误出口，
+不代表审计失败后可复用 controller、自动重试或安全恢复。其它出口的修复及故障注入
+测试未获本轮自动审批，仍待明确授权或更安全的确定性注入方案，不应视为已交付。
+
+定向组合历史结果：194 passed，0 failed（`/tmp/steerbox-20261213-review-focused.log`）。
+工具搜索仅验证注册元数据匹配、稳定顺序、空查询及真实 CLI；不包含授权、MCP 搜索或
+模型按需加载。所有构建目标使用 `/tmp/steerbox-stop-audit-target`，不使用项目内 target。
+
+本轮最终重跑：`CARGO_TARGET_DIR=/tmp/steerbox-stop-audit-target cargo test --locked
+--offline --jobs 2 --quiet`，100 个 harness / 1,430 项通过，0 失败/忽略；严格
+`cargo clippy --locked --offline --jobs 2 --lib --bins --tests -- -D warnings`、
+实际 `cargo build --locked --offline --jobs 2 --lib --bins`、全仓 fmt 与 diff 检查通过。
+日志分别为 `/tmp/steerbox-20261213-review-full.log`、
+`/tmp/steerbox-20261213-review-clippy.log`、`/tmp/steerbox-20261213-review-build.log`。
+这些结果不覆盖尚未实现或未注入的故障分支，不解除 R02/R04 和 Phase 1 总门禁。
+仓库现有 `target/` 目录时间为 2026-10-19，本轮不使用或清理该目录。
+
+## 2026-12-13 bounded resolved stop-condition audit integration
+
+新增回归先失败后通过：OpenAI-compatible 与 Anthropic 合成 transport 的 bounded
+resolved loop，在 CompleteLoop 终态写入 `loop_stop_condition=completed`；迭代预算耗尽时
+写入 `loop_stop_condition=budget_exhausted`（`budget_kind=Steps`），保留原
+`BudgetExhausted` 返回且不额外调用模型。首次 RED 观察到停止事件数为 0（预期 1）。
+
+验证：`CARGO_TARGET_DIR=/tmp/steerbox-phase1-target cargo test --locked --offline --jobs 2
+--test readonly_provider_loop`，20 passed，0 failed/ignored。测试只使用合成响应；不代表
+真实供应商/live 验收，不代表统一后台 stop 状态迁移或跨执行入口闭环。构建目标目录位于
+`/tmp`，未在项目内生成 `target/`。
+
 ## 2026-11-25 真实 Chat 与只读工具闭环
 
 基线 `4d8803a` 加 usage 解码修复。真实 HTTP 200 的扩展 usage 被旧内部严格类型
