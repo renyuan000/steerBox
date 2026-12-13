@@ -844,6 +844,13 @@ fn init_project(project_ref: String) -> Result<(), Box<dyn Error>> {
     let path = config.config_path();
     let encoded = serde_json::to_vec_pretty(&config)?;
     std::fs::create_dir_all(&config.data_root)?;
+    // Leave existing projects untouched. create_new below still decides concurrent races.
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => return Err(format!("configuration already exists: {}", path.display()).into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let log = EventLog::open(config.events_path())?;
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -856,7 +863,6 @@ fn init_project(project_ref: String) -> Result<(), Box<dyn Error>> {
         Err(error) => return Err(error.into()),
     };
     file.write_all(&encoded)?;
-    let log = EventLog::open(config.events_path())?;
     println!(
         "initialized project={} data_root={}",
         config.project_ref,

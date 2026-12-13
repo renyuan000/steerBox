@@ -47,6 +47,32 @@ fn all_init_commands_create_the_same_runtime_layout() {
 }
 
 #[test]
+fn failed_event_log_open_preserves_history_and_allows_retry() {
+    for command in COMMANDS {
+        let (dir, config) = project();
+        let events = config.events_path();
+        fs::create_dir_all(events.parent().unwrap()).unwrap();
+        let history = b"unfinished record";
+        fs::write(&events, history).unwrap();
+
+        let failed = run(command, &[&config.project_ref]);
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        assert!(failed.stdout.is_empty());
+        assert_eq!(fs::read(&events).unwrap(), history);
+        assert!(!config.config_path().exists());
+
+        let preserved = dir.path().join("preserved.jsonl");
+        fs::rename(&events, &preserved).unwrap();
+        let retry = run(command, &[&config.project_ref]);
+        assert!(retry.status.success(), "{retry:?}");
+        let saved = RuntimeConfig::load(config.config_path()).unwrap();
+        assert_eq!(saved.project_ref, config.project_ref);
+        assert!(events.is_file());
+        assert_eq!(fs::read(preserved).unwrap(), history);
+    }
+}
+
+#[test]
 fn concurrent_initializers_have_one_winner() {
     let (_dir, config) = project();
     let children = ["init", "setup"].map(|cmd| {
