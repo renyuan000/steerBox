@@ -256,9 +256,17 @@ impl BoundedReadOnlyProviderRun {
                 reported_token_budget: controller.task_run().reported_token_budget.clone(),
             })
         })();
-        result.or_else(|error| {
-            controller.close_failed_foreground_run()?;
-            Err(error)
+        result.map_err(|error| match controller.close_failed_foreground_run() {
+            Ok(()) => error,
+            Err(close_error) => match error {
+                ProviderRunError::Controller(
+                    stop_error @ LoopControllerError::StopConditionAuditFailed { .. },
+                ) => ProviderRunError::StopAuditAndCloseFailed {
+                    stop_error: Box::new(stop_error),
+                    close_error: Box::new(close_error),
+                },
+                _ => close_error.into(),
+            },
         })
     }
 }

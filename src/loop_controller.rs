@@ -80,6 +80,16 @@ pub enum LoopControllerError {
     MemoryPromotionInvalid { field: String, reason: String },
     #[error("loop budget exhausted: {0:?}")]
     BudgetExhausted(BudgetKind),
+    #[error(
+        "loop stop audit failed: stop={}; audit={}",
+        .original_error.stop_audit_summary(),
+        .audit_error.stop_audit_summary()
+    )]
+    StopConditionAuditFailed {
+        original_error: Box<LoopControllerError>,
+        #[source]
+        audit_error: Box<LoopControllerError>,
+    },
     #[error("task run lineage failed: {0}")]
     TaskRun(#[from] AttemptLineageError),
     #[error("loop is already terminal")]
@@ -153,6 +163,30 @@ pub enum LoopControllerError {
     ModelToolContextIdentifierInvalid { field: &'static str },
     #[error("resolved prompt derivation failed: {0}")]
     PromptResolution(#[from] PromptResolutionError),
+}
+
+impl LoopControllerError {
+    fn stop_audit_summary(&self) -> &'static str {
+        match self {
+            Self::Paused => "loop is paused",
+            Self::Terminal => "loop is already terminal",
+            Self::StrategyApprovalRequired { .. } => "execution strategy requires human approval",
+            Self::BudgetExhausted(kind) => match kind {
+                BudgetKind::Steps => "loop budget exhausted: Steps",
+                BudgetKind::ToolCalls => "loop budget exhausted: ToolCalls",
+                BudgetKind::ModelCalls => "loop budget exhausted: ModelCalls",
+                BudgetKind::Attempts => "loop budget exhausted: Attempts",
+                BudgetKind::GoalRevisions => "loop budget exhausted: GoalRevisions",
+                BudgetKind::NoProgressSteps => "loop budget exhausted: NoProgressSteps",
+                BudgetKind::SameActionRepetitions => "loop budget exhausted: SameActionRepetitions",
+                BudgetKind::VerificationFailures => "loop budget exhausted: VerificationFailures",
+            },
+            Self::EventLog(_) => "loop event log failed",
+            Self::EventEnvelope(_) => "loop event rejected",
+            Self::StopConditionAuditFailed { .. } => "loop stop audit failed",
+            _ => "loop controller error",
+        }
+    }
 }
 
 struct ProgressSinkHolder {
@@ -2154,26 +2188,17 @@ impl ReadOnlyLoopController {
     ) -> Result<ResolvedModelLoopOutcome, LoopControllerError> {
         validate_resolved_request_binding(&request, pack, &self.goal, &self.loop_run)?;
         if max_iterations == 0 {
-            self.append_model_event(
-                "resolved_loop_budget_exhausted",
-                &format!("{}:resolved_loop_budget", self.loop_run.loop_run_id),
-                json!({"max_iterations": 0}),
-            )?;
-            self.append_model_event(
-                "resolved_loop_stopped",
-                &format!("{}:resolved_loop_stopped", self.loop_run.loop_run_id),
-                json!({
-                    "reason": "budget_exhausted",
-                    "iterations": 0,
-                    "last_step_id": request.step_id,
-                    "last_prompt_pack_id": pack.metadata().prompt_pack_id,
-                }),
-            )?;
-            return Err(LoopControllerError::BudgetExhausted(BudgetKind::Steps));
+            return Err(self.finish_resolved_iteration_limit(
+                0,
+                &request.step_id,
+                &pack.metadata().prompt_pack_id,
+            ));
         }
         let base_step_id = request.step_id.clone();
         let mut current_request = request;
         let mut current_pack = pack.clone();
+        let mut last_step_id = base_step_id.clone();
+        let mut last_prompt_pack_id = current_pack.metadata().prompt_pack_id.clone();
 
         for iteration in 0..max_iterations {
             let step_id = if iteration == 0 {
@@ -2181,7 +2206,9 @@ impl ReadOnlyLoopController {
             } else {
                 format!("{base_step_id}:loop:{}", iteration + 1)
             };
-            let outcome = self.run_resolved_model_step_internal(
+            last_step_id = step_id.clone();
+            last_prompt_pack_id = current_pack.metadata().prompt_pack_id.clone();
+            let outcome = match self.run_resolved_model_step_internal(
                 adapter,
                 current_request.clone(),
                 &current_pack,
@@ -2189,11 +2216,27 @@ impl ReadOnlyLoopController {
                 step_id.clone(),
                 Some(ResolvedModelActionRuntime::ReadOnly(runtime)),
                 true,
-            )?;
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if matches!(
+                        &error,
+                        LoopControllerError::BudgetExhausted(_)
+                            | LoopControllerError::Paused
+                            | LoopControllerError::Terminal
+                            | LoopControllerError::StrategyApprovalRequired { .. }
+                    ) {
+                        let audit = self.evaluate_stop_condition().map(|_| ());
+                        return Err(Self::with_stop_audit_error(error, audit));
+                    }
+                    return Err(error);
+                }
+            };
             match (outcome.decision, outcome.action_execution) {
                 (decision @ ModelDecision::CompleteLoop, _)
                 | (decision @ ModelDecision::RequestHuman, _) => {
                     let stop_reason = if decision == ModelDecision::CompleteLoop {
+                        let _ = self.evaluate_stop_condition()?;
                         ResolvedModelLoopStopReason::CompleteLoop
                     } else {
                         ResolvedModelLoopStopReason::RequestHuman
@@ -2268,6 +2311,37 @@ impl ReadOnlyLoopController {
             }
         }
 
+        Err(self.finish_resolved_iteration_limit(
+            max_iterations,
+            &last_step_id,
+            &last_prompt_pack_id,
+        ))
+    }
+
+    fn finish_resolved_iteration_limit(
+        &mut self,
+        max_iterations: u32,
+        last_step_id: &str,
+        last_prompt_pack_id: &str,
+    ) -> LoopControllerError {
+        let audit =
+            self.audit_resolved_iteration_limit(max_iterations, last_step_id, last_prompt_pack_id);
+        Self::with_stop_audit_error(
+            LoopControllerError::BudgetExhausted(BudgetKind::Steps),
+            audit,
+        )
+    }
+
+    fn audit_resolved_iteration_limit(
+        &mut self,
+        max_iterations: u32,
+        last_step_id: &str,
+        last_prompt_pack_id: &str,
+    ) -> Result<(), LoopControllerError> {
+        if max_iterations == 0 || self.evaluate_stop_condition()?.is_none() {
+            // The caller's iteration limit can be lower than the shared step budget.
+            self.record_stop_condition(LoopStopCondition::BudgetExhausted(BudgetKind::Steps))?;
+        }
         self.append_model_event(
             "resolved_loop_budget_exhausted",
             &format!("{}:resolved_loop_budget", self.loop_run.loop_run_id),
@@ -2279,11 +2353,24 @@ impl ReadOnlyLoopController {
             json!({
                 "reason": "budget_exhausted",
                 "iterations": max_iterations,
-                "last_step_id": format!("{base_step_id}:loop:{max_iterations}"),
-                "last_prompt_pack_id": current_pack.metadata().prompt_pack_id,
+                "last_step_id": last_step_id,
+                "last_prompt_pack_id": last_prompt_pack_id,
             }),
         )?;
-        Err(LoopControllerError::BudgetExhausted(BudgetKind::Steps))
+        Ok(())
+    }
+
+    fn with_stop_audit_error(
+        original_error: LoopControllerError,
+        audit: Result<(), LoopControllerError>,
+    ) -> LoopControllerError {
+        match audit {
+            Ok(()) => original_error,
+            Err(audit_error) => LoopControllerError::StopConditionAuditFailed {
+                original_error: Box::new(original_error),
+                audit_error: Box::new(audit_error),
+            },
+        }
     }
 
     fn append_resolved_loop_stopped(
@@ -4656,6 +4743,14 @@ impl ReadOnlyLoopController {
             self.last_recorded_stop_condition = None;
             return Ok(None);
         };
+        self.record_stop_condition(condition)?;
+        Ok(Some(condition))
+    }
+
+    fn record_stop_condition(
+        &mut self,
+        condition: LoopStopCondition,
+    ) -> Result<(), LoopControllerError> {
         let key = match condition {
             LoopStopCondition::BudgetExhausted(kind) => {
                 format!("{}:{kind:?}", condition.as_str())
@@ -4680,7 +4775,7 @@ impl ReadOnlyLoopController {
             )?;
             self.last_recorded_stop_condition = Some(key);
         }
-        Ok(Some(condition))
+        Ok(())
     }
 
     pub fn plan_execution(&self) -> Option<&PlanExecutionState> {
@@ -5017,7 +5112,13 @@ impl ReadOnlyLoopController {
                     true
                 }
                 CommandKind::Resume => {
+                    let was_paused = self.loop_run.status == LoopStatus::Paused;
                     self.loop_run.resume();
+                    // A real pause -> running transition ends the prior stop episode.
+                    // A no-op resume must not clear another active stop condition.
+                    if was_paused && self.loop_run.status == LoopStatus::Running {
+                        self.last_recorded_stop_condition = None;
+                    }
                     self.append_model_event(
                         "loop_resumed",
                         &format!("{}:resumed", command.command_id),
@@ -5763,6 +5864,47 @@ mod foreground_failure_tests {
             LoopBudget::new(3, 0, 3, 1, 0, 3, 3, 3),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn iteration_limit_preserves_budget_error_at_each_later_audit_failure() {
+        let event_types = [
+            "loop_stop_condition",
+            "resolved_loop_budget_exhausted",
+            "resolved_loop_stopped",
+        ];
+        for failed_append in [2, 3] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut controller = controller(directory.path());
+            let mut previous = controller.event_log.read_all().unwrap().pop().unwrap();
+            // EventLog reports overflow after persisting the record with sequence MAX.
+            previous.sequence_no = Some(u64::MAX - failed_append as u64);
+            let fault_path = directory.path().join("exhaustible-events.jsonl");
+            std::fs::write(
+                &fault_path,
+                format!("{}\n", serde_json::to_string(&previous).unwrap()),
+            )
+            .unwrap();
+            controller.event_log = EventLog::open(fault_path).unwrap();
+
+            let error = controller.finish_resolved_iteration_limit(1, "step", "prompt-pack");
+            assert!(matches!(
+                error,
+                LoopControllerError::StopConditionAuditFailed { original_error, audit_error }
+                    if matches!(*original_error, LoopControllerError::BudgetExhausted(BudgetKind::Steps))
+                        && matches!(*audit_error, LoopControllerError::EventLog(EventLogError::SequenceOverflow))
+            ));
+            let events = controller.event_log.read_all().unwrap();
+            assert_eq!(events.last().unwrap().sequence_no, Some(u64::MAX));
+            assert_eq!(
+                events
+                    .iter()
+                    .skip(1)
+                    .map(|event| event.event_type.as_str())
+                    .collect::<Vec<_>>(),
+                event_types[..failed_append]
+            );
+        }
     }
 
     #[test]

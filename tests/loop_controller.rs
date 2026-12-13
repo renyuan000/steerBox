@@ -2636,7 +2636,6 @@ fn pause_command_is_applied_at_next_safe_boundary_and_resume_reopens_loop() {
         .run_observation("step-resumed", "resumed safely")
         .expect("resume command applies before step");
     assert_eq!(controller.status(), LoopStatus::Running);
-    assert_eq!(controller.evaluate_stop_condition().unwrap(), None);
 
     inbox
         .submit(steering_command(

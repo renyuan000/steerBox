@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use steerbox::anthropic_adapter::{AnthropicHeaders, AnthropicTransport, AnthropicTransportError};
-use steerbox::domain::{LoopStatus, LoopStepStatus};
+use steerbox::domain::{BudgetKind, LoopStatus, LoopStepStatus};
 use steerbox::event_log::EventLog;
 use steerbox::execution_query::ExecutionQuery;
 use steerbox::http_transport::{CredentialError, CredentialResolver, ResolvedCredential};
@@ -428,6 +428,13 @@ fn both_protocols_execute_verified_action_then_complete_with_shared_audit() {
             outcome.outcome.stop_reason,
             ResolvedModelLoopStopReason::CompleteLoop
         );
+        assert!(fixture
+            .events()
+            .read_all()
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "loop_stop_condition"
+                && event.payload["condition"] == "completed"));
         let budget = outcome.reported_token_budget().unwrap();
         assert_eq!(budget.records().len(), 2);
         assert_eq!(budget.known_total_tokens(), 10);
@@ -467,6 +474,33 @@ fn both_protocols_execute_verified_action_then_complete_with_shared_audit() {
             ],
         );
         fixture.assert_unchanged();
+    }
+}
+
+#[test]
+fn bounded_resolved_loop_audits_budget_stop_without_an_extra_model_call() {
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let script = Script::new(vec![action(&fixture.workspace)]);
+
+        let result = execute(&fixture, provider, &script, 1, None);
+
+        assert!(matches!(
+            result,
+            Err(ProviderRunError::Controller(
+                LoopControllerError::BudgetExhausted(_)
+            ))
+        ));
+        assert_eq!(script.calls.get(), 1);
+
+        let events = fixture.events().read_all().unwrap();
+        let stop_events = events
+            .iter()
+            .filter(|event| event.event_type == "loop_stop_condition")
+            .collect::<Vec<_>>();
+        assert_eq!(stop_events.len(), 1);
+        assert_eq!(stop_events[0].payload["condition"], "budget_exhausted");
+        assert_eq!(stop_events[0].payload["budget_kind"], "Steps");
     }
 }
 
@@ -1167,6 +1201,68 @@ fn terminal_audit_failure_takes_precedence_over_original_provider_error() {
         "{result:?}"
     );
     assert_eq!(script.calls.get(), 1);
+    fixture.assert_unchanged();
+}
+
+struct BlockEventAppendAfterCompletedStep {
+    path: PathBuf,
+    saved: PathBuf,
+}
+
+impl ProgressSink for BlockEventAppendAfterCompletedStep {
+    fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+        if event.subject == ProgressSubject::Step && event.status == ProgressStatus::Completed {
+            fs::rename(&self.path, &self.saved)?;
+            fs::create_dir(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn terminal_close_failure_preserves_original_stop_and_first_audit_errors() {
+    let fixture = Fixture::new();
+    let script = Script::new(vec![action(&fixture.workspace)]);
+    let saved = fixture.directory.path().join("saved-events.jsonl");
+    let error = fixture
+        .prepared("openai-compatible", 1, None)
+        .run_with_transport(
+            &script,
+            fixture.events(),
+            fixture.calls(),
+            BlockEventAppendAfterCompletedStep {
+                path: fixture.events_path(),
+                saved: saved.clone(),
+            },
+        )
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "loop stop audit failed: stop=loop budget exhausted: Steps; audit=loop event log failed; terminal close failed"
+    );
+    let ProviderRunError::StopAuditAndCloseFailed {
+        stop_error,
+        close_error,
+    } = error
+    else {
+        panic!("expected both audit failures, got {error:?}");
+    };
+    assert!(matches!(*close_error, LoopControllerError::EventLog(_)));
+    let LoopControllerError::StopConditionAuditFailed {
+        original_error,
+        audit_error,
+    } = *stop_error
+    else {
+        panic!("expected the original stop and audit failure, got {stop_error:?}");
+    };
+    assert!(matches!(
+        *original_error,
+        LoopControllerError::BudgetExhausted(BudgetKind::Steps)
+    ));
+    assert!(matches!(*audit_error, LoopControllerError::EventLog(_)));
+    assert_eq!(script.calls.get(), 1);
+    assert!(saved.is_file());
     fixture.assert_unchanged();
 }
 

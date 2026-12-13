@@ -2739,6 +2739,25 @@ fn resolved_model_loop_records_budget_stop_before_returning_error() {
             && event.payload["reason"] == "budget_exhausted"
             && event.payload["iterations"] == 1
     }));
+    let stopped = events
+        .iter()
+        .find(|event| event.event_type == "resolved_loop_stopped")
+        .expect("budget stop event exists");
+    assert_eq!(stopped.payload["last_step_id"], "step-budget-stop");
+    let calls = ModelCallStore::open(directory.model_calls())
+        .expect("model call store reopens")
+        .read_all()
+        .expect("model calls read");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        stopped.payload["last_prompt_pack_id"],
+        calls[0].resolved_prompt_pack_id
+    );
+    assert!(events.iter().any(|event| {
+        event.event_type == "loop_stop_condition"
+            && event.payload["condition"] == "budget_exhausted"
+            && event.payload["budget_kind"] == "Steps"
+    }));
 }
 
 #[test]
@@ -2897,6 +2916,208 @@ fn resolved_model_loop_zero_iterations_fails_closed_before_provider_call() {
     assert_eq!(stopped.payload["reason"], "budget_exhausted");
     assert_eq!(stopped.payload["iterations"], 0);
     assert_eq!(stopped.payload["last_step_id"], "step-zero-iterations");
+    assert!(events.iter().any(|event| {
+        event.event_type == "loop_stop_condition"
+            && event.payload["condition"] == "budget_exhausted"
+            && event.payload["budget_kind"] == "Steps"
+    }));
+}
+
+#[test]
+fn stop_audit_failure_display_reports_safe_stop_and_audit_categories() {
+    let cases = [
+        (LoopControllerError::Paused, "loop is paused"),
+        (LoopControllerError::Terminal, "loop is already terminal"),
+        (
+            LoopControllerError::StrategyApprovalRequired {
+                strategy_event_id: "fixture-strategy-id\nforged diagnostic".into(),
+            },
+            "execution strategy requires human approval",
+        ),
+        (
+            LoopControllerError::BudgetExhausted(BudgetKind::ModelCalls),
+            "loop budget exhausted: ModelCalls",
+        ),
+    ];
+
+    for (original_error, stop_summary) in cases {
+        let error = LoopControllerError::StopConditionAuditFailed {
+            original_error: Box::new(original_error),
+            audit_error: Box::new(
+                steerbox::event_log::EventLogError::Io(std::io::Error::other(
+                    "fixture audit detail\r\n\x1b[31mforged diagnostic",
+                ))
+                .into(),
+            ),
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("loop stop audit failed: stop={stop_summary}; audit=loop event log failed")
+        );
+    }
+}
+
+#[test]
+fn stop_audit_failure_display_keeps_nested_payloads_out_of_provider_errors() {
+    let nested = LoopControllerError::StopConditionAuditFailed {
+        original_error: Box::new(LoopControllerError::WorkspaceToolExecution(
+            "fixture tool output\nforged diagnostic".into(),
+        )),
+        audit_error: Box::new(
+            steerbox::domain::EventEnvelopeError::SensitivePayload {
+                field: "fixture field\r\n\x1b[31mforged diagnostic".into(),
+            }
+            .into(),
+        ),
+    };
+    assert_eq!(
+        nested.to_string(),
+        "loop stop audit failed: stop=loop controller error; audit=loop event rejected"
+    );
+
+    let error = LoopControllerError::StopConditionAuditFailed {
+        original_error: Box::new(LoopControllerError::Paused),
+        audit_error: Box::new(nested),
+    };
+    let expected = "loop stop audit failed: stop=loop is paused; audit=loop stop audit failed";
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(
+        steerbox::provider_runner::ProviderRunError::from(error).to_string(),
+        expected
+    );
+}
+
+#[test]
+fn zero_iteration_stop_audit_failure_keeps_original_budget_diagnostic() {
+    let directory = TestDirectory::new();
+    let (pack, route) = resolved_fixture();
+    let workspace = std::env::current_dir().unwrap();
+    let transport = FakeTransport::valid();
+    let sends = transport.sends.clone();
+    let adapter = ProviderModelAdapter::new(
+        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+        None,
+    );
+    let mut controller = controller_with_allowed_tools(&directory, vec![]);
+    let mut audit_probe = EventLog::open(directory.events()).unwrap();
+    // EventLog stores a path, not a persistent writer; append reopens that path.
+    // Verify the failure on an already-open EventLog before checking controller behavior.
+    fs::rename(
+        directory.events(),
+        directory.path.join("saved-events.jsonl"),
+    )
+    .unwrap();
+    fs::create_dir(directory.events()).unwrap();
+    let probe_event = steerbox::domain::EventEnvelope::new(
+        "fixture",
+        "probe",
+        "fixture_probe",
+        "probe",
+        "probe",
+        json!({}),
+    )
+    .unwrap();
+    assert!(matches!(
+        audit_probe.append(probe_event),
+        Err(steerbox::event_log::EventLogError::Io(_))
+    ));
+    let registry = ToolRegistry::baseline().unwrap();
+    let gate = PolicyGate::new();
+    let executor = ReadOnlyToolExecutor;
+    let runtime = ModelActionRuntime::new(&registry, &gate, &executor, &workspace);
+    let error = controller
+        .run_resolved_model_loop(
+            &adapter,
+            token_budget_request(&pack, "zero-stop-audit-fault"),
+            &pack,
+            &route,
+            &runtime,
+            0,
+        )
+        .expect_err("verified EventLog fault must reject the stop audit");
+    assert!(sends.lock().unwrap().is_empty());
+    match error {
+        LoopControllerError::StopConditionAuditFailed {
+            original_error,
+            audit_error,
+        } => {
+            assert!(matches!(
+                *original_error,
+                LoopControllerError::BudgetExhausted(BudgetKind::Steps)
+            ));
+            assert!(matches!(*audit_error, LoopControllerError::EventLog(_)));
+        }
+        other => panic!("both typed errors must be retained: {other:?}"),
+    }
+}
+
+#[test]
+fn paused_stop_audit_failure_keeps_original_pause_diagnostic() {
+    use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
+
+    let directory = TestDirectory::new();
+    let inbox = UserCommandInbox::open(directory.path.join("commands.jsonl"));
+    inbox
+        .submit(
+            UserCommand::new(
+                "pause-stop-audit-fault",
+                "fixture-user",
+                "project-model-audit",
+                "goal-model-audit",
+                "task-run-model-audit",
+                "loop-model-audit",
+                CommandKind::Pause,
+                "fixture-correlation",
+                json!({}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut controller = controller_with_allowed_tools(&directory, vec![])
+        .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap())
+        .with_command_inbox(inbox);
+    assert!(matches!(
+        controller.run_observation("apply-pause", "unused"),
+        Err(LoopControllerError::Paused)
+    ));
+
+    fs::rename(
+        directory.events(),
+        directory.path.join("saved-events.jsonl"),
+    )
+    .unwrap();
+    fs::create_dir(directory.events()).unwrap();
+
+    let (pack, route) = resolved_fixture();
+    let transport = FakeTransport::valid();
+    let sends = transport.sends.clone();
+    let adapter = ProviderModelAdapter::new(
+        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+        None,
+    );
+    let registry = ToolRegistry::baseline().unwrap();
+    let gate = PolicyGate::new();
+    let executor = ReadOnlyToolExecutor;
+    let workspace = std::env::current_dir().unwrap();
+    let runtime = ModelActionRuntime::new(&registry, &gate, &executor, &workspace);
+    let error = controller
+        .run_resolved_model_loop(
+            &adapter,
+            token_budget_request(&pack, "paused-stop-audit-fault"),
+            &pack,
+            &route,
+            &runtime,
+            1,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        LoopControllerError::StopConditionAuditFailed { original_error, audit_error }
+            if matches!(*original_error, LoopControllerError::Paused)
+                && matches!(*audit_error, LoopControllerError::EventLog(steerbox::event_log::EventLogError::Io(_)))
+    ));
+    assert!(sends.lock().unwrap().is_empty());
+    assert_eq!(controller.status(), steerbox::domain::LoopStatus::Paused);
 }
 
 #[test]

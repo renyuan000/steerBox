@@ -80,6 +80,15 @@ pub enum ProviderRunError {
     ToolCallStore(#[from] ToolCallStoreError),
     #[error(transparent)]
     Controller(#[from] LoopControllerError),
+    /// Both the controller's stop audit and the runner's terminal close failed.
+    #[error("{stop_error}; terminal close failed")]
+    StopAuditAndCloseFailed {
+        /// `StopConditionAuditFailed`, retaining the original stop and its first audit error.
+        stop_error: Box<LoopControllerError>,
+        /// Failure from the single terminal close attempt.
+        #[source]
+        close_error: Box<LoopControllerError>,
+    },
 }
 
 /// These are caller-supplied objective and metadata, never credential bodies.
