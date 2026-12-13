@@ -2,6 +2,8 @@
 
 ## 定位与证据边界
 
+2026-12-13 LoopController stop-condition 审计切片（`e92915b`）：增加显式条件评估，覆盖 loop 终态、策略审批标记、step/model-call 预算耗尽及 no-progress；连续相同条件只记一次，条件解除后再出现会以新事件 ID 重新记录。新增 pause→resume→pause 回归，先复现漏记、再验证修复。focused `loop_controller` 53 项、全量离线测试、构建、定向严格 Clippy、fmt/diff 均通过。该入口只报告/审计，不自动终止或迁移 loop，也未接入所有执行入口；stop-condition 整项仍未完成。
+
 2026-12-13 受限 Markdown 本机 HTTP 验收增量：新增测试通过真实 `HttpProviderTransport`/`HttpAnthropicTransport`、本机 loopback HTTP、三种显式协议、中文带空格 workspace，走实际 CLI 私有执行链，完成编辑、同文件验证、审计与 State 投影。异常覆盖 Responses/Messages/Chat 的生成截断、HTTP Content-Length 中断、验证失败和重复身份；写入最多一次且不自动重试。全量 98 个 harness / 1,408 项通过，0 失败/忽略，fmt/diff 通过。
 本片仅为合成凭据、本机 HTTP 测试；不等同于独立进程 CLI、TLS、真实供应商、真实凭据或 live mutation 验收，不解除通用文件/Bash、后台控制、跨进程恢复和 Phase 1 总门禁。
 
