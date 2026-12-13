@@ -102,6 +102,8 @@ pub enum LoopControllerError {
     PlanExecutionAlreadyStarted,
     #[error("cannot complete loop while plan is {0:?}")]
     PlanNotCompleted(PlanExecutionStage),
+    #[error("plan completion requires successful verification")]
+    PlanVerificationRequired,
     #[error("plan execution failed: {0}")]
     PlanExecution(#[from] PlanExecutionError),
     #[error("model adapter failed: {0}")]
@@ -241,6 +243,7 @@ pub struct ReadOnlyLoopController {
     progress_sink: Option<ProgressSinkHolder>,
     command_inbox: Option<UserCommandInbox>,
     plan_execution: Option<PlanExecutionState>,
+    markdown_plan_target: Option<(std::path::PathBuf, String)>,
     last_recorded_stop_condition: Option<String>,
     strategy: Option<StrategyDecision>,
     strategy_revision: u64,
@@ -325,6 +328,7 @@ struct ModelActionFailure {
 
 #[derive(Default)]
 struct WorkspaceActionProgress {
+    verification_sequence: Option<u64>,
     tool_calls: u32,
     verification_started: bool,
     verification_passed: bool,
@@ -476,6 +480,7 @@ impl ReadOnlyLoopController {
             progress_sink: None,
             command_inbox: None,
             plan_execution: None,
+            markdown_plan_target: None,
             last_recorded_stop_condition: None,
             strategy: None,
             strategy_revision: 0,
@@ -3811,7 +3816,7 @@ impl ReadOnlyLoopController {
             input.tool_id.clone(),
             step_id.clone(),
         )?;
-        if let Some((progress, enforce_budget)) = progress {
+        let progress = if let Some((progress, enforce_budget)) = progress {
             // Strategy-aware request_tool_call already accounts for this call.
             if enforce_budget && self.strategy.is_none() {
                 self.budget
@@ -3821,7 +3826,10 @@ impl ReadOnlyLoopController {
             }
             progress.tool_calls += 1;
             progress.verification_started = true;
-        }
+            Some(progress)
+        } else {
+            None
+        };
         let output = match executor.execute(registry, workspace, input.clone()) {
             Ok(output) => output,
             Err(error) => {
@@ -3870,11 +3878,14 @@ impl ReadOnlyLoopController {
             "completed",
             "tool call completed; output redacted",
         )?;
-        self.append_model_event(
+        let sequence = self.append_model_event(
             "tool_call_completed",
             &format!("{step_id}:tool_completed"),
             redacted_tool_success_payload(&input.tool_id, recipe_ref.as_deref(), &output),
         )?;
+        if let Some(progress) = progress {
+            progress.verification_sequence = Some(sequence);
+        }
         self.record_tool_audit(
             registry,
             &input.tool_id,
@@ -4805,6 +4816,25 @@ impl ReadOnlyLoopController {
         self.plan_execution.as_ref()
     }
 
+    pub fn begin_markdown_plan(
+        &mut self,
+        plan_revision: PlanRevision,
+        workspace: &std::path::Path,
+        relative_path: &str,
+    ) -> Result<(), LoopControllerError> {
+        if !workspace.is_absolute()
+            || !(relative_path.ends_with(".md") || relative_path.ends_with(".markdown"))
+            || std::path::Path::new(relative_path)
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(PlanExecutionError::InvalidPlanRevision.into());
+        }
+        self.begin_plan_execution(plan_revision)?;
+        self.markdown_plan_target = Some((workspace.to_owned(), relative_path.to_owned()));
+        Ok(())
+    }
+
     pub fn begin_plan_execution(
         &mut self,
         plan_revision: PlanRevision,
@@ -4838,6 +4868,57 @@ impl ReadOnlyLoopController {
         next_stage: PlanExecutionStage,
     ) -> Result<&PlanExecutionState, LoopControllerError> {
         self.prepare_action()?;
+        self.transition_plan(next_stage, None)
+    }
+
+    /// Finish a single Markdown plan using the policy-gated local link check.
+    pub fn verify_markdown_plan(
+        &mut self,
+        registry: &ToolRegistry,
+        gate: &PolicyGate,
+    ) -> Result<&PlanExecutionState, LoopControllerError> {
+        self.prepare_action()?;
+        let plan = self
+            .plan_execution
+            .as_ref()
+            .ok_or(LoopControllerError::PlanExecutionNotStarted)?;
+        if plan.stage != PlanExecutionStage::Verifying {
+            return Err(LoopControllerError::PlanNotCompleted(plan.stage));
+        }
+        let (workspace, relative_path) = self
+            .markdown_plan_target
+            .clone()
+            .ok_or(LoopControllerError::PlanVerificationRequired)?;
+        if tool_recipe_ref(registry, "markdown_link_check").as_deref()
+            != Some("markdown-link-check")
+        {
+            return Err(LoopControllerError::PlanVerificationRequired);
+        }
+        let mut progress = WorkspaceActionProgress::default();
+        let output = self.execute_read_only_tool_recorded(
+            registry,
+            gate,
+            &ReadOnlyToolExecutor,
+            &workspace,
+            ToolCallInput {
+                tool_id: "markdown_link_check".into(),
+                arguments: json!({"path": relative_path}),
+            },
+            format!("{}:plan-verify", self.loop_run.loop_run_id),
+            Some((&mut progress, true)),
+        )?;
+        let stage = match output.result["missing_local_links"].as_array() {
+            Some(missing) if missing.is_empty() => PlanExecutionStage::Completed,
+            _ => PlanExecutionStage::Failed,
+        };
+        self.transition_plan(stage, progress.verification_sequence)
+    }
+
+    fn transition_plan(
+        &mut self,
+        next_stage: PlanExecutionStage,
+        verification_sequence: Option<u64>,
+    ) -> Result<&PlanExecutionState, LoopControllerError> {
         let current = self
             .plan_execution
             .as_ref()
@@ -4845,6 +4926,9 @@ impl ReadOnlyLoopController {
         let from_stage = current.stage;
         let mut execution_snapshot = current.clone();
         execution_snapshot.advance(next_stage)?;
+        if next_stage == PlanExecutionStage::Completed && verification_sequence.is_none() {
+            return Err(LoopControllerError::PlanVerificationRequired);
+        }
         let event_type = match execution_snapshot.stage {
             PlanExecutionStage::Completed => "plan_execution_completed",
             PlanExecutionStage::Failed => "plan_execution_failed",
@@ -4859,6 +4943,8 @@ impl ReadOnlyLoopController {
             json!({
                 "plan_id": execution_snapshot.plan_revision.plan_id,
                 "plan_revision": execution_snapshot.plan_revision.revision,
+                "goal_revision": execution_snapshot.plan_revision.goal_revision,
+                "verification_sequence": verification_sequence,
                 "from_stage": from_stage,
                 "to_stage": execution_snapshot.stage,
                 "object_version": execution_snapshot.object_version,

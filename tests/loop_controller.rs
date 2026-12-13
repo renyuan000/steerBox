@@ -217,13 +217,13 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
             "goal-plan-stage",
             "project-plan-stage",
             "inspect repository",
-            vec![".".into()],
+            vec!["markdown_link_check".into()],
             Vec::new(),
             vec!["completed".into()],
         ),
         "loop-plan-stage",
         "task-run-plan-stage",
-        LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+        LoopBudget::new(2, 1, 0, 1, 0, 1, 1, 1),
     )
     .expect("loop starts");
     let plan = PlanRevision::initial("plan-stage", "goal-plan-stage", 1);
@@ -236,7 +236,7 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
         .advance_plan_execution(PlanExecutionStage::Executing)
         .is_err());
     controller
-        .begin_plan_execution(plan)
+        .begin_markdown_plan(plan, &directory, "README.md")
         .expect("plan execution starts");
     assert!(controller.complete().is_err());
     controller
@@ -247,9 +247,15 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
         .advance_plan_execution(PlanExecutionStage::Verifying)
         .expect("plan enters verification");
     assert!(controller.complete().is_err());
+    assert!(matches!(
+        controller.advance_plan_execution(PlanExecutionStage::Completed),
+        Err(LoopControllerError::PlanVerificationRequired)
+    ));
+    fs::write(directory.join("README.md"), "[self](README.md)").unwrap();
     controller
-        .advance_plan_execution(PlanExecutionStage::Completed)
-        .expect("plan completes");
+        .verify_markdown_plan(&ToolRegistry::baseline().unwrap(), &PolicyGate::new())
+        .expect("plan verifies");
+    assert_eq!(controller.budget().tool_calls_used, 1);
     assert_eq!(
         controller.plan_execution().unwrap().stage,
         PlanExecutionStage::Completed
@@ -272,8 +278,15 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
             "plan_execution_started",
             "plan_execution_stage_changed",
             "plan_execution_stage_changed",
+            "policy_decision",
+            "tool_call_requested",
+            "tool_call_completed",
             "plan_execution_completed",
         ]
+    );
+    assert_eq!(
+        events[7].payload["verification_sequence"],
+        events[6].sequence_no.unwrap()
     );
     let audit_json = serde_json::to_string(&events).expect("events serialize");
     assert!(!audit_json.contains("objective"));
@@ -3413,4 +3426,99 @@ fn controller_records_tool_failure_after_policy_allows_request() {
         assert_eq!(source_event_id, failure.event_id);
     }
     assert!(!events[3].payload.to_string().contains("api_key"));
+}
+
+#[test]
+fn markdown_plan_cannot_succeed_on_missing_links_or_exhausted_budget() {
+    for limit in [0, 1] {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("README.md"), "[missing](absent.md)").unwrap();
+        let mut controller = ReadOnlyLoopController::start(
+            EventLog::open(directory.path().join("events.jsonl")).unwrap(),
+            GoalContract::new(
+                "goal",
+                "project",
+                "verify links",
+                vec!["markdown_link_check".into()],
+                Vec::new(),
+                vec!["links resolve".into()],
+            ),
+            "loop",
+            "task-run",
+            LoopBudget::new(2, limit, 0, 1, 0, 1, 1, 1),
+        )
+        .unwrap();
+        controller
+            .begin_markdown_plan(
+                PlanRevision::initial("links", "goal", 1),
+                directory.path(),
+                "README.md",
+            )
+            .unwrap();
+        controller
+            .advance_plan_execution(PlanExecutionStage::Executing)
+            .unwrap();
+        controller
+            .advance_plan_execution(PlanExecutionStage::Verifying)
+            .unwrap();
+        let result =
+            controller.verify_markdown_plan(&ToolRegistry::baseline().unwrap(), &PolicyGate::new());
+        if limit == 0 {
+            assert!(matches!(
+                result,
+                Err(LoopControllerError::BudgetExhausted(BudgetKind::ToolCalls))
+            ));
+            assert_eq!(
+                controller.plan_execution().unwrap().stage,
+                PlanExecutionStage::Verifying
+            );
+        } else {
+            assert_eq!(result.unwrap().stage, PlanExecutionStage::Failed);
+        }
+        assert!(controller.complete().is_err());
+        assert_eq!(controller.budget().tool_calls_used, limit);
+    }
+}
+
+#[test]
+fn failed_plan_cannot_complete_or_be_replaced() {
+    let directory = tempfile::tempdir().expect("test directory creates");
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(directory.path().join("events.jsonl")).expect("event log opens"),
+        GoalContract::new(
+            "goal",
+            "project",
+            "inspect repository",
+            vec![".".into()],
+            Vec::new(),
+            vec!["completed".into()],
+        ),
+        "loop",
+        "task-run",
+        LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+    )
+    .expect("loop starts");
+    controller
+        .begin_plan_execution(PlanRevision::initial("original", "goal", 1))
+        .expect("plan starts");
+    controller
+        .advance_plan_execution(PlanExecutionStage::Executing)
+        .expect("plan enters execution");
+    let failed = controller
+        .advance_plan_execution(PlanExecutionStage::Failed)
+        .expect("plan enters failed stage")
+        .clone();
+
+    assert!(matches!(
+        controller.complete(),
+        Err(LoopControllerError::PlanNotCompleted(
+            PlanExecutionStage::Failed
+        ))
+    ));
+    assert_eq!(controller.plan_execution(), Some(&failed));
+    assert!(matches!(
+        controller.begin_plan_execution(PlanRevision::initial("replacement", "goal", 1)),
+        Err(LoopControllerError::PlanExecutionAlreadyStarted)
+    ));
+    assert_eq!(controller.plan_execution(), Some(&failed));
 }
