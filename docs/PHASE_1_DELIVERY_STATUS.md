@@ -2,6 +2,23 @@
 
 ## 定位与证据边界
 
+### 2026-12-14 当前入口
+
+| 能力 | 已验证范围 | 仍需验收 |
+|---|---|---|
+| [用户取消](BOUNDED_READONLY_PROVIDER_CLI.md#查询与取消) | 只读循环、[单次观察和一次恢复](PROVIDER_OBSERVATION_CLI.md#取消纯观察任务)、[受限 Markdown 编辑](BOUNDED_MARKDOWN_EXECUTION_CLI.md#动作验证与结果)在安全边界处理排队命令 | HTTP 等待期间的即时响应、进程退出后的命令处理、跨文件崩溃一致性 |
+| [写入核对](RECOVERY_INPUT_CONTRACT.md#markdown-write-comparison) | `recovery compare-markdown` 用明确指定的工作区和文件核对写前哈希与预期哈希，结果始终保留 `resume_authorized: false` | 关联审批和副作用历史、跨进程续跑 |
+| 计划修订 | 宿主调用 `revise_plan_objective` 校验目标和计划版本，保留累计预算和原工作区范围。审计成功后进入新规划阶段。已解析请求引用旧目标时在发送前拒绝 | 从用户指令判断是否属于原任务、自动分流和重排、跨进程恢复计划 |
+| 项目记忆 | 宿主可对同项目候选及其来源记录审核。显式发布需重新验证候选指纹和审核证据，通过策略检查并消费匹配的一次性审批。项目日志保留 `memory_promoted` 记录 | 读取时的完整证据复核、检索激活、Wiki 和配套验证 |
+
+宿主使用 `begin_markdown_plan` 后，先进入 `Executing`，再调用
+`begin_markdown_verification(expected_content)` 进入验证阶段。原先直接调用
+`advance_plan_execution(Verifying)` 的 Markdown 调用方需要迁移。控制器保存路径和内容的
+SHA-256 摘要，工具在检查本地链接时核对同一份字节。内容变化时即使链接都有效也无法完成。
+通用计划仍由宿主管理验证阶段。测试见 [控制器回归](../tests/loop_controller.rs)。
+
+### 较早验收记录
+
 2026-12-14 取消命令与审计顺序（`8a0994d`）。[只读 CLI 文档](BOUNDED_READONLY_PROVIDER_CLI.md#查询与取消)列出了查询、提交和复查命令。8 个并发调用提交同一命令的测试曾产生 8 条记录，加锁后只产生 1 条。暂停、恢复和取消在首笔状态事件追加失败时保留原有状态，收件箱仍为待处理。离线串行测试 1480 项通过，严格 Clippy 和格式检查通过。此处并发测试使用独立文件句柄的线程，事件与收件箱仍缺少跨文件事务。
 
 2026-12-14 只读 Provider 在安全边界消费运行目录中的命令收件箱。启动前取消可以阻止首次模型调用。模拟传输返回后收到取消时，测试验证工具和下一轮模型均未执行，执行状态可从事件重建为 `Cancelled`。控制器同步结束 TaskRun 和仍在运行的 Attempt，并拒绝重复状态转换。命令携带过期的 LoopRun 版本时，`command show` 可查询到 `conflict`。正在进行的 HTTP 调用、暂停后的跨进程恢复及命令与事件之间的崩溃一致性仍待验收。

@@ -51,7 +51,9 @@ use crate::user_command_inbox::{
     CommandStatus, NonBlockingCommandReader, RuntimeTick, RuntimeTickError, UserCommand,
     UserCommandInbox, UserCommandInboxError,
 };
-use crate::workspace_read::{read_regular_bounded, MAX_WORKSPACE_VERIFICATION_BYTES};
+use crate::workspace_read::{
+    read_regular_bounded, workspace_content_hash, MAX_WORKSPACE_VERIFICATION_BYTES,
+};
 use crate::workspace_snapshot::{validate_content_hash, WorkspaceSnapshotStore};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -246,6 +248,7 @@ pub struct ReadOnlyLoopController {
     plan_binding: Option<PlanRevisionBinding>,
     plan_execution: Option<PlanExecutionState>,
     markdown_plan_target: Option<(std::path::PathBuf, String)>,
+    markdown_plan_hash: Option<String>,
     last_recorded_stop_condition: Option<String>,
     strategy: Option<StrategyDecision>,
     strategy_revision: u64,
@@ -485,6 +488,7 @@ impl ReadOnlyLoopController {
             command_inbox: None,
             plan_execution: None,
             markdown_plan_target: None,
+            markdown_plan_hash: None,
             last_recorded_stop_condition: None,
             strategy: None,
             strategy_revision: 0,
@@ -3821,7 +3825,7 @@ impl ReadOnlyLoopController {
         input: ToolCallInput,
         step_id: impl Into<String>,
         progress: Option<(&mut WorkspaceActionProgress, bool)>,
-        written_markdown: Option<&str>,
+        expected_hash: Option<&str>,
     ) -> Result<ToolCallOutput, LoopControllerError> {
         let step_id = step_id.into();
         let recipe_ref = tool_recipe_ref(registry, &input.tool_id);
@@ -3849,7 +3853,7 @@ impl ReadOnlyLoopController {
             registry,
             workspace,
             input.clone(),
-            written_markdown,
+            expected_hash,
         ) {
             Ok(output) => output,
             Err(error) => {
@@ -4128,6 +4132,7 @@ impl ReadOnlyLoopController {
                 "workspace edit requires a checkpoint store".into(),
             )
         })?;
+        let expected_hash = workspace_content_hash(relative_path, replacement.as_bytes());
         checkpoint_store.append_write_intent(
             CheckpointMetadata {
                 checkpoint_id: format!("{step_id}:checkpoint:before-write"),
@@ -4140,7 +4145,7 @@ impl ReadOnlyLoopController {
                 side_effect_refs: checkpoint_side_effect_refs.clone(),
                 created_at: chrono::Utc::now().to_rfc3339(),
             },
-            workspace_content_hash(relative_path, replacement.as_bytes()),
+            expected_hash.clone(),
         )?;
         let mutation_started_sequence = self.append_model_event(
             "model_action_started",
@@ -4323,7 +4328,7 @@ impl ReadOnlyLoopController {
             },
             format!("{step_id}:verification"),
             Some((progress, enforce_budget)),
-            Some(replacement),
+            Some(&expected_hash),
         ) {
             Ok(output) => output,
             Err(error) => {
@@ -4994,6 +4999,7 @@ impl ReadOnlyLoopController {
         self.goal = goal;
         self.goal_revision = revision;
         self.plan_binding = Some(binding);
+        self.markdown_plan_hash = None;
         self.budget = budget;
         self.sync_task_run_budget();
         Ok(self.plan_execution.insert(replacement))
@@ -5004,7 +5010,24 @@ impl ReadOnlyLoopController {
         next_stage: PlanExecutionStage,
     ) -> Result<&PlanExecutionState, LoopControllerError> {
         self.prepare_action()?;
-        self.transition_plan(next_stage, None)
+        self.transition_plan(next_stage, None, None)
+    }
+
+    /// Bind host-supplied output without opening the file before tool authorization.
+    pub fn begin_markdown_verification(
+        &mut self,
+        expected_content: &str,
+    ) -> Result<&PlanExecutionState, LoopControllerError> {
+        self.prepare_action()?;
+        let (_, path) = self
+            .markdown_plan_target
+            .as_ref()
+            .ok_or(LoopControllerError::PlanVerificationRequired)?;
+        if expected_content.len() > MAX_WORKSPACE_VERIFICATION_BYTES {
+            return Err(LoopControllerError::PlanVerificationRequired);
+        }
+        let hash = workspace_content_hash(path, expected_content.as_bytes());
+        self.transition_plan(PlanExecutionStage::Verifying, None, Some(hash))
     }
 
     /// Finish a single Markdown plan using the policy-gated local link check.
@@ -5023,6 +5046,10 @@ impl ReadOnlyLoopController {
         }
         let (workspace, relative_path) = self
             .markdown_plan_target
+            .clone()
+            .ok_or(LoopControllerError::PlanVerificationRequired)?;
+        let hash = self
+            .markdown_plan_hash
             .clone()
             .ok_or(LoopControllerError::PlanVerificationRequired)?;
         if tool_recipe_ref(registry, "markdown_link_check").as_deref()
@@ -5045,19 +5072,20 @@ impl ReadOnlyLoopController {
                 self.loop_run.loop_run_id, self.goal_revision.revision
             ),
             Some((&mut progress, true)),
-            None,
+            Some(&hash),
         )?;
         let stage = match output.result["missing_local_links"].as_array() {
             Some(missing) if missing.is_empty() => PlanExecutionStage::Completed,
             _ => PlanExecutionStage::Failed,
         };
-        self.transition_plan(stage, progress.verification_sequence)
+        self.transition_plan(stage, progress.verification_sequence, None)
     }
 
     fn transition_plan(
         &mut self,
         next_stage: PlanExecutionStage,
         verification_sequence: Option<u64>,
+        expected_hash: Option<String>,
     ) -> Result<&PlanExecutionState, LoopControllerError> {
         let current = self
             .plan_execution
@@ -5071,9 +5099,9 @@ impl ReadOnlyLoopController {
             .map_err(|_| PlanExecutionError::InvalidPlanRevision)?;
         let mut execution_snapshot = current.clone();
         execution_snapshot.advance(next_stage)?;
-        if next_stage == PlanExecutionStage::Completed
-            && self.markdown_plan_target.is_some()
-            && verification_sequence.is_none()
+        if self.markdown_plan_target.is_some()
+            && ((next_stage == PlanExecutionStage::Completed && verification_sequence.is_none())
+                || (next_stage == PlanExecutionStage::Verifying && expected_hash.is_none()))
         {
             return Err(LoopControllerError::PlanVerificationRequired);
         }
@@ -5093,11 +5121,15 @@ impl ReadOnlyLoopController {
                 "plan_revision": execution_snapshot.plan_revision.revision,
                 "goal_revision": execution_snapshot.plan_revision.goal_revision,
                 "verification_sequence": verification_sequence,
+                "expected_file_hash": expected_hash.as_ref().or(self.markdown_plan_hash.as_ref()),
                 "from_stage": from_stage,
                 "to_stage": execution_snapshot.stage,
                 "object_version": execution_snapshot.object_version,
             }),
         )?;
+        if expected_hash.is_some() {
+            self.markdown_plan_hash = expected_hash;
+        }
         self.plan_execution = Some(execution_snapshot);
         self.plan_execution
             .as_ref()
@@ -5962,14 +5994,6 @@ pub(crate) fn workspace_file_hash(
         .join(relative);
     let contents = read_regular_bounded(&target).map_err(|_| failure())?;
     Ok(workspace_content_hash(relative_path, &contents))
-}
-
-fn workspace_content_hash(relative_path: &str, contents: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(relative_path.as_bytes());
-    hasher.update([0]);
-    hasher.update(contents);
-    format!("sha256:{:x}", hasher.finalize())
 }
 
 fn controller_snapshot_id(loop_run_id: &str, step_id: &str, action_id: &str) -> String {

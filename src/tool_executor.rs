@@ -201,15 +201,13 @@ impl ReadOnlyToolExecutor {
         registry: &ToolRegistry,
         workspace: &Path,
         input: ToolCallInput,
-        written_markdown: Option<&str>,
+        expected_hash: Option<&str>,
     ) -> Result<ToolCallOutput, ToolExecutionError> {
         let profile = registry
             .get(&input.tool_id)
             .ok_or_else(|| ToolExecutionError::NotRegistered(input.tool_id.clone()))?;
         ensure_read_only_profile(profile)?;
-        if written_markdown.is_some()
-            && profile.recipe_ref.as_deref() != Some("markdown-link-check")
-        {
+        if expected_hash.is_some() && profile.recipe_ref.as_deref() != Some("markdown-link-check") {
             return Err(ToolExecutionError::InvalidArguments);
         }
         if !input.arguments.is_object() {
@@ -358,7 +356,13 @@ impl ReadOnlyToolExecutor {
                 .map_err(|_| ToolExecutionError::OutputCollectionFailed)?;
             let content =
                 String::from_utf8(bytes).map_err(|_| ToolExecutionError::OutputCollectionFailed)?;
-            if written_markdown.is_some_and(|written| written != content) {
+            if expected_hash.is_some_and(|expected| {
+                expected
+                    != crate::workspace_read::workspace_content_hash(
+                        &relative_path,
+                        content.as_bytes(),
+                    )
+            }) {
                 return Err(ToolExecutionError::VerificationContentMismatch);
             }
             let missing = crate::workspace_edit::check_markdown_link_targets(

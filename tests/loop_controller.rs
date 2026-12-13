@@ -244,7 +244,7 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
         .expect("plan enters execution");
     assert!(controller.complete().is_err());
     controller
-        .advance_plan_execution(PlanExecutionStage::Verifying)
+        .begin_markdown_verification("[self](README.md)")
         .expect("plan enters verification");
     assert!(controller.complete().is_err());
     assert!(matches!(
@@ -3497,6 +3497,60 @@ fn controller_records_tool_failure_after_policy_allows_request() {
 }
 
 #[test]
+fn markdown_plan_rejects_another_valid_version_at_the_same_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let events = directory.path().join("events.jsonl");
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&events).unwrap(),
+        GoalContract::new(
+            "goal",
+            "project",
+            "verify links",
+            vec!["markdown_link_check".into()],
+            vec![],
+            vec!["links resolve".into()],
+        ),
+        "loop",
+        "task",
+        LoopBudget::new(2, 1, 0, 1, 0, 1, 1, 1),
+    )
+    .unwrap();
+    controller
+        .begin_markdown_plan(
+            PlanRevision::initial("plan", "goal", 1),
+            directory.path(),
+            "README.md",
+        )
+        .unwrap();
+    controller
+        .advance_plan_execution(PlanExecutionStage::Executing)
+        .unwrap();
+    assert!(matches!(
+        controller.advance_plan_execution(PlanExecutionStage::Verifying),
+        Err(LoopControllerError::PlanVerificationRequired)
+    ));
+    controller
+        .begin_markdown_verification("original content")
+        .unwrap();
+    fs::write(directory.path().join("README.md"), "modified content").unwrap();
+    assert!(matches!(
+        controller.verify_markdown_plan(&ToolRegistry::baseline().unwrap(), &PolicyGate::new()),
+        Err(LoopControllerError::ToolExecution(
+            steerbox::tool_executor::ToolExecutionError::VerificationContentMismatch
+        ))
+    ));
+    assert_eq!(controller.budget().tool_calls_used, 1);
+    assert!(controller.complete().is_err());
+    let history = EventLog::open(&events).unwrap().read_all().unwrap();
+    assert!(!history
+        .iter()
+        .any(|e| e.event_type == "plan_execution_completed"));
+    let serialized = serde_json::to_string(&history).unwrap();
+    assert!(!serialized.contains("original content"));
+    assert!(!serialized.contains("modified content"));
+}
+
+#[test]
 fn markdown_plan_cannot_succeed_on_missing_links_or_exhausted_budget() {
     for limit in [0, 1] {
         let directory = tempfile::tempdir().unwrap();
@@ -3527,7 +3581,7 @@ fn markdown_plan_cannot_succeed_on_missing_links_or_exhausted_budget() {
             .advance_plan_execution(PlanExecutionStage::Executing)
             .unwrap();
         controller
-            .advance_plan_execution(PlanExecutionStage::Verifying)
+            .begin_markdown_verification("[missing](absent.md)")
             .unwrap();
         let result =
             controller.verify_markdown_plan(&ToolRegistry::baseline().unwrap(), &PolicyGate::new());
