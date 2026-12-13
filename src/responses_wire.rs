@@ -78,7 +78,7 @@ struct OutputBlock {
 struct Usage {
     input_tokens: u64,
     output_tokens: u64,
-    total_tokens: u64,
+    total_tokens: Option<u64>,
     input_tokens_details: Option<serde_json::Value>,
 }
 
@@ -105,7 +105,7 @@ pub(crate) fn parse(body: &str) -> Result<ProviderResponse, ProviderAdapterError
     let usage = response.usage.map(|usage| ProviderUsage {
         prompt_tokens: Some(usage.input_tokens),
         completion_tokens: Some(usage.output_tokens),
-        total_tokens: Some(usage.total_tokens),
+        total_tokens: usage.total_tokens,
         cache_read_tokens: usage
             .input_tokens_details
             .as_ref()

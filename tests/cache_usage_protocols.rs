@@ -122,6 +122,27 @@ fn responses_keeps_inclusive_input_and_ignores_invalid_details() {
     }
 }
 
+#[test]
+fn responses_accepts_relay_usage_without_a_reported_total() {
+    let reply = Reply(json!({
+        "object":"response","id":"resp","model":"fixture","status":"completed",
+        "output":[{"type":"message","role":"assistant","status":"completed",
+                   "content":[{"type":"output_text","text":"ok"}]}],
+        "usage":{"input_tokens":10,"output_tokens":2,
+                 "input_tokens_details":{"cached_tokens":6}}
+    }));
+    let usage = OpenAiCompatibleAdapter::new("fixture", "https://example.test/v1", reply)
+        .with_wire_protocol(OpenAiWireProtocol::Responses)
+        .complete(request())
+        .unwrap()
+        .usage
+        .unwrap();
+    assert_eq!(usage.prompt_tokens, Some(10));
+    assert_eq!(usage.completion_tokens, Some(2));
+    assert_eq!(usage.cache_read_tokens, Some(6));
+    assert_eq!(usage.total_tokens, None);
+}
+
 fn messages(usage: Value) -> ProviderUsage {
     let reply = Reply(json!({
         "type":"message","id":"msg","model":"fixture","role":"assistant",
@@ -173,7 +194,7 @@ fn rejected_openai_replies_keep_inclusive_input_and_cache_reads() {
             json!({
                 "object":"response","id":"resp","model":"fixture","status":"incomplete",
                 "incomplete_details":{"reason":"max_output_tokens"},"output":[],
-                "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,
+                "usage":{"input_tokens":10,"output_tokens":2,
                          "input_tokens_details":{"cached_tokens":6}}
             }),
             6,

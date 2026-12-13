@@ -95,6 +95,8 @@ Chat/Responses 使用 Bearer，Messages 使用 `x-api-key`；自定义认证头/
 - `model_economics::usage_by_model` 按 `(provider_id, endpoint_id, model_id)` 汇总成功和失败调用，
   拒绝重复的 `model_call_id`。Chat 支持 `prompt_tokens_details.cached_tokens` 和中转字段
   `prompt_cache_hit_tokens`，两者冲突时读缓存量未知。Responses 读取 `input_tokens_details.cached_tokens`。
+  Responses 的 `usage` 仍要求输入和输出计数。中转省略 `total_tokens` 或返回 null 时，
+  总量保持未知，已报告的输入、输出与有效缓存读取量仍可用于成功记录和生成拒绝证据。
   Messages 的总输入包含普通输入、缓存读取和缓存写入。非空畸形分项或加总溢出使总输入未知。
 - 按调用命中率的分母是具有有效总输入和缓存读取量的调用数，显式读取零计为未命中。
   按 Token 命中率用同一批样本的缓存读取量除以总输入 Token 数。无可用分母时返回空值。
