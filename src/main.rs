@@ -721,7 +721,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             )?;
             plan.advance(PlanExecutionStage::Verifying)?;
             let verification = verify_markdown_links(&config.data_root, &relative_path)?;
-            append_runtime_event(
+            let verification_sequence = append_runtime_event(
                 &mut log,
                 "verification",
                 &relative_path,
@@ -771,7 +771,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 &goal_id,
                 &loop_run_id,
                 None,
-                serde_json::json!({"status":final_status,"verification":verification_status,"plan":plan}),
+                serde_json::json!({"status":final_status,"verification":verification_status,"verification_sequence":verification_sequence,"plan":plan}),
             )?;
             let events = EventLog::open(config.events_path())?.read_all()?;
             StateStore::rebuild(&events)?.persist(config.state_path())?;

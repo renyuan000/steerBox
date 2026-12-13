@@ -2251,6 +2251,7 @@ impl ReadOnlyLoopController {
                         let _ = self.evaluate_stop_condition()?;
                         ResolvedModelLoopStopReason::CompleteLoop
                     } else {
+                        self.record_stop_condition(LoopStopCondition::HumanRequired)?;
                         ResolvedModelLoopStopReason::RequestHuman
                     };
                     self.append_resolved_loop_stopped(

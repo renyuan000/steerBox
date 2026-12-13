@@ -793,9 +793,14 @@ fn dev_markdown_cli_runs_guarded_edit_and_persists_verification() {
     assert!(events
         .iter()
         .any(|event| event.event_type == "file_change_recorded"));
-    assert!(events
+    let verification = events
         .iter()
-        .any(|event| event.event_type == "verification_completed"));
+        .find(|event| event.event_type == "verification_completed")
+        .unwrap();
+    assert_eq!(
+        events.last().unwrap().payload["verification_sequence"],
+        verification.sequence_no.unwrap()
+    );
     let stages: Vec<_> = events
         .iter()
         .filter_map(|e| e.payload["plan"]["stage"].as_str())
@@ -908,6 +913,16 @@ fn dev_markdown_cli_completes_and_writes_run_summary_when_verification_passes() 
         assert_eq!(plans[i]["plan_revision"], plans[0]["plan_revision"]);
     }
     assert_eq!(plans[0]["plan_revision"]["goal_id"], "goal-dev-pass");
+    let verification_event = events
+        .iter()
+        .find(|event| event.event_type == "verification_completed")
+        .unwrap();
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal.event_type, "loop_completed");
+    assert_eq!(
+        terminal.payload["verification_sequence"],
+        verification_event.sequence_no.unwrap()
+    );
     assert_eq!(summary.event_ids.len(), summary.event_count);
     assert_eq!(
         summary.verification_event_ids,

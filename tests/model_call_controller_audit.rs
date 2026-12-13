@@ -2596,9 +2596,16 @@ fn resolved_model_loop_reports_request_human_stop_without_spinning() {
         .expect("event log reopens")
         .read_all()
         .expect("events read");
-    assert!(events.iter().any(|event| {
-        event.event_type == "resolved_loop_stopped" && event.payload["reason"] == "request_human"
-    }));
+    let stops: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "loop_stop_condition")
+        .collect();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].payload["condition"], "human_required");
+    let stopped = events.last().unwrap();
+    assert_eq!(stopped.event_type, "resolved_loop_stopped");
+    assert_eq!(stopped.payload["reason"], "request_human");
+    assert!(stops[0].sequence_no < stopped.sequence_no);
 }
 
 #[test]
