@@ -218,6 +218,66 @@ fn markdown_edit_preserves_a_preexisting_temporary_regular_file() {
     );
 }
 
+#[test]
+fn markdown_link_verification_agrees_between_cli_and_tool_executor() {
+    use steerbox::tool_executor::{ReadOnlyToolExecutor, ToolCallInput};
+    use steerbox::tool_registry::ToolRegistry;
+
+    let fixture = SecurityFixture::new();
+    fs::create_dir_all(fixture.workspace.join("docs/folder")).unwrap();
+    fs::write(fixture.workspace.join("docs/local.md"), "local guide\n").unwrap();
+    fs::write(fixture.workspace.join("guide.md"), "workspace guide\n").unwrap();
+    fs::write(fixture.external.join("guide.md"), "outside fixture\n").unwrap();
+    let registry = ToolRegistry::baseline().unwrap();
+    let source = "docs/README.md";
+    let cases: [(&str, &str, &[&str]); 8] = [
+        ("space", "[guide](local.md missing)", &["local.md missing"]),
+        ("title", r#"[guide](local.md "Title")"#, &[]),
+        (
+            "missing titled link",
+            r#"[guide](missing.md "Title")"#,
+            &["missing.md"],
+        ),
+        ("mailto", "[contact](mailto:docs@example.test)", &[]),
+        ("internal parent", "[guide](../guide.md#intro)", &[]),
+        ("directory", "[folder](folder/)", &["folder/"]),
+        (
+            "duplicate broken link",
+            "[first](missing.md) [second](missing.md#section)",
+            &["missing.md"],
+        ),
+        (
+            "outside workspace",
+            "[outside](../../external/guide.md)",
+            &["../../external/guide.md"],
+        ),
+    ];
+    for (case, markdown, missing) in cases {
+        fs::write(fixture.workspace.join(source), markdown).unwrap();
+        let cli = verify_markdown_links(&fixture.workspace, source).expect("CLI link check runs");
+        let tool = ReadOnlyToolExecutor
+            .execute(
+                &registry,
+                &fixture.workspace,
+                ToolCallInput {
+                    tool_id: "markdown_link_check".into(),
+                    arguments: serde_json::json!({"path": source}),
+                },
+            )
+            .expect("tool link check runs");
+        assert_eq!(
+            tool.result["missing_local_links"],
+            serde_json::json!(cli.missing_links),
+            "{case}: tool and CLI disagree"
+        );
+        assert_eq!(
+            cli.missing_links, missing,
+            "{case}: unexpected broken links"
+        );
+        assert_eq!(cli.passed, missing.is_empty(), "{case}: CLI status");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn verification_rejects_source_file_and_parent_symlinks() {

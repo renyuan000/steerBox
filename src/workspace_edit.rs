@@ -188,31 +188,52 @@ pub fn verify_markdown_links(
     }
     let source = checked_existing_file(workspace, &relative)?;
     let contents = fs::read_to_string(&source).map_err(io_error)?;
+    Ok(check_markdown_link_targets(workspace, &source, &contents))
+}
+
+pub(crate) fn check_markdown_link_targets(
+    workspace: &Path,
+    source: &Path,
+    contents: &str,
+) -> LinkVerification {
+    let workspace_canonical = fs::canonicalize(workspace).ok();
     let mut checked_links = Vec::new();
     let mut missing_links = Vec::new();
-    let mut remaining = contents.as_str();
+    let mut seen_missing = std::collections::HashSet::new();
+    let mut remaining = contents;
     while let Some(start) = remaining.find("](") {
         let target_start = start + 2;
         let Some(end) = remaining[target_start..].find(')') else {
             break;
         };
-        let target = &remaining[target_start..target_start + end];
+        let target = remaining[target_start..target_start + end].trim();
+        let target = target
+            .rsplit_once(" \"")
+            .filter(|(_, title)| title.ends_with('"'))
+            .map_or(target, |(path, _)| path.trim_end());
         remaining = &remaining[target_start + end + 1..];
-        if target.is_empty() || target.starts_with('#') || target.contains("://") {
+        if target.is_empty()
+            || target.starts_with('#')
+            || target.contains("://")
+            || target.starts_with("mailto:")
+        {
             continue;
         }
         let target = target.split('#').next().unwrap_or(target);
         checked_links.push(target.to_owned());
         let link_path = source.parent().unwrap_or(workspace).join(target);
-        if !resolved_regular_file_within_workspace(workspace, &link_path) {
+        let valid = workspace_canonical
+            .as_deref()
+            .is_some_and(|root| resolved_regular_file_within_workspace(root, &link_path));
+        if !valid && seen_missing.insert(target) {
             missing_links.push(target.to_owned());
         }
     }
-    Ok(LinkVerification {
+    LinkVerification {
         passed: missing_links.is_empty(),
         checked_links,
         missing_links,
-    })
+    }
 }
 
 pub(crate) fn checked_existing_file(
@@ -257,10 +278,7 @@ fn ensure_no_symlink_ancestors(
     Ok(())
 }
 
-fn resolved_regular_file_within_workspace(workspace: &Path, path: &Path) -> bool {
-    let Ok(workspace_canonical) = fs::canonicalize(workspace) else {
-        return false;
-    };
+fn resolved_regular_file_within_workspace(workspace_canonical: &Path, path: &Path) -> bool {
     let Ok(path_metadata) = fs::symlink_metadata(path) else {
         return false;
     };

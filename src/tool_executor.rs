@@ -341,7 +341,12 @@ impl ReadOnlyToolExecutor {
                 .map_err(|_| ToolExecutionError::OutputCollectionFailed)?;
             let content =
                 String::from_utf8(bytes).map_err(|_| ToolExecutionError::OutputCollectionFailed)?;
-            let missing = markdown_missing_links(workspace, &relative_path, &content);
+            let missing = crate::workspace_edit::check_markdown_link_targets(
+                workspace,
+                &workspace.join(&relative_path),
+                &content,
+            )
+            .missing_links;
             let summary = if missing.is_empty() {
                 format!("checked {relative_path}: no missing local links")
             } else {
@@ -579,42 +584,6 @@ fn read_bounded_file(path: &Path) -> Result<String, ToolExecutionError> {
         text.push_str("\n[truncated]");
     }
     Ok(text)
-}
-
-fn markdown_missing_links(workspace: &Path, markdown_path: &str, content: &str) -> Vec<String> {
-    let base = Path::new(markdown_path)
-        .parent()
-        .unwrap_or_else(|| Path::new(""));
-    let mut missing = Vec::new();
-    let mut remaining = content;
-    while let Some(start) = remaining.find("](") {
-        let target_start = start + 2;
-        let Some(end) = remaining[target_start..].find(')') else {
-            break;
-        };
-        let target = remaining[target_start..target_start + end].trim();
-        let target = target.split_whitespace().next().unwrap_or_default();
-        if !target.is_empty()
-            && !target.starts_with('#')
-            && !target.contains("://")
-            && !target.starts_with("mailto:")
-        {
-            let target_path = target.split('#').next().unwrap_or_default();
-            if !target_path.is_empty() {
-                let candidate = base.join(target_path);
-                let candidate_text = candidate.to_string_lossy();
-                if resolve_workspace_path(workspace, &candidate_text).is_err()
-                    || !workspace.join(&candidate).exists()
-                {
-                    missing.push(target_path.to_owned());
-                }
-            }
-        }
-        remaining = &remaining[target_start + end + 1..];
-    }
-    missing.sort();
-    missing.dedup();
-    missing
 }
 
 struct CapturedOutput {
