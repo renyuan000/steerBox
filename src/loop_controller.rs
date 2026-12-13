@@ -4637,6 +4637,8 @@ impl ReadOnlyLoopController {
                     Some(LoopStopCondition::HumanRequired)
                 } else if self.budget.steps_used >= self.budget.max_steps {
                     Some(LoopStopCondition::BudgetExhausted(BudgetKind::Steps))
+                } else if self.budget.tool_calls_used >= self.budget.max_tool_calls {
+                    Some(LoopStopCondition::BudgetExhausted(BudgetKind::ToolCalls))
                 } else if self.budget.model_calls_used >= self.budget.max_model_calls {
                     Some(LoopStopCondition::BudgetExhausted(BudgetKind::ModelCalls))
                 } else if self.no_progress.no_progress_steps

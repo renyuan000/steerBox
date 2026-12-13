@@ -297,7 +297,7 @@ fn controller_evaluates_and_deduplicates_stop_condition_audit() {
         ),
         "loop-stop-condition",
         "task-run-stop-condition",
-        LoopBudget::new(2, 0, 1, 1, 0, 1, 1, 1),
+        LoopBudget::new(2, 1, 1, 1, 0, 1, 1, 1),
     )
     .expect("loop starts");
 
@@ -2597,7 +2597,7 @@ fn pause_command_is_applied_at_next_safe_boundary_and_resume_reopens_loop() {
         Vec::new(),
         vec!["manual_review".into()],
     );
-    let budget = LoopBudget::new(2, 0, 1, 1, 0, 1, 1, 1);
+    let budget = LoopBudget::new(2, 1, 1, 1, 0, 1, 1, 1);
     let mut controller = ReadOnlyLoopController::start(
         EventLog::open(&events_path).expect("event log opens"),
         goal,
@@ -2999,7 +2999,7 @@ fn fixture_model_stops_repeated_no_progress_actions() {
         Vec::new(),
         vec!["manual_review".into()],
     );
-    let budget = LoopBudget::new(3, 0, 3, 1, 0, 3, 2, 1);
+    let budget = LoopBudget::new(3, 1, 3, 1, 0, 3, 2, 1);
     let mut controller = ReadOnlyLoopController::start(
         log,
         goal,

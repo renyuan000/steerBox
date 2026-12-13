@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use steerbox::domain::{BudgetKind, GoalContract, LoopBudget, LoopStatus, RiskLevel};
 use steerbox::event_log::EventLog;
-use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
+use steerbox::loop_controller::{LoopControllerError, LoopStopCondition, ReadOnlyLoopController};
 use steerbox::model_adapter::{
     ModelAdapter, ModelAdapterError, ModelDecision, ModelRequest, ModelResponse,
 };
@@ -311,6 +311,10 @@ fn one_tool_call_is_consumed_and_strategy_adjustment_cannot_refill_it() {
         .request_tool_call(&registry, &PolicyGate::new(), "git_status", "allowed-tool")
         .unwrap();
     assert_eq!(controller.budget().tool_calls_used, 1);
+    assert_eq!(
+        controller.evaluate_stop_condition().unwrap(),
+        Some(LoopStopCondition::BudgetExhausted(BudgetKind::ToolCalls))
+    );
 
     let mut input = features();
     input.estimated_steps = 16;
