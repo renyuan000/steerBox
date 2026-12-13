@@ -3549,6 +3549,84 @@ fn markdown_plan_cannot_succeed_on_missing_links_or_exhausted_budget() {
 }
 
 #[test]
+fn host_goal_revision_replaces_plan_without_resetting_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let events = directory.path().join("events.jsonl");
+    let saved = directory.path().join("saved.jsonl");
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&events).unwrap(),
+        GoalContract::new("goal", "project", "inspect docs", vec![], vec![], vec![]),
+        "loop",
+        "task",
+        LoopBudget::new(2, 0, 0, 1, 1, 2, 2, 1),
+    )
+    .unwrap();
+    assert!(controller
+        .begin_plan_execution(PlanRevision::initial("plan", "goal", 2))
+        .is_err());
+    controller
+        .begin_plan_execution(PlanRevision::initial("plan", "goal", 1))
+        .unwrap();
+    controller
+        .advance_plan_execution(PlanExecutionStage::Executing)
+        .unwrap();
+    controller
+        .run_observation("old-step", "prior work")
+        .unwrap();
+    let plan = controller.plan_execution().unwrap().clone();
+    let budget = controller.budget().clone();
+    assert!(controller
+        .revise_plan_objective(1, 1, "inspect new heading")
+        .is_err());
+
+    fs::rename(&events, &saved).unwrap();
+    fs::create_dir(&events).unwrap();
+    assert!(matches!(
+        controller.revise_plan_objective(1, plan.object_version, "inspect new heading"),
+        Err(LoopControllerError::EventLog(_))
+    ));
+    assert_eq!(controller.plan_execution(), Some(&plan));
+    assert_eq!(controller.budget(), &budget);
+    fs::remove_dir(&events).unwrap();
+    fs::rename(&saved, &events).unwrap();
+
+    let revised = controller
+        .revise_plan_objective(1, plan.object_version, "inspect new heading")
+        .unwrap()
+        .clone();
+    assert_eq!(revised.stage, PlanExecutionStage::Planning);
+    assert_eq!(revised.plan_revision.goal_revision, 2);
+    assert_eq!(revised.plan_revision.parent_revision, Some(1));
+    assert_eq!(controller.budget().steps_used, budget.steps_used);
+    assert_eq!(controller.task_run().budget.goal_revisions_used, 1);
+    assert!(matches!(
+        controller.revise_plan_objective(2, revised.object_version, "inspect other heading"),
+        Err(LoopControllerError::BudgetExhausted(
+            BudgetKind::GoalRevisions
+        ))
+    ));
+    assert!(controller.complete().is_err());
+    for stage in [
+        PlanExecutionStage::Executing,
+        PlanExecutionStage::Verifying,
+        PlanExecutionStage::Completed,
+    ] {
+        controller.advance_plan_execution(stage).unwrap();
+    }
+    let history = EventLog::open(&events).unwrap().read_all().unwrap();
+    let replan: Vec<_> = history
+        .iter()
+        .filter(|e| e.event_type == "goal_revised_and_plan_replaced")
+        .collect();
+    assert_eq!(replan.len(), 1);
+    assert_eq!(replan[0].payload["goal_revision"], 2);
+    assert!(!replan[0]
+        .payload
+        .to_string()
+        .contains("inspect new heading"));
+}
+
+#[test]
 fn generic_plan_retains_host_managed_completion() {
     let directory = tempfile::tempdir().unwrap();
     let mut controller = ReadOnlyLoopController::start(

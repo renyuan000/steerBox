@@ -1570,6 +1570,44 @@ fn resolved_effect_upgrade_cannot_upgrade_twice_after_legacy_interleaving() {
 }
 
 #[test]
+fn revised_goal_rejects_old_resolved_request_before_spending_budget() {
+    let dir = TestDirectory::new();
+    let mut controller = upgrade_controller(&dir, LoopBudget::new(4, 0, 4, 4, 1, 4, 4, 4))
+        .with_model_call_store(ModelCallStore::open(dir.model_calls()).unwrap());
+    controller
+        .begin_plan_execution(steerbox::domain::PlanRevision::initial(
+            "plan",
+            "goal-model-audit",
+            1,
+        ))
+        .unwrap();
+    let (pack, route) = resolved_fixture();
+    let request = upgrade_request(&pack);
+    assert_eq!(request.objective, "inspect the repository");
+    controller
+        .revise_plan_objective(1, 1, "inspect only the README")
+        .unwrap();
+    controller
+        .advance_plan_execution(steerbox::domain::PlanExecutionStage::Executing)
+        .unwrap();
+    let before = controller.budget().clone();
+    let transport = FakeTransport::valid();
+    let sends = transport.sends.clone();
+    let adapter = ProviderModelAdapter::new(
+        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+        None,
+    );
+    assert!(matches!(
+        controller.run_resolved_model_step(&adapter, request, &pack, &route, "step-upgrade"),
+        Err(LoopControllerError::ModelAdapter(
+            ModelAdapterError::ResolvedBindingMismatch { field: "plan_goal" }
+        ))
+    ));
+    assert!(sends.lock().unwrap().is_empty());
+    assert_eq!(controller.budget(), &before);
+}
+
+#[test]
 fn resolved_effect_upgrade_rejects_controller_identity_before_send_and_budget() {
     use steerbox::adaptive_routing::EffectLevel;
     for boundary in ["task", "goal", "loop", "objective"] {

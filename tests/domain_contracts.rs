@@ -212,6 +212,118 @@ fn revision_links_and_plan_validity_fail_closed() {
 }
 
 #[test]
+fn plan_binding_rejects_a_different_goal_project_or_plan_at_the_same_revision() {
+    use steerbox::domain::{PlanBindingError, PlanRevisionBinding};
+
+    let goal = GoalContract::new("g", "p", "docs", vec!["docs".into()], vec![], vec![]);
+    let revision = GoalRevision::initial("p", "g");
+    let plan = PlanRevision::initial("plan", "g", revision.revision);
+    let binding = PlanRevisionBinding::new(&goal, &revision, &plan).unwrap();
+
+    let other_goal = GoalContract::new("other", "p", "docs", vec![], vec![], vec![]);
+    let other_revision = GoalRevision::initial("p", "other");
+    assert_eq!(
+        PlanRevisionBinding::new(&other_goal, &other_revision, &plan),
+        Err(PlanBindingError::GoalMismatch)
+    );
+    let mut other_project = goal.clone();
+    other_project.project_id = "other-project".into();
+    assert_eq!(
+        binding.validate(
+            &other_project,
+            &GoalRevision::initial("other-project", "g"),
+            &plan,
+        ),
+        Err(PlanBindingError::GoalMismatch)
+    );
+    assert_eq!(
+        binding.validate(&goal, &revision, &PlanRevision::initial("other", "g", 1)),
+        Err(PlanBindingError::PlanMismatch)
+    );
+}
+
+#[test]
+fn binding_checks_plan_version_and_preserves_stage_rules() {
+    use steerbox::domain::{PlanBindingError, PlanExecutionError, PlanRevisionBinding};
+
+    let goal = GoalContract::new("g", "p", "docs", vec!["docs".into()], vec![], vec![]);
+    let revision = GoalRevision::initial("p", "g");
+    let mut plan = PlanRevision::initial("plan", "g", revision.revision);
+    let binding = PlanRevisionBinding::new(&goal, &revision, &plan).unwrap();
+    let mut execution =
+        PlanExecutionState::new_bound(plan.clone(), &binding, &goal, &revision).unwrap();
+    let before = execution.clone();
+    assert!(matches!(
+        execution.advance_bound(PlanExecutionStage::Completed, &binding, &goal, &revision),
+        Err(PlanBindingError::Execution(
+            PlanExecutionError::InvalidTransition { .. }
+        ))
+    ));
+    assert_eq!(execution, before);
+    let next = plan.supersede().unwrap();
+    assert_eq!(
+        PlanExecutionState::new_bound(next, &binding, &goal, &revision),
+        Err(PlanBindingError::PlanMismatch)
+    );
+    assert_eq!(
+        binding.validate(&goal, &revision, &plan),
+        Err(PlanBindingError::StaleGoal)
+    );
+}
+
+#[test]
+fn bound_execution_rejects_stale_goal_without_advancing_and_accepts_a_replacement() {
+    use steerbox::domain::{PlanBindingError, PlanRevisionBinding};
+
+    let mut goal = GoalContract::new("g", "p", "docs", vec!["docs".into()], vec![], vec![]);
+    goal.allowed_tools = vec!["git_status".into()];
+    let original_goal = goal.clone();
+    let mut revision = GoalRevision::initial("p", "g");
+    let plan = PlanRevision::initial("plan", "g", revision.revision);
+    let binding = PlanRevisionBinding::new(&goal, &revision, &plan).unwrap();
+    let mut execution =
+        PlanExecutionState::new_bound(plan.clone(), &binding, &goal, &revision).unwrap();
+    execution
+        .advance_bound(PlanExecutionStage::Executing, &binding, &goal, &revision)
+        .unwrap();
+    let before = execution.clone();
+
+    let mut updated_goal = goal.clone();
+    updated_goal.object_version += 1;
+    assert_eq!(
+        binding.validate(&updated_goal, &revision, &plan),
+        Err(PlanBindingError::StaleGoal)
+    );
+    let current = revision.supersede().unwrap();
+    assert_eq!(
+        binding.validate(&goal, &revision, &plan),
+        Err(PlanBindingError::StaleGoal)
+    );
+    assert_eq!(
+        execution.advance_bound(PlanExecutionStage::Verifying, &binding, &goal, &current),
+        Err(PlanBindingError::StaleGoal)
+    );
+    assert_eq!(execution, before);
+    assert_eq!(goal, original_goal);
+    assert_eq!(
+        PlanRevisionBinding::new(&goal, &current, &plan),
+        Err(PlanBindingError::StaleGoal)
+    );
+
+    let mut replacement = execution.plan_revision.supersede().unwrap();
+    assert!(!execution.plan_revision.is_active());
+    replacement.goal_revision = current.revision;
+    assert_eq!(
+        binding.validate(&updated_goal, &current, &replacement),
+        Err(PlanBindingError::StaleGoal)
+    );
+    let new_binding = PlanRevisionBinding::new(&updated_goal, &current, &replacement).unwrap();
+    assert!(
+        PlanExecutionState::new_bound(replacement, &new_binding, &updated_goal, &current).is_ok()
+    );
+}
+
+#[test]
 fn plan_execution_advances_only_through_plan_execute_verify_and_terminal_states() {
     let plan = PlanRevision::initial("plan-stage-1", "goal-stage-1", 1);
     let mut execution = PlanExecutionState::new(plan).expect("execution starts in planning");

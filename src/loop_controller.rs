@@ -10,9 +10,9 @@ use crate::audit_store::{
 use crate::budget_calculator::BudgetCalculator;
 use crate::domain::{
     AttemptLineageError, AttemptReason, AttemptStatus, BudgetKind, EventEnvelope,
-    EventEnvelopeError, FailureCategory, GoalContract, LoopBudget, LoopRun, LoopStatus, LoopStep,
-    NoProgressTracker, PlanExecutionError, PlanExecutionStage, PlanExecutionState, PlanRevision,
-    RiskLevel, TaskRun, TaskRunStatus,
+    EventEnvelopeError, FailureCategory, GoalContract, GoalRevision, LoopBudget, LoopRun,
+    LoopStatus, LoopStep, NoProgressTracker, PlanExecutionError, PlanExecutionStage,
+    PlanExecutionState, PlanRevision, PlanRevisionBinding, RiskLevel, TaskRun, TaskRunStatus,
 };
 use crate::event_log::{EventLog, EventLogError};
 use crate::memory::{
@@ -242,6 +242,8 @@ pub struct ReadOnlyLoopController {
     approval_store: Option<ApprovalStore>,
     progress_sink: Option<ProgressSinkHolder>,
     command_inbox: Option<UserCommandInbox>,
+    goal_revision: GoalRevision,
+    plan_binding: Option<PlanRevisionBinding>,
     plan_execution: Option<PlanExecutionState>,
     markdown_plan_target: Option<(std::path::PathBuf, String)>,
     last_recorded_stop_condition: Option<String>,
@@ -462,6 +464,8 @@ impl ReadOnlyLoopController {
             task_run.current_attempt_id.clone(),
         )?;
         Ok(Self {
+            goal_revision: GoalRevision::initial(&goal.project_id, &goal.goal_id),
+            plan_binding: None,
             goal,
             loop_run,
             task_run,
@@ -2577,6 +2581,14 @@ impl ReadOnlyLoopController {
             });
         }
         self.prepare_step_action()?;
+        if self.plan_execution.is_some()
+            && (request.objective != self.goal.objective
+                || pack.objective() != self.goal.objective
+                || request.goal_id != self.goal.goal_id
+                || request.loop_run_id != self.loop_run.loop_run_id)
+        {
+            return Err(ModelAdapterError::ResolvedBindingMismatch { field: "plan_goal" }.into());
+        }
         let step_id = step_id.into();
         let model_call_id = format!("call-{}-{step_id}", self.loop_run.loop_run_id);
         if let Some(budget) = self.task_run.reported_token_budget.as_ref() {
@@ -4759,6 +4771,7 @@ impl ReadOnlyLoopController {
                 | "loop_budget_exhausted"
                 | "no_progress_detected"
                 | "plan_execution_started"
+                | "goal_revised_and_plan_replaced"
                 | "plan_execution_stage_changed"
                 | "plan_execution_completed"
                 | "plan_execution_failed"
@@ -4890,9 +4903,8 @@ impl ReadOnlyLoopController {
         if self.plan_execution.is_some() {
             return Err(LoopControllerError::PlanExecutionAlreadyStarted);
         }
-        if plan_revision.goal_id != self.goal.goal_id {
-            return Err(PlanExecutionError::InvalidPlanRevision.into());
-        }
+        let binding = PlanRevisionBinding::new(&self.goal, &self.goal_revision, &plan_revision)
+            .map_err(|_| PlanExecutionError::InvalidPlanRevision)?;
         let execution = PlanExecutionState::new(plan_revision)?;
         self.append_model_event(
             "plan_execution_started",
@@ -4904,10 +4916,87 @@ impl ReadOnlyLoopController {
                 "stage": execution.stage,
             }),
         )?;
+        self.plan_binding = Some(binding);
         self.plan_execution = Some(execution);
         self.plan_execution
             .as_ref()
             .ok_or(LoopControllerError::PlanExecutionNotStarted)
+    }
+
+    /// A host-confirmed change to the same task. Keep the existing workspace,
+    /// permissions and cumulative budget, and start a fresh planning stage.
+    pub fn revise_plan_objective(
+        &mut self,
+        expected_goal_revision: u64,
+        expected_plan_version: u64,
+        objective: &str,
+    ) -> Result<&PlanExecutionState, LoopControllerError> {
+        self.prepare_action()?;
+        let current = self
+            .plan_execution
+            .as_ref()
+            .ok_or(LoopControllerError::PlanExecutionNotStarted)?;
+        if current.is_terminal()
+            || self.goal_revision.revision != expected_goal_revision
+            || current.object_version != expected_plan_version
+            || objective.trim().is_empty()
+            || objective == self.goal.objective
+        {
+            return Err(PlanExecutionError::InvalidPlanRevision.into());
+        }
+        let mut budget = self.budget.clone();
+        budget
+            .consume_goal_revision()
+            .map_err(LoopControllerError::BudgetExhausted)?;
+        let mut goal = self.goal.clone();
+        goal.objective = objective.into();
+        goal.object_version = goal
+            .object_version
+            .checked_add(1)
+            .ok_or(PlanExecutionError::InvalidPlanRevision)?;
+        goal.updated_at = chrono::Utc::now().to_rfc3339();
+        let revision = self
+            .goal_revision
+            .clone()
+            .supersede()
+            .map_err(|_| PlanExecutionError::InvalidPlanRevision)?;
+        let mut plan = current
+            .plan_revision
+            .clone()
+            .supersede()
+            .map_err(|_| PlanExecutionError::InvalidPlanRevision)?;
+        plan.goal_revision = revision.revision;
+        let binding = PlanRevisionBinding::new(&goal, &revision, &plan)
+            .map_err(|_| PlanExecutionError::InvalidPlanRevision)?;
+        let mut replacement = PlanExecutionState::new(plan)?;
+        replacement.object_version = current
+            .object_version
+            .checked_add(1)
+            .ok_or(PlanExecutionError::InvalidPlanRevision)?;
+        self.append_model_event(
+            "goal_revised_and_plan_replaced",
+            &format!(
+                "{}:goal_revision:{}",
+                self.loop_run.loop_run_id, revision.revision
+            ),
+            json!({
+                "goal_revision": revision.revision,
+                "parent_goal_revision": revision.parent_revision,
+                "goal_object_version": goal.object_version,
+                "plan_id": replacement.plan_revision.plan_id,
+                "plan_revision": replacement.plan_revision.revision,
+                "parent_plan_revision": replacement.plan_revision.parent_revision,
+                "object_version": replacement.object_version,
+                "stage": replacement.stage,
+                "goal_revisions_used": budget.goal_revisions_used,
+            }),
+        )?;
+        self.goal = goal;
+        self.goal_revision = revision;
+        self.plan_binding = Some(binding);
+        self.budget = budget;
+        self.sync_task_run_budget();
+        Ok(self.plan_execution.insert(replacement))
     }
 
     pub fn advance_plan_execution(
@@ -4951,7 +5040,10 @@ impl ReadOnlyLoopController {
                 tool_id: "markdown_link_check".into(),
                 arguments: json!({"path": relative_path}),
             },
-            format!("{}:plan-verify", self.loop_run.loop_run_id),
+            format!(
+                "{}:plan-verify:{}",
+                self.loop_run.loop_run_id, self.goal_revision.revision
+            ),
             Some((&mut progress, true)),
             None,
         )?;
@@ -4972,6 +5064,11 @@ impl ReadOnlyLoopController {
             .as_ref()
             .ok_or(LoopControllerError::PlanExecutionNotStarted)?;
         let from_stage = current.stage;
+        self.plan_binding
+            .as_ref()
+            .ok_or(PlanExecutionError::InvalidPlanRevision)?
+            .validate(&self.goal, &self.goal_revision, &current.plan_revision)
+            .map_err(|_| PlanExecutionError::InvalidPlanRevision)?;
         let mut execution_snapshot = current.clone();
         execution_snapshot.advance(next_stage)?;
         if next_stage == PlanExecutionStage::Completed

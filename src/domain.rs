@@ -442,6 +442,98 @@ impl PlanRevision {
     }
 }
 
+/// Project-local identity captured when a plan is prepared. Callers must
+/// supply the current goal contract and revision at each execution boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRevisionBinding {
+    project_id: String,
+    goal_id: String,
+    goal_object_version: u64,
+    goal_revision: u64,
+    plan_id: String,
+    plan_revision: u64,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PlanBindingError {
+    #[error(transparent)]
+    InvalidRevision(#[from] RevisionError),
+    #[error("goal contract object version must be greater than zero")]
+    InvalidGoalObjectVersion,
+    #[error("goal revision or plan belongs to a different goal or project")]
+    GoalMismatch,
+    #[error("goal revision or plan is inactive or bound to a different goal version")]
+    StaleGoal,
+    #[error("plan ID or revision differs from the bound plan")]
+    PlanMismatch,
+    #[error(transparent)]
+    Execution(#[from] PlanExecutionError),
+}
+
+impl PlanRevisionBinding {
+    pub fn new(
+        goal: &GoalContract,
+        goal_revision: &GoalRevision,
+        plan: &PlanRevision,
+    ) -> Result<Self, PlanBindingError> {
+        Self::validate_lineage(goal, goal_revision, plan)?;
+        Ok(Self {
+            project_id: goal.project_id.clone(),
+            goal_id: goal.goal_id.clone(),
+            goal_object_version: goal.object_version,
+            goal_revision: goal_revision.revision,
+            plan_id: plan.plan_id.clone(),
+            plan_revision: plan.revision,
+        })
+    }
+
+    pub fn validate(
+        &self,
+        goal: &GoalContract,
+        goal_revision: &GoalRevision,
+        plan: &PlanRevision,
+    ) -> Result<(), PlanBindingError> {
+        Self::validate_lineage(goal, goal_revision, plan)?;
+        if self.project_id != goal.project_id || self.goal_id != goal.goal_id {
+            return Err(PlanBindingError::GoalMismatch);
+        }
+        if self.goal_object_version != goal.object_version
+            || self.goal_revision != goal_revision.revision
+        {
+            return Err(PlanBindingError::StaleGoal);
+        }
+        if self.plan_id != plan.plan_id || self.plan_revision != plan.revision {
+            return Err(PlanBindingError::PlanMismatch);
+        }
+        Ok(())
+    }
+
+    fn validate_lineage(
+        goal: &GoalContract,
+        goal_revision: &GoalRevision,
+        plan: &PlanRevision,
+    ) -> Result<(), PlanBindingError> {
+        goal_revision.validate()?;
+        plan.validate()?;
+        if goal.object_version == 0 {
+            return Err(PlanBindingError::InvalidGoalObjectVersion);
+        }
+        if goal.project_id != goal_revision.project_id
+            || goal.goal_id != goal_revision.goal_id
+            || goal.goal_id != plan.goal_id
+        {
+            return Err(PlanBindingError::GoalMismatch);
+        }
+        if !goal_revision.is_active()
+            || !plan.is_active()
+            || plan.goal_revision != goal_revision.revision
+        {
+            return Err(PlanBindingError::StaleGoal);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanExecutionStage {
@@ -477,6 +569,16 @@ pub struct PlanExecutionState {
 }
 
 impl PlanExecutionState {
+    pub fn new_bound(
+        plan_revision: PlanRevision,
+        binding: &PlanRevisionBinding,
+        goal: &GoalContract,
+        goal_revision: &GoalRevision,
+    ) -> Result<Self, PlanBindingError> {
+        binding.validate(goal, goal_revision, &plan_revision)?;
+        Ok(Self::new(plan_revision)?)
+    }
+
     pub fn new(plan_revision: PlanRevision) -> Result<Self, PlanExecutionError> {
         if !plan_revision.is_valid_for_goal_revision(plan_revision.goal_revision) {
             return Err(PlanExecutionError::InvalidPlanRevision);
@@ -496,6 +598,17 @@ impl PlanExecutionState {
             self.stage,
             PlanExecutionStage::Completed | PlanExecutionStage::Failed
         )
+    }
+
+    pub fn advance_bound(
+        &mut self,
+        next: PlanExecutionStage,
+        binding: &PlanRevisionBinding,
+        goal: &GoalContract,
+        goal_revision: &GoalRevision,
+    ) -> Result<(), PlanBindingError> {
+        binding.validate(goal, goal_revision, &self.plan_revision)?;
+        Ok(self.advance(next)?)
     }
 
     pub fn advance(&mut self, next: PlanExecutionStage) -> Result<(), PlanExecutionError> {
