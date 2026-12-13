@@ -27,6 +27,7 @@ use steerbox::tool_registry::{SideEffectClass, ToolProfile, ToolRegistry};
 use steerbox::user_command_inbox::{UserCommand, UserCommandEntry, UserCommandInbox};
 use steerbox::workspace_edit::{edit_markdown, verify_markdown_links};
 
+mod approval_cli;
 mod provider_cli;
 mod provider_markdown_cli;
 mod provider_readonly_cli;
@@ -83,6 +84,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!(
                 "\n运行说明\n- ✅ 启用表示允许路由选择，不代表自动批准。\n- 按需能力不会因展示而启动；详细调用记录进入 EventLog。"
             );
+        }
+        (Some("approval"), Some(mode @ ("preflight" | "review"))) => {
+            println!("{}", approval_cli::run(args, mode == "preflight")?);
         }
         (Some("approval"), Some("model")) => {
             let config = RuntimeConfig::load(args.next().ok_or("missing config path")?)?;
@@ -804,6 +808,8 @@ fn print_usage() {
     eprintln!("  steerbox tool list");
     eprintln!("  steerbox tool search <query>");
     eprintln!("  steerbox approval model <config.json> [--set <model_id> | --clear]");
+    eprintln!("  steerbox approval preflight <config.json> <request_id> <review_run_id>");
+    eprintln!("  steerbox approval review <config.json> <request_id> <review_run_id> --credential-source env");
     eprintln!("  steerbox event list <config.json> [offset limit]");
     eprintln!("  steerbox event append <config.json> <event_type> <aggregate_type> <aggregate_id> <event_id> <correlation_id> [payload_json]");
     eprintln!("  steerbox execution list <config.json>");

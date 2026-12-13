@@ -90,11 +90,25 @@ Chat/Responses 使用 Bearer，Messages 使用 `x-api-key`；自定义认证头/
 两类缺陷均实际先失败再修复通过；审核为主代理源码/diff 自审，不是独立模型审核。
 本轮回滚依据为精确 Git diff/提交，不另复制受版本控制的源文件。
 
-## 中转成本与缓存计量
+## 审批模型与人工授权
 
 审批模型选择可通过 `steerbox approval model <config.json> --set <model_id>` 切换。
 省略选项可查看当前选择，`--clear` 清除选择。模型 ID 必须在项目配置中注册并支持文本。
-当前命令只保存项目本地选择。运行时向所选模型发起审批请求仍待接入。
+选择保存在项目的 `.steerbox/approval-models.jsonl`。评估使用 `.steerbox/approvals.jsonl` 中
+属于本项目、有效且待人工审批的 `metadata_only` 请求，工具必须已在基线注册表登记。
+
+```text
+steerbox approval preflight <config.json> <request_id> <review_run_id>
+steerbox approval review <config.json> <request_id> <review_run_id> --credential-source env
+```
+
+预检仅做本地准备，跳过凭据、网络和运行历史检查。实际评估请使用新的运行 ID。
+评估将注册工具的名称、用途、副作用和风险等级作为观察内容发送给所选模型。
+结果必须为 `request_human`，风险摘要限定为 `LOW_RISK`、`HIGH_RISK` 或 `NEEDS_CONTEXT`。
+模型调用完成后还要核验请求和响应，业务结果见 `approval_review_completed` 或
+`approval_review_failed`。评估保留人工授权状态，不执行工具。
+
+## 中转成本与缓存计量
 
 - `model_economics::usage_by_model` 按 `(provider_id, endpoint_id, model_id)` 汇总成功和失败调用，
   拒绝重复的 `model_call_id`。Chat 支持 `prompt_tokens_details.cached_tokens` 和中转字段

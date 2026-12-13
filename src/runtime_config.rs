@@ -464,6 +464,10 @@ impl RuntimeConfig {
         Self::from_json_str(&contents)
     }
 
+    pub fn approvals_path(&self) -> PathBuf {
+        self.data_root.join(".steerbox/approvals.jsonl")
+    }
+
     pub fn events_path(&self) -> PathBuf {
         self.data_root.join(".steerbox").join("events.jsonl")
     }
