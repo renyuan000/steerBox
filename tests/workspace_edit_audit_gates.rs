@@ -253,6 +253,109 @@ fn invalid_verification_contract_is_rejected_before_writing() {
 }
 
 #[test]
+fn write_intent_is_durable_before_the_editor_and_conflicting_content_is_preserved() {
+    use sha2::{Digest, Sha256};
+    use steerbox::audit_store::{read_jsonl, CheckpointStore, RecoveryAction, SideEffectLedger};
+    use steerbox::stream_reporter::{ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject};
+
+    fn hash(contents: &[u8]) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"README.md\0");
+        digest.update(contents);
+        format!("sha256:{:x}", digest.finalize())
+    }
+
+    struct InspectIntent(std::path::PathBuf);
+    impl ProgressSink for InspectIntent {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Tool
+                && event.status == ProgressStatus::Started
+                && event.summary.as_deref() == Some("workspace mutation started")
+            {
+                let path = self.0.join("checkpoints.jsonl");
+                let rows: Vec<serde_json::Value> = read_jsonl(&path).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["expected_after_hash"], hash(b"# Changed\nafter\n"));
+                assert_eq!(
+                    rows[0]["diff_boundary"],
+                    format!("before={};after=pending", hash(ORIGINAL))
+                );
+                assert!(!rows[0].to_string().contains("Changed"));
+                let checkpoint = CheckpointStore::open(path)
+                    .latest_for_loop_step("loop-gates", "step-gates")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(checkpoint.action, RecoveryAction::ManualIntervention);
+                assert_eq!(checkpoint.after_hash, None);
+                assert_original(&self.0);
+                fs::write(self.0.join("README.md"), "# Concurrent edit\n")?;
+            }
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut controller =
+        controller(root, true, true, true).with_progress_sink(InspectIntent(root.to_owned()));
+    assert!(
+        matches!(edit(&mut controller, root, false), Err(LoopControllerError::WorkspaceToolExecution(message)) if message.contains("expected file content did not match"))
+    );
+    assert_eq!(
+        fs::read(root.join("README.md")).unwrap(),
+        b"# Concurrent edit\n"
+    );
+
+    let events = EventLog::open(root.join("events.jsonl"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let recovery = events
+        .iter()
+        .find(|event| event.event_type == "workspace_recovery_required")
+        .unwrap();
+    assert_eq!(recovery.payload["recovery_action"], "manual_intervention");
+    assert_eq!(recovery.payload["side_effect_status"], "uncertain");
+    let records = SideEffectLedger::open(root.join("side-effects.jsonl"))
+        .read_all()
+        .unwrap();
+    assert_eq!(records.last().unwrap().status, "uncertain");
+
+    let path = root.join("checkpoints.jsonl");
+    let rows: Vec<serde_json::Value> = read_jsonl(&path).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1].get("expected_after_hash").is_none());
+    let checkpoint = CheckpointStore::open(path)
+        .latest_for_loop_step("loop-gates", "step-gates")
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.after_hash, Some(hash(b"# Concurrent edit\n")));
+    assert_eq!(checkpoint.action, RecoveryAction::ManualIntervention);
+}
+
+#[test]
+fn editor_io_error_requires_manual_intervention_even_with_equal_observed_hashes() {
+    use steerbox::audit_store::{CheckpointStore, RecoveryAction};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut controller = controller(root, true, true, true);
+    let staging_path = root.join(format!("README.md.steerbox-tmp-{}", std::process::id()));
+    fs::create_dir(&staging_path).unwrap();
+    assert!(
+        matches!(edit(&mut controller, root, false), Err(LoopControllerError::WorkspaceToolExecution(message)) if message.contains("workspace edit I/O failed"))
+    );
+    assert_original(root);
+    let checkpoint = CheckpointStore::open(root.join("checkpoints.jsonl"))
+        .latest_for_loop_step("loop-gates", "step-gates")
+        .unwrap()
+        .unwrap();
+    assert!(checkpoint.before_hash.is_some());
+    assert_eq!(checkpoint.before_hash, checkpoint.after_hash);
+    assert_eq!(checkpoint.action, RecoveryAction::ManualIntervention);
+}
+
+#[test]
 fn valid_replacement_after_mutation_requires_recovery_without_rollback() {
     use steerbox::stream_reporter::{ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject};
 

@@ -1,5 +1,6 @@
 //! Private, opt-in recovery inputs. Correspondence never grants execution authority.
 mod io;
+pub mod markdown;
 mod reconcile;
 mod validation;
 

@@ -5,7 +5,7 @@ use crate::adaptive_routing::{
 use crate::approval_contract::{ApprovalError, ApprovalRequest, ApprovalStatus, ApprovalStore};
 use crate::audit_store::{
     AuditStoreError, CheckpointMetadata, CheckpointStore, SideEffectAuditStatus, SideEffectLedger,
-    SideEffectRecord, TraceRecord, TraceStore,
+    SideEffectRecord, TraceRecord, TraceStore, WORKSPACE_WRITE_UNCERTAIN,
 };
 use crate::budget_calculator::BudgetCalculator;
 use crate::domain::{
@@ -2411,6 +2411,7 @@ impl ReadOnlyLoopController {
         step_id: &str,
         relative_path: &str,
         side_effect_refs: &[String],
+        recovery_action: crate::audit_store::RecoveryAction,
     ) -> Result<(), LoopControllerError> {
         let snapshot_id = side_effect_refs
             .iter()
@@ -2419,7 +2420,7 @@ impl ReadOnlyLoopController {
             "workspace_recovery_required",
             &format!("{step_id}:workspace_recovery_required"),
             json!({
-                "recovery_action": "restore_required",
+                "recovery_action": recovery_action.to_string(),
                 "side_effect_status": SideEffectAuditStatus::Uncertain.to_string(),
                 "relative_path": relative_path,
                 "snapshot_id": snapshot_id,
@@ -4115,17 +4116,20 @@ impl ReadOnlyLoopController {
                 "workspace edit requires a checkpoint store".into(),
             )
         })?;
-        checkpoint_store.append(&CheckpointMetadata {
-            checkpoint_id: format!("{step_id}:checkpoint:before-write"),
-            goal_id: self.goal.goal_id.clone(),
-            loop_run_id: self.loop_run.loop_run_id.clone(),
-            step_id: Some(step_id.clone()),
-            files: vec![relative_path.to_owned()],
-            diff_boundary: format!("before={before_hash};after=pending"),
-            recoverability: "local_workspace_restore_or_escalate".into(),
-            side_effect_refs: checkpoint_side_effect_refs.clone(),
-            created_at: chrono::Utc::now().to_rfc3339(),
-        })?;
+        checkpoint_store.append_write_intent(
+            CheckpointMetadata {
+                checkpoint_id: format!("{step_id}:checkpoint:before-write"),
+                goal_id: self.goal.goal_id.clone(),
+                loop_run_id: self.loop_run.loop_run_id.clone(),
+                step_id: Some(step_id.clone()),
+                files: vec![relative_path.to_owned()],
+                diff_boundary: format!("before={before_hash};after=pending"),
+                recoverability: "local_workspace_restore_or_escalate".into(),
+                side_effect_refs: checkpoint_side_effect_refs.clone(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            },
+            workspace_content_hash(relative_path, replacement.as_bytes()),
+        )?;
         let mutation_started_sequence = self.append_model_event(
             "model_action_started",
             &format!("{step_id}:action_started"),
@@ -4195,11 +4199,30 @@ impl ReadOnlyLoopController {
                     Some("workspace mutation failed"),
                     None,
                 );
+                // Directory sync can fail after publication. A concurrent edit can
+                // also change the target between the checkpoint and execution.
+                let after_boundary = workspace_file_hash(workspace, relative_path)
+                    .unwrap_or_else(|_| "unavailable".into());
+                let uncertain = after_boundary != before_hash
+                    || matches!(
+                        error,
+                        crate::tool_executor::WorkspaceToolExecutionError::Edit(
+                            crate::workspace_edit::WorkspaceEditError::Io { .. }
+                        )
+                    );
+                if uncertain {
+                    self.append_workspace_recovery_required(
+                        &step_id,
+                        relative_path,
+                        &checkpoint_side_effect_refs,
+                        crate::audit_store::RecoveryAction::ManualIntervention,
+                    )?;
+                }
                 self.record_tool_audit(
                     registry,
                     &action.tool_id,
                     &step_id,
-                    "failed",
+                    if uncertain { "uncertain" } else { "failed" },
                     "workspace edit failed before verification",
                 )?;
                 self.record_tool_call_record(
@@ -4216,8 +4239,6 @@ impl ReadOnlyLoopController {
                     json!({"action_id": action.action_id, "tool_id": action.tool_id, "recipe_ref": recipe_ref, "phase": "execute"}),
                 )?;
                 if let Some(store) = &self.checkpoint_store {
-                    let after_boundary = workspace_file_hash(workspace, relative_path)
-                        .unwrap_or_else(|_| "unavailable".into());
                     store.append(&CheckpointMetadata {
                         checkpoint_id: format!("{step_id}:checkpoint:write-failed"),
                         goal_id: self.goal.goal_id.clone(),
@@ -4225,7 +4246,12 @@ impl ReadOnlyLoopController {
                         step_id: Some(step_id.clone()),
                         files: vec![relative_path.to_owned()],
                         diff_boundary: format!("before={before_hash};after={after_boundary}"),
-                        recoverability: "write_failed_local_workspace_restore_or_escalate".into(),
+                        recoverability: if uncertain {
+                            WORKSPACE_WRITE_UNCERTAIN
+                        } else {
+                            "write_failed_local_workspace_restore_or_escalate"
+                        }
+                        .into(),
                         side_effect_refs: checkpoint_side_effect_refs.clone(),
                         created_at: chrono::Utc::now().to_rfc3339(),
                     })?;
@@ -4319,6 +4345,7 @@ impl ReadOnlyLoopController {
                     &step_id,
                     relative_path,
                     &checkpoint_side_effect_refs,
+                    crate::audit_store::RecoveryAction::RestoreRequired,
                 )?;
                 return Err(error);
             }
@@ -4359,6 +4386,7 @@ impl ReadOnlyLoopController {
                 &step_id,
                 relative_path,
                 &checkpoint_side_effect_refs,
+                crate::audit_store::RecoveryAction::RestoreRequired,
             )?;
             return Err(LoopControllerError::WorkspaceToolExecution(
                 "workspace edit verification reported missing local links".into(),
@@ -5809,7 +5837,7 @@ fn memory_store_failure_class(error: &MemoryStoreError) -> &'static str {
     }
 }
 
-fn workspace_file_hash(
+pub(crate) fn workspace_file_hash(
     workspace: &std::path::Path,
     relative_path: &str,
 ) -> Result<String, LoopControllerError> {
@@ -5836,11 +5864,15 @@ fn workspace_file_hash(
         .map_err(|_| failure())?
         .join(relative);
     let contents = read_regular_bounded(&target).map_err(|_| failure())?;
+    Ok(workspace_content_hash(relative_path, &contents))
+}
+
+fn workspace_content_hash(relative_path: &str, contents: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(relative_path.as_bytes());
     hasher.update([0]);
     hasher.update(contents);
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    format!("sha256:{:x}", hasher.finalize())
 }
 
 fn controller_snapshot_id(loop_run_id: &str, step_id: &str, action_id: &str) -> String {

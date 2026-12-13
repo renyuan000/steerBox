@@ -18,6 +18,23 @@ impl fmt::Display for FindingsReported {
 
 impl Error for FindingsReported {}
 
+pub(super) fn compare_markdown(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = args.take(6).collect();
+    let [checkpoints, loop_id, step_id, workspace, relative] = args.as_slice() else {
+        return Err("invalid recovery compare-markdown arguments".into());
+    };
+    let status = steerbox::recovery_input::markdown::compare(
+        Path::new(checkpoints),
+        loop_id,
+        step_id,
+        Path::new(workspace),
+        relative,
+    )?;
+    let report = serde_json::json!({"content_match": status, "resume_authorized": false});
+    writeln!(io::stdout().lock(), "{report}")?;
+    Ok(())
+}
+
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     // Finish syntax validation before opening any explicit diagnostic path.
     let events = args

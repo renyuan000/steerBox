@@ -3,7 +3,7 @@ use super::{
     RecoveryVerdict, SourceBoundary, SourceContent, AUDIT_CAP, EVENT_CAP, SOURCES,
 };
 use crate::audit_store::{
-    CheckpointMetadata, SideEffectAuditStatus, SideEffectRecord, TraceRecord,
+    CheckpointWithIntent, SideEffectAuditStatus, SideEffectRecord, TraceRecord,
 };
 use crate::domain::{EventEnvelope, ToolCallRecord};
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
@@ -143,7 +143,7 @@ pub(super) fn scan(
                     }
                     RecoverySource::Checkpoints => {
                         for line in &lines {
-                            let _: CheckpointMetadata = validation::decode(line)?;
+                            let _: CheckpointWithIntent = validation::decode(line)?;
                         }
                         audit_records |= !lines.is_empty();
                     }
@@ -179,7 +179,7 @@ pub(super) fn scan(
     Ok(result)
 }
 
-fn lines(bytes: &[u8]) -> Result<Vec<&[u8]>, RecoveryInputError> {
+pub(super) fn lines(bytes: &[u8]) -> Result<Vec<&[u8]>, RecoveryInputError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }

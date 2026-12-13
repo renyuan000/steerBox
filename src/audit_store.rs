@@ -46,6 +46,16 @@ pub struct CheckpointMetadata {
     pub created_at: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct CheckpointWithIntent {
+    #[serde(flatten)]
+    pub checkpoint: CheckpointMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_after_hash: Option<String>,
+}
+
+pub(crate) const WORKSPACE_WRITE_UNCERTAIN: &str = "write_uncertain_local_workspace_escalate";
+
 /// A recovery recommendation derived only from recorded checkpoint metadata.
 /// This does not prove current workspace contents or authorize or perform a restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +92,9 @@ impl RecoveryCheckpoint {
         let parsed = parse_hash_boundary(&metadata.diff_boundary);
         let hash_metadata_consistent =
             parsed.consistent && (!parsed.explicit_no_workspace_write || metadata.files.is_empty());
-        let action = if !hash_metadata_consistent {
+        let action = if !hash_metadata_consistent
+            || metadata.recoverability == WORKSPACE_WRITE_UNCERTAIN
+        {
             RecoveryAction::ManualIntervention
         } else if parsed.explicit_no_workspace_write || parsed.before_hash == parsed.after_hash {
             RecoveryAction::NoAction
@@ -369,6 +381,19 @@ impl CheckpointStore {
     }
     pub fn append(&self, record: &CheckpointMetadata) -> Result<(), AuditStoreError> {
         append_jsonl(&self.path, record)
+    }
+    pub(crate) fn append_write_intent(
+        &self,
+        checkpoint: CheckpointMetadata,
+        expected_after_hash: String,
+    ) -> Result<(), AuditStoreError> {
+        append_jsonl(
+            &self.path,
+            &CheckpointWithIntent {
+                checkpoint,
+                expected_after_hash: Some(expected_after_hash),
+            },
+        )
     }
     pub fn read_all(&self) -> Result<Vec<CheckpointMetadata>, AuditStoreError> {
         read_jsonl(&self.path)

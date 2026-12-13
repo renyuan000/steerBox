@@ -51,6 +51,9 @@ fn main() {
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     match (args.next().as_deref(), args.next().as_deref()) {
         (Some("recovery"), Some("inspect")) => recovery_inspect_cli::run(args)?,
+        (Some("recovery"), Some("compare-markdown")) => {
+            recovery_inspect_cli::compare_markdown(args)?
+        }
         (Some("runtime"), Some("init")) => init_project(args.next().ok_or("missing project_ref")?)?,
         (Some("init" | "setup"), project) => {
             let project_ref = project.ok_or("missing project_ref")?;
@@ -953,6 +956,7 @@ fn init_project(project_ref: String) -> Result<(), Box<dyn Error>> {
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  steerbox recovery inspect <events.jsonl> [--state <state.json>] [--tools <tools.jsonl>] [--side-effects <side-effects.jsonl>]");
+    eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative.md>");
     eprintln!("  steerbox init <project_ref>");
     eprintln!("  steerbox setup <project_ref> (alias for init)");
     eprintln!("  steerbox runtime init <project_ref>");

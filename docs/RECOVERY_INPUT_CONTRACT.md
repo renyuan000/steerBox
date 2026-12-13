@@ -92,6 +92,29 @@ Matching inputs alone cannot prove that repeating an external effect is safe.
 
 ## Acceptance evidence
 
+### Markdown write comparison
+
+A bounded provider edit records the expected replacement hash in its pre-write
+checkpoint. The checkpoint still marks the observed result as pending.
+
+```text
+steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative.md>
+```
+
+Use the original workspace root and the exact relative path from the run.
+The comparison checks the caller's path against the selected checkpoint, then
+reads the file with the same bounded hash calculation used at write time.
+Results distinguish original content, expected but unverified content, identical
+before and expected content, conflicts, and unavailable files. Older pre-write
+checkpoints without an expected hash report `manual_intervention`.
+
+The JSON report always carries `resume_authorized: false`. Use the result as
+content evidence alongside the event and side-effect logs. A match establishes
+byte correspondence in the supplied workspace. Authorship, verification and
+approval still require separate evidence.
+
+### Recovery-input regression
+
 Require offline round-trip and fresh-process reload tests, precise preservation of
 budget/lineage/tracker, source-content changes (including same-length edits),
 missing/partial/malformed logs, invalid record schema/lineage, collision and path
