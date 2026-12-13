@@ -442,6 +442,87 @@ impl PlanRevision {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanExecutionStage {
+    Planning,
+    Executing,
+    Verifying,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PlanExecutionError {
+    #[error("plan revision is not valid for execution")]
+    InvalidPlanRevision,
+    #[error("invalid plan execution transition: {from:?} -> {to:?}")]
+    InvalidTransition {
+        from: PlanExecutionStage,
+        to: PlanExecutionStage,
+    },
+}
+
+/// Minimal in-process plan/execute/verify state. This is a lifecycle contract;
+/// it does not persist a plan body or authorize execution by itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanExecutionState {
+    pub schema_version: u32,
+    pub plan_revision: PlanRevision,
+    pub stage: PlanExecutionStage,
+    pub object_version: u64,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+impl PlanExecutionState {
+    pub fn new(plan_revision: PlanRevision) -> Result<Self, PlanExecutionError> {
+        if !plan_revision.is_valid_for_goal_revision(plan_revision.goal_revision) {
+            return Err(PlanExecutionError::InvalidPlanRevision);
+        }
+        Ok(Self {
+            schema_version: REVISION_SCHEMA_VERSION,
+            plan_revision,
+            stage: PlanExecutionStage::Planning,
+            object_version: 1,
+            started_at: now(),
+            finished_at: None,
+        })
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.stage,
+            PlanExecutionStage::Completed | PlanExecutionStage::Failed
+        )
+    }
+
+    pub fn advance(&mut self, next: PlanExecutionStage) -> Result<(), PlanExecutionError> {
+        let valid = matches!(
+            (self.stage, next),
+            (PlanExecutionStage::Planning, PlanExecutionStage::Executing)
+                | (PlanExecutionStage::Executing, PlanExecutionStage::Verifying)
+                | (PlanExecutionStage::Verifying, PlanExecutionStage::Completed)
+                | (PlanExecutionStage::Planning, PlanExecutionStage::Failed)
+                | (PlanExecutionStage::Executing, PlanExecutionStage::Failed)
+                | (PlanExecutionStage::Verifying, PlanExecutionStage::Failed)
+        );
+        if !valid {
+            return Err(PlanExecutionError::InvalidTransition {
+                from: self.stage,
+                to: next,
+            });
+        }
+        self.stage = next;
+        self.object_version += 1;
+        if self.is_terminal() {
+            self.finished_at = Some(now());
+        }
+        Ok(())
+    }
+}
+
 fn validate_revision_identifier(field: &'static str, value: &str) -> Result<(), RevisionError> {
     if value.trim().is_empty() {
         return Err(RevisionError::EmptyField { field });

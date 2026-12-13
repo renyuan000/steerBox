@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use steerbox::audit_store::{CheckpointStore, SideEffectLedger, TraceStore};
 use steerbox::domain::{
     AttemptStatus, BudgetKind, GoalContract, HumanSteeringMode, LoopBudget, LoopStatus,
-    TaskRunStatus,
+    PlanExecutionStage, PlanRevision, TaskRunStatus,
 };
 use steerbox::event_log::EventLog;
 use steerbox::loop_controller::{LoopControllerError, ModelActionRuntime, ReadOnlyLoopController};
@@ -202,6 +202,80 @@ fn controller_reports_safe_lifecycle_metadata_without_payloads() {
     assert!(events
         .iter()
         .all(|event| { event.summary.as_deref() != Some("secret observation must not stream") }));
+}
+
+#[test]
+fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
+    let directory = test_data_dir();
+    fs::create_dir_all(&directory).expect("test directory creates");
+    let event_path = directory.join("events.jsonl");
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&event_path).expect("event log opens"),
+        GoalContract::new(
+            "goal-plan-stage",
+            "project-plan-stage",
+            "inspect repository",
+            vec![".".into()],
+            Vec::new(),
+            vec!["completed".into()],
+        ),
+        "loop-plan-stage",
+        "task-run-plan-stage",
+        LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+    )
+    .expect("loop starts");
+    let plan = PlanRevision::initial("plan-stage", "goal-plan-stage", 1);
+
+    assert!(controller
+        .advance_plan_execution(PlanExecutionStage::Executing)
+        .is_err());
+    controller
+        .begin_plan_execution(plan)
+        .expect("plan execution starts");
+    controller
+        .advance_plan_execution(PlanExecutionStage::Executing)
+        .expect("plan enters execution");
+    controller
+        .advance_plan_execution(PlanExecutionStage::Verifying)
+        .expect("plan enters verification");
+    controller
+        .advance_plan_execution(PlanExecutionStage::Completed)
+        .expect("plan completes");
+    assert_eq!(
+        controller.plan_execution().unwrap().stage,
+        PlanExecutionStage::Completed
+    );
+    assert!(controller
+        .advance_plan_execution(PlanExecutionStage::Failed)
+        .is_err());
+
+    let events = EventLog::open(event_path)
+        .expect("event log reopens")
+        .read_all()
+        .expect("events read");
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "loop_started",
+            "plan_execution_started",
+            "plan_execution_stage_changed",
+            "plan_execution_stage_changed",
+            "plan_execution_completed",
+        ]
+    );
+    let audit_json = serde_json::to_string(&events).expect("events serialize");
+    assert!(!audit_json.contains("objective"));
+    assert!(controller
+        .task_run()
+        .attempts
+        .last()
+        .unwrap()
+        .evidence_refs
+        .iter()
+        .any(|reference| reference.contains("plan_execution")));
 }
 
 #[test]

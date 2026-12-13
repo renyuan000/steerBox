@@ -11,7 +11,8 @@ use crate::budget_calculator::BudgetCalculator;
 use crate::domain::{
     AttemptLineageError, AttemptReason, AttemptStatus, BudgetKind, EventEnvelope,
     EventEnvelopeError, FailureCategory, GoalContract, LoopBudget, LoopRun, LoopStatus, LoopStep,
-    NoProgressTracker, RiskLevel, TaskRun, TaskRunStatus,
+    NoProgressTracker, PlanExecutionError, PlanExecutionStage, PlanExecutionState, PlanRevision,
+    RiskLevel, TaskRun, TaskRunStatus,
 };
 use crate::event_log::{EventLog, EventLogError};
 use crate::memory::{
@@ -85,6 +86,12 @@ pub enum LoopControllerError {
     Terminal,
     #[error("loop is paused")]
     Paused,
+    #[error("plan execution has not been started")]
+    PlanExecutionNotStarted,
+    #[error("plan execution has already been started")]
+    PlanExecutionAlreadyStarted,
+    #[error("plan execution failed: {0}")]
+    PlanExecution(#[from] PlanExecutionError),
     #[error("model adapter failed: {0}")]
     ModelAdapter(#[from] ModelAdapterError),
     #[error("model routing failed: {0}")]
@@ -197,6 +204,7 @@ pub struct ReadOnlyLoopController {
     approval_store: Option<ApprovalStore>,
     progress_sink: Option<ProgressSinkHolder>,
     command_inbox: Option<UserCommandInbox>,
+    plan_execution: Option<PlanExecutionState>,
     strategy: Option<StrategyDecision>,
     strategy_revision: u64,
 }
@@ -405,6 +413,7 @@ impl ReadOnlyLoopController {
             approval_store: None,
             progress_sink: None,
             command_inbox: None,
+            plan_execution: None,
             strategy: None,
             strategy_revision: 0,
         })
@@ -4554,6 +4563,10 @@ impl ReadOnlyLoopController {
                 | "model_adaptation_stopped"
                 | "loop_budget_exhausted"
                 | "no_progress_detected"
+                | "plan_execution_started"
+                | "plan_execution_stage_changed"
+                | "plan_execution_completed"
+                | "plan_execution_failed"
                 | "loop_failed"
         ) {
             if let Some(attempt) = self.task_run.attempts.iter_mut().find(|attempt| {
@@ -4577,6 +4590,72 @@ impl ReadOnlyLoopController {
 
     pub fn status(&self) -> LoopStatus {
         self.loop_run.status
+    }
+
+    pub fn plan_execution(&self) -> Option<&PlanExecutionState> {
+        self.plan_execution.as_ref()
+    }
+
+    pub fn begin_plan_execution(
+        &mut self,
+        plan_revision: PlanRevision,
+    ) -> Result<&PlanExecutionState, LoopControllerError> {
+        self.prepare_action()?;
+        if self.plan_execution.is_some() {
+            return Err(LoopControllerError::PlanExecutionAlreadyStarted);
+        }
+        let execution = PlanExecutionState::new(plan_revision)?;
+        self.append_model_event(
+            "plan_execution_started",
+            &format!("{}:plan_execution_started", self.loop_run.loop_run_id),
+            json!({
+                "plan_id": execution.plan_revision.plan_id,
+                "plan_revision": execution.plan_revision.revision,
+                "goal_revision": execution.plan_revision.goal_revision,
+                "stage": execution.stage,
+            }),
+        )?;
+        self.plan_execution = Some(execution);
+        self.plan_execution
+            .as_ref()
+            .ok_or(LoopControllerError::PlanExecutionNotStarted)
+    }
+
+    pub fn advance_plan_execution(
+        &mut self,
+        next_stage: PlanExecutionStage,
+    ) -> Result<&PlanExecutionState, LoopControllerError> {
+        self.prepare_action()?;
+        let current = self
+            .plan_execution
+            .as_ref()
+            .ok_or(LoopControllerError::PlanExecutionNotStarted)?;
+        let from_stage = current.stage;
+        let mut execution_snapshot = current.clone();
+        execution_snapshot.advance(next_stage)?;
+        let event_type = match execution_snapshot.stage {
+            PlanExecutionStage::Completed => "plan_execution_completed",
+            PlanExecutionStage::Failed => "plan_execution_failed",
+            _ => "plan_execution_stage_changed",
+        };
+        self.append_model_event(
+            event_type,
+            &format!(
+                "{}:plan_execution:{}",
+                self.loop_run.loop_run_id, execution_snapshot.object_version
+            ),
+            json!({
+                "plan_id": execution_snapshot.plan_revision.plan_id,
+                "plan_revision": execution_snapshot.plan_revision.revision,
+                "from_stage": from_stage,
+                "to_stage": execution_snapshot.stage,
+                "object_version": execution_snapshot.object_version,
+            }),
+        )?;
+        self.plan_execution = Some(execution_snapshot);
+        self.plan_execution
+            .as_ref()
+            .ok_or(LoopControllerError::PlanExecutionNotStarted)
     }
 
     fn report_progress(

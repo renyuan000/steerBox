@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use steerbox::domain::{
     BoardColumn, BudgetKind, EventEnvelope, EventEnvelopeError, FailureCategory, GoalContract,
     GoalRevision, HumanSteeringMode, LessonCandidate, LoopBudget, LoopRun, LoopStep,
-    LoopStepStatus, NoProgressTracker, PlanRevision, RevisionError, RevisionStatus, RiskLevel,
-    Task, TaskState, ToolCallRecord, ToolUseErrorEvent,
+    LoopStepStatus, NoProgressTracker, PlanExecutionStage, PlanExecutionState, PlanRevision,
+    RevisionError, RevisionStatus, RiskLevel, Task, TaskState, ToolCallRecord, ToolUseErrorEvent,
 };
 use steerbox::event_log::EventLog;
 use steerbox::runtime_config::{ConfigError, RuntimeConfig};
@@ -209,6 +209,63 @@ fn revision_links_and_plan_validity_fail_closed() {
     assert!(plan.is_valid_for_goal_revision(2));
     plan.invalidate().expect("active plan invalidates");
     assert!(!plan.is_valid_for_goal_revision(2));
+}
+
+#[test]
+fn plan_execution_advances_only_through_plan_execute_verify_and_terminal_states() {
+    let plan = PlanRevision::initial("plan-stage-1", "goal-stage-1", 1);
+    let mut execution = PlanExecutionState::new(plan).expect("execution starts in planning");
+    assert_eq!(execution.stage, PlanExecutionStage::Planning);
+
+    execution
+        .advance(PlanExecutionStage::Executing)
+        .expect("planning advances to execution");
+    execution
+        .advance(PlanExecutionStage::Verifying)
+        .expect("execution advances to verification");
+    execution
+        .advance(PlanExecutionStage::Completed)
+        .expect("verification completes plan");
+    let completed = execution.clone();
+    assert!(execution.is_terminal());
+    assert!(execution.advance(PlanExecutionStage::Failed).is_err());
+    assert_eq!(execution, completed);
+
+    let mut failed = PlanExecutionState::new(PlanRevision::initial(
+        "plan-stage-fail",
+        "goal-stage-fail",
+        1,
+    ))
+    .unwrap();
+    failed
+        .advance(PlanExecutionStage::Failed)
+        .expect("an active plan can fail closed");
+    let failed_state = failed.clone();
+    assert!(failed.is_terminal());
+    assert!(failed.advance(PlanExecutionStage::Executing).is_err());
+    assert_eq!(failed, failed_state);
+}
+
+#[test]
+fn plan_execution_rejects_invalid_or_stale_plan_revisions() {
+    let mut invalid = PlanRevision::initial("plan-stage-invalid", "goal-stage-invalid", 1);
+    invalid.invalidate().expect("plan invalidates");
+    assert!(PlanExecutionState::new(invalid).is_err());
+
+    let mut execution = PlanExecutionState::new(PlanRevision::initial(
+        "plan-stage-serialization",
+        "goal-stage-serialization",
+        2,
+    ))
+    .unwrap();
+    execution.advance(PlanExecutionStage::Executing).unwrap();
+    let encoded = serde_json::to_string(&execution).expect("stage state serializes");
+    let decoded: PlanExecutionState =
+        serde_json::from_str(&encoded).expect("stage state deserializes");
+    assert_eq!(decoded, execution);
+    let mut unknown = serde_json::to_value(&execution).unwrap();
+    unknown["unexpected"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<PlanExecutionState>(unknown).is_err());
 }
 
 #[test]
