@@ -227,6 +227,10 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
     )
     .expect("loop starts");
     let plan = PlanRevision::initial("plan-stage", "goal-plan-stage", 1);
+    assert!(controller
+        .begin_plan_execution(PlanRevision::initial("other-plan", "other-goal", 1))
+        .is_err());
+    assert!(controller.plan_execution().is_none());
 
     assert!(controller
         .advance_plan_execution(PlanExecutionStage::Executing)
@@ -234,12 +238,15 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
     controller
         .begin_plan_execution(plan)
         .expect("plan execution starts");
+    assert!(controller.complete().is_err());
     controller
         .advance_plan_execution(PlanExecutionStage::Executing)
         .expect("plan enters execution");
+    assert!(controller.complete().is_err());
     controller
         .advance_plan_execution(PlanExecutionStage::Verifying)
         .expect("plan enters verification");
+    assert!(controller.complete().is_err());
     controller
         .advance_plan_execution(PlanExecutionStage::Completed)
         .expect("plan completes");
@@ -278,6 +285,7 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
         .evidence_refs
         .iter()
         .any(|reference| reference.contains("plan_execution")));
+    controller.complete().expect("verified plan can finish");
 }
 
 #[test]

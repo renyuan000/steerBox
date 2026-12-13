@@ -26,7 +26,7 @@ use steerbox::stream_reporter::StreamReporter;
 use steerbox::tool_call_store::{ToolCallRecordStore, ToolCallStoreError};
 use steerbox::tool_registry::{SideEffectClass, ToolProfile, ToolRegistry};
 use steerbox::user_command_inbox::{UserCommand, UserCommandEntry, UserCommandInbox};
-use steerbox::workspace_edit::{edit_markdown, verify_markdown_links};
+use steerbox::workspace_edit::{edit_markdown, verify_markdown_links, WorkspaceEditError};
 
 mod approval_cli;
 mod provider_cli;
@@ -649,10 +649,20 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 approved,
             ) {
                 Ok(edit) => edit,
-                Err(
-                    error @ steerbox::workspace_edit::WorkspaceEditError::ExpectedContentMismatch,
-                ) => {
-                    // The comparison precedes publication. An I/O error may not.
+                Err(error) => {
+                    let reason = match &error {
+                        WorkspaceEditError::ExpectedContentMismatch => "expected_content_mismatch",
+                        WorkspaceEditError::NotMarkdown(_) => "not_markdown",
+                        WorkspaceEditError::OutOfScope(_) => "out_of_scope",
+                        WorkspaceEditError::InvalidPath(_) => "invalid_path",
+                        WorkspaceEditError::SymbolicLink(_) => "symbolic_link",
+                        WorkspaceEditError::OutsideWorkspaceResolved(_) => "outside_workspace",
+                        WorkspaceEditError::NotRegularFile(_) => "not_regular_file",
+                        // Publication may already have happened, or approval is pending.
+                        WorkspaceEditError::Io { .. } | WorkspaceEditError::ApprovalRequired => {
+                            return Err(error.into());
+                        }
+                    };
                     let close = (|| -> Result<(), Box<dyn Error>> {
                         plan.advance(PlanExecutionStage::Failed)?;
                         append_runtime_event(
@@ -664,7 +674,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                             &goal_id,
                             &loop_run_id,
                             Some(&step_id),
-                            serde_json::json!({"phase":"act","reason":"expected_content_mismatch"}),
+                            serde_json::json!({"phase":"act","reason":reason}),
                         )?;
                         append_runtime_event(
                             &mut log,
@@ -686,7 +696,6 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     }
                     return Err(error.into());
                 }
-                Err(error) => return Err(error.into()),
             };
             let side_effect_id = format!("{step_id}:side-effect");
             SideEffectLedger::open(config.side_effects_path()).append(&SideEffectRecord {

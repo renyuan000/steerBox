@@ -100,6 +100,8 @@ pub enum LoopControllerError {
     PlanExecutionNotStarted,
     #[error("plan execution has already been started")]
     PlanExecutionAlreadyStarted,
+    #[error("cannot complete loop while plan is {0:?}")]
+    PlanNotCompleted(PlanExecutionStage),
     #[error("plan execution failed: {0}")]
     PlanExecution(#[from] PlanExecutionError),
     #[error("model adapter failed: {0}")]
@@ -1406,6 +1408,11 @@ impl ReadOnlyLoopController {
 
     pub fn complete(&mut self) -> Result<LoopRun, LoopControllerError> {
         self.prepare_action()?;
+        if let Some(plan) = &self.plan_execution {
+            if plan.stage != PlanExecutionStage::Completed {
+                return Err(LoopControllerError::PlanNotCompleted(plan.stage));
+            }
+        }
         let attempt_id = self
             .current_attempt_id()
             .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?
@@ -4805,6 +4812,9 @@ impl ReadOnlyLoopController {
         self.prepare_action()?;
         if self.plan_execution.is_some() {
             return Err(LoopControllerError::PlanExecutionAlreadyStarted);
+        }
+        if plan_revision.goal_id != self.goal.goal_id {
+            return Err(PlanExecutionError::InvalidPlanRevision.into());
         }
         let execution = PlanExecutionState::new(plan_revision)?;
         self.append_model_event(
