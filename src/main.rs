@@ -84,6 +84,24 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 "\n运行说明\n- ✅ 启用表示允许路由选择，不代表自动批准。\n- 按需能力不会因展示而启动；详细调用记录进入 EventLog。"
             );
         }
+        (Some("approval"), Some("model")) => {
+            let config = RuntimeConfig::load(args.next().ok_or("missing config path")?)?;
+            let option = args.next();
+            let value = args.next();
+            if args.next().is_some() {
+                return Err("unexpected approval model argument".into());
+            }
+            let profile = match (option.as_deref(), value.as_deref()) {
+                (None, None) => steerbox::approval_model::current(&config)?,
+                (Some("--set"), Some(id)) => steerbox::approval_model::select(&config, Some(id))?,
+                (Some("--clear"), None) => steerbox::approval_model::select(&config, None)?,
+                _ => return Err("expected --set <model_id> or --clear".into()),
+            };
+            println!(
+                "approval_model={}",
+                profile.map_or("unset", |p| p.model_id.as_str())
+            );
+        }
         (Some("tool"), Some("search")) => {
             let query = args.collect::<Vec<_>>().join(" ");
             let registry = ToolRegistry::baseline()?;
@@ -785,6 +803,7 @@ fn print_usage() {
     eprintln!("  steerbox config validate <config.json>");
     eprintln!("  steerbox tool list");
     eprintln!("  steerbox tool search <query>");
+    eprintln!("  steerbox approval model <config.json> [--set <model_id> | --clear]");
     eprintln!("  steerbox event list <config.json> [offset limit]");
     eprintln!("  steerbox event append <config.json> <event_type> <aggregate_type> <aggregate_id> <event_id> <correlation_id> [payload_json]");
     eprintln!("  steerbox execution list <config.json>");

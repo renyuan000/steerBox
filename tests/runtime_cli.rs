@@ -21,6 +21,55 @@ fn project_ref() -> String {
     format!("cli-e2e-{nonce}")
 }
 
+#[test]
+fn approval_cli_switches_registered_reviewers_and_rejects_invalid_selection() {
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let directory = tempfile::Builder::new()
+        .prefix("approval-model-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = directory.path().file_name().unwrap().to_str().unwrap();
+    let config = RuntimeConfig::from_json_str(&serde_json::json!({
+        "schema_version": 1,
+        "project_ref": project,
+        "data_root": directory.path(),
+        "model_profiles": [
+            {"model_id":"review-a", "provider":"relay-a", "endpoint":"https://a.example.test/v1", "capabilities":["text"]},
+            {"model_id":"review-b", "provider":"relay-b", "endpoint":"https://b.example.test/v1", "capabilities":["text"]},
+            {"model_id":"image-only", "provider":"relay-b", "endpoint":"https://b.example.test/v1", "capabilities":["vision"]}
+        ]
+    }).to_string()).unwrap();
+    let config_path = config.config_path();
+    config.write_json(&config_path).unwrap();
+    let invoke = |options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .args(["approval", "model"])
+            .arg(&config_path)
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    let check = |options: &[&str], expected: &str| {
+        let output = invoke(options);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+    };
+    check(&[], "approval_model=unset");
+    check(&["--set", "review-a"], "approval_model=review-a");
+    check(&["--set", "review-b"], "approval_model=review-b");
+    for invalid in ["missing", "image-only"] {
+        assert!(!invoke(&["--set", invalid]).status.success());
+        check(&[], "approval_model=review-b");
+    }
+    check(&["--clear"], "approval_model=unset");
+    check(&[], "approval_model=unset");
+    assert!(!config.model_calls_path().exists());
+}
+
 fn model_call_record(id: &str) -> ModelCallRecord {
     ModelCallRecord {
         model_call_id: id.into(),

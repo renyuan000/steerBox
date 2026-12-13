@@ -92,6 +92,10 @@ Chat/Responses 使用 Bearer，Messages 使用 `x-api-key`；自定义认证头/
 
 ## 中转成本与缓存计量
 
+审批模型选择可通过 `steerbox approval model <config.json> --set <model_id>` 切换。
+省略选项可查看当前选择，`--clear` 清除选择。模型 ID 必须在项目配置中注册并支持文本。
+当前命令只保存项目本地选择。运行时向所选模型发起审批请求仍待接入。
+
 - `model_economics::usage_by_model` 按 `(provider_id, endpoint_id, model_id)` 汇总成功和失败调用，
   拒绝重复的 `model_call_id`。Chat 支持 `prompt_tokens_details.cached_tokens` 和中转字段
   `prompt_cache_hit_tokens`，两者冲突时读缓存量未知。Responses 读取 `input_tokens_details.cached_tokens`。

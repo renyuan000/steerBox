@@ -1,6 +1,7 @@
 pub mod adaptive_routing;
 pub mod anthropic_adapter;
 pub mod approval_contract;
+pub mod approval_model;
 pub mod audit_store;
 pub mod board_projection;
 pub mod budget_calculator;
