@@ -3481,6 +3481,38 @@ fn markdown_plan_cannot_succeed_on_missing_links_or_exhausted_budget() {
 }
 
 #[test]
+fn generic_plan_retains_host_managed_completion() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(directory.path().join("events.jsonl")).unwrap(),
+        GoalContract::new(
+            "goal",
+            "project",
+            "inspect repository",
+            Vec::new(),
+            Vec::new(),
+            vec!["completed".into()],
+        ),
+        "loop",
+        "task-run",
+        LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+    )
+    .unwrap();
+    controller
+        .begin_plan_execution(PlanRevision::initial("generic", "goal", 1))
+        .unwrap();
+    for stage in [
+        PlanExecutionStage::Executing,
+        PlanExecutionStage::Verifying,
+        PlanExecutionStage::Completed,
+    ] {
+        controller.advance_plan_execution(stage).unwrap();
+    }
+    assert_eq!(controller.complete().unwrap().status, LoopStatus::Completed);
+    assert_eq!(controller.budget().tool_calls_used, 0);
+}
+
+#[test]
 fn failed_plan_cannot_complete_or_be_replaced() {
     let directory = tempfile::tempdir().expect("test directory creates");
     let mut controller = ReadOnlyLoopController::start(

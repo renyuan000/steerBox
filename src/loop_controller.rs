@@ -4926,7 +4926,10 @@ impl ReadOnlyLoopController {
         let from_stage = current.stage;
         let mut execution_snapshot = current.clone();
         execution_snapshot.advance(next_stage)?;
-        if next_stage == PlanExecutionStage::Completed && verification_sequence.is_none() {
+        if next_stage == PlanExecutionStage::Completed
+            && self.markdown_plan_target.is_some()
+            && verification_sequence.is_none()
+        {
             return Err(LoopControllerError::PlanVerificationRequired);
         }
         let event_type = match execution_snapshot.stage {
