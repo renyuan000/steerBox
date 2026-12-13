@@ -3,6 +3,7 @@ use super::*;
 use crate::anthropic_adapter::{AnthropicHeaders, AnthropicTransportError};
 use crate::http_transport::HttpAnthropicTransport;
 use crate::provider_recovery::RecoveryGap;
+use crate::user_command_inbox::UserCommandInbox;
 use serde_json::json;
 use std::time::Instant;
 
@@ -120,6 +121,7 @@ impl ForegroundRecoveryProviderRun {
         let deadline = Instant::now() + self.total_timeout;
         let Self { inner, config, .. } = self;
         reject_reused_run_identity(&events, &model_calls, &inner.request)?;
+        let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         let tool_calls = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;
         let request = inner.request.clone();
         let goal = GoalContract::new(
@@ -139,6 +141,7 @@ impl ForegroundRecoveryProviderRun {
             sink,
         )?
         .with_model_call_store(model_calls)
+        .with_command_inbox(inbox)
         .with_tool_call_store(tool_calls);
         let result = (|| {
             configure_reported_token_budget(&mut controller, inner.reported_token_limit)?;
@@ -192,6 +195,11 @@ impl ForegroundRecoveryProviderRun {
                         })
                     }
                     Err(error) => {
+                        if controller.status() == LoopStatus::Cancelled
+                            && matches!(error, LoopControllerError::Terminal)
+                        {
+                            return Err(ProviderRunError::Cancelled);
+                        }
                         let next_gap = match &error {
                             LoopControllerError::ModelAdapter(error) => {
                                 RecoveryGap::from_error(error)

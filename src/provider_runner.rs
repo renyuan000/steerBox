@@ -33,6 +33,7 @@ use crate::stream_reporter::ProgressSink;
 use crate::tool_call_store::{ToolCallRecordStore, ToolCallStoreError};
 use crate::tool_executor::{ReadOnlyToolExecutor, WorkspaceToolExecutor};
 use crate::tool_registry::ToolRegistry;
+use crate::user_command_inbox::UserCommandInbox;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -501,6 +502,7 @@ impl ForegroundProviderRun {
         reject_reused_run_identity(&events, &model_calls, &self.request)?;
         let adapter = self.profile.build_openai_adapter(transport)?;
         let request = self.request;
+        let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         let tool_calls = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;
         let goal = GoalContract::new(
             &request.goal_id,
@@ -519,6 +521,7 @@ impl ForegroundProviderRun {
             sink,
         )?
         .with_model_call_store(model_calls)
+        .with_command_inbox(inbox)
         .with_tool_call_store(tool_calls);
         configure_reported_token_budget(&mut controller, self.reported_token_limit).or_else(
             |error| {
@@ -541,10 +544,7 @@ impl ForegroundProviderRun {
                 &self.route,
                 "step-1",
             )
-            .or_else(|error| {
-                controller.close_failed_foreground_run()?;
-                Err(error)
-            })?;
+            .map_err(|error| close_observation_error(&mut controller, error))?;
         Ok(ProviderRunOutcome {
             decision,
             loop_status: controller.status(),
@@ -567,6 +567,7 @@ impl ForegroundProviderRun {
         }
         reject_reused_run_identity(&events, &model_calls, &self.request)?;
         let request = self.request;
+        let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         let tool_calls = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;
         let goal = GoalContract::new(
             &request.goal_id,
@@ -585,6 +586,7 @@ impl ForegroundProviderRun {
             sink,
         )?
         .with_model_call_store(model_calls)
+        .with_command_inbox(inbox)
         .with_tool_call_store(tool_calls);
         configure_reported_token_budget(&mut controller, self.reported_token_limit).or_else(
             |error| {
@@ -615,10 +617,7 @@ impl ForegroundProviderRun {
                 &self.route,
                 "step-1",
             )
-            .or_else(|error| {
-                controller.close_failed_foreground_run()?;
-                Err(error)
-            })?;
+            .map_err(|error| close_observation_error(&mut controller, error))?;
         Ok(ProviderRunOutcome {
             decision,
             loop_status: controller.status(),
@@ -1005,6 +1004,22 @@ fn configure_reported_token_budget(
         controller.enable_reported_token_budget(limit)?;
     }
     Ok(())
+}
+
+fn close_observation_error(
+    controller: &mut ReadOnlyLoopController,
+    error: LoopControllerError,
+) -> ProviderRunError {
+    if controller.status() == LoopStatus::Cancelled
+        && matches!(error, LoopControllerError::Terminal)
+    {
+        return ProviderRunError::Cancelled;
+    }
+    controller
+        .close_failed_foreground_run()
+        .err()
+        .unwrap_or(error)
+        .into()
 }
 
 fn tool_call_store_path(events_path: &std::path::Path) -> PathBuf {

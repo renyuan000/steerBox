@@ -33,6 +33,23 @@ steerbox loop preflight-provider <与 provider 相同的参数>
 输入 objective/observation 仍是用户授权的数据，不能放入密钥或其它禁止外发内容。
 本片不交付生产流式、后台 worker、自动续跑、真实写入验收或完整 Phase 1。
 
+## 取消纯观察任务
+
+2026-12-14 起，普通单次调用和显式一次恢复都检查事件目录内的
+`commands.jsonl`。运行中可从另一个终端提交和查询取消请求。
+
+```text
+steerbox command cancel <config.json> <loop_run_id> <command_id> <actor_ref>
+steerbox command show <config.json> <command_id>
+steerbox execution show <config.json> <loop_run_id>
+```
+
+启动前已有的取消命令可阻止首次发送。开启一次恢复后，在重试安全边界前排入的
+取消命令可阻止下一次发送。正在执行的 HTTP 调用会继续等待返回。若没有下一个
+安全边界，命令可能保持 `pending`。用 `applied` 和执行状态 `cancelled` 确认取消生效。
+合成传输测试覆盖 Chat、Responses 和 Messages，见
+[取消回归](../tests/provider_response_recovery.rs)。
+
 ## 实施与验证计划
 
 1. 新增 `tests/provider_observation_cli.rs`：用独立 `/temp/steerbox/` 合成 runtime，

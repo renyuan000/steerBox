@@ -127,6 +127,7 @@ fn valid_json_cannot_override_truncated_or_unconfirmed_generation() {
 struct Sequence {
     replies: Rc<RefCell<VecDeque<Result<TransportResponse, TransportError>>>>,
     requests: Rc<RefCell<Vec<String>>>,
+    on_first_response: Option<Rc<dyn Fn()>>,
 }
 
 impl ProviderTransport for Sequence {
@@ -141,6 +142,11 @@ impl ProviderTransport for Sequence {
         assert!(!streaming);
         assert!(timeout <= Duration::from_secs(30));
         self.requests.borrow_mut().push(body.into());
+        if self.requests.borrow().len() == 1 {
+            if let Some(hook) = &self.on_first_response {
+                hook();
+            }
+        }
         self.replies
             .borrow_mut()
             .pop_front()
@@ -152,6 +158,7 @@ fn sequence(replies: Vec<Result<TransportResponse, TransportError>>) -> Sequence
     Sequence {
         replies: Rc::new(RefCell::new(replies.into())),
         requests: Rc::new(RefCell::new(Vec::new())),
+        on_first_response: None,
     }
 }
 
@@ -163,6 +170,85 @@ fn answer(decision: &str) -> Result<TransportResponse, TransportError> {
             &json!({"decision":decision,"summary":"fixture answer"}).to_string(),
         ),
     ))
+}
+
+#[test]
+fn queued_cancel_prevents_observation_recovery_send() {
+    use steerbox::execution_query::ExecutionQuery;
+    use steerbox::provider_runner::ProviderRunError;
+    use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
+
+    for protocol in [
+        "openai-compatible-chat",
+        "openai-responses",
+        "anthropic-messages",
+    ] {
+        for (recover, prestart) in [(false, true), (true, true), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let events = dir.path().join("events.jsonl");
+            let inbox = UserCommandInbox::open(dir.path().join("commands.jsonl"));
+            let submit = {
+                let inbox = inbox.clone();
+                move || {
+                    let cancel = UserCommand::new(
+                        "cancel",
+                        "fixture-user",
+                        "project",
+                        "goal",
+                        "task",
+                        "loop",
+                        CommandKind::Cancel,
+                        "cancel",
+                        json!({}),
+                    )
+                    .unwrap();
+                    inbox.submit(cancel).unwrap();
+                }
+            };
+            let mut transport = sequence(vec![Ok(TransportResponse::body(503, ""))]);
+            if prestart {
+                submit();
+            } else {
+                transport.on_first_response = Some(Rc::new(submit));
+            }
+            let mut cfg = config();
+            cfg.model_profiles[0].endpoint_protocol = protocol.into();
+            let log = EventLog::open(&events).unwrap();
+            let calls = ModelCallStore::open(dir.path().join("calls.jsonl")).unwrap();
+            let sink = StreamReporter::new(Vec::new());
+            let result = if recover {
+                let prepared =
+                    ForegroundProviderRun::prepare_recovering(&cfg, request(), 30_000).unwrap();
+                if protocol == "anthropic-messages" {
+                    prepared.run_anthropic_with_transport(transport.clone(), log, calls, sink)
+                } else {
+                    prepared.run_with_transport(transport.clone(), log, calls, sink)
+                }
+            } else {
+                let prepared = ForegroundProviderRun::prepare(&cfg, request()).unwrap();
+                if protocol == "anthropic-messages" {
+                    prepared.run_anthropic_with_transport(transport.clone(), log, calls, sink)
+                } else {
+                    prepared.run_with_transport(transport.clone(), log, calls, sink)
+                }
+            };
+            assert!(matches!(result, Err(ProviderRunError::Cancelled)));
+            assert_eq!(transport.requests.borrow().len(), usize::from(!prestart));
+            assert_eq!(
+                inbox.latest("cancel").unwrap().status,
+                CommandStatus::Applied
+            );
+            let events = EventLog::open(&events).unwrap();
+            let query = ExecutionQuery::from_event_log(&events).unwrap();
+            assert_eq!(query.record("loop").unwrap().status, LoopStatus::Cancelled);
+            assert!(!events.read_all().unwrap().iter().any(|event| {
+                matches!(
+                    event.event_type.as_str(),
+                    "model_recovery_planned" | "loop_failed"
+                )
+            }));
+        }
+    }
 }
 
 #[test]
