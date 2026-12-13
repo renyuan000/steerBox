@@ -386,6 +386,11 @@ fn event_read_only_history_probe() {
         .open(&path)
         .expect_err("probe identity must not be allowed to open history for writing");
     assert_eq!(direct_error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(matches!(
+        EventLog::open_for_append(&path),
+        Err(EventLogError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+    ));
+    assert_eq!(fs::read(&path).unwrap(), original);
     let mut log = EventLog::open(&path).unwrap();
     assert_eq!(log.read_all().unwrap(), vec![recorded.clone()]);
     assert_eq!(log.read_page(0, 1).unwrap(), vec![recorded.clone()]);

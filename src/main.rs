@@ -857,7 +857,7 @@ fn init_project(project_ref: String) -> Result<(), Box<dyn Error>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let log = EventLog::open(config.events_path())?;
+    let log = EventLog::open_for_append(config.events_path())?;
     let directory = std::fs::File::open(&config.data_root)?;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?

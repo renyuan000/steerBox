@@ -26,12 +26,24 @@ pub struct EventLog {
 
 impl EventLog {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EventLogError> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_with_access(path.as_ref(), false)
+    }
+
+    /// Validate history and check append access without writing a record.
+    pub fn open_for_append(path: impl AsRef<Path>) -> Result<Self, EventLogError> {
+        Self::open_with_access(path.as_ref(), true)
+    }
+
+    fn open_with_access(path: &Path, require_append: bool) -> Result<Self, EventLogError> {
+        let path = path.to_path_buf();
         let parent = AuditParent::open(&path, true)?
             .ok_or_else(|| event_io_error("parent open", io::ErrorKind::NotFound.into()))?;
-        // Existing histories need read access only. Creation is separately
-        // synchronized, then scanned through the same pinned parent directory.
+        // Query callers keep read-only access. Initialization also checks append.
         let file = match parent.open_read()? {
+            Some(file) if require_append => {
+                parent.open_append()?;
+                file
+            }
             Some(file) => file,
             None => {
                 let file = parent.open_append()?;
