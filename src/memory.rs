@@ -276,6 +276,15 @@ impl MemoryCandidate {
         log: &EventLog,
     ) -> Result<u64, MemoryReviewError> {
         let events = log.read_all().map_err(|_| MemoryReviewError::Read)?;
+        self.validate_review_snapshot(project_id, review_id, &events)
+    }
+
+    pub(crate) fn validate_review_snapshot(
+        &self,
+        project_id: &str,
+        review_id: &str,
+        events: &[EventEnvelope],
+    ) -> Result<u64, MemoryReviewError> {
         let mut matches = events
             .iter()
             .enumerate()
@@ -284,7 +293,7 @@ impl MemoryCandidate {
         if matches.next().is_some() {
             return Err(MemoryReviewError::InvalidReviewId);
         }
-        let expected = self.review_event(project_id, review_id, &events)?;
+        let expected = self.review_event(project_id, review_id, events)?;
         if event.schema_version != expected.schema_version
             || event.producer != expected.producer
             || event.event_type != expected.event_type

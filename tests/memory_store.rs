@@ -333,6 +333,200 @@ fn damaged_project_log_preserves_evidence_and_approval() {
     );
 }
 
+struct Snapshot {
+    dir: tempfile::TempDir,
+    goal: GoalContract,
+    log: EventLog,
+}
+
+impl Snapshot {
+    fn reopen() -> Self {
+        let mut f = PromotionFixture::new();
+        f.approve(ApprovalScope::Once);
+        f.promote().unwrap();
+        let dir = test_directory();
+        for name in ["events.jsonl", "memory.jsonl", "approvals.jsonl"] {
+            fs::copy(f.dir.path().join(name), dir.path().join(name)).unwrap();
+        }
+        let log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
+        Self {
+            dir,
+            goal: f.goal,
+            log,
+        }
+    }
+
+    fn lookup(
+        &self,
+    ) -> Result<steerbox::memory_store::AcceptedProjectMemory, MemoryPromotionError> {
+        MemoryStore::open(self.dir.path().join("memory.jsonl")).reconstruct_project_memory(
+            "promotion",
+            &self.goal,
+            &self.log,
+            &self.dir.path().join("approvals.jsonl"),
+        )
+    }
+
+    fn rows(&self, name: &str) -> Vec<serde_json::Value> {
+        fs::read_to_string(self.dir.path().join(name))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn reject(&self, name: &str, rows: &[serde_json::Value]) {
+        let mut bytes = String::new();
+        for row in rows {
+            bytes.push_str(&row.to_string());
+            bytes.push('\n');
+        }
+        let path = self.dir.path().join(name);
+        fs::write(&path, &bytes).unwrap();
+        assert!(self.lookup().is_err(), "accepted changed {name}");
+        assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(self.dir.path()).unwrap().count(), 3);
+    }
+}
+
+#[test]
+fn reconstruction_after_reopen_is_read_only_and_project_bound() {
+    let mut snapshot = Snapshot::reopen();
+    let files = || {
+        fs::read_dir(snapshot.dir.path())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = files();
+    let accepted = snapshot.lookup().unwrap();
+    assert_eq!(
+        accepted.candidate,
+        candidate("one", "private fixture claim")
+    );
+    assert_eq!(accepted.publication, snapshot.log.read_all().unwrap()[4]);
+    assert!(snapshot.lookup().is_ok());
+    snapshot.goal.project_id = "foreign".into();
+    assert!(snapshot.lookup().is_err());
+    assert_eq!(files(), before);
+    let missing = snapshot.dir.path().join("absent/approvals.jsonl");
+    snapshot.goal.project_id = accepted.candidate.project_id;
+    assert!(MemoryStore::open(snapshot.dir.path().join("memory.jsonl"))
+        .reconstruct_project_memory("promotion", &snapshot.goal, &snapshot.log, &missing)
+        .is_err());
+    assert!(!missing.parent().unwrap().exists());
+}
+
+#[test]
+fn reconstruction_requires_unique_ordered_events_and_exact_scope() {
+    let snapshot = Snapshot::reopen();
+    let name = "events.jsonl";
+    let original = snapshot.rows(name);
+    for index in 0..original.len() {
+        let mut rows = original.clone();
+        let mut duplicate = rows.remove(index);
+        snapshot.reject(name, &rows);
+        duplicate["sequence_no"] = 6.into();
+        let mut rows = original.clone();
+        rows.push(duplicate);
+        snapshot.reject(name, &rows);
+        let mut rows = original.clone();
+        rows[index]["project_id"] = "foreign".into();
+        snapshot.reject(name, &rows);
+    }
+    for index in 1..4 {
+        let mut rows = original.clone();
+        rows.swap(index, index + 1);
+        rows[index]["sequence_no"] = (index + 1).into();
+        rows[index + 1]["sequence_no"] = (index + 2).into();
+        snapshot.reject(name, &rows);
+    }
+    for (index, key, value) in [
+        (1, "status", "failed"),
+        (2, "decision", "allow"),
+        (3, "capability", "other"),
+        (4, "scope", "global"),
+        (4, "candidate_fingerprint", "stale"),
+        (4, "lifecycle_state", "active"),
+    ] {
+        let mut rows = original.clone();
+        rows[index]["payload"][key] = value.into();
+        snapshot.reject(name, &rows);
+    }
+    let mut rows = original.clone();
+    rows[2]["recorded_at"] = original[0]["recorded_at"].clone();
+    rows[2]["occurred_at"] = original[0]["occurred_at"].clone();
+    snapshot.reject(name, &rows);
+    let mut rows = original.clone();
+    rows[3]["step_id"] = "other".into();
+    rows[2]["step_id"] = "other".into();
+    snapshot.reject(name, &rows);
+    let mut rows = original.clone();
+    let mut alias = original[4].clone();
+    alias["event_id"] = "other".into();
+    alias["sequence_no"] = 6.into();
+    rows.push(alias);
+    snapshot.reject(name, &rows);
+}
+
+#[test]
+fn reconstruction_requires_exact_consumed_once_history() {
+    let snapshot = Snapshot::reopen();
+    let name = "approvals.jsonl";
+    let original = snapshot.rows(name);
+    for index in 0..3 {
+        let mut rows = original.clone();
+        rows.remove(index);
+        snapshot.reject(name, &rows);
+    }
+    let mut rows = original.clone();
+    rows.push(original[2].clone());
+    snapshot.reject(name, &rows);
+    let mut rows = original.clone();
+    rows.swap(1, 2);
+    snapshot.reject(name, &rows);
+    for field in [
+        "project_id",
+        "task_run_id",
+        "session_id",
+        "tool_id",
+        "capability",
+        "data_class",
+        "summary",
+    ] {
+        let mut rows = original.clone();
+        for row in &mut rows {
+            row["request"][field] = "other".into();
+        }
+        snapshot.reject(name, &rows);
+    }
+    let mut rows = original.clone();
+    for row in &mut rows[1..] {
+        row["scope"] = serde_json::json!(ApprovalScope::Session);
+    }
+    snapshot.reject(name, &rows);
+    let mut rows = original.clone();
+    for row in &mut rows[1..] {
+        row["resolved_at"] = original[0]["request"]["expires_at"].clone();
+    }
+    snapshot.reject(name, &rows);
+}
+
+#[test]
+fn reconstruction_rejects_missing_duplicate_stale_or_unsealed_candidate() {
+    let snapshot = Snapshot::reopen();
+    let name = "memory.jsonl";
+    let rows = snapshot.rows(name);
+    snapshot.reject(name, &[]);
+    snapshot.reject(name, &[rows[0].clone(), rows[0].clone()]);
+    snapshot.reject(name, &[serde_json::json!(candidate("one", "changed"))]);
+    fs::write(snapshot.dir.path().join(name), rows[0].to_string()).unwrap();
+    assert!(snapshot.lookup().is_err());
+}
+
 fn candidate(candidate_id: &str, summary: &str) -> MemoryCandidate {
     MemoryCandidate::new(
         candidate_id,

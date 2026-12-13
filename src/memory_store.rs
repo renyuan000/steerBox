@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use crate::tool_registry::PROJECT_MEMORY_PROMOTION_TOOL;
+mod reconstruction;
+pub use reconstruction::AcceptedProjectMemory;
 const PROMOTION_APPROVAL_SUMMARY: &str = "Accept one reviewed project memory candidate";
 
 /// IDs supplied by the trusted host for one explicit promotion.
@@ -47,6 +49,8 @@ pub enum MemoryPromotionError {
         "approval was consumed but publication was not acknowledged; reconcile the project log"
     )]
     PublicationUncertain,
+    #[error("project memory evidence is missing, ambiguous, or inconsistent")]
+    InvalidEvidence,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -206,6 +210,47 @@ impl MemoryStore {
             return Err(MemoryPromotionError::ApprovalRequired);
         }
 
+        let (intent, event) = Self::promotion_events(
+            promotion,
+            goal,
+            request,
+            &fingerprint,
+            review_sequence,
+            &capability,
+        )?;
+        // Keep a pending request retryable. Persist the policy gate before spending the grant.
+        gate.record_decision(log, request, &policy)
+            .map_err(|_| MemoryPromotionError::Audit)?;
+        log.append(intent)
+            .map_err(|_| MemoryPromotionError::Audit)?;
+        if !approvals
+            .consume(bound)
+            .map_err(|_| MemoryPromotionError::ApprovalStorage)?
+        {
+            return Err(MemoryPromotionError::ApprovalRequired);
+        }
+        let consumed = approvals
+            .read_all()
+            .map_err(|_| MemoryPromotionError::PublicationUncertain)?;
+        if !consumed.iter().any(|current| {
+            current.request == *bound
+                && current.scope == Some(ApprovalScope::Once)
+                && current.status == ApprovalStatus::Consumed
+        }) {
+            return Err(MemoryPromotionError::ApprovalRequired);
+        }
+        log.append(event)
+            .map_err(|_| MemoryPromotionError::PublicationUncertain)
+    }
+
+    fn promotion_events(
+        promotion: &ProjectMemoryPromotion<'_>,
+        goal: &GoalContract,
+        request: &PolicyRequest,
+        fingerprint: &str,
+        review_sequence: u64,
+        capability: &str,
+    ) -> Result<(EventEnvelope, EventEnvelope), MemoryPromotionError> {
         let mut intent = EventEnvelope::new(
             "memory_promotion",
             format!("{}:memory_promotion_requested", promotion.promotion_id),
@@ -252,38 +297,14 @@ impl MemoryStore {
         event.project_id = Some(goal.project_id.clone());
         event.causation_id = Some(intent.event_id.clone());
 
-        // Keep a pending request retryable. Persist the policy gate before spending the grant.
-        gate.record_decision(log, request, &policy)
-            .map_err(|_| MemoryPromotionError::Audit)?;
-        log.append(intent)
-            .map_err(|_| MemoryPromotionError::Audit)?;
-        if !approvals
-            .consume(bound)
-            .map_err(|_| MemoryPromotionError::ApprovalStorage)?
-        {
-            return Err(MemoryPromotionError::ApprovalRequired);
-        }
-        let consumed = approvals
-            .read_all()
-            .map_err(|_| MemoryPromotionError::PublicationUncertain)?;
-        if !consumed.iter().any(|current| {
-            current.request == *bound
-                && current.scope == Some(ApprovalScope::Once)
-                && current.status == ApprovalStatus::Consumed
-        }) {
-            return Err(MemoryPromotionError::ApprovalRequired);
-        }
-        log.append(event)
-            .map_err(|_| MemoryPromotionError::PublicationUncertain)
+        Ok((intent, event))
     }
 
-    fn promotion_binding(
-        &self,
+    fn validate_promotion_scope(
         promotion: &ProjectMemoryPromotion<'_>,
         goal: &GoalContract,
         request: &PolicyRequest,
-        log: &EventLog,
-    ) -> Result<(String, u64, String), MemoryPromotionError> {
+    ) -> Result<(), MemoryPromotionError> {
         if request.project_id != goal.project_id
             || request.goal_id != goal.goal_id
             || request.human_steering_mode != goal.human_steering_mode
@@ -306,6 +327,17 @@ impl MemoryStore {
         {
             return Err(MemoryPromotionError::InvalidScope);
         }
+        Ok(())
+    }
+
+    fn promotion_binding(
+        &self,
+        promotion: &ProjectMemoryPromotion<'_>,
+        goal: &GoalContract,
+        request: &PolicyRequest,
+        log: &EventLog,
+    ) -> Result<(String, u64, String), MemoryPromotionError> {
+        Self::validate_promotion_scope(promotion, goal, request)?;
         let candidate = self
             .read_all_unlocked()?
             .into_iter()
@@ -316,25 +348,32 @@ impl MemoryStore {
             .ok_or(MemoryPromotionError::CandidateNotFound)?;
         let promoted_id = format!("{}:memory_promoted", promotion.promotion_id);
         let intent_id = format!("{}:memory_promotion_requested", promotion.promotion_id);
+        let events = log.read_all().map_err(|_| MemoryPromotionError::Audit)?;
         if request.policy_event_id == promoted_id
             || request.policy_event_id == intent_id
-            || log
-                .read_all()
-                .map_err(|_| MemoryPromotionError::Audit)?
-                .iter()
-                .any(|event| {
-                    event.event_id == request.policy_event_id
-                        || event.event_id == intent_id
-                        || event.event_id == promoted_id
-                        || (event.event_type == "memory_promoted"
-                            && event.project_id.as_deref() == Some(goal.project_id.as_str())
-                            && event.payload["candidate_id"] == promotion.candidate_id)
-                })
+            || events.iter().any(|event| {
+                event.event_id == request.policy_event_id
+                    || event.event_id == intent_id
+                    || event.event_id == promoted_id
+                    || (event.event_type == "memory_promoted"
+                        && event.project_id.as_deref() == Some(goal.project_id.as_str())
+                        && event.payload["candidate_id"] == promotion.candidate_id)
+            })
         {
             return Err(MemoryPromotionError::Replay);
         }
+        Self::review_binding(&candidate, promotion, goal, request, &events)
+    }
+
+    fn review_binding(
+        candidate: &MemoryCandidate,
+        promotion: &ProjectMemoryPromotion<'_>,
+        goal: &GoalContract,
+        request: &PolicyRequest,
+        events: &[EventEnvelope],
+    ) -> Result<(String, u64, String), MemoryPromotionError> {
         let review_sequence =
-            candidate.validate_passing_review(&goal.project_id, promotion.review_id, log)?;
+            candidate.validate_review_snapshot(&goal.project_id, promotion.review_id, events)?;
         let fingerprint = candidate.fingerprint().map_err(MemoryReviewError::from)?;
         let binding = serde_json::to_vec(&json!({
             "request": request,
