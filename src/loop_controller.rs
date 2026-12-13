@@ -5229,6 +5229,41 @@ impl ReadOnlyLoopController {
                 continue;
             }
 
+            if command
+                .expected_object_version
+                .is_some_and(|expected| expected != self.loop_run.object_version)
+            {
+                inbox.update_status(&command.command_id, CommandStatus::Conflict)?;
+                self.append_model_event(
+                    "user_command_rejected",
+                    &format!("{}:conflict", command.command_id),
+                    json!({
+                        "command_id": command.command_id,
+                        "reason": "version conflict",
+                        "expected_object_version": command.expected_object_version,
+                        "object_version": self.loop_run.object_version,
+                    }),
+                )?;
+                counts.rejected_count += 1;
+                continue;
+            }
+            let transition_allowed = match command.command_kind {
+                CommandKind::Pause => self.loop_run.status == LoopStatus::Running,
+                CommandKind::Resume => self.loop_run.status == LoopStatus::Paused,
+                CommandKind::Cancel => !self.loop_run.is_terminal(),
+                _ => true,
+            };
+            if !transition_allowed {
+                inbox.update_status(&command.command_id, CommandStatus::Rejected)?;
+                self.append_model_event(
+                    "user_command_rejected",
+                    &format!("{}:rejected", command.command_id),
+                    json!({"command_id": command.command_id, "reason": "invalid loop transition"}),
+                )?;
+                counts.rejected_count += 1;
+                continue;
+            }
+
             let applied = match command.command_kind {
                 CommandKind::Pause => {
                     self.loop_run.pause();
@@ -5269,7 +5304,25 @@ impl ReadOnlyLoopController {
                     true
                 }
                 CommandKind::Cancel => {
+                    let attempt = self
+                        .current_attempt_id()
+                        .and_then(|id| self.task_run.attempt(id))
+                        .ok_or_else(|| {
+                            AttemptLineageError::AttemptNotFound("current_attempt_id".into())
+                        })?;
+                    if !attempt.status.is_terminal() {
+                        self.task_run.finish_attempt(
+                            &attempt.attempt_id.clone(),
+                            AttemptStatus::Cancelled,
+                            attempt.verification_status.clone(),
+                            attempt.artifact_refs.clone(),
+                            attempt.evidence_refs.clone(),
+                        )?;
+                    }
                     self.loop_run.cancel();
+                    self.task_run.status = TaskRunStatus::Cancelled;
+                    self.task_run.finished_at = self.loop_run.finished_at.clone();
+                    self.sync_task_run_budget();
                     self.append_model_event(
                         "loop_cancelled",
                         &format!("{}:cancelled", command.command_id),

@@ -399,6 +399,86 @@ fn execute(
 }
 
 #[test]
+fn queued_cancel_prevents_provider_calls_and_preserves_cancelled_projection() {
+    use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let inbox = UserCommandInbox::open(fixture.directory.path().join("commands.jsonl"));
+        let command = UserCommand::new(
+            "cancel",
+            "operator",
+            "project",
+            "goal",
+            "task",
+            "loop",
+            CommandKind::Cancel,
+            "correlation",
+            json!({}),
+        )
+        .unwrap();
+        let mut stale = command.clone();
+        stale.command_id = "stale".into();
+        stale.expected_object_version = Some(99);
+        inbox.submit(stale).unwrap();
+        inbox.submit(command).unwrap();
+        let script = Script::new(vec![decision("complete_loop")]);
+        assert!(matches!(
+            execute(&fixture, provider, &script, 2, None),
+            Err(ProviderRunError::Cancelled)
+        ));
+        assert_eq!(
+            inbox.latest("stale").unwrap().status,
+            CommandStatus::Conflict
+        );
+        assert_eq!(script.calls.get(), 0);
+        assert_eq!(
+            inbox.latest("cancel").unwrap().status,
+            CommandStatus::Applied
+        );
+        fixture.assert_projection(LoopStatus::Cancelled, &[]);
+        assert!(fixture.events().read_all().unwrap().iter().all(|event| {
+            !matches!(event.event_type.as_str(), "loop_failed" | "loop_completed")
+        }));
+        fixture.assert_unchanged();
+    }
+}
+
+#[test]
+fn cancellation_during_transport_stops_before_next_tool_or_model_call() {
+    use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let inbox = UserCommandInbox::open(fixture.directory.path().join("commands.jsonl"));
+        let producer = inbox.clone();
+        let mut script = Script::new(vec![action(&fixture.workspace), decision("complete_loop")]);
+        script.hook = Some(Box::new(move || {
+            let cancel = UserCommand::new(
+                "stop",
+                "operator",
+                "project",
+                "goal",
+                "task",
+                "loop",
+                CommandKind::Cancel,
+                "correlation",
+                json!({}),
+            )
+            .unwrap();
+            producer.submit(cancel).unwrap();
+        }));
+        assert!(matches!(
+            execute(&fixture, provider, &script, 2, None),
+            Err(ProviderRunError::Cancelled)
+        ));
+        assert_eq!(script.calls.get(), 1);
+        assert_eq!(inbox.latest("stop").unwrap().status, CommandStatus::Applied);
+        assert!(fixture.tools().is_empty());
+        fixture.assert_projection(LoopStatus::Cancelled, &[("step-1", LoopStepStatus::Failed)]);
+        fixture.assert_unchanged();
+    }
+}
+
+#[test]
 fn readonly_provider_loop_exposes_caller_owned_configuration() {
     let directory = tempfile::tempdir().unwrap();
     let run = BoundedReadOnlyRunConfig {

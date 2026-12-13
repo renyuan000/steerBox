@@ -27,6 +27,7 @@ pub enum CommandStatus {
     Classified,
     Applied,
     Rejected,
+    Conflict,
     Expired,
     WaitingHuman,
     Superseded,

@@ -4,6 +4,7 @@ use crate::http_transport::HttpAnthropicTransport;
 use crate::loop_controller::{ModelActionRuntime, ResolvedModelLoopOutcome};
 use crate::model_contracts::ModelActionEnvelope;
 use crate::task_features::{BlastRadius, ProfessionalDomain, TaskFeatures};
+use crate::user_command_inbox::UserCommandInbox;
 use serde_json::{json, Value};
 use std::path::{Component, Path};
 
@@ -185,6 +186,7 @@ impl BoundedReadOnlyProviderRun {
         sink: S,
     ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
         let tools = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;
+        let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         let request = &self.inner.request;
         let mut goal = GoalContract::new(
             &request.goal_id,
@@ -207,6 +209,7 @@ impl BoundedReadOnlyProviderRun {
             sink,
         )?
         .with_model_call_store(calls)
+        .with_command_inbox(inbox)
         .with_tool_call_store(tools);
         let result = (|| {
             controller.select_strategy(
@@ -257,6 +260,15 @@ impl BoundedReadOnlyProviderRun {
             })
         })();
         result.map_err(|error| match controller.close_failed_foreground_run() {
+            Ok(())
+                if controller.status() == LoopStatus::Cancelled
+                    && matches!(
+                        error,
+                        ProviderRunError::Controller(LoopControllerError::Terminal)
+                    ) =>
+            {
+                ProviderRunError::Cancelled
+            }
             Ok(()) => error,
             Err(close_error) => match error {
                 ProviderRunError::Controller(
@@ -440,6 +452,7 @@ fn validate_stores(
     let mut tools_lock = tools.as_os_str().to_os_string();
     tools_lock.push(".lock");
     let mut paths = vec![event_path.to_path_buf(), tools, PathBuf::from(tools_lock)];
+    paths.push(event_path.with_file_name("commands.jsonl"));
     paths.extend(ModelCallStore::storage_paths_for(calls_path));
     paths.extend(projection.map(Path::to_path_buf));
     let workspace =

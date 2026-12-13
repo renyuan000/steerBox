@@ -2715,7 +2715,10 @@ fn cancel_command_stops_loop_at_safe_boundary_without_logging_payload() {
         CommandKind::Cancel,
     );
     command.payload = serde_json::json!({"reason": "stop", "note": "safe"});
+    let mut duplicate = command.clone();
+    duplicate.command_id = "cancel-2".into();
     inbox.submit(command).expect("cancel command submits");
+    inbox.submit(duplicate).unwrap();
     let goal = GoalContract::new(
         "goal-cancel",
         "project-cancel",
@@ -2746,6 +2749,28 @@ fn cancel_command_stops_loop_at_safe_boundary_without_logging_payload() {
             .expect("cancel status exists")
             .status,
         CommandStatus::Applied
+    );
+    assert_eq!(controller.task_run().status, TaskRunStatus::Cancelled);
+    assert!(controller.task_run().finished_at.is_some());
+    let attempt = controller.task_run().attempts.last().unwrap();
+    assert_eq!(attempt.status, AttemptStatus::Cancelled);
+    assert!(attempt.finished_at.is_some());
+    assert_eq!(
+        inbox.latest("cancel-2").unwrap().status,
+        CommandStatus::Rejected
+    );
+    let events = EventLog::open(&events_path).unwrap().read_all().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "loop_cancelled")
+            .count(),
+        1
+    );
+    let state = steerbox::state_store::StateStore::rebuild(&events).unwrap();
+    assert_eq!(
+        state.loop_run("loop-cancel").unwrap().status,
+        LoopStatus::Cancelled
     );
     let encoded = fs::read_to_string(events_path).expect("events readable");
     assert!(!encoded.contains("safe"));

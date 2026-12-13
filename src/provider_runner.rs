@@ -72,6 +72,8 @@ pub enum ProviderRunError {
     TransportBuild,
     #[error("provider run identity already exists in caller-supplied history")]
     DuplicateRunIdentity,
+    #[error("foreground provider run cancelled at a safe boundary")]
+    Cancelled,
     #[error("provider run history could not be checked safely")]
     RunHistoryUnavailable,
     #[error("bounded Markdown run did not reach a completed decision")]

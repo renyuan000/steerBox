@@ -485,7 +485,7 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 | V14 Run Summary | 已验证最小切片 | `tests/audit_store.rs`、`tests/runtime_cli.rs`；完整 task/attempt/evidence 反查仍待实现 |
 | V15 Task 状态迁移 | 已验证最小切片 | `tests/domain_contracts.rs`；TaskRun/Attempt 命令 lineage 仍待实现 |
 | V16 BoardProjection | 已验证最小切片 | `tests/board_projection.rs`、`tests/runtime_cli.rs`；依赖和完整 Attempt 投影仍待实现 |
-| V17 Command 幂等与版本冲突 | 已验证最小切片 | `tests/user_command_inbox.rs` 验证 command_id 幂等、冲突拒绝和状态去重；expected_object_version 冲突处理仍未实现 |
+| V17 Command 幂等与版本冲突 | 已验证最小切片 | `tests/user_command_inbox.rs` 验证 command_id 幂等和冲突拒绝。`tests/readonly_provider_loop.rs` 覆盖控制器消费命令时的 LoopRun 版本冲突和有效取消。其他目标类型与跨进程并发控制待验收 |
 | V20 Execution Strategy | 已验证最小库接线切片 | `tests/strategy_selector.rs`、`tests/budget_calculator.rs`、`tests/loop_strategy.rs`、`tests/loop_strategy_controls.rs`、`tests/strategy_audit_failure.rs`；纯选择/输入拒绝、审批前零动作、授权 clamp、同实例计数/重复历史保留、工具额度、pause/resume不解除审批及主审计失败不改变策略/预算/revision；补充审批事件写入失败尚无独立注入测试；验证频率仅需求元数据，自定义配置、审批解析、协作执行及策略恢复尚未实现 |
 | V21 Memory candidate metadata | 已验证领域与显式 controller 检索切片 | `tests/memory.rs`、`tests/loop_controller.rs`：schema/scope/provenance、摘要脱敏、稳定排序和 lifecycle 过滤；controller 校验当前 project 与指定 goal/task，记录 requested/filtered/used，Paused/terminal 或审计错误不返回候选。used=returned_metadata_only，不表示模型使用；事件不含摘要，返回值仍是候选 metadata。来源校验仅检查已授权输入集合的引用身份，不自动执行；不含 PolicyGate、prompt 注入或 promotion |
 | V24 Memory candidate persistence | 已验证 JSONL 与 catalog 加载切片 | `tests/memory_store.rs`：round-trip、缺失 JSONL 不创建该日志（可创建锁文件/父目录）、锁内重复 ID 拒绝、物理行 JSON/字段错误不回显摘要；`read_catalog()` 复用 insert，稳定过滤/排序并保留 lifecycle。当前整份加载 catalog，不是分页/向量检索；不自动解析 source events、promotion 或授权 |
