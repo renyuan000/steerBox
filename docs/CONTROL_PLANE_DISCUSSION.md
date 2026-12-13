@@ -52,7 +52,9 @@ created_at
 expires_at?
 ```
 
-命令处理必须产生可审计结果：`accepted`、`applied`、`rejected`、`expired` 或 `waiting_human`。`command_id` 负责幂等；`loop_run_id` 负责精确定位运行实例；EventLog 记录事实，StateStore/BoardProjection 只做可重建状态和查询视图。当前这些 Inbox、边界读取、命令状态和恢复语义尚未实现，因此本节是 Phase 1 的待实现方案，不是现有后台服务能力的声明。
+命令处理应产生可审计结果，包括 `accepted`、`applied`、`rejected`、`expired` 或 `waiting_human`。`command_id` 负责幂等，`loop_run_id` 定位运行实例。EventLog 记录事实，StateStore 和 BoardProjection 提供可重建的查询视图。
+
+2026-12-14 静态复核确认已有[命令收件箱](../src/user_command_inbox.rs)和[循环暂停、恢复、取消分支](../src/loop_controller.rs#L5114)。上述完整命令集、跨进程接管和重启续跑仍按[长期交付提案](DURABLE_DELIVERY.md)分别验收。
 
 ## 一、一等领域对象
 
