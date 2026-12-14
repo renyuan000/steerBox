@@ -105,4 +105,39 @@ cli model-call coverage "$config" | jq -e '
 ' >/dev/null || fail 'expected zero call evidence'
 cli model-call usage "$config" --by-task | jq -e '. == []' >/dev/null || fail 'unexpected usage'
 diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'cancelled execution changed workspace'
-printf 'cancel_before_send=applied recorded_calls=0 workspace=unchanged\nlocal_install=passed\n'
+printf 'cancel_before_send=applied recorded_calls=0 workspace=unchanged\n'
+
+# A disabled resolver fails inside the model attempt, unlike pre-send cancellation.
+status=0
+cli loop provider-markdown "$config" "$project" goal-disabled loop-disabled task-disabled \
+    relay-chat "Add a heading" "The synthetic README.md is empty." \
+    --workspace "$tmp/workspace" --path README.md --authorize-markdown once \
+    >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 ]] || fail 'unexpected exit status with credentials disabled'
+grep -Fxq 'steerbox: provider-markdown execution failed; audit or workspace may have changed; no automatic rollback' "$tmp/err" || fail 'wrong failure summary'
+if grep -Fq 'decision=' "$tmp/out"; then
+    fail 'unexpected decision with credentials disabled'
+fi
+cli execution show "$config" loop-disabled | jq -e '
+    .execution.loop_run_id == "loop-disabled" and .execution.task_run_id == "task-disabled"
+    and .execution.status == "failed"
+    and ([.events[].event_type] | index("loop_failed") != null
+        and index("model_call_failed") != null
+        and all(. != "model_action_started" and . != "file_change_recorded" and . != "loop_completed"))
+' >/dev/null || fail 'unexpected failure lifecycle'
+jq -es '
+    length == 1 and .[0].task_run_id == "task-disabled"
+    and .[0].failure_class == "authentication"
+' "$runtime/.steerbox/model-calls.failures.jsonl" >/dev/null || fail 'wrong failure classification'
+cli model-call coverage "$config" | jq -e '
+    .resolved_started_calls == 1 and .matched_failure_calls == 1
+    and (del(.resolved_started_calls, .matched_failure_calls) | length == 7 and all(.[]; . == 0))
+' >/dev/null || fail 'unmatched failed attempt'
+cli model-call usage "$config" --by-task | jq -e '
+    length == 1 and .[0].task_run_id == "task-disabled"
+    and .[0].usage.failed_calls == 1 and .[0].usage.successful_calls == 0
+    and .[0].usage.cache_measured_calls == 0
+    and (.[0].usage | has("estimated_usd") and .estimated_usd == null)
+' >/dev/null || fail 'unexpected failure usage'
+diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'failed execution changed workspace'
+printf 'credentials_disabled=failed recorded_failures=1 workspace=unchanged\nlocal_install=passed\n'

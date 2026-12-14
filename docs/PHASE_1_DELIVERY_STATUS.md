@@ -23,7 +23,7 @@
 | 1 供应商 | [单一第三方 Chat 观察和只读工具](LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md) | Responses、Messages 真实服务验证 |
 | 2 路由和审计 | [纯观察 CLI 显式备用链](PROVIDER_OBSERVATION_CLI.md#显式备用模型)，三协议离线两跳、请求绑定、共享预算、Attempt 父链与阶段审计故障收尾 | 真实中转跨供应商切换、写任务路由、跨进程累计预算和成本/缓存验收 |
 | 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)，单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归 | 写后修正跨进程故障验收、双调用真实服务验收及真实任务的产物复验 |
-| 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消、运行终态查询及零调用对账 | 远程安装及低风险真实开发任务的成功、失败和取消端到端复盘 |
+| 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账 | 远程安装及低风险真实开发任务的成功、失败和取消端到端复盘 |
 | 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预 |
 | 6 项目知识 | 候选、审核、授权发布和接受证据重建 | 运行期记忆、已验证的本地 recipe、Wiki 来源和失效复核 |
 
