@@ -935,6 +935,77 @@ fn real_http_markdown_snapshot_survives_post_write_verification_failure() {
 }
 
 #[test]
+fn failed_markdown_diagnosis_bounds_remaining_reported_tokens() {
+    use steerbox::execution_query::{diagnose_failed_markdown, MarkdownArtifactStatus};
+
+    let mut fixture = Fixture::new(false);
+    fixture.config.reported_token_limit = Some(10);
+    fixture
+        .config
+        .write_json(fixture.config.config_path())
+        .unwrap();
+    let replacement = "[broken](missing.md)\n";
+    let transport = SyntheticTransport::new(&fixture.workspace, replacement);
+    let sends = transport.sends.clone();
+    assert_eq!(
+        fixture.run(transport).unwrap_err().to_string(),
+        EXECUTION_FAILED
+    );
+    assert_eq!(fixture.contents("README.md"), replacement);
+    assert_eq!(sends.get(), 1);
+
+    let remaining = |limit| {
+        let mut config = fixture.config.clone();
+        config.reported_token_limit = limit;
+        let report =
+            diagnose_failed_markdown(&config, "loop", "task", &fixture.workspace, "README.md")
+                .unwrap();
+        assert_eq!(report.artifact_status, MarkdownArtifactStatus::LinksFailed);
+        report.remaining_reported_tokens
+    };
+    let path = fixture.config.model_calls_path();
+    let mut records = ModelCallStore::open(&path).unwrap().read_all().unwrap();
+    assert_eq!(records.len(), 1);
+    let mut call = records.pop().unwrap();
+    assert_eq!((call.input_tokens, call.output_tokens), (Some(3), Some(2)));
+    assert_eq!(remaining(Some(10)), Some(5));
+    assert_eq!(remaining(Some(20)), Some(5));
+    assert_eq!(remaining(Some(4)), Some(0));
+    assert_eq!(remaining(None), None);
+
+    let events_path = fixture.config.events_path();
+    let original_events = fs::read(&events_path).unwrap();
+    for field in ["audit_failure", "reported_token_limit", "model_call_id"] {
+        let mut events = EventLog::open(&events_path).unwrap().read_all().unwrap();
+        let start = events
+            .iter_mut()
+            .find(|e| e.event_type == "model_call_started")
+            .unwrap();
+        start.payload[field] = json!(true);
+        let mut bytes = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut bytes, &event).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(&events_path, bytes).unwrap();
+        assert_eq!(remaining(Some(10)), None, "{field}");
+        fs::write(&events_path, &original_events).unwrap();
+    }
+
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, original.repeat(2)).unwrap();
+    assert_eq!(remaining(Some(10)), None);
+
+    call.input_tokens = None;
+    call.output_tokens = None;
+    let mut bytes = serde_json::to_vec(&call).unwrap();
+    bytes.push(b'\n');
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(remaining(Some(10)), None);
+    assert_eq!(sends.get(), 1);
+}
+
+#[test]
 fn failed_markdown_diagnosis_requires_matching_snapshot_references() {
     use steerbox::execution_query::{
         diagnose_failed_markdown, MarkdownArtifactStatus, MarkdownResultStatus,

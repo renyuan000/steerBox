@@ -4,6 +4,7 @@ use crate::audit_store::{
 use crate::domain::{EventEnvelope, LoopStatus, PlanExecutionStage, ToolCallRecord};
 use crate::model_call_store::ModelCallStore;
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
+use crate::reported_token_budget::ReportedTokenBudget;
 use crate::runtime_config::RuntimeConfig;
 use crate::state_store::StateStore;
 use crate::workspace_edit::{check_markdown_link_targets, safe_relative_path};
@@ -119,6 +120,8 @@ pub struct MarkdownArtifactReport {
     pub content_hash_matches: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_root_matches: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_reported_tokens: Option<u64>,
     pub missing_local_links: Option<usize>,
 }
 
@@ -128,6 +131,7 @@ struct MarkdownHistory {
     target: Option<(String, String)>,
     failed_target: Option<(String, String)>,
     failed_root_hash: Option<String>,
+    failed_budget: Option<ReportedTokenBudget>,
 }
 
 /// Check the caller-selected workspace, not the identity of the original root.
@@ -167,6 +171,7 @@ impl MarkdownHistory {
             artifact_status: Status::InsufficientEvidence,
             content_hash_matches: None,
             workspace_root_matches: None,
+            remaining_reported_tokens: None,
             missing_local_links: None,
         };
         let target = match (failed, self.summary.status) {
@@ -219,6 +224,12 @@ impl MarkdownHistory {
         };
         let links = check_markdown_link_targets(workspace, &path, content);
         report.missing_local_links = Some(links.missing_links.len());
+        if failed && report.workspace_root_matches == Some(true) {
+            report.remaining_reported_tokens = self
+                .failed_budget
+                .as_ref()
+                .map(|budget| budget.limit().saturating_sub(budget.known_total_tokens()));
+        }
         report.verified = links.passed && !failed;
         report.artifact_status = if links.passed {
             Status::MatchesCheckpoint
@@ -1072,11 +1083,60 @@ fn markdown_history(
         .then(|| (path.clone(), expected.clone()))
     })
     .flatten();
+    // Only reconstruct a single, fully reconciled failed edit. A missing ledger
+    // or a second attempt is not evidence of zero consumption.
+    let failed_budget = failed_target.as_ref().and_then(|_| {
+        let (step, started, call) = bound_call?;
+        let (_, sequence) = event("model_call_started", "step-1:model_started")?;
+        let (action, write) = event("model_action_started", "step-1:action_started")?;
+        call.validate().ok()?;
+        let attempt = started
+            .attempt_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())?;
+        if step != "step-1"
+            || correction
+            || feedback
+            || !consistent_calls()
+            || action.attempt_id.as_deref() != Some(attempt)
+            || call.error_class.as_deref() != Some("verification_failed")
+            || call.verification_status != "failed"
+            || call.route_decision_id != format!("{loop_run_id}:route:step-1")
+            || started.payload["model_call_id"] != call.model_call_id
+            || started.sequence_no != Some(sequence)
+            || sequence >= write
+            || history.iter().any(|e| {
+                let related = e.loop_run_id.as_deref() == Some(loop_run_id)
+                    || e.task_run_id.as_deref() == Some(task_run_id)
+                    || e.payload["model_call_id"] == call.model_call_id
+                    || e.payload["route_decision_id"] == call.route_decision_id;
+                related
+                    && (e.payload["audit_failure"] == true
+                        || matches!(
+                            e.event_type.as_str(),
+                            "model_call_completed" | "model_call_failed"
+                        )
+                        || (e.event_type == "model_call_started"
+                            && e.sequence_no != Some(sequence)))
+            })
+        {
+            return None;
+        }
+        let limit = started.payload["reported_token_limit"]
+            .as_u64()?
+            .min(config.reported_token_limit?);
+        let mut budget = ReportedTokenBudget::new(limit);
+        budget
+            .settle(&call.model_call_id, call.input_tokens, call.output_tokens)
+            .ok()?;
+        Some(budget)
+    });
     Ok(Some(MarkdownHistory {
         summary,
         target,
         failed_target,
         failed_root_hash,
+        failed_budget,
     }))
 }
 
@@ -1110,6 +1170,7 @@ mod artifact_tests {
             target: Some((FILE.into(), workspace_content_hash(FILE, BODY.as_bytes()))),
             failed_target: None,
             failed_root_hash: None,
+            failed_budget: None,
         }
     }
 

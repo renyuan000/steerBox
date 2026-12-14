@@ -2857,6 +2857,7 @@ impl ReadOnlyLoopController {
                 "model_id": request.model_id,
                 "route_decision_id": route.route_decision_id,
                 "resolved_prompt_pack_id": pack.metadata().prompt_pack_id,
+                "reported_token_limit": self.task_run.reported_token_budget.as_ref().map(ReportedTokenBudget::limit),
             }),
         )?;
         let started_at = chrono::Utc::now().to_rfc3339();
