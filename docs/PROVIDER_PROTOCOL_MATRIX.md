@@ -175,7 +175,8 @@ steerbox model-call usage "$config" --by-task --reconcile --prices call-prices.j
   Chat 和 Responses 若输入输出之和溢出、与已报总量不符，或仅有的分项大于总量，
   则 `ProviderUsage::has_token_conflict()` 返回真。原始计数保留，预算仍按分项结算。
   成功和失败账本在有上报总量时保存 `reported_total_tokens`。缺少该字段的旧记录仍可读。
-  冲突调用计入调用次数，排除在计价与缓存样本之外。其他调用保留已知小计，
+  冲突调用计入调用次数，排除在计价与缓存样本之外。任务与模型各自的
+  `usage.token_conflict_calls` 仅在存在冲突时显示。其他调用保留已知小计，
   受影响任务的 `complete_estimate_usd` 为空。未报告总量的历史无法事后核对总量。
   Messages 的总输入包含普通输入、缓存读取和缓存写入。非空畸形分项或加总溢出使总输入未知。
 - 按调用命中率的分母是具有有效总输入和缓存读取量的调用数，显式读取零计为未命中。

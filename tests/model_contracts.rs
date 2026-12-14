@@ -311,6 +311,8 @@ fn task_usage_keeps_known_costs_but_excludes_conflicting_token_counts() {
     assert_eq!(partial.get("complete_estimate_usd"), Some(&Value::Null));
     assert_eq!(partial["unpriced_calls"], 2);
     assert_eq!(partial["models"][0]["unpriced_calls"], 2);
+    assert_eq!(partial["models"][0]["usage"]["token_conflict_calls"], 2);
+    assert_eq!(partial["usage"]["token_conflict_calls"], 2);
     let usage = &partial["usage"];
     assert_eq!(usage["successful_calls"], 2);
     assert_eq!(usage["failed_calls"], 2);

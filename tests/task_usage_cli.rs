@@ -160,7 +160,9 @@ fn conflicting_counters_prevent_complete_task_estimate_even_with_prices() {
             price("b-ok", "backup", 7),
         ],
     );
-    assert_eq!(rows[0]["usage"], usage(1, 1, 1, Some(2.0)));
+    let mut expected = usage(1, 1, 1, Some(2.0));
+    expected["token_conflict_calls"] = json!(1);
+    assert_eq!(rows[0]["usage"], expected);
     assert_eq!(rows[0]["unpriced_calls"], 1);
     assert_eq!(rows[0].get("complete_estimate_usd"), Some(&Value::Null));
     assert_eq!(rows[1]["complete_estimate_usd"], 7.0);

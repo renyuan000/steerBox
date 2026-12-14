@@ -148,6 +148,8 @@ pub fn route_with_cold_cache_quote(
 pub struct UsageTotals {
     pub successful_calls: u64,
     pub failed_calls: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub token_conflict_calls: u64,
     pub cache_measured_calls: u64,
     pub cache_hit_calls: u64,
     pub cache_read_tokens: u128,
@@ -156,6 +158,10 @@ pub struct UsageTotals {
     pub cache_hit_rate_by_input_token: Option<f64>,
     pub priced_calls: u64,
     pub estimated_usd: Option<f64>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 pub fn usage_by_model(
@@ -205,6 +211,7 @@ pub fn usage_by_task(
         let total = &mut report.usage;
         total.successful_calls += row.successful_calls;
         total.failed_calls += row.failed_calls;
+        total.token_conflict_calls += row.token_conflict_calls;
         total.cache_measured_calls += row.cache_measured_calls;
         total.cache_hit_calls += row.cache_hit_calls;
         total.cache_read_tokens += row.cache_read_tokens;
@@ -304,6 +311,7 @@ fn aggregate_usage<'a, K: Ord>(
             cache_write_tokens: write,
         };
         if usage.has_token_conflict() {
+            group.token_conflict_calls += 1;
             continue;
         }
         if let (Some(input), Some(read)) = (input, read) {
