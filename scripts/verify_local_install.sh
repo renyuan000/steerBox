@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+command -v jq >/dev/null || { printf 'jq required\n' >&2; exit 1; }
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 tmp=$(mktemp -d /tmp/steerbox-install-XXXXXXXX)
@@ -65,4 +66,43 @@ result=$(cli loop preflight-markdown "$config" "$project" goal-preview loop-prev
 [[ $result == 'preflight=passed scope=markdown execution=disabled credentials=not_checked transport=not_checked history=not_checked' ]] || fail 'unexpected preflight result'
 diff -qr -- "$tmp/before" "$runtime" || fail 'preflight changed runtime files'
 [[ -f $tmp/workspace/README.md && ! -s $tmp/workspace/README.md ]] || fail 'preflight changed README.md'
-printf '%s\nlocal_install=passed\n' "$result"
+printf '%s\n' "$result"
+
+# Queue before the loop exists. Keep credential resolution disabled.
+cli config profiles "$config" | jq -e '
+    length == 1 and .[0].model_id == "relay-chat" and .[0].credential_ref_configured == true
+' >/dev/null || fail 'expected a synthetic profile requiring credentials'
+cancel=$(jq -nc --arg project "$project" '{
+    command_id:"cancel-preview", actor_ref:"install-check", project_id:$project,
+    goal_id:"goal-preview", loop_run_id:"loop-preview", task_run_id:"task-preview",
+    command_kind:"cancel", correlation_id:"check-preview", expected_object_version:null,
+    requested_at:(now | todateiso8601), payload:{}
+}')
+check_command() {
+    jq -e --arg status "$1" --argjson request "$cancel" '
+        . as $entry | .status == $status and .payload_omitted == true
+        and all($request | del(.payload) | to_entries[]; $entry[.key] == .value)
+    ' >/dev/null || fail "expected cancellation command $1"
+}
+cli command submit "$config" "$cancel" | check_command pending
+cp -a -- "$tmp/workspace" "$tmp/original"
+status=0
+cli loop provider-markdown "$config" "$project" goal-preview loop-preview task-preview \
+    relay-chat "Add a heading" "The synthetic README.md is empty." \
+    --workspace "$tmp/workspace" --path README.md --authorize-markdown once \
+    >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 ]] || fail 'unexpected exit status for cancelled run'
+grep -Fq 'cause=cancelled close_failed=false projection_failed=false' "$tmp/err" || fail 'wrong cancellation cause'
+cli command show "$config" cancel-preview | check_command applied
+cli execution show "$config" loop-preview | jq -e '
+    .execution.loop_run_id == "loop-preview" and .execution.task_run_id == "task-preview"
+    and .execution.status == "cancelled"
+    and ([.events[].event_type] | index("loop_cancelled") != null and index("user_command_applied") != null
+        and all(. != "model_call_started" and . != "model_action_started" and . != "loop_completed"))
+' >/dev/null || fail 'missing cancellation or unexpected execution events'
+cli model-call coverage "$config" | jq -e '
+    type == "object" and length == 9 and all(.[]; . == 0)
+' >/dev/null || fail 'expected zero call evidence'
+cli model-call usage "$config" --by-task | jq -e '. == []' >/dev/null || fail 'unexpected usage'
+diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'cancelled execution changed workspace'
+printf 'cancel_before_send=applied recorded_calls=0 workspace=unchanged\nlocal_install=passed\n'

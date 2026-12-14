@@ -17,7 +17,8 @@ cargo install --locked --path . --root "$HOME/.local"
 初始化只创建本地运行数据，不配置模型凭据。远程 Git 安装需先确认目标提交已推送且可访问。
 
 本地工具链可用且默认 Cargo registry 已缓存锁定依赖时，可运行 [`bash scripts/verify_local_install.sh`](./scripts/verify_local_install.sh)
-离线安装临时调试版，检查参数拒绝、合成中转模板初始化、防覆盖和 Markdown 预检。
+离线安装临时调试版。脚本需要 `jq`，检查参数拒绝、合成中转模板初始化、防覆盖、Markdown 预检、
+发送前取消和零调用对账。
 脚本退出时清理临时安装和测试项目，不替换日常使用的程序，也不验证真实凭据或供应商连通性。
 
 ### 首次配置与离线 Markdown 预检
