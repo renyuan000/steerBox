@@ -14,6 +14,47 @@ use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::StreamReporter;
 use steerbox::tool_registry::ToolRegistry;
 
+pub fn status(mut args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>> {
+    use crate::profile_cli::{private_fields, safe_id};
+    let path = args.next().ok_or("missing config")?;
+    if args.next().is_some() {
+        return Err("unexpected approval status argument".into());
+    }
+    let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
+    let private = private_fields(&config);
+    let records =
+        ApprovalStore::inspect(config.approvals_path()).map_err(|_| "invalid approval history")?;
+    let now = chrono::Utc::now();
+    let mut rows = Vec::new();
+    for record in records {
+        let request = record.request;
+        if request.project_id != config.project_ref {
+            continue;
+        }
+        let safe = |id: &str| safe_id(id, false) && !private.contains(id);
+        if request.request_id.len() > 512
+            || private.contains(request.request_id.as_str())
+            || !request.request_id.split(':').all(safe)
+            || !safe(&request.task_run_id)
+            || !safe(&request.tool_id)
+        {
+            return Err("unsafe approval metadata".into());
+        }
+        let effective = match record.status {
+            ApprovalStatus::Pending | ApprovalStatus::Approved if request.expires_at <= now => {
+                ApprovalStatus::Expired
+            }
+            status => status,
+        };
+        rows.push(serde_json::json!({
+            "request_id": request.request_id, "task_run_id": request.task_run_id,
+            "tool_id": request.tool_id, "status": record.status,
+            "effective_status": effective, "expires_at": request.expires_at,
+        }));
+    }
+    Ok(serde_json::to_string_pretty(&rows)?)
+}
+
 fn pending(config: &RuntimeConfig, id: &str) -> Result<ApprovalRecord, Box<dyn Error>> {
     let record = ApprovalStore::open(config.approvals_path())
         .read_all()?

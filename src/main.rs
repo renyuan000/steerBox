@@ -100,6 +100,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("approval"), Some(mode @ ("preflight" | "review"))) => {
             println!("{}", approval_cli::run(args, mode == "preflight")?);
         }
+        (Some("approval"), Some("status")) => println!("{}", approval_cli::status(args)?),
         (Some("approval"), Some("expire-due")) => {
             let path = args.next().ok_or("missing config")?;
             if args.next().is_some() {
@@ -1082,6 +1083,7 @@ fn print_usage() {
     eprintln!("  steerbox tool list");
     eprintln!("  steerbox tool search <query>");
     eprintln!("  steerbox approval model <config.json> [--set <model_id> | --clear]");
+    eprintln!("  steerbox approval status <config.json>");
     eprintln!("  steerbox approval expire-due <config.json>");
     eprintln!("  steerbox approval preflight <config.json> <request_id> <review_run_id>");
     eprintln!("  steerbox approval review <config.json> <request_id> <review_run_id> --credential-source env");

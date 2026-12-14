@@ -76,6 +76,113 @@ fn approval_expiry_cli_is_explicit_idempotent_and_metadata_only() {
 }
 
 #[test]
+fn approval_status_does_not_create_storage_or_echo_invalid_history() {
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("approval-inspect-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = dir.path().file_name().unwrap().to_str().unwrap();
+    let config = RuntimeConfig::default_for_project(project).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let path = config.approvals_path();
+    let parent = path.parent().unwrap();
+    let invoke = || {
+        Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["approval", "status"])
+            .arg(config.config_path())
+            .output()
+            .unwrap()
+    };
+    let empty = invoke();
+    assert!(empty.status.success());
+    assert_eq!(empty.stdout, b"[]\n");
+    assert!(!parent.exists());
+    fs::create_dir(parent).unwrap();
+    fs::write(&path, "private-invalid-record\n").unwrap();
+    let invalid = invoke();
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&invalid.stderr).contains("private-invalid-record"));
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+}
+
+#[test]
+fn approval_status_is_project_scoped_read_only_and_distinguishes_effective_expiry() {
+    use serde_json::{json, Value};
+    use steerbox::approval_contract::{ApprovalRequest, ApprovalStore};
+
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("approval-status-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = dir.path().file_name().unwrap().to_str().unwrap();
+    let config = RuntimeConfig::default_for_project(project).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let path = config.approvals_path();
+    let store = ApprovalStore::open(&path);
+    let now = chrono::Utc::now();
+    let past = now - chrono::Duration::minutes(5);
+    let future = now + chrono::Duration::minutes(15);
+    for (id, owner, task, expires) in [
+        ("z-live", project, "task-live", future),
+        ("m-foreign", "other-project", "task-foreign", past),
+        ("a-due", project, "task-due", past),
+    ] {
+        let request = ApprovalRequest::at(
+            id,
+            owner,
+            "hidden-session",
+            task,
+            "read_file",
+            "workspace-source",
+            "D1",
+            "hidden approval rationale",
+            now - chrono::Duration::minutes(20),
+            expires,
+        )
+        .unwrap();
+        store.submit(request).unwrap();
+    }
+
+    let invoke = |command: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["approval", command])
+            .arg(config.config_path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("hidden approval rationale"));
+        output.stdout
+    };
+    let check_status = |stored: &str| {
+        let before = fs::read(&path).unwrap();
+        let output = invoke("status");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap(),
+            json!([
+                {
+                    "request_id": "a-due", "task_run_id": "task-due", "tool_id": "read_file",
+                    "status": stored, "effective_status": "expired", "expires_at": past
+                },
+                {
+                    "request_id": "z-live", "task_run_id": "task-live", "tool_id": "read_file",
+                    "status": "pending", "effective_status": "pending", "expires_at": future
+                }
+            ])
+        );
+    };
+    check_status("pending");
+    assert_eq!(invoke("expire-due"), b"expired=1\n");
+    check_status("expired");
+}
+
+#[test]
 fn approval_cli_switches_registered_reviewers_and_rejects_invalid_selection() {
     fs::create_dir_all("/temp/steerbox").unwrap();
     let directory = tempfile::Builder::new()

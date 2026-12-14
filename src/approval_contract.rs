@@ -235,6 +235,17 @@ pub struct ApprovalStore {
 }
 
 impl ApprovalStore {
+    /// Advisory snapshot only. No directory, ledger or lock file is created.
+    pub fn inspect(path: impl AsRef<Path>) -> Result<Vec<ApprovalRecord>, ApprovalError> {
+        let Some(parent) = AuditParent::open(path.as_ref(), false)? else {
+            return Ok(Vec::new());
+        };
+        let Some(file) = parent.open_read()? else {
+            return Ok(Vec::new());
+        };
+        Ok(replay_records(file)?.into_values().collect())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
         let loaded = load_records(&path);
@@ -481,6 +492,10 @@ fn load_records_at(
         parent.sync_directory()?;
         return Ok(BTreeMap::new());
     };
+    replay_records(file)
+}
+
+fn replay_records(file: File) -> Result<BTreeMap<String, ApprovalRecord>, ApprovalError> {
     let reader = BufReader::new(file);
     let mut records = BTreeMap::new();
     for (line_index, line) in reader.lines().enumerate() {

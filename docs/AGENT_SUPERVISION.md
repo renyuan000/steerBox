@@ -96,6 +96,12 @@ Main 自身依赖不可用时仅排队诊断，不循环启动付费会话。Mai
 控制器尚未自动接入此接口。[工具审批请求](../src/loop_controller.rs) 当前设置 15 分钟期限；
 等待可以跨夜，授权不能因此续期。过期后应保留阻塞并提示人工重新评估，不能自动重提。
 
+`steerbox approval status <config.json>` 按请求 ID 列出本项目的审批快照。
+`status` 来自账本，`effective_status` 将已经到期的 pending 和 approved 显示为 expired。
+可用 `request_id` 与监测快照的 `pending_approval_id` 对照。无记录时返回空数组，
+历史损坏或标识不适合展示时报错。查询不创建目录或锁文件。并发追加时可能读到不完整记录，
+需要稍后重查。执行前必须重新检查权限，不能使用查询结果授权。
+
 重启后可运行 `steerbox approval expire-due <config.json>`，在审批账本锁内重新读取记录，
 将本项目到期的 Pending 和 Approved 逐条追加为 Expired，保留原有决定时间和范围。
 成功输出 `expired=N`，只统计本次新增的过期记录。执行失败时可能已有部分追加，
