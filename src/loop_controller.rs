@@ -149,6 +149,8 @@ pub enum LoopControllerError {
     ReadOnlyVerificationFailed,
     #[error("workspace tool execution failed: {0}")]
     WorkspaceToolExecution(String),
+    #[error("Markdown draft rejected: {missing} missing local links (event {sequence})")]
+    MarkdownDraftRejected { missing: usize, sequence: u64 },
     #[error("workspace snapshot failed: {0}")]
     WorkspaceSnapshot(String),
     #[error("workspace snapshot audit is uncertain: {status}")]
@@ -399,6 +401,7 @@ impl<'a> WorkspaceEditActionRuntime<'a> {
 enum ResolvedModelActionRuntime<'a> {
     ReadOnly(&'a ModelActionRuntime<'a>),
     WorkspaceEdit(&'a WorkspaceEditActionRuntime<'a>),
+    MarkdownDraft(&'a WorkspaceEditActionRuntime<'a>),
 }
 
 impl<'a> ModelActionRuntime<'a> {
@@ -2466,6 +2469,39 @@ impl ReadOnlyLoopController {
         .map(|outcome| outcome.decision)
     }
 
+    pub(crate) fn authorize_markdown_draft_correction(
+        &mut self,
+    ) -> Result<(), LoopControllerError> {
+        self.append_model_event(
+            "markdown_draft_correction_authorized",
+            "step-1:draft_correction_authorized",
+            json!({"correction_step": "step-2"}),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn run_markdown_draft<A: ResolvedModelAdapter + ?Sized>(
+        &mut self,
+        adapter: &A,
+        request: ModelRequest,
+        pack: &ResolvedPromptPack,
+        route: &RouteDecision,
+        runtime: &WorkspaceEditActionRuntime<'_>,
+        step_id: &str,
+    ) -> Result<ModelDecision, LoopControllerError> {
+        self.run_resolved_model_step_internal(
+            adapter,
+            request,
+            pack,
+            route,
+            step_id,
+            Some(ResolvedModelActionRuntime::MarkdownDraft(runtime)),
+            // Draft correction is bounded by the shared step, model and verification budgets.
+            false,
+        )
+        .map(|outcome| outcome.decision)
+    }
+
     /// Verify the edit and leave loop completion to the tool-free feedback step.
     pub(crate) fn run_markdown_for_feedback<A: ResolvedModelAdapter + ?Sized>(
         &mut self,
@@ -2642,10 +2678,15 @@ impl ReadOnlyLoopController {
         let step_id = step_id.into();
         let model_call_id = format!("call-{}-{step_id}", self.loop_run.loop_run_id);
         let failures = self.budget.consecutive_verification_failures;
-        let can_edit = matches!(
+        let draft = matches!(
             action_runtime,
-            Some(ResolvedModelActionRuntime::WorkspaceEdit(_))
+            Some(ResolvedModelActionRuntime::MarkdownDraft(_))
         );
+        let can_edit = draft
+            || matches!(
+                action_runtime,
+                Some(ResolvedModelActionRuntime::WorkspaceEdit(_))
+            );
         if (failures > 0 || can_edit)
             && failures >= self.budget.max_consecutive_verification_failures
         {
@@ -2943,7 +2984,8 @@ impl ReadOnlyLoopController {
                     }
                     Err(failure) => Some(failure),
                 },
-                Some(ResolvedModelActionRuntime::WorkspaceEdit(runtime)) => {
+                Some(ResolvedModelActionRuntime::WorkspaceEdit(runtime))
+                | Some(ResolvedModelActionRuntime::MarkdownDraft(runtime)) => {
                     let mut progress = WorkspaceActionProgress::default();
                     let result = self.execute_workspace_edit_action_recorded(
                         runtime.registry,
@@ -2955,6 +2997,7 @@ impl ReadOnlyLoopController {
                         step_id.clone(),
                         runtime.approved,
                         true,
+                        draft,
                         &mut progress,
                     );
                     workspace_verification_passed = progress.verification_passed;
@@ -3085,6 +3128,10 @@ impl ReadOnlyLoopController {
             )?;
             return Err(LoopControllerError::ModelCallStore(error));
         }
+        let draft_rejected = matches!(
+            action_failure,
+            Some(LoopControllerError::MarkdownDraftRejected { .. })
+        );
         self.append_quality_assessment(
             &step_id,
             Some(&route.route_decision_id),
@@ -3093,25 +3140,40 @@ impl ReadOnlyLoopController {
                 verification_passed: record.verification_status == "passed",
                 verification_failed: record.verification_status == "failed",
                 structured_output_valid: Some(true),
-                tool_result_failed: action_failure.is_some(),
+                tool_result_failed: action_failure.is_some() && !draft_rejected,
                 ..QualityObservation::default()
             }),
-            if action_failure.is_some() {
+            if draft_rejected {
+                "markdown_draft_rejected"
+            } else if action_failure.is_some() {
                 "tool_or_verification_result"
             } else {
                 "structured_provider_response"
             },
         )?;
         if let Some(error) = action_failure {
-            self.append_model_event(
-                "model_action_failed",
-                &format!("{step_id}:action_failed"),
+            let failure_payload = if let LoopControllerError::MarkdownDraftRejected {
+                sequence,
+                ..
+            } = &error
+            {
                 json!({
-                    "action_id": resolved.response.action.as_ref().map(|action| &action.action_id),
-                    "error": redact_audit_text(&error.to_string()),
-                    "verification_status": record.verification_status,
-                }),
-            )?;
+                    "summary": "Markdown draft rejected",
+                    "draft_rejection_sequence": sequence,
+                    "model_call_id": model_call_id,
+                })
+            } else {
+                self.append_model_event(
+                    "model_action_failed",
+                    &format!("{step_id}:action_failed"),
+                    json!({
+                        "action_id": resolved.response.action.as_ref().map(|action| &action.action_id),
+                        "error": redact_audit_text(&error.to_string()),
+                        "verification_status": record.verification_status,
+                    }),
+                )?;
+                json!({"summary": redact_audit_text(&error.to_string())})
+            };
             append_step_event(
                 &mut self.event_log,
                 &self.goal,
@@ -3119,7 +3181,7 @@ impl ReadOnlyLoopController {
                 &step,
                 "step_failed",
                 &format!("{step_id}:action_failed"),
-                json!({"summary": redact_audit_text(&error.to_string())}),
+                failure_payload,
                 self.task_run.current_attempt_id.clone(),
             )?;
             self.report_progress(
@@ -4056,6 +4118,7 @@ impl ReadOnlyLoopController {
             step_id,
             approved,
             false,
+            false,
             &mut WorkspaceActionProgress::default(),
         )
     }
@@ -4072,6 +4135,7 @@ impl ReadOnlyLoopController {
         step_id: impl Into<String>,
         approved: bool,
         enforce_budget: bool,
+        draft: bool,
         progress: &mut WorkspaceActionProgress,
     ) -> Result<ToolCallOutput, LoopControllerError> {
         self.prepare_action()?;
@@ -4182,6 +4246,44 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::WorkspaceToolExecution(
                 "workspace edit input exceeds verification limit".into(),
             ));
+        }
+        if draft {
+            let invalid = || {
+                LoopControllerError::WorkspaceToolExecution(
+                    "invalid Markdown draft target or expected content".into(),
+                )
+            };
+            let relative = crate::workspace_edit::safe_relative_path(relative_path)
+                .filter(|path| self.goal.is_within_scope(path))
+                .filter(|path| path.ends_with(".md") || path.ends_with(".markdown"))
+                .ok_or_else(invalid)?;
+            let source = crate::workspace_edit::checked_existing_file(workspace, &relative)
+                .map_err(|_| invalid())?;
+            let current = crate::workspace_read::read_single_link_regular_bounded(
+                &source,
+                MAX_WORKSPACE_VERIFICATION_BYTES,
+            )
+            .map_err(|_| invalid())?;
+            let expected = action.parameters["expected"].as_str().ok_or_else(invalid)?;
+            if current != expected.as_bytes() {
+                return Err(invalid());
+            }
+            let missing =
+                crate::workspace_edit::check_markdown_link_targets(workspace, &source, replacement)
+                    .missing_links
+                    .len();
+            if missing != 0 {
+                self.budget
+                    .consume_verification_failure()
+                    .map_err(LoopControllerError::BudgetExhausted)?;
+                self.sync_task_run_budget();
+                let sequence = self.append_model_event(
+                    "markdown_draft_rejected",
+                    &format!("{step_id}:draft_rejected"),
+                    json!({"missing_local_links": missing}),
+                )?;
+                return Err(LoopControllerError::MarkdownDraftRejected { missing, sequence });
+            }
         }
         let snapshot = if let Some(snapshot_store) = self.snapshot_store.clone() {
             let snapshot_id =
@@ -6028,6 +6130,7 @@ fn model_decision_progress_summary(decision: ModelDecision) -> &'static str {
 
 fn model_action_error_class(error: &LoopControllerError) -> String {
     match error {
+        LoopControllerError::MarkdownDraftRejected { .. } => "markdown_draft_rejected".into(),
         LoopControllerError::PolicyDenied { .. } => "policy_denied".into(),
         LoopControllerError::ToolExecution(_) => "tool_execution".into(),
         LoopControllerError::ModelContract(_) => "model_contract".into(),

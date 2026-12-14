@@ -184,6 +184,7 @@ impl<T: ProviderTransport> ProviderTransport for SharedProviderTransport<T> {
 pub struct BoundedMarkdownProviderRun {
     inner: ForegroundProviderRun,
     feedback: Option<ForegroundProviderRun>,
+    correction: Option<ForegroundProviderRun>,
     run: BoundedMarkdownRunConfig,
     workspace_identity: markdown_paths::MarkdownWorkspaceIdentity,
     source_digest: Option<String>,
@@ -286,6 +287,7 @@ impl ForegroundProviderRun {
         Ok(BoundedMarkdownProviderRun {
             inner,
             feedback: None,
+            correction: None,
             run,
             workspace_identity,
             source_digest: source_digest.map(str::to_owned),
@@ -990,9 +992,40 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for FeedbackAdapter<'_, A> {
 }
 
 impl BoundedMarkdownProviderRun {
+    /// Permit one more proposal for the exact source, before any write.
+    pub fn with_draft_correction_once(
+        mut self,
+        config: &RuntimeConfig,
+    ) -> Result<Self, ProviderRunError> {
+        if !self.run.approved || self.feedback.is_some() || self.correction.is_some() {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let digest = self
+            .source_digest
+            .as_deref()
+            .ok_or(ProviderRunError::InvalidRequest)?;
+        let source = authorized_markdown_source(&self.run, digest)?;
+        let mut route = self.inner.route.clone();
+        route.route_decision_id = format!("{}:route:step-2", self.inner.request.loop_run_id);
+        let candidate = ForegroundProviderRun::prepare_internal(
+            config,
+            self.inner.request.clone(),
+            Some((&self.run, Some(&source))),
+            Some(&route),
+            None,
+        )?;
+        if candidate.profile != self.inner.profile
+            || candidate.reported_token_limit != self.inner.reported_token_limit
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        self.correction = Some(candidate);
+        Ok(self)
+    }
+
     /// Separately authorize one tool-free report on a successful local verification.
     pub fn with_feedback_once(mut self, config: &RuntimeConfig) -> Result<Self, ProviderRunError> {
-        if !self.run.approved || self.feedback.is_some() {
+        if !self.run.approved || self.feedback.is_some() || self.correction.is_some() {
             return Err(ProviderRunError::InvalidRequest);
         }
         let mut request = self.inner.request.clone();
@@ -1091,13 +1124,14 @@ impl BoundedMarkdownProviderRun {
             run,
             source_digest,
             feedback,
+            correction,
             ..
         } = self;
         let tool_calls_path = tool_call_store_path(events.path());
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         paths.revalidate()?;
         reject_reused_run_identity(&events, &model_calls, &inner.request)?;
-        if feedback.is_some()
+        if (feedback.is_some() || correction.is_some())
             && model_calls
                 .contains_run_identity(
                     &inner.request.task_run_id,
@@ -1124,7 +1158,9 @@ impl BoundedMarkdownProviderRun {
             goal,
             &request.loop_run_id,
             &request.task_run_id,
-            if feedback.is_some() {
+            if correction.is_some() {
+                LoopBudget::new(2, 2, 2, 1, 0, 2, 2, 2)
+            } else if feedback.is_some() {
                 LoopBudget::new(2, 2, 2, 1, 0, 2, 2, 1)
             } else {
                 LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1)
@@ -1161,7 +1197,37 @@ impl BoundedMarkdownProviderRun {
             objective: request.objective,
             observation: request.observation,
         };
-        let decision = if let Some(feedback) = feedback {
+        let decision = if let Some(correction) = correction {
+            controller.authorize_markdown_draft_correction().and_then(|()| {
+                match controller.run_markdown_draft(
+                    &adapter, edit_request, &inner.prompt, &inner.route, &runtime, "step-1",
+                ) {
+                    Err(LoopControllerError::MarkdownDraftRejected { missing, sequence }) => {
+                        let observation = serde_json::json!({
+                            "guidance":"The prior draft had broken local links and was not written. Propose a corrected edit against the original source. Do not invent link targets.",
+                            "missing_local_links":missing,
+                            "verification_sequence":sequence
+                        }).to_string();
+                        let pack = correction.prompt.next_step(&observation)
+                            .map_err(|_| ModelAdapterError::ResolvedBindingMismatch { field:"markdown_correction" })?;
+                        if pack.messages().iter().map(|m| m.content.len()).sum::<usize>() > 64 * 1024 {
+                            return Err(ModelAdapterError::ResolvedBindingMismatch { field:"markdown_correction_size" }.into());
+                        }
+                        controller.run_markdown_draft(
+                            &adapter, ModelRequest {
+                                model_id: correction.request.model_id,
+                                goal_id: correction.request.goal_id,
+                                loop_run_id: correction.request.loop_run_id,
+                                step_id: "step-2".into(),
+                                objective: correction.request.objective,
+                                observation,
+                            }, &pack, &correction.route, &runtime, "step-2",
+                        )
+                    }
+                    result => result,
+                }
+            })
+        } else if let Some(feedback) = feedback {
             controller
                 .run_markdown_for_feedback(
                     &adapter,

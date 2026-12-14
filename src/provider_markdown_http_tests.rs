@@ -46,6 +46,14 @@ impl LocalServer {
     }
 
     fn scripted(bodies: Vec<String>, interrupted: bool) -> Self {
+        Self::scripted_with_check(bodies, interrupted, || {})
+    }
+
+    fn scripted_with_check(
+        bodies: Vec<String>,
+        interrupted: bool,
+        before_response: impl Fn() + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -64,6 +72,7 @@ impl LocalServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         requests.push(read_request(&mut stream));
+                        before_response();
                         let body = &bodies[requests.len() - 1];
                         let declared = body.len() + usize::from(interrupted) * 64;
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n{body}").unwrap();
@@ -579,6 +588,155 @@ fn real_http_authorized_source_then_tool_free_feedback_on_same_wire_model() {
         );
         assert_eq!(changed.content_hash_matches, Some(false));
         assert_eq!(changed.missing_local_links, None);
+    }
+}
+
+const BROKEN_DRAFT: &str = "[a](private-broken-a.md)\n[b](private-broken-b.md)\n";
+const VALID_DRAFT: &str = "[ok](OTHER.md)\n";
+
+#[test]
+fn real_http_draft_correction_writes_only_corrected_draft() {
+    check_drafts(&[BROKEN_DRAFT, VALID_DRAFT], Some(VALID_DRAFT));
+}
+
+#[test]
+fn real_http_draft_correction_stops_after_two_rejections() {
+    check_drafts(&[BROKEN_DRAFT, "[c](private-broken-c.md)\n"], None);
+}
+
+#[test]
+fn real_http_draft_correction_accepts_first_valid_draft_without_retry() {
+    check_drafts(&[VALID_DRAFT], Some(VALID_DRAFT));
+}
+
+fn check_drafts(drafts: &[&str], accepted: Option<&str>) {
+    use sha2::{Digest, Sha256};
+    use steerbox::execution_query::{
+        provider_markdown_summary, verify_markdown_artifact, MarkdownResultStatus,
+    };
+
+    const SOURCE: &str = "# synthetic-original-625a\r\n";
+    const GUIDANCE: &str = "The prior draft had broken local links and was not written. Propose a corrected edit against the original source. Do not invent link targets.";
+    for protocol in PROTOCOLS {
+        let mut fixture = prepare_fixture(protocol);
+        let path = fixture.workspace.join("README.md");
+        fs::write(&path, SOURCE).unwrap();
+        // Both edit responses must match the original bytes, even after rejection.
+        let bodies = drafts
+            .iter()
+            .map(|draft| response(&fixture, protocol, draft, false))
+            .collect();
+        let server = LocalServer::scripted_with_check(bodies, false, move || {
+            assert_eq!(fs::read_to_string(&path).unwrap(), SOURCE);
+        });
+        configure_http(&mut fixture, &server.endpoint);
+        let mut args = http_args(&fixture);
+        args.extend([
+            "--authorize-source-sha256".into(),
+            format!("{:x}", Sha256::digest(SOURCE.as_bytes())),
+            "--authorize-draft-correction".into(),
+            "once".into(),
+        ]);
+        let result = run_http_args(args, protocol);
+        let requests = server.finish();
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(
+            requests.len(),
+            drafts.len(),
+            "{protocol}: {result:?}, events: {:?}",
+            events.iter().map(|e| &e.event_type).collect::<Vec<_>>()
+        );
+        for request in &requests {
+            assert_wire_request(request, protocol);
+            let (headers, body) = request;
+            assert_action_schema(body, protocol);
+            assert_eq!(
+                user_payload(body, protocol)["context_package"]["markdown_source"],
+                json!({"path":"README.md","content":SOURCE})
+            );
+            let wire = body.to_string();
+            assert_eq!(wire.matches(SOURCE.trim()).count(), 1);
+            assert!(!headers.contains("private-broken-") && !wire.contains("private-broken-"));
+        }
+        let rejected: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "markdown_draft_rejected")
+            .collect();
+        let writes = usize::from(accepted.is_some());
+        assert_eq!(rejected.len(), drafts.len() - writes);
+        if requests.len() == 2 {
+            assert_eq!(rejected[0].event_id, "step-1:draft_rejected");
+            assert_eq!(rejected[0].payload["missing_local_links"], 2);
+            let user = user_payload(&requests[1].1, protocol);
+            let observation: Value =
+                serde_json::from_str(user["observation"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                observation,
+                json!({
+                    "guidance":GUIDANCE,
+                    "missing_local_links":2,
+                    "verification_sequence":rejected[0].sequence_no.unwrap()
+                })
+            );
+        }
+        assert_eq!(fixture.contents("README.md"), accepted.unwrap_or(SOURCE));
+        assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+        for kind in ["file_change_recorded", "model_action_verified"] {
+            assert_eq!(
+                events.iter().filter(|e| e.event_type == kind).count(),
+                writes,
+                "{protocol}: {kind}"
+            );
+        }
+        let checks: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.event_type == "tool_call_completed"
+                    && e.payload["tool_id"] == "markdown_link_check"
+            })
+            .collect();
+        assert_eq!(checks.len(), writes);
+        let checkpoints = CheckpointStore::open(fixture.config.checkpoints_path())
+            .read_all()
+            .unwrap();
+        assert_eq!(checkpoints.len(), writes * 2);
+        let effects = SideEffectLedger::open(fixture.config.side_effects_path())
+            .read_all()
+            .unwrap();
+        if accepted.is_none() {
+            assert!(result.is_err());
+            assert!(effects.is_empty());
+            assert_eq!(rejected[1].event_id, "step-2:draft_rejected");
+            assert_eq!(rejected[1].payload["missing_local_links"], 1);
+            assert_state(&fixture, LoopStatus::Failed, false);
+            continue;
+        }
+        assert_eq!(
+            result.unwrap(),
+            "decision=CompleteLoop loop_status=Completed scope=markdown"
+        );
+        assert_state(&fixture, LoopStatus::Completed, true);
+        assert_eq!(
+            checks[0].event_id,
+            format!("step-{}:verification:tool_completed", drafts.len())
+        );
+        let summary = provider_markdown_summary(&fixture.config, "loop", "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.status, MarkdownResultStatus::Success, "{protocol}");
+        let artifact = verify_markdown_artifact(
+            &fixture.config,
+            "loop",
+            "task",
+            &fixture.workspace,
+            "README.md",
+        )
+        .unwrap();
+        assert!(artifact.verified, "{protocol}: {artifact:?}");
+        assert_eq!(artifact.verification_sequence, checks[0].sequence_no);
     }
 }
 

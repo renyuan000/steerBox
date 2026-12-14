@@ -289,34 +289,55 @@ fn markdown_history(
     let feedback_failure = failures
         .iter()
         .any(|f| f.model_call_id == feedback_call_id || f.route_decision_id == feedback_route);
-    let feedback = !feedback_calls.is_empty() || feedback_events != 0 || feedback_failure;
+    let correction_events = history
+        .iter()
+        .filter(|e| {
+            e.loop_run_id.as_deref() == Some(loop_run_id)
+                && matches!(
+                    e.event_type.as_str(),
+                    "markdown_draft_correction_authorized" | "markdown_draft_rejected"
+                )
+        })
+        .count();
+    let correction = correction_events != 0;
+    let feedback =
+        !correction && (!feedback_calls.is_empty() || feedback_events != 0 || feedback_failure);
     // The bounded provider runner persists route lineage in the call record
     // and the model-start event, even when cancelled after receiving a reply.
-    let mut bound_calls = calls.iter().filter_map(|call| {
-        if call.task_run_id != task_run_id
-            || call.task_id != task_run_id
-            || call.agent_role != "software_developer"
-        {
-            return None;
-        }
-        let mut starts = events.iter().filter(|event| {
-            event.event_type == "model_call_started"
-                && event.payload["route_decision_id"] == call.route_decision_id
-                && event.payload["resolved_prompt_pack_id"] == call.resolved_prompt_pack_id
-                && event.payload["model_id"] == call.model_id
-        });
-        let start = starts.next()?;
-        let step = start.event_id.strip_suffix(":model_started")?;
-        let call_id = format!("call-{loop_run_id}-{step}");
-        (starts.next().is_none() && call.model_call_id == call_id).then_some((step, start, call))
-    });
-    let bound_call = bound_calls.next().filter(|_| bound_calls.next().is_none());
+    let bound_calls: Vec<_> = calls
+        .iter()
+        .filter_map(|call| {
+            if call.task_run_id != task_run_id
+                || call.task_id != task_run_id
+                || call.agent_role != "software_developer"
+            {
+                return None;
+            }
+            let mut starts = events.iter().filter(|event| {
+                event.event_type == "model_call_started"
+                    && event.payload["route_decision_id"] == call.route_decision_id
+                    && event.payload["resolved_prompt_pack_id"] == call.resolved_prompt_pack_id
+                    && event.payload["model_id"] == call.model_id
+            });
+            let start = starts.next()?;
+            let step = start.event_id.strip_suffix(":model_started")?;
+            let call_id = format!("call-{loop_run_id}-{step}");
+            (starts.next().is_none() && call.model_call_id == call_id)
+                .then_some((step, start, call))
+        })
+        .collect();
+    let mut edit_calls = bound_calls
+        .iter()
+        .copied()
+        .filter(|(_, _, call)| !correction || call.verification_status == "passed");
+    let bound_call = edit_calls.next().filter(|_| edit_calls.next().is_none());
     let routes = if explicit_routes == 0 {
         usize::from(bound_call.is_some())
     } else {
         explicit_routes
     };
     if routes == 0
+        && !correction
         && !events.iter().any(|e| {
             matches!(
                 e.event_type.as_str(),
@@ -380,7 +401,11 @@ fn markdown_history(
         .collect();
     let evidence = MarkdownEvidenceCounts {
         policy: policies.len(),
-        route: routes + usize::from(feedback && feedback_calls.len() == 1),
+        route: if correction && explicit_routes == 0 {
+            bound_calls.len()
+        } else {
+            routes + usize::from(feedback && feedback_calls.len() == 1)
+        },
         tools: tools.len(),
         trace: traces.len(),
         checkpoint: checkpoints.len(),
@@ -675,7 +700,7 @@ fn markdown_history(
     };
     let verification_status = if verification_failed {
         MarkdownVerificationStatus::Failed
-    } else if verified && (!feedback || native_verification.is_some()) {
+    } else if verified && (!(feedback || correction) || native_verification.is_some()) {
         MarkdownVerificationStatus::Passed
     } else {
         MarkdownVerificationStatus::Unconfirmed
@@ -704,9 +729,96 @@ fn markdown_history(
                         || c.route_decision_id == edit_route
                 })
                 .count()
-                == 1 + usize::from(feedback)
+                == 1 + usize::from(feedback || correction && !feedback_calls.is_empty())
     };
-    let complete_evidence = if feedback {
+    let correction_complete = || {
+        let (step, edited_start, edited) = bound_call?;
+        let (completed, edit_end) = edit_complete()?;
+        let (authorization, authorized) = event(
+            "markdown_draft_correction_authorized",
+            "step-1:draft_correction_authorized",
+        )?;
+        let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+        if plan.is_some()
+            || !consistent_calls()
+            || completed.payload["provider_id"] != edited.provider_id
+            || completed.payload["endpoint_id"] != edited.endpoint_id
+            || completed.payload["model_id"] != edited.model_id
+            || completed.payload["input_context_hash"] != edited.input_context_hash
+            || completed.payload["output_artifact_ref"] != edited.output_artifact_ref
+            || [completed, edited_start]
+                .iter()
+                .any(|e| e.step_id.as_deref().is_some_and(|id| id != step))
+            || count("loop_completed") != 1
+            || events
+                .windows(2)
+                .any(|pair| pair[0].sequence_no >= pair[1].sequence_no)
+            || authorization.payload["correction_step"] != "step-2"
+            || start.sequence_no? >= authorized
+            || count("model_action_started") != 1
+            || count("model_action_verified") != 1
+            || count("file_change_recorded") != 1
+            || count("model_call_completed") != 1
+            || count("tool_call_requested") != 1
+            || count("tool_call_completed") != 1
+            || count("tool_call_failed") != 0
+            || tools.len() != 4
+            || events.iter().any(|e| {
+                matches!(
+                    e.event_type.as_str(),
+                    "markdown_feedback_authorized" | "markdown_feedback_ready"
+                )
+            })
+        {
+            return None;
+        }
+        match step {
+            "step-1" => (correction_events == 1
+                && feedback_events == 0
+                && count("model_call_started") == 1
+                && authorized < edited_start.sequence_no?
+                && feedback_calls.is_empty()
+                && count("step_failed") == 0)
+                .then_some(()),
+            "step-2" => {
+                let (draft, rejected) = event("markdown_draft_rejected", "step-1:draft_rejected")?;
+                let (failed, failed_seq) = event("step_failed", "step-1:action_failed")?;
+                let (_, first, proposal) =
+                    bound_calls.iter().find(|(step, _, _)| *step == "step-1")?;
+                (correction_events == 2
+                    && feedback_events == 2
+                    && count("step_failed") == 1
+                    && [*first, draft, failed]
+                        .iter()
+                        .all(|e| e.step_id.as_deref().is_none_or(|id| id == "step-1"))
+                    && bound_calls.len() == 2
+                    && feedback_calls.len() == 1
+                    && count("model_call_started") == 2
+                    && authorized < first.sequence_no?
+                    && first.sequence_no? < rejected
+                    && rejected < failed_seq
+                    && failed_seq < edited_start.sequence_no?
+                    && edited_start.sequence_no? < edit_end
+                    && draft.payload["missing_local_links"].as_u64()? > 0
+                    && failed.payload["draft_rejection_sequence"].as_u64() == Some(rejected)
+                    && failed.payload["model_call_id"] == proposal.model_call_id
+                    && proposal.route_decision_id == format!("{loop_run_id}:route:step-1")
+                    && edited.route_decision_id == feedback_route
+                    && proposal.tool_call_count == 0
+                    && proposal.verification_status == "not_run"
+                    && proposal.error_class.as_deref() == Some("markdown_draft_rejected")
+                    && proposal.provider_id == edited.provider_id
+                    && proposal.endpoint_id == edited.endpoint_id
+                    && proposal.model_id == edited.model_id
+                    && proposal.resolved_prompt_pack_id != edited.resolved_prompt_pack_id)
+                    .then_some(())
+            }
+            _ => None,
+        }
+    };
+    let complete_evidence = if correction {
+        correction_complete().is_some()
+    } else if feedback {
         plan.is_none() && feedback_complete().is_some() && consistent_calls()
     } else if plan.is_some() {
         plan_stage == Some(PlanExecutionStage::Completed)

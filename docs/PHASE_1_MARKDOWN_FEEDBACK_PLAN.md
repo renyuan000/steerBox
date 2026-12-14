@@ -41,4 +41,13 @@
 2026-12-14 已接通 [CLI](BOUNDED_MARKDOWN_EXECUTION_CLI.md) 的可选第二步。
 [合成 Chat 测试](../src/provider_markdown_cli_tests.rs)覆盖成功、原文未变、取消、预算耗尽、
 越权动作和验证失败。[历史汇总测试](../tests/execution_query.rs)覆盖单步兼容、事件顺序、
-错误关联和缺失记录。实际服务、受预算约束的修正及最终产物复验仍待验收。
+错误关联和缺失记录。实际服务、写后受控修正及真实任务最终产物复验仍待验收。
+
+## 写前草案修正
+
+独立授权和费用边界见[执行说明](BOUNDED_MARKDOWN_EXECUTION_CLI.md#动作验证与结果)。
+对三种协议分别验证首稿有效、一次断链后修正成功、两稿均断链。
+第二次发送前确认原文件未变，暂停、取消或预算耗尽时不得追加发送。
+历史汇总须关联授权、首稿拒绝、失败步骤、第二次调用和实际验证。
+缺少验证事件不得报告验证通过，调用身份或完成摘要冲突不得报告整体成功。
+执行 `cargo test --offline --locked --bin steerbox --test execution_query draft` 复查。

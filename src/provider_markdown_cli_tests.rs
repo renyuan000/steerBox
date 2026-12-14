@@ -168,6 +168,203 @@ fn execute(
     }
 }
 
+mod draft_correction {
+    use super::*;
+    use steerbox::model_adapter::ModelAdapterError;
+    use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
+
+    #[derive(Clone, Copy)]
+    enum Stop {
+        Budget,
+        Pause,
+        Cancel,
+        SourceChanged,
+    }
+
+    struct AfterRejection {
+        stop: Option<Stop>,
+        wait_for: Option<ProgressSubject>,
+        rejected: bool,
+        workspace: PathBuf,
+        inbox: UserCommandInbox,
+    }
+
+    impl ProgressSink for AfterRejection {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if self.stop.is_none() {
+                return Ok(());
+            }
+            if event.subject == ProgressSubject::Step && event.status == ProgressStatus::Failed {
+                assert_eq!(event.subject_id, "step-1");
+                self.rejected = true;
+                if self.wait_for.is_some() {
+                    return Ok(());
+                }
+            } else if !self.rejected
+                || event.status != ProgressStatus::Started
+                || self.wait_for.as_ref() != Some(&event.subject)
+            {
+                return Ok(());
+            }
+            let kind = match self.stop.take() {
+                Some(Stop::Pause) => CommandKind::Pause,
+                Some(Stop::Cancel) => CommandKind::Cancel,
+                Some(Stop::SourceChanged) => {
+                    return fs::write(self.workspace.join("README.md"), "external edit\n");
+                }
+                Some(Stop::Budget) | None => return Ok(()),
+            };
+            let command = UserCommand::new(
+                "stop",
+                "actor",
+                "project",
+                "goal",
+                "task",
+                "loop",
+                kind,
+                "stop",
+                json!({}),
+            )
+            .unwrap();
+            self.inbox.submit(command).unwrap();
+            Ok(())
+        }
+    }
+
+    fn assert_stopped(stop: Stop) {
+        assert_stopped_at(stop, None);
+    }
+
+    fn assert_stopped_at(stop: Stop, wait_for: Option<ProgressSubject>) {
+        let mut fixture = Fixture::new(false);
+        if matches!(stop, Stop::Budget) {
+            fixture.config.reported_token_limit = Some(5);
+            fixture
+                .config
+                .write_json(fixture.config.config_path())
+                .unwrap();
+        }
+        let mut args = fixture.args();
+        args.extend([
+            "--authorize-source-sha256".into(),
+            source_sha256(b"before\n"),
+            "--authorize-draft-correction".into(),
+            "once".into(),
+        ]);
+        let transport = SyntheticTransport::new(&fixture.workspace, "[broken](missing.md)\n");
+        let sends = transport.sends.clone();
+        run_with(args.into_iter(), |prepared, credentials, events, calls| {
+            assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
+            let sink = AfterRejection {
+                stop: Some(stop),
+                wait_for,
+                rejected: false,
+                workspace: fixture.workspace.clone(),
+                inbox: UserCommandInbox::open(fixture.config.commands_path()),
+            };
+            let result = prepared.run_with_transport(transport, events, calls.clone(), sink);
+            let records = calls.read_all().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].task_run_id, "task");
+            assert_eq!(records[0].model_id, "fixture-model");
+            assert_eq!(records[0].input_tokens, Some(3));
+            assert_eq!(records[0].output_tokens, Some(2));
+            if matches!(stop, Stop::Pause | Stop::Cancel) {
+                assert!(calls.read_failures().unwrap().is_empty());
+            }
+            use LoopControllerError::{ModelAdapter, Paused, ReportedTokenBudget};
+            use ProviderRunError::{Cancelled, Controller};
+            let error = result.as_ref().unwrap_err();
+            let expected = match stop {
+                Stop::Budget => matches!(error, Controller(ReportedTokenBudget(_))),
+                Stop::Pause => matches!(error, Controller(Paused)),
+                Stop::Cancel => matches!(error, Cancelled),
+                Stop::SourceChanged => matches!(
+                    error,
+                    Controller(ModelAdapter(ModelAdapterError::ProviderTextUnmappable))
+                ),
+            };
+            assert!(expected, "{error:?}");
+            result
+        })
+        .unwrap_err();
+        assert_eq!(sends.get(), 1);
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let mut rejected = events
+            .iter()
+            .filter(|e| e.event_type == "markdown_draft_rejected");
+        let first = rejected.next().unwrap();
+        assert_eq!(first.event_id, "step-1:draft_rejected");
+        assert_eq!(first.payload["missing_local_links"], 1);
+        assert!(rejected.next().is_none());
+        if matches!(stop, Stop::Pause | Stop::Cancel) {
+            for name in ["step_started", "model_call_started"] {
+                assert_eq!(events.iter().filter(|e| e.event_type == name).count(), 1);
+            }
+            assert!(!events.iter().any(|e| e.event_type == "model_call_failed"));
+        }
+        assert!(!events
+            .iter()
+            .any(|e| e.event_type == "workspace_snapshot_captured"));
+        assert!(!fixture.config.tool_calls_path().exists());
+        assert!(!fixture.config.checkpoints_path().exists());
+        assert!(!fixture.config.side_effects_path().exists());
+        let (status, contents) = match stop {
+            Stop::Budget => (LoopStatus::Failed, "before\n"),
+            Stop::Pause => (LoopStatus::Paused, "before\n"),
+            Stop::Cancel => (LoopStatus::Cancelled, "before\n"),
+            Stop::SourceChanged => (LoopStatus::Failed, "external edit\n"),
+        };
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        assert_eq!(state.loop_run("loop").unwrap().status, status);
+        assert_eq!(fixture.contents("README.md"), contents);
+        assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+    }
+
+    #[test]
+    fn exhausted_reported_tokens_prevent_retry() {
+        assert_stopped(Stop::Budget);
+    }
+
+    #[test]
+    fn pause_after_rejection_prevents_retry() {
+        assert_stopped(Stop::Pause);
+    }
+
+    #[test]
+    fn cancel_after_rejection_prevents_retry() {
+        assert_stopped(Stop::Cancel);
+    }
+
+    #[test]
+    fn step_started_pause_prevents_retry() {
+        assert_stopped_at(Stop::Pause, Some(ProgressSubject::Step));
+    }
+
+    #[test]
+    fn step_started_cancel_prevents_retry() {
+        assert_stopped_at(Stop::Cancel, Some(ProgressSubject::Step));
+    }
+
+    #[test]
+    fn model_started_pause_prevents_retry() {
+        assert_stopped_at(Stop::Pause, Some(ProgressSubject::Model));
+    }
+
+    #[test]
+    fn model_started_cancel_prevents_retry() {
+        assert_stopped_at(Stop::Cancel, Some(ProgressSubject::Model));
+    }
+
+    #[test]
+    fn source_changed_after_rejection_prevents_retry() {
+        assert_stopped(Stop::SourceChanged);
+    }
+}
+
 mod feedback {
     use super::*;
     use steerbox::execution_query::{
@@ -1017,6 +1214,57 @@ fn markdown_cli_reports_cancel_and_compound_errors_without_inner_text() {
             "{EXECUTION_FAILED}; cause=workspace_action close_failed=true projection_failed=true"
         )
     );
+}
+
+#[test]
+fn markdown_cli_draft_correction_requires_explicit_compatible_grants() {
+    let digest = "a".repeat(64);
+    let parse_flags = |flags: &[&str], executing| {
+        let args = [
+            "config.json",
+            "project",
+            "goal",
+            "loop",
+            "task",
+            "model",
+            "objective",
+            "observation",
+            "--workspace",
+            "/tmp/synthetic",
+            "--path",
+            "README.md",
+        ]
+        .into_iter()
+        .chain(flags.iter().copied())
+        .map(String::from);
+        parse(args, executing)
+    };
+    let write = ["--authorize-markdown", "once"];
+    let source = ["--authorize-source-sha256", digest.as_str()];
+    let correction = ["--authorize-draft-correction", "once"];
+    let feedback = ["--authorize-feedback", "once"];
+    for flags in [[write, source, correction], [correction, source, write]] {
+        let parsed = parse_flags(&flags.concat(), true).unwrap();
+        assert!(parsed.draft_correction);
+        assert!(!parsed.feedback);
+        assert_eq!(parsed.source_digest.as_deref(), Some(digest.as_str()));
+    }
+    let ordinary = parse_flags(&[write, source].concat(), true).unwrap();
+    assert!(!ordinary.draft_correction);
+    let summary = parse_flags(&[write, source, feedback].concat(), true).unwrap();
+    assert!(summary.feedback && !summary.draft_correction);
+    for flags in [
+        [write, correction].concat(),
+        [source, correction].concat(),
+        [write, source, correction, correction].concat(),
+        [write, source, correction, feedback].concat(),
+        [write, source, feedback, correction].concat(),
+        [write, source, [correction[0], "always"]].concat(),
+        [write, source, correction, ["--path", "OTHER.md"]].concat(),
+    ] {
+        assert!(parse_flags(&flags, true).is_err(), "{flags:?}");
+    }
+    assert!(parse_flags(&correction, false).is_err());
 }
 
 #[test]

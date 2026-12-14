@@ -12,7 +12,7 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   <loop_run_id> <task_run_id> <model_id> <objective> <observation>
   --workspace <absolute-path> --path <relative.md>...
   --authorize-markdown once [--authorize-source-sha256 <digest>]
-  [--authorize-feedback once] [--credential-source env]
+  [--authorize-feedback once | --authorize-draft-correction once] [--credential-source env]
 ```
 
 所有选项均为 flag/value 对；`--path` 可重复指定 1..256 个不同的现存普通 Markdown
@@ -89,6 +89,14 @@ store 打开或锁查询可能产生运行文件，故实际 run 不承诺零磁
 和同路径验证要求。成功必须到达 `CompleteLoop`/`Completed`；`RequestHuman`、
 无动作或其它未完成结果不算成功，返回执行失败分类，不输出成功摘要。
 不能把模型自报完成当成产物验证。
+
+需要修正断链时，在单个 `--path`、`--authorize-markdown once` 和
+`--authorize-source-sha256 <digest>` 的基础上加 `--authorize-draft-correction once`。
+它与 `--authorize-feedback once` 互斥。首稿通过写前检查时只调用一次。
+仅当写前检查发现本地断链，才允许向同一模型再次发送已授权原文，可能额外计费。
+两次请求共用 TaskRun 和已配置的已报告 token 预算。修正提示包含断链数量和事件序号。
+两稿都断链时不写文件。整个过程最多写一次，写后仍须验证实际文件。
+写后失败不会自动重写或回滚。草案修正不产生总结用的 `feedback_status`。
 
 另加 `--authorize-feedback once` 可在编辑经本地验证后，请同一个模型总结验证结果。
 第二次请求可能额外计费，两步共用 TaskRun 的调用次数和已启用的已报告 token 预算。

@@ -61,6 +61,7 @@ struct Arguments {
     credentials: CliCredentialResolver,
     source_digest: Option<String>,
     feedback: bool,
+    draft_correction: bool,
 }
 
 fn parse(
@@ -88,6 +89,7 @@ fn parse(
     let mut credentials = None;
     let mut source_digest = None;
     let mut feedback = false;
+    let mut draft_correction = false;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(invalid)?;
         match flag.as_str() {
@@ -118,6 +120,9 @@ fn parse(
             "--authorize-feedback" if executing && !feedback && value == "once" => {
                 feedback = true;
             }
+            "--authorize-draft-correction" if executing && !draft_correction && value == "once" => {
+                draft_correction = true;
+            }
             "--credential-source" if executing && credentials.is_none() && value == "env" => {
                 credentials = Some(CliCredentialResolver::Environment);
             }
@@ -137,6 +142,7 @@ fn parse(
     if paths.is_empty()
         || (executing && !authorized)
         || (source_digest.is_some() && paths.len() != 1)
+        || (draft_correction && (source_digest.is_none() || feedback))
     {
         return Err(invalid);
     }
@@ -148,6 +154,7 @@ fn parse(
         credentials: credentials.unwrap_or(CliCredentialResolver::Unconfigured),
         source_digest,
         feedback,
+        draft_correction,
     })
 }
 
@@ -259,6 +266,10 @@ fn run_with(
     let prepared = if args.feedback {
         prepared
             .with_feedback_once(&config)
+            .map_err(|_| SCOPE_FAILED)?
+    } else if args.draft_correction {
+        prepared
+            .with_draft_correction_once(&config)
             .map_err(|_| SCOPE_FAILED)?
     } else {
         prepared

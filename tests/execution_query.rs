@@ -71,9 +71,15 @@ mod markdown {
         for row in events {
             append_jsonl(config.events_path(), row).unwrap();
         }
+        let edit = if events.iter().any(|e| e.event_id == "step-2:action_started") {
+            "step-2"
+        } else {
+            "step-1"
+        };
+        let verification = format!("{edit}:verification");
         for (tool, step) in [
-            ("edit_markdown", "step-1"),
-            ("markdown_link_check", "step-1:verification"),
+            ("edit_markdown", edit),
+            ("markdown_link_check", verification.as_str()),
         ] {
             let call_id = events
                 .iter()
@@ -117,11 +123,11 @@ mod markdown {
             ),
         ] {
             append_jsonl(config.checkpoints_path(), &json!({
-                "checkpoint_id":format!("step-1:checkpoint:{phase}"),"loop_run_id":"loop","goal_id":"goal",
-                "step_id":"step-1","files":[relative],"created_at":"time",
+                "checkpoint_id":format!("{edit}:checkpoint:{phase}"),"loop_run_id":"loop","goal_id":"goal",
+                "step_id":edit,"files":[relative],"created_at":"time",
                 "diff_boundary":format!("before=sha256:{};after={after}", "a".repeat(64)),
                 "expected_after_hash": if phase == "before-write" { intent.as_ref() } else { None },
-                "recoverability":recovery,"side_effect_refs":["step-1:side-effect"]
+                "recoverability":recovery,"side_effect_refs":[format!("{edit}:side-effect")]
             })).unwrap();
         }
     }
@@ -226,6 +232,261 @@ mod markdown {
                 row
             })
             .collect()
+    }
+
+    fn correction_history() -> Vec<EventEnvelope> {
+        let base = feedback_history();
+        let mut rows = vec![base[0].clone()];
+        let mut push = |kind: &str, id: &str, payload| {
+            let mut row = event(rows.len() as u64 + 1, id, kind, "loop_run", "loop", payload);
+            row.loop_run_id = Some("loop".into());
+            row.task_run_id = Some("task".into());
+            row.goal_id = Some("goal".into());
+            if matches!(kind, "step_started" | "step_failed") {
+                row.step_id = Some("step-1".into());
+            }
+            rows.push(row);
+        };
+        push(
+            "markdown_draft_correction_authorized",
+            "step-1:draft_correction_authorized",
+            json!({"correction_step":"step-2"}),
+        );
+        push(
+            "step_started",
+            "step-1:started",
+            json!({"step_no":1,"phase":"model"}),
+        );
+        push("model_call_started", "step-1:model_started", model(1));
+        push(
+            "markdown_draft_rejected",
+            "step-1:draft_rejected",
+            json!({"missing_local_links":2}),
+        );
+        push(
+            "step_failed",
+            "step-1:action_failed",
+            json!({"draft_rejection_sequence":5,"model_call_id":"call-loop-step-1"}),
+        );
+        push("model_call_started", "step-2:model_started", model(2));
+        // Reuse the edit and verifier events, now bound to the second proposal.
+        for original in &base[3..10] {
+            let mut row = original.clone();
+            row.event_id = row.event_id.replacen("step-1:", "step-2:", 1);
+            if let Some(step) = &row.step_id {
+                row.step_id = Some(step.replacen("step-1", "step-2", 1));
+            }
+            if row.event_type == "model_action_verified" {
+                row.payload["verification_sequence"] = json!(13);
+            }
+            rows.push(row);
+        }
+        rows.extend_from_slice(&base[13..]);
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.sequence_no = Some(index as u64 + 1);
+        }
+        rows
+    }
+
+    fn correction_status(
+        rows: &[EventEnvelope],
+        mutate: impl FnOnce(&mut Vec<serde_json::Value>),
+        failures: &[serde_json::Value],
+    ) -> MarkdownResultStatus {
+        correction_summary(rows, mutate, failures).status
+    }
+
+    fn correction_summary(
+        rows: &[EventEnvelope],
+        mutate: impl FnOnce(&mut Vec<serde_json::Value>),
+        failures: &[serde_json::Value],
+    ) -> steerbox::execution_query::ProviderMarkdownSummary {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&root);
+        seed(&c, rows);
+        let mut calls = vec![
+            call(1, "software_developer", 0, "not_run"),
+            call(2, "software_developer", 2, "passed"),
+        ];
+        calls[0]["error_class"] = json!("markdown_draft_rejected");
+        mutate(&mut calls);
+        for record in calls {
+            append_jsonl(c.model_calls_path(), &record).unwrap();
+        }
+        for failure in failures {
+            append_jsonl(
+                c.model_calls_path().with_extension("failures.jsonl"),
+                failure,
+            )
+            .unwrap();
+        }
+        let result = provider_markdown_summary(&c, "loop", "task")
+            .unwrap()
+            .unwrap();
+        if result.status == MarkdownResultStatus::Success {
+            assert_eq!(result.verification_sequence, Some(13));
+            assert_eq!(result.refs.model_rows, [1, 2]);
+        }
+        result
+    }
+
+    #[test]
+    fn draft_correction_rejects_cross_task_success_identity_collisions() {
+        let rows = correction_history();
+        let mut other = call(2, "software_developer", 2, "passed");
+        other["task_id"] = json!("other");
+        other["task_run_id"] = json!("other");
+        other["model_call_id"] = json!("call-other-step-2");
+        other["route_decision_id"] = json!("other:route:step-2");
+        other["resolved_prompt_pack_id"] = json!("other-pack");
+        let status = |record| correction_status(&rows, |calls| calls.push(record), &[]);
+        assert_eq!(status(other.clone()), MarkdownResultStatus::Success);
+        let mut accepted = Vec::new();
+        for step in [1, 2] {
+            for field in ["model_call_id", "route_decision_id"] {
+                let mut duplicate = other.clone();
+                duplicate[field] = model(step)[field].clone();
+                if status(duplicate) == MarkdownResultStatus::Success {
+                    accepted.push((step, field));
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "accepted collisions: {accepted:?}");
+    }
+
+    #[test]
+    fn draft_correction_missing_verifier_cannot_pass() {
+        let mut rows = correction_history();
+        assert_eq!(
+            correction_summary(&rows, |_| {}, &[]).verification_status,
+            MarkdownVerificationStatus::Passed
+        );
+        let removed = rows.remove(12);
+        assert_eq!(removed.event_id, "step-2:verification:tool_completed");
+        let result = correction_summary(&rows, |_| {}, &[]);
+        assert_ne!(result.status, MarkdownResultStatus::Success);
+        assert_ne!(
+            result.verification_status,
+            MarkdownVerificationStatus::Passed
+        );
+        assert_eq!(result.verification_sequence, None);
+    }
+
+    #[test]
+    fn draft_correction_rejects_out_of_order_history() {
+        for (first, second) in [
+            ("step-1:draft_correction_authorized", "step-1:model_started"),
+            ("step-1:model_started", "step-1:draft_rejected"),
+            ("step-1:draft_rejected", "step-1:action_failed"),
+            ("step-1:action_failed", "step-2:model_started"),
+            ("step-2:action_verified", "step-2:model_completed"),
+            ("step-2:model_completed", "loop:completed"),
+        ] {
+            let mut rows = correction_history();
+            let index = |id: &str| rows.iter().position(|row| row.event_id == id).unwrap();
+            let (a, b) = (index(first), index(second));
+            assert!(a < b);
+            rows.swap(a, b);
+            // Keep the log monotonic and the rejection reference valid.
+            rows[a].sequence_no = Some(a as u64 + 1);
+            rows[b].sequence_no = Some(b as u64 + 1);
+            let rejected = rows
+                .iter()
+                .find(|e| e.event_type == "markdown_draft_rejected")
+                .unwrap()
+                .sequence_no
+                .unwrap();
+            let failed = rows
+                .iter_mut()
+                .find(|e| e.event_type == "step_failed")
+                .unwrap();
+            failed.payload["draft_rejection_sequence"] = json!(rejected);
+            assert_ne!(
+                correction_status(&rows, |_| {}, &[]),
+                MarkdownResultStatus::Success,
+                "{second} before {first}"
+            );
+        }
+    }
+
+    #[test]
+    fn draft_correction_requires_authorization_and_bound_rejection() {
+        let rows = correction_history();
+        let status = |events: &[EventEnvelope]| correction_status(events, |_| {}, &[]);
+        assert_eq!(status(&rows), MarkdownResultStatus::Success);
+        let mut missing = rows.clone();
+        missing.remove(1);
+        assert_ne!(status(&missing), MarkdownResultStatus::Success);
+        let mut wrong = rows.clone();
+        wrong[5].payload["draft_rejection_sequence"] = json!(4);
+        assert_ne!(status(&wrong), MarkdownResultStatus::Success);
+        let mut extra = rows[9].clone();
+        assert_eq!(extra.event_type, "file_change_recorded");
+        extra.event_id = "step-2:extra_write".into();
+        extra.sequence_no = Some(17);
+        let mut duplicate = rows;
+        duplicate.push(extra);
+        assert_ne!(status(&duplicate), MarkdownResultStatus::Success);
+    }
+
+    #[test]
+    fn draft_correction_rejects_conflicting_completion() {
+        let mut accepted = Vec::new();
+        for field in ["input_context_hash", "output_artifact_ref"] {
+            let mut rows = correction_history();
+            assert_eq!(rows[14].event_id, "step-2:model_completed");
+            rows[14].payload[field] = json!("conflicting");
+            if correction_status(&rows, |_| {}, &[]) == MarkdownResultStatus::Success {
+                accepted.push(field);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted conflicts: {accepted:?}");
+    }
+
+    #[test]
+    fn draft_correction_requires_developer_for_both_calls() {
+        for index in [0, 1] {
+            let status = correction_status(
+                &correction_history(),
+                |calls| calls[index]["agent_role"] = json!("observer"),
+                &[],
+            );
+            assert_ne!(status, MarkdownResultStatus::Success, "call {index}");
+        }
+    }
+
+    #[test]
+    fn draft_correction_rejects_cross_task_failure_identity_collisions() {
+        let rows = correction_history();
+        let unrelated = json!({
+            "schema_version":1,"task_id":"other","task_run_id":"other",
+            "agent_role":"software_developer","model_id":"model","provider_id":"provider",
+            "endpoint_id":"endpoint","model_call_id":"call-other","route_decision_id":"other-route",
+            "resolved_prompt_pack_id":"other-pack","started_at":"time","ended_at":"time",
+            "failure_stage":"transport","failure_class":"timeout"
+        });
+        let status = |failures: &[serde_json::Value]| correction_status(&rows, |_| {}, failures);
+        assert_eq!(
+            status(std::slice::from_ref(&unrelated)),
+            MarkdownResultStatus::Success
+        );
+        let mut accepted = Vec::new();
+        for step in [1, 2] {
+            for field in ["model_call_id", "route_decision_id"] {
+                let mut collision = unrelated.clone();
+                collision[field] = model(step)[field].clone();
+                let duplicates = [collision.clone(), collision];
+                for count in 1..=2 {
+                    if status(&duplicates[..count]) == MarkdownResultStatus::Success {
+                        accepted.push((step, field, count));
+                    }
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted (step, field, rows): {accepted:?}"
+        );
     }
 
     fn query(
