@@ -163,9 +163,12 @@ pub fn usage_by_model(
     prices: &[ModelPrice],
 ) -> Result<Vec<(ModelIdentity, UsageTotals)>, &'static str> {
     let prices = price_index(prices)?;
-    aggregate_usage(calls, failures, |_, identity| {
-        Ok(prices.get(identity).copied())
-    })
+    aggregate_usage(
+        calls,
+        failures,
+        |_, identity| identity,
+        |_, identity| Ok(prices.get(identity).copied()),
+    )
 }
 
 /// Apply caller-supplied historical rates by model_call_id. Missing snapshots
@@ -175,10 +178,57 @@ pub fn usage_with_call_prices(
     failures: &[ModelCallFailureRecord],
     prices: &BTreeMap<String, ModelPrice>,
 ) -> Result<Vec<(ModelIdentity, UsageTotals)>, &'static str> {
+    historical_usage(calls, failures, prices, |_, identity| identity)
+}
+
+pub struct TaskUsage {
+    pub usage: UsageTotals,
+    pub models: Vec<(ModelIdentity, UsageTotals)>,
+}
+
+/// Group recorded calls, not accepted deliveries. Duplicate IDs are global.
+pub fn usage_by_task(
+    calls: &[ModelCallRecord],
+    failures: &[ModelCallFailureRecord],
+    prices: &BTreeMap<String, ModelPrice>,
+) -> Result<BTreeMap<String, TaskUsage>, &'static str> {
+    let groups = historical_usage(calls, failures, prices, |task, model| {
+        (task.to_owned(), model)
+    })?;
+    let mut tasks = BTreeMap::new();
+    for ((task, model), row) in groups {
+        let report = tasks.entry(task).or_insert_with(|| TaskUsage {
+            usage: UsageTotals::default(),
+            models: Vec::new(),
+        });
+        let total = &mut report.usage;
+        total.successful_calls += row.successful_calls;
+        total.failed_calls += row.failed_calls;
+        total.cache_measured_calls += row.cache_measured_calls;
+        total.cache_hit_calls += row.cache_hit_calls;
+        total.cache_read_tokens += row.cache_read_tokens;
+        total.input_tokens_in_cache_sample += row.input_tokens_in_cache_sample;
+        if let Some(cost) = row.estimated_usd {
+            total.add_cost(cost, row.priced_calls)?;
+        }
+        report.models.push((model, row));
+    }
+    for report in tasks.values_mut() {
+        report.usage.finish_rates();
+    }
+    Ok(tasks)
+}
+
+fn historical_usage<K: Ord>(
+    calls: &[ModelCallRecord],
+    failures: &[ModelCallFailureRecord],
+    prices: &BTreeMap<String, ModelPrice>,
+    group_key: impl Fn(&str, ModelIdentity) -> K,
+) -> Result<Vec<(K, UsageTotals)>, &'static str> {
     for price in prices.values() {
         validate_price(price)?;
     }
-    aggregate_usage(calls, failures, |id, identity| {
+    aggregate_usage(calls, failures, group_key, |id, identity| {
         let Some(price) = prices.get(id) else {
             return Ok(None);
         };
@@ -189,15 +239,17 @@ pub fn usage_with_call_prices(
     })
 }
 
-fn aggregate_usage<'a>(
+fn aggregate_usage<'a, K: Ord>(
     calls: &[ModelCallRecord],
     failures: &[ModelCallFailureRecord],
+    group_key: impl Fn(&str, ModelIdentity) -> K,
     lookup: impl Fn(&str, &ModelIdentity) -> Result<Option<&'a ModelPrice>, &'static str>,
-) -> Result<Vec<(ModelIdentity, UsageTotals)>, &'static str> {
+) -> Result<Vec<(K, UsageTotals)>, &'static str> {
     let mut groups = BTreeMap::<_, UsageTotals>::new();
     let mut observed_ids = BTreeSet::new();
     let success = calls.iter().map(|call| {
         (
+            &call.task_run_id,
             &call.model_call_id,
             &call.provider_id,
             &call.endpoint_id,
@@ -211,6 +263,7 @@ fn aggregate_usage<'a>(
     });
     let failures = failures.iter().map(|call| {
         (
+            &call.task_run_id,
             &call.model_call_id,
             &call.provider_id,
             &call.endpoint_id,
@@ -222,7 +275,7 @@ fn aggregate_usage<'a>(
             false,
         )
     });
-    for (id, provider, endpoint, model, input, output, read, write, success) in
+    for (task, id, provider, endpoint, model, input, output, read, write, success) in
         success.chain(failures)
     {
         if !observed_ids.insert(id) {
@@ -234,7 +287,7 @@ fn aggregate_usage<'a>(
             model_id: model.clone(),
         };
         let price = lookup(id, &identity)?;
-        let group = groups.entry(identity).or_default();
+        let group = groups.entry(group_key(task, identity)).or_default();
         if success {
             group.successful_calls += 1;
         } else {
@@ -250,26 +303,37 @@ fn aggregate_usage<'a>(
         }
         if let (Some(price), Some(input), Some(output)) = (price, input, output) {
             if let Some(cost) = price.estimate_usd(input, output, read, write) {
-                let total = group.estimated_usd.unwrap_or_default() + cost;
-                if !total.is_finite() {
-                    return Err("aggregate estimated cost overflow");
-                }
-                group.priced_calls += 1;
-                group.estimated_usd = Some(total);
+                group.add_cost(cost, 1)?;
             }
         }
     }
     for group in groups.values_mut() {
-        if group.cache_measured_calls > 0 {
-            group.cache_hit_rate_by_call =
-                Some(group.cache_hit_calls as f64 / group.cache_measured_calls as f64);
-        }
-        if group.input_tokens_in_cache_sample > 0 {
-            group.cache_hit_rate_by_input_token =
-                Some(group.cache_read_tokens as f64 / group.input_tokens_in_cache_sample as f64);
-        }
+        group.finish_rates();
     }
     Ok(groups.into_iter().collect())
+}
+
+impl UsageTotals {
+    fn add_cost(&mut self, cost: f64, count: u64) -> Result<(), &'static str> {
+        let total = self.estimated_usd.unwrap_or_default() + cost;
+        if !total.is_finite() {
+            return Err("aggregate estimated cost overflow");
+        }
+        self.priced_calls += count;
+        self.estimated_usd = Some(total);
+        Ok(())
+    }
+
+    fn finish_rates(&mut self) {
+        if self.cache_measured_calls > 0 {
+            self.cache_hit_rate_by_call =
+                Some(self.cache_hit_calls as f64 / self.cache_measured_calls as f64);
+        }
+        if self.input_tokens_in_cache_sample > 0 {
+            self.cache_hit_rate_by_input_token =
+                Some(self.cache_read_tokens as f64 / self.input_tokens_in_cache_sample as f64);
+        }
+    }
 }
 
 #[cfg(test)]

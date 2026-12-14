@@ -239,6 +239,112 @@ fn usage_cli_combines_failure_and_success_without_repricing_unmatched_calls() {
     assert!(!String::from_utf8_lossy(&rejected.stderr).contains("private.invalid"));
 }
 
+#[test]
+fn usage_cli_failed_calls_distinguish_unknown_cache_from_zero_when_pricing() {
+    use serde_json::{json, Value};
+    use std::{fs, process::Command};
+    use steerbox::audit_store::append_jsonl;
+    use steerbox::runtime_config::RuntimeConfig;
+
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("usage-failure-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let config =
+        RuntimeConfig::default_for_project(root.path().file_name().unwrap().to_str().unwrap())
+            .unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let log = config.model_calls_path();
+    let failures = log.with_extension("failures.jsonl");
+    let mut hit = model_call_record();
+    hit.endpoint_id = "foreground:fixture-small".into();
+    hit.cache_read_tokens = Some(5);
+    let unknown = ModelCallFailureRecord {
+        endpoint_id: hit.endpoint_id.clone(),
+        model_id: hit.model_id.clone(),
+        input_tokens: Some(80),
+        output_tokens: Some(0),
+        ..model_call_failure_record()
+    };
+    let miss = ModelCallFailureRecord {
+        model_call_id: "failed-miss".into(),
+        input_tokens: Some(20),
+        cache_read_tokens: Some(0),
+        ..unknown.clone()
+    };
+    let rates = root.path().join("cache-rates.jsonl");
+    let flat = root.path().join("flat-rates.jsonl");
+    let mut price = json!({
+        "identity": {
+            "provider_id": hit.provider_id, "endpoint_id": hit.endpoint_id, "model_id": hit.model_id
+        },
+        "input_usd_per_million": 2.0, "output_usd_per_million": 3.0
+    });
+    append_jsonl(
+        &flat,
+        &json!({"model_call_id": unknown.model_call_id, "price": price}),
+    )
+    .unwrap();
+    price["cache_read_usd_per_million"] = json!(1.0);
+    for id in [
+        &unknown.model_call_id,
+        &miss.model_call_id,
+        &hit.model_call_id,
+    ] {
+        append_jsonl(&rates, &json!({"model_call_id": id, "price": price})).unwrap();
+    }
+    let report = |path: &std::path::Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["model-call", "usage"])
+            .arg(config.config_path())
+            .arg("--prices")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut groups: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(groups.len(), 1);
+        groups.pop().unwrap()
+    };
+
+    append_jsonl(&failures, &unknown).unwrap();
+    let group = report(&rates);
+    let usage = &group["usage"];
+    assert_eq!(usage["failed_calls"], 1);
+    assert_eq!(usage["cache_measured_calls"], 0);
+    assert_eq!(usage["cache_hit_rate_by_call"], Value::Null);
+    assert_eq!(usage["cache_hit_rate_by_input_token"], Value::Null);
+    assert_eq!(usage["priced_calls"], 0);
+    assert_eq!(group["unpriced_calls"], 1);
+    assert_eq!(usage["estimated_usd"], Value::Null);
+
+    // The same unknown read count is unmeasured but priceable at a flat input rate.
+    let group = report(&flat);
+    assert_eq!(group["usage"]["cache_measured_calls"], 0);
+    assert_eq!(group["usage"]["priced_calls"], 1);
+    assert_eq!(group["unpriced_calls"], 0);
+    assert_eq!(group["usage"]["estimated_usd"], 0.00016);
+
+    append_jsonl(&failures, &miss).unwrap();
+    append_jsonl(&log, &hit).unwrap();
+    let group = report(&rates);
+    let usage = &group["usage"];
+    assert_eq!(usage["successful_calls"], 1);
+    assert_eq!(usage["failed_calls"], 2);
+    assert_eq!(usage["cache_measured_calls"], 2);
+    assert_eq!(usage["cache_hit_calls"], 1);
+    assert_eq!(usage["cache_read_tokens"], 5);
+    assert_eq!(usage["input_tokens_in_cache_sample"], 40);
+    assert_eq!(usage["cache_hit_rate_by_call"], 0.5);
+    assert_eq!(usage["cache_hit_rate_by_input_token"], 0.125);
+    assert_eq!(usage["priced_calls"], 2);
+    assert_eq!(group["unpriced_calls"], 1);
+    // Successful hit: 15*2 + 5*1 + 30*3; failed miss: 20*2 (micro-USD).
+    assert!((usage["estimated_usd"].as_f64().unwrap() - 0.000165).abs() < 1e-12);
+}
+
 fn usage_cli_with_record(
     model_id: &str,
     unmatched_rate: Option<f64>,

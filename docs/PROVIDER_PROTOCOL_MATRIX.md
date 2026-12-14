@@ -125,6 +125,12 @@ steerbox approval review <config.json> <request_id> <review_run_id> --credential
 `usage` 和 `unpriced_calls`。缺少报价或用量的调用保留在总数中。成功调用数不能用作
 成功任务数，估价也不能代替中转商结算账单。重复调用 ID、重复报价 ID 或匹配时身份冲突均拒绝输出。
 
+追加 `--by-task` 可按项目内的 `task_run_id` 归集费用。任务行的 `models` 保留各模型明细，
+`usage` 汇总所有已记录调用，包括失败重试和模型切换，并按合计样本重新计算缓存命中率。
+`usage.estimated_usd` 是已计价调用的小计。只有全部已记录调用都可计价时，
+`complete_estimate_usd` 才有值。根任务的验收结果、未落盘的调用、账单和非模型费用
+仍需单独对账，才能计算每个成功交付的实际成本。
+
 - `model_economics::usage_by_model` 按 `(provider_id, endpoint_id, model_id)` 汇总成功和失败调用，
   拒绝重复的 `model_call_id`。Chat 支持 `prompt_tokens_details.cached_tokens` 和中转字段
   `prompt_cache_hit_tokens`，两者冲突时读缓存量未知。Responses 读取 `input_tokens_details.cached_tokens`。

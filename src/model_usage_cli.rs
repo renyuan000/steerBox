@@ -5,7 +5,9 @@ use std::error::Error;
 use steerbox::audit_store::read_jsonl;
 use steerbox::model_call_store::ModelCallStore;
 use steerbox::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
-use steerbox::model_economics::{usage_with_call_prices, ModelIdentity, ModelPrice, UsageTotals};
+use steerbox::model_economics::{
+    usage_by_task, usage_with_call_prices, ModelIdentity, ModelPrice, UsageTotals,
+};
 use steerbox::runtime_config::RuntimeConfig;
 
 #[derive(Deserialize)]
@@ -22,17 +24,28 @@ struct ModelUsage {
     unpriced_calls: u64,
 }
 
+#[derive(Serialize)]
+struct TaskReport {
+    task_run_id: String,
+    usage: UsageTotals,
+    unpriced_calls: u64,
+    complete_estimate_usd: Option<f64>,
+    models: Vec<ModelUsage>,
+}
+
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let path = args.next().ok_or("missing config path")?;
     let mut prices = BTreeMap::new();
-    if let Some(flag) = args.next() {
-        if flag != "--prices" {
+    let mut by_task = false;
+    while let Some(flag) = args.next() {
+        if flag == "--by-task" && !by_task {
+            by_task = true;
+            continue;
+        }
+        if flag != "--prices" || !prices.is_empty() {
             return Err("unexpected model-call usage argument".into());
         }
         let prices_path = args.next().ok_or("missing price history path")?;
-        if args.next().is_some() {
-            return Err("unexpected model-call usage argument".into());
-        }
         let rows: Vec<CallPrice> = read_jsonl(prices_path).map_err(|_| "invalid price history")?;
         if rows.is_empty() {
             return Err("price history has no records".into());
@@ -56,8 +69,38 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     {
         return Err("invalid model call history".into());
     }
-    let report = usage_with_call_prices(&calls, &failures, &prices)?;
     let private = private_fields(&config);
+    if by_task {
+        let mut tasks = Vec::new();
+        for (task_run_id, report) in usage_by_task(&calls, &failures, &prices)? {
+            if private.contains(task_run_id.as_str()) || !safe_id(&task_run_id, false) {
+                return Err("unsafe usage metadata".into());
+            }
+            let usage = report.usage;
+            let unpriced_calls = usage.successful_calls + usage.failed_calls - usage.priced_calls;
+            tasks.push(TaskReport {
+                task_run_id,
+                complete_estimate_usd: usage.estimated_usd.filter(|_| unpriced_calls == 0),
+                usage,
+                unpriced_calls,
+                models: model_rows(report.models, &private)?,
+            });
+        }
+        println!("{}", serde_json::to_string_pretty(&tasks)?);
+    } else {
+        let report = usage_with_call_prices(&calls, &failures, &prices)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&model_rows(report, &private)?)?
+        );
+    }
+    Ok(())
+}
+
+fn model_rows(
+    report: Vec<(ModelIdentity, UsageTotals)>,
+    private: &std::collections::BTreeSet<&str>,
+) -> Result<Vec<ModelUsage>, Box<dyn Error>> {
     let mut models = Vec::new();
     for (identity, usage) in report {
         let endpoint = identity.endpoint_id.as_str();
@@ -78,6 +121,5 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
             usage,
         });
     }
-    println!("{}", serde_json::to_string_pretty(&models)?);
-    Ok(())
+    Ok(models)
 }

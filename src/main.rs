@@ -1078,7 +1078,9 @@ fn print_usage() {
     eprintln!("  steerbox agent watch <config.json> <heartbeat_timeout_ms> <interval_ms>");
     eprintln!("  steerbox execution page <config.json> <loop_run_id> <offset> <limit>");
     eprintln!("  steerbox model-call page <config.json> <offset> <limit>");
-    eprintln!("  steerbox model-call usage <config.json> [--prices <call-prices.jsonl>]");
+    eprintln!(
+        "  steerbox model-call usage <config.json> [--by-task] [--prices <call-prices.jsonl>]"
+    );
     eprintln!("  steerbox tool-call page <config.json> <offset> <limit>");
     eprintln!("  steerbox command submit <config.json> <command-json>");
     eprintln!("  steerbox command cancel <config.json> <loop_run_id> <command_id> <actor_ref>");
