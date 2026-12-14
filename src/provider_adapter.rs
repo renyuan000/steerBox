@@ -250,6 +250,8 @@ pub enum ProviderAdapterError {
     Upstream,
     #[error("provider response could not be parsed")]
     ResponseParse,
+    #[error("provider response could not be parsed")]
+    ResponseParseWithUsage(Box<ProviderUsage>),
     #[error("provider stream ended without confirmed completion")]
     IncompleteStream,
     #[error("provider generation rejected: {0:?}")]
@@ -293,9 +295,10 @@ impl ProviderAdapterError {
             Self::Timeout => ProviderErrorClass::Timeout,
             Self::Transport => ProviderErrorClass::Transport,
             Self::Upstream => ProviderErrorClass::Upstream,
-            Self::ResponseParse | Self::IncompleteStream | Self::GenerationRejected(_) => {
-                ProviderErrorClass::ResponseParse
-            }
+            Self::ResponseParse
+            | Self::ResponseParseWithUsage(_)
+            | Self::IncompleteStream
+            | Self::GenerationRejected(_) => ProviderErrorClass::ResponseParse,
         }
     }
 }
@@ -754,11 +757,12 @@ fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAda
             ProviderAdapterError::ResponseParse
         }
     })?;
-    let choice = response
-        .choices
-        .first()
-        .ok_or(ProviderAdapterError::ResponseParse)?;
     let usage = response.usage.map(ProviderUsage::from);
+    let parse_error = || match &usage {
+        Some(value) => ProviderAdapterError::ResponseParseWithUsage(Box::new(value.clone())),
+        None => ProviderAdapterError::ResponseParse,
+    };
+    let choice = response.choices.first().ok_or_else(parse_error)?;
     let rejection = |reason| {
         ProviderAdapterError::GenerationRejected(GenerationRejectionEvidence::from_usage(
             reason,
@@ -796,7 +800,7 @@ fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAda
         .message
         .as_ref()
         .and_then(|message| message.content.as_deref())
-        .ok_or(ProviderAdapterError::ResponseParse)?;
+        .ok_or_else(parse_error)?;
     Ok(ProviderResponse {
         request_id: response.id,
         model: response.model,

@@ -369,6 +369,22 @@ impl<T: ProviderTransport> ProviderModelAdapter<T> {
                 crate::provider_adapter::ProviderAdapterError::GenerationRejected(evidence) => {
                     ResolvedCallFailure::after_wire_rejection(&input_context_hash, evidence)
                 }
+                crate::provider_adapter::ProviderAdapterError::ResponseParseWithUsage(usage) => {
+                    ResolvedCallFailure {
+                        cause: ModelAdapterError::Provider {
+                            class: crate::provider_adapter::ProviderErrorClass::ResponseParse,
+                        },
+                        evidence: Some(Box::new(ResolvedCallEvidence {
+                            input_context_hash: input_context_hash.clone(),
+                            input_tokens: usage.prompt_tokens,
+                            output_tokens: usage.completion_tokens,
+                            reported_total_tokens: usage.total_tokens,
+                            cache_read_tokens: usage.cache_read_tokens,
+                            cache_write_tokens: usage.cache_write_tokens,
+                            finish_reason: None,
+                        })),
+                    }
+                }
                 error => ResolvedCallFailure::new(ModelAdapterError::Provider {
                     class: error.class(),
                 }),

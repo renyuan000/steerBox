@@ -3412,6 +3412,88 @@ fn provider_failure_persists_only_failure_contract_and_keeps_success_log_empty()
     assert!(!failure_json.contains("error"));
 }
 
+fn assert_resolved_chat_parse_failure_usage(choices: Value) {
+    let directory = TestDirectory::new();
+    let (pack, route) = resolved_fixture();
+    let transport = FakeTransport {
+        result: Ok(TransportResponse::body(
+            200,
+            json!({
+                "id": "fixture-response", "model": "wire-model",
+                "choices": choices,
+                "usage": {
+                    "prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 17,
+                    "prompt_tokens_details": {"cached_tokens": 5}
+                }
+            })
+            .to_string(),
+        )),
+        sends: Arc::new(Mutex::new(Vec::new())),
+    };
+    let sends = transport.sends.clone();
+    let adapter = ProviderModelAdapter::new(
+        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+        None,
+    );
+    let mut controller = controller(&directory)
+        .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+    let error = controller
+        .run_resolved_model_step(
+            &adapter,
+            token_budget_request(&pack, "parse-failure"),
+            &pack,
+            &route,
+            "parse-failure",
+        )
+        .expect_err("malformed Chat response must fail the step");
+    assert!(matches!(
+        error,
+        LoopControllerError::ModelAdapter(ModelAdapterError::Provider {
+            class: steerbox::provider_adapter::ProviderErrorClass::ResponseParse
+        })
+    ));
+    assert_eq!(sends.lock().unwrap().len(), 1);
+    assert_eq!(controller.budget().tool_calls_used, 0);
+    let events = EventLog::open(directory.events())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert!(events
+        .iter()
+        .all(|e| e.event_type != "model_action_started"));
+
+    let store = ModelCallStore::open(directory.model_calls()).unwrap();
+    assert!(store.read_all().unwrap().is_empty());
+    let failures = store.read_failures().unwrap();
+    assert_eq!(failures.len(), 1);
+    let failure = &failures[0];
+    assert_eq!(failure.failure_stage, "provider_invocation");
+    assert_eq!(failure.failure_class, "response_parse");
+    // The reported total deliberately differs from the sum of the components.
+    assert_eq!(
+        (
+            failure.input_tokens,
+            failure.output_tokens,
+            failure.reported_total_tokens,
+            failure.cache_read_tokens,
+            failure.cache_write_tokens,
+        ),
+        (Some(11), Some(3), Some(17), Some(5), None)
+    );
+}
+
+#[test]
+fn resolved_chat_parse_failure_preserves_usage_with_empty_choices() {
+    assert_resolved_chat_parse_failure_usage(json!([]));
+}
+
+#[test]
+fn resolved_chat_parse_failure_preserves_usage_without_message_content() {
+    assert_resolved_chat_parse_failure_usage(json!([
+        {"message": {"role": "assistant"}, "finish_reason": "stop"}
+    ]));
+}
+
 #[test]
 fn parsed_wire_failure_keeps_exact_input_hash_and_known_usage() {
     use sha2::{Digest, Sha256};
