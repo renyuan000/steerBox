@@ -422,8 +422,7 @@ fn initial_progress_failure_and_close_audit_failure() {
         LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
         BlockCloseAudit(path.clone()),
     )
-    .err()
-    .expect("initial progress failure must prevent controller creation");
+    .expect_err("initial progress failure must prevent controller creation");
 
     let display = error.to_string();
     let LoopControllerError::InitialProgressAndCloseFailed {
