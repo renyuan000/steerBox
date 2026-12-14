@@ -306,7 +306,12 @@ fn invalid_arguments_fail_before_writing_and_show_usage() {
         }
         assert_eq!(run(command, &[""]).status.code(), Some(1));
         if command == ["runtime", "init"] {
-            continue;
+            let output = run(
+                command,
+                &[&config.project_ref, "--template", "example.json"],
+            );
+            assert_eq!(output.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected init argument"));
         }
         for args in [&[config.project_ref.as_str(), "extra"][..], &["--force"]] {
             let output = run(command, args);

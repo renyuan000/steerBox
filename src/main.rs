@@ -61,7 +61,11 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             recovery_inspect_cli::compare_markdown(args)?
         }
         (Some("runtime"), Some("init")) => {
-            init_project(args.next().ok_or("missing project_ref")?, None)?
+            let project_ref = args.next().ok_or("missing project_ref")?;
+            if args.next().is_some() || project_ref.starts_with('-') {
+                return Err("unexpected init argument".into());
+            }
+            init_project(project_ref, None)?
         }
         (Some("init" | "setup"), project) => {
             let project_ref = project.ok_or("missing project_ref")?;
