@@ -178,6 +178,7 @@ mod feedback {
     struct Exchange {
         first: SyntheticTransport,
         second: Value,
+        fail_second: bool,
         requests: RefCell<Vec<Value>>,
     }
 
@@ -186,6 +187,7 @@ mod feedback {
             Self {
                 first: SyntheticTransport::new(&fixture.workspace, "verified edit\n"),
                 second: json!({"decision":"complete_loop","summary":"verified"}),
+                fail_second: false,
                 requests: RefCell::default(),
             }
         }
@@ -235,6 +237,7 @@ mod feedback {
             requests.push(request);
             match requests.len() {
                 1 => Ok(self.first.response(false)),
+                2 if self.fail_second => Ok(TransportResponse::body(500, "synthetic failure")),
                 2 => Ok(SyntheticTransport {
                     action: self.second.clone(),
                     sends: Rc::default(),
@@ -242,6 +245,147 @@ mod feedback {
                 .response(false)),
                 _ => panic!("unexpected retry or third model call"),
             }
+        }
+    }
+
+    struct StopBeforeFeedback {
+        inbox: UserCommandInbox,
+        subject: ProgressSubject,
+        kind: CommandKind,
+        starts: usize,
+    }
+
+    impl ProgressSink for StopBeforeFeedback {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == self.subject && event.status == ProgressStatus::Started {
+                self.starts += 1;
+                if self.starts == 2 {
+                    let command = UserCommand::new(
+                        "stop",
+                        "actor",
+                        "project",
+                        "goal",
+                        "task",
+                        "loop",
+                        self.kind,
+                        "stop",
+                        json!({}),
+                    )
+                    .unwrap();
+                    self.inbox.submit(command).unwrap();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn feedback_pause_and_cancel_before_send_leave_no_phantom_call() {
+        for subject in [ProgressSubject::Step, ProgressSubject::Model] {
+            for (kind, expected) in [
+                (CommandKind::Pause, LoopStatus::Paused),
+                (CommandKind::Cancel, LoopStatus::Cancelled),
+            ] {
+                let fixture = Fixture::new(false);
+                let exchange = Exchange::new(&fixture);
+                let mut args = fixture.args();
+                args.extend(["--authorize-feedback".into(), "once".into()]);
+                run_with(args.into_iter(), |prepared, _, events, calls| {
+                    let sink = StopBeforeFeedback {
+                        inbox: UserCommandInbox::open(fixture.config.commands_path()),
+                        subject,
+                        kind,
+                        starts: 0,
+                    };
+                    let result =
+                        prepared.run_with_transport(&exchange, events, calls.clone(), sink);
+                    assert_eq!(
+                        exchange.requests.borrow().len(),
+                        1,
+                        "{subject:?} {expected:?}"
+                    );
+                    assert_eq!(calls.read_all().unwrap().len(), 1);
+                    assert!(calls.read_failures().unwrap().is_empty());
+                    assert!(matches!(
+                        (&expected, &result),
+                        (
+                            LoopStatus::Paused,
+                            Err(ProviderRunError::Controller(LoopControllerError::Paused))
+                        ) | (LoopStatus::Cancelled, Err(ProviderRunError::Cancelled))
+                    ));
+                    result
+                })
+                .unwrap_err();
+                assert_edit(&fixture, "verified edit\n", expected);
+                let events = EventLog::open(fixture.config.events_path())
+                    .unwrap()
+                    .read_all()
+                    .unwrap();
+                for name in ["step_started", "model_call_started", "model_call_completed"] {
+                    assert_eq!(events.iter().filter(|e| e.event_type == name).count(), 1);
+                }
+                assert!(!events.iter().any(|e| e.event_type == "model_call_failed"));
+            }
+        }
+    }
+
+    #[test]
+    fn feedback_upstream_failure_survives_failed_progress_report() {
+        use steerbox::model_adapter::ModelAdapterError;
+        use steerbox::provider_adapter::ProviderErrorClass;
+
+        struct FailReport(ProgressSubject);
+        impl ProgressSink for FailReport {
+            fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+                if event.subject == self.0 && event.status == ProgressStatus::Failed {
+                    return Err(std::io::Error::other("private progress detail"));
+                }
+                Ok(())
+            }
+        }
+
+        for subject in [ProgressSubject::Model, ProgressSubject::Step] {
+            let fixture = Fixture::new(false);
+            let mut exchange = Exchange::new(&fixture);
+            exchange.fail_second = true;
+            let mut args = fixture.args();
+            args.extend(["--authorize-feedback".into(), "once".into()]);
+            let cli_error = run_with(args.into_iter(), |prepared, _, events, calls| {
+                let result = prepared.run_with_transport(
+                    &exchange,
+                    events,
+                    calls.clone(),
+                    FailReport(subject),
+                );
+                let error = result.as_ref().unwrap_err();
+                let ProviderRunError::Controller(LoopControllerError::ModelCallAndProgressFailed {
+                    original_error,
+                    progress_error,
+                }) = error
+                else {
+                    panic!("expected model and progress errors");
+                };
+                assert!(matches!(
+                    original_error.as_ref(),
+                    ModelAdapterError::Provider {
+                        class: ProviderErrorClass::Upstream
+                    }
+                ));
+                assert!(matches!(
+                    progress_error.as_ref(),
+                    LoopControllerError::ProgressReport(detail) if detail == "private progress detail"
+                ));
+                assert_eq!(
+                    error.to_string(),
+                    "model call failed and failure progress reporting failed"
+                );
+                assert_eq!(calls.read_failures().unwrap().len(), 1);
+                result
+            })
+            .unwrap_err();
+            assert_eq!(cli_error.to_string(), EXECUTION_FAILED);
+            assert_eq!(exchange.requests.borrow().len(), 2);
+            assert_edit(&fixture, "verified edit\n", LoopStatus::Failed);
         }
     }
 

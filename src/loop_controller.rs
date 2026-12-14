@@ -161,6 +161,11 @@ pub enum LoopControllerError {
     CommandInboxRequired,
     #[error("progress reporting failed: {0}")]
     ProgressReport(String),
+    #[error("model call failed and failure progress reporting failed")]
+    ModelCallAndProgressFailed {
+        original_error: Box<ModelAdapterError>,
+        progress_error: Box<LoopControllerError>,
+    },
     #[error("model tool context redaction failed: {0}")]
     ModelToolContextRedaction(#[from] RedactionError),
     #[error("model tool context exceeds configured limit of {limit} bytes")]
@@ -2555,6 +2560,7 @@ impl ReadOnlyLoopController {
                 | LoopControllerError::PolicyGate(_)
                 | LoopControllerError::WorkspaceSnapshot(_)
                 | LoopControllerError::WorkspaceSnapshotAuditUncertain { .. }
+                | LoopControllerError::ModelCallAndProgressFailed { .. }
                 | LoopControllerError::ProgressReport(_))
         ) {
             self.block_reported_token_budget_for_audit();
@@ -2643,7 +2649,9 @@ impl ReadOnlyLoopController {
             request.model_id, self.goal.goal_id, request.observation
         );
         let repeated_action = check_no_progress && self.next_step_no > 1;
-        if repeated_action && self.no_progress.observe(&action_fingerprint, false) {
+        let mut next_progress = self.no_progress.clone();
+        if repeated_action && next_progress.observe(&action_fingerprint, false) {
+            self.no_progress = next_progress;
             self.append_model_event(
                 "no_progress_detected",
                 &format!("{step_id}:no_progress"),
@@ -2663,9 +2671,10 @@ impl ReadOnlyLoopController {
             ));
         }
         if check_no_progress && !repeated_action {
-            self.no_progress.observe(&action_fingerprint, false);
+            next_progress.observe(&action_fingerprint, false);
         }
-        if let Err(kind) = self.budget.consume_step() {
+        let mut next_budget = self.budget.clone();
+        if let Err(kind) = next_budget.consume_step() {
             self.append_model_event(
                 "loop_budget_exhausted",
                 &format!("{}:budget:step", self.loop_run.loop_run_id),
@@ -2673,8 +2682,7 @@ impl ReadOnlyLoopController {
             )?;
             return Err(LoopControllerError::BudgetExhausted(kind));
         }
-        self.sync_task_run_budget();
-        if let Err(kind) = self.budget.consume_model_call() {
+        if let Err(kind) = next_budget.consume_model_call() {
             self.append_model_event(
                 "loop_budget_exhausted",
                 &format!("{}:budget:model_call", self.loop_run.loop_run_id),
@@ -2682,6 +2690,27 @@ impl ReadOnlyLoopController {
             )?;
             return Err(LoopControllerError::BudgetExhausted(kind));
         }
+        // Start callbacks can enqueue commands. Commit the step and call only
+        // after both callbacks have cleared the command boundary.
+        self.report_progress(
+            ProgressSubject::Step,
+            step_id.clone(),
+            ProgressStatus::Started,
+            Some("step started"),
+            None,
+        )?;
+        self.prepare_action()?;
+        let model_progress_id = request.model_id.clone();
+        self.report_progress(
+            ProgressSubject::Model,
+            model_progress_id.clone(),
+            ProgressStatus::Started,
+            Some("model call started"),
+            None,
+        )?;
+        self.prepare_action()?;
+        self.no_progress = next_progress;
+        self.budget = next_budget;
         self.sync_task_run_budget();
         let mut step = LoopStep::new(
             step_id.clone(),
@@ -2700,13 +2729,6 @@ impl ReadOnlyLoopController {
             json!({"phase": step.phase, "step_no": step.step_no}),
             self.task_run.current_attempt_id.clone(),
         )?;
-        self.report_progress(
-            ProgressSubject::Step,
-            step.step_id.clone(),
-            ProgressStatus::Started,
-            Some("step started"),
-            None,
-        )?;
         self.append_model_event(
             "model_call_started",
             &format!("{step_id}:model_started"),
@@ -2716,15 +2738,6 @@ impl ReadOnlyLoopController {
                 "resolved_prompt_pack_id": pack.metadata().prompt_pack_id,
             }),
         )?;
-        let model_progress_id = request.model_id.clone();
-        self.report_progress(
-            ProgressSubject::Model,
-            model_progress_id.clone(),
-            ProgressStatus::Started,
-            Some("model call started"),
-            None,
-        )?;
-
         let started_at = chrono::Utc::now().to_rfc3339();
         let resolved = match adapter.complete_resolved_with_action(request, pack) {
             Ok(response) => {
@@ -2865,20 +2878,27 @@ impl ReadOnlyLoopController {
                     json!({"summary": redact_audit_text(&error.to_string())}),
                     self.task_run.current_attempt_id.clone(),
                 )?;
-                self.report_progress(
-                    ProgressSubject::Model,
-                    model_progress_id.clone(),
-                    ProgressStatus::Failed,
-                    Some("model call failed"),
-                    None,
-                )?;
-                self.report_progress(
-                    ProgressSubject::Step,
-                    step.step_id.clone(),
-                    ProgressStatus::Failed,
-                    Some("step failed"),
-                    None,
-                )?;
+                for (subject, id, summary) in [
+                    (
+                        ProgressSubject::Model,
+                        model_progress_id,
+                        "model call failed",
+                    ),
+                    (ProgressSubject::Step, step.step_id.clone(), "step failed"),
+                ] {
+                    if let Err(progress_error) = self.report_progress(
+                        subject,
+                        id,
+                        ProgressStatus::Failed,
+                        Some(summary),
+                        None,
+                    ) {
+                        return Err(LoopControllerError::ModelCallAndProgressFailed {
+                            original_error: Box::new(error),
+                            progress_error: Box::new(progress_error),
+                        });
+                    }
+                }
                 return Err(LoopControllerError::ModelAdapter(error));
             }
         };
