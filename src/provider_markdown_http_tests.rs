@@ -679,6 +679,152 @@ fn draft_correction_with_budget_stops_on_incomplete_usage() {
 }
 
 #[test]
+fn cross_protocol_draft_correction_writes_once_and_preserves_attempts() {
+    check_cross_protocol_drafts(10, true);
+}
+
+#[test]
+fn cross_protocol_draft_correction_exhausted_budget_skips_alternate() {
+    check_cross_protocol_drafts(5, false);
+}
+
+fn check_cross_protocol_drafts(limit: u64, corrected: bool) {
+    use steerbox::execution_query::{
+        provider_markdown_summary, verify_markdown_artifact, MarkdownResultStatus,
+    };
+
+    const ALTERNATE: &str = "draft-alternate";
+    for first in PROTOCOLS {
+        for second in PROTOCOLS.into_iter().filter(|p| *p != first) {
+            let mut fixture = prepare_fixture(first);
+            let source = fixture.contents("README.md");
+            let primary = LocalServer::new(response(&fixture, first, BROKEN_DRAFT, false), false);
+            let path = fixture.workspace.join("README.md");
+            let expected = source.clone();
+            let alternate = LocalServer::scripted_with_check(
+                vec![response(&fixture, second, VALID_DRAFT, false)],
+                false,
+                move || assert_eq!(fs::read_to_string(&path).unwrap(), expected),
+            );
+            fixture.config.reported_token_limit = Some(limit);
+            fixture.config.model_profiles[0].provider = "relay-first".into();
+            let mut profile = fixture.config.model_profiles[0].clone();
+            profile.model_id = ALTERNATE.into();
+            profile.provider = "relay-second".into();
+            profile.endpoint_protocol = second.into();
+            profile.endpoint = alternate.endpoint.clone();
+            fixture.config.model_profiles.push(profile);
+            configure_http(&mut fixture, &primary.endpoint);
+
+            let mut args = http_args(&fixture);
+            args.extend([
+                "--authorize-source-sha256".into(),
+                source_sha256(source.as_bytes()),
+                "--authorize-draft-correction".into(),
+                "once".into(),
+                "--draft-correction-model".into(),
+                ALTERNATE.into(),
+            ]);
+            let result = run_with(args.into_iter(), |prepared, credentials, events, calls| {
+                assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
+                let openai = HttpProviderTransport::new(SyntheticCredential)
+                    .unwrap()
+                    .allow_loopback_http_for_tests();
+                let anthropic = HttpAnthropicTransport::new(SyntheticCredential)
+                    .unwrap()
+                    .allow_loopback_http_for_tests();
+                let sink = MetadataProgress(StreamReporter::new(Vec::new()));
+                let outcome =
+                    prepared.run_with_draft_transports(openai, anthropic, events, calls, sink)?;
+                assert_eq!(
+                    outcome
+                        .reported_token_budget()
+                        .unwrap()
+                        .known_total_tokens(),
+                    10
+                );
+                Ok(outcome)
+            });
+            let requests = primary.finish();
+            let corrections = alternate.finish();
+            assert_eq!(requests.len(), 1, "{first} -> {second}: {result:?}");
+            assert_wire_request(&requests[0], first);
+            assert_eq!(corrections.len(), usize::from(corrected), "{result:?}");
+            let events = EventLog::open(fixture.config.events_path())
+                .unwrap()
+                .read_all()
+                .unwrap();
+            let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+            let authorization = events
+                .iter()
+                .find(|e| e.event_type == "markdown_draft_correction_authorized")
+                .unwrap();
+            assert_eq!(
+                authorization.payload["correction_route"],
+                json!({"route_decision_id":"loop:route:step-2","provider_id":"relay-second",
+                    "endpoint_id":format!("foreground:{ALTERNATE}"),"model_id":ALTERNATE})
+            );
+            assert_eq!(count("markdown_draft_rejected"), 1);
+            for kind in [
+                "model_action_started",
+                "file_change_recorded",
+                "model_action_verified",
+            ] {
+                assert_eq!(count(kind), usize::from(corrected), "{kind}");
+            }
+            let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+            let calls = store.read_all().unwrap();
+            assert_eq!(calls.len(), 1 + usize::from(corrected));
+            assert!(store.read_failures().unwrap().is_empty());
+            assert_eq!(calls[0].model_id, LOCAL_MODEL_ID);
+            assert_eq!(calls[0].provider_id, "relay-first");
+            assert_eq!(calls[0].tool_call_count, 0);
+            if !corrected {
+                assert!(result.is_err());
+                assert_eq!(fixture.contents("README.md"), source);
+                assert_eq!(count("loop_failed"), 1);
+                continue;
+            }
+
+            result.unwrap();
+            assert_wire_request(&corrections[0], second);
+            assert_eq!(
+                user_payload(&corrections[0].1, second)["context_package"]["markdown_source"],
+                json!({"path":"README.md","content":source})
+            );
+            assert_eq!(fixture.contents("README.md"), VALID_DRAFT);
+            assert_eq!(calls[1].model_id, ALTERNATE);
+            assert_eq!(calls[1].provider_id, "relay-second");
+            assert_eq!(calls[1].route_decision_id, "loop:route:step-2");
+            let starts: Vec<_> = events
+                .iter()
+                .filter(|e| e.event_type == "model_call_started")
+                .collect();
+            assert_eq!(starts.len(), 2);
+            let parent = starts[0].attempt_id.as_deref().unwrap();
+            let child = starts[1].attempt_id.as_deref().unwrap();
+            assert_ne!(parent, child);
+            assert!(events.iter().any(|e| {
+                e.attempt_id.as_deref() == Some(child) && e.payload["parent_attempt_id"] == parent
+            }));
+            let summary = provider_markdown_summary(&fixture.config, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(summary.status, MarkdownResultStatus::Success);
+            let artifact = verify_markdown_artifact(
+                &fixture.config,
+                "loop",
+                "task",
+                &fixture.workspace,
+                "README.md",
+            )
+            .unwrap();
+            assert!(artifact.verified);
+        }
+    }
+}
+
+#[test]
 fn real_http_draft_correction_writes_only_corrected_draft() {
     check_drafts(&[BROKEN_DRAFT, VALID_DRAFT], Some(VALID_DRAFT));
 }

@@ -62,6 +62,7 @@ struct Arguments {
     source_digest: Option<String>,
     feedback: bool,
     draft_correction: bool,
+    draft_correction_model: Option<String>,
     repair: Option<(String, String)>,
     snapshot_once: bool,
 }
@@ -92,6 +93,7 @@ fn parse(
     let mut source_digest = None;
     let mut feedback = false;
     let mut draft_correction = false;
+    let mut draft_correction_model = None;
     let mut repair_loop = None;
     let mut repair_task = None;
     let mut repair_authorized = false;
@@ -129,6 +131,14 @@ fn parse(
             "--authorize-draft-correction" if executing && !draft_correction && value == "once" => {
                 draft_correction = true;
             }
+            "--draft-correction-model"
+                if executing
+                    && draft_correction_model.is_none()
+                    && !value.trim().is_empty()
+                    && !value.starts_with("--") =>
+            {
+                draft_correction_model = Some(value);
+            }
             "--repair-loop" if executing && repair_loop.is_none() => repair_loop = Some(value),
             "--repair-task" if executing && repair_task.is_none() => repair_task = Some(value),
             "--authorize-repair" if executing && !repair_authorized && value == "once" => {
@@ -157,6 +167,7 @@ fn parse(
         || (executing && !authorized)
         || (source_digest.is_some() && paths.len() != 1)
         || (draft_correction && (source_digest.is_none() || feedback))
+        || (draft_correction_model.is_some() && !draft_correction)
         || (snapshot_once && source_digest.is_none())
     {
         return Err(invalid);
@@ -184,6 +195,7 @@ fn parse(
         source_digest,
         feedback,
         draft_correction,
+        draft_correction_model,
         repair,
         snapshot_once,
     })
@@ -297,6 +309,10 @@ fn run_with(
     let prepared = if args.feedback {
         prepared
             .with_feedback_once(&config)
+            .map_err(|_| SCOPE_FAILED)?
+    } else if let Some(model_id) = args.draft_correction_model {
+        prepared
+            .with_draft_correction_model(&config, &model_id)
             .map_err(|_| SCOPE_FAILED)?
     } else if args.draft_correction {
         prepared

@@ -880,6 +880,27 @@ fn authorized_markdown_source(
 }
 
 /// Enforce caller authority before the controller sees a model proposal.
+struct DraftAdapters<'a> {
+    primary: Box<dyn ResolvedModelAdapter + 'a>,
+    alternate: Box<dyn ResolvedModelAdapter + 'a>,
+    alternate_id: String,
+}
+
+impl ResolvedModelAdapter for DraftAdapters<'_> {
+    fn complete_resolved_with_action(
+        &self,
+        request: ModelRequest,
+        pack: &ResolvedPromptPack,
+    ) -> Result<ResolvedModelResponseWithAction, ResolvedCallFailure> {
+        let adapter = if request.model_id == self.alternate_id {
+            &self.alternate
+        } else {
+            &self.primary
+        };
+        adapter.complete_resolved_with_action(request, pack)
+    }
+}
+
 struct MarkdownBoundAdapter<'a, A: ResolvedModelAdapter> {
     inner: A,
     config: &'a BoundedMarkdownRunConfig,
@@ -1070,6 +1091,97 @@ impl BoundedMarkdownProviderRun {
         Ok(self)
     }
 
+    pub fn with_draft_correction_model(
+        self,
+        config: &RuntimeConfig,
+        model_id: &str,
+    ) -> Result<Self, ProviderRunError> {
+        if self.inner.request.model_id == model_id
+            || self.inner.reported_token_limit.is_none()
+            || self.repair.is_some()
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let mut prepared = self.with_draft_correction_once(config)?;
+        let profile = config
+            .model_profiles
+            .iter()
+            .find(|p| p.model_id == model_id)
+            .ok_or(ProviderRunError::InvalidRequest)?;
+        let mut request = prepared.inner.request.clone();
+        request.model_id = model_id.into();
+        let mut route = prepared.inner.route.clone();
+        route.route_decision_id = format!("{}:route:step-2", request.loop_run_id);
+        route.selected_model = model_id.into();
+        route.selected_provider = profile.provider.clone();
+        route.selected_endpoint = format!("foreground:{model_id}");
+        route.candidate_models = vec![model_id.into()];
+        let source = authorized_markdown_source(
+            &prepared.run,
+            prepared
+                .source_digest
+                .as_deref()
+                .ok_or(ProviderRunError::InvalidRequest)?,
+        )?;
+        prepared.correction = Some(ForegroundProviderRun::prepare_internal(
+            config,
+            request,
+            Some((&prepared.run, Some(&source))),
+            Some(&route),
+            None,
+        )?);
+        Ok(prepared)
+    }
+
+    fn switches_model(&self) -> bool {
+        self.correction
+            .as_ref()
+            .is_some_and(|c| c.request.model_id != self.inner.request.model_id)
+    }
+
+    pub fn run_with_draft_transports<
+        'a,
+        T: ProviderTransport + 'a,
+        A: AnthropicTransport + 'a,
+        S: ProgressSink + 'static,
+    >(
+        self,
+        openai: T,
+        anthropic: A,
+        events: EventLog,
+        calls: ModelCallStore,
+        sink: S,
+    ) -> Result<ProviderRunOutcome, ProviderRunError> {
+        if !self.switches_model() {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let openai = Rc::new(openai);
+        let anthropic = Rc::new(anthropic);
+        let build = |profile: &ModelProfileConfig| -> Result<Box<dyn ResolvedModelAdapter + 'a>, ProviderRunError> {
+            match profile.endpoint_protocol.as_str() {
+                ANTHROPIC_MESSAGES_PROTOCOL => Ok(Box::new(AnthropicAdapter::new(
+                    &profile.provider, &profile.endpoint,
+                    recovery::DeadlineTransport { inner: anthropic.clone(), deadline },
+                    profile.auth_ref.clone(),
+                ).with_endpoint_mode(profile.endpoint_mode).with_model_id(&profile.model_id))),
+                OPENAI_COMPATIBLE_CHAT_PROTOCOL | OPENAI_RESPONSES_PROTOCOL =>
+                    Ok(Box::new(profile.build_openai_adapter(recovery::DeadlineTransport { inner: openai.clone(), deadline })?)),
+                _ => Err(ProviderRunError::UnsupportedProtocol),
+            }
+        };
+        let candidate = self
+            .correction
+            .as_ref()
+            .ok_or(ProviderRunError::InvalidRequest)?;
+        let adapters = DraftAdapters {
+            primary: build(&self.inner.profile)?,
+            alternate: build(&candidate.profile)?,
+            alternate_id: candidate.request.model_id.clone(),
+        };
+        self.run_with_resolved_adapter(adapters, events, calls, sink)
+    }
+
     /// Separately authorize one tool-free report on a successful local verification.
     pub fn with_feedback_once(mut self, config: &RuntimeConfig) -> Result<Self, ProviderRunError> {
         if !self.run.approved || self.feedback.is_some() || self.correction.is_some() {
@@ -1092,7 +1204,7 @@ impl BoundedMarkdownProviderRun {
     }
 
     /// Resolve credentials only at the existing HTTPS transport boundary.
-    /// This does not enable retries, fallback or a different approval policy.
+    /// Only an explicitly authorized correction may use a second profile.
     pub fn run_with_resolver<R: CredentialResolver, S: ProgressSink + 'static>(
         self,
         resolver: R,
@@ -1102,6 +1214,16 @@ impl BoundedMarkdownProviderRun {
     ) -> Result<ProviderRunOutcome, ProviderRunError> {
         self.validate_runtime_paths(events.path(), &model_calls.storage_paths()[0], None)?;
         reject_reused_run_identity(&events, &model_calls, &self.inner.request)?;
+        if self.switches_model() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            let openai = HttpProviderTransport::new(&resolver)
+                .map_err(|_| ProviderRunError::TransportBuild)?
+                .with_deadline(deadline);
+            let anthropic = crate::http_transport::HttpAnthropicTransport::new(&resolver)
+                .map_err(|_| ProviderRunError::TransportBuild)?
+                .with_deadline(deadline);
+            return self.run_with_draft_transports(openai, anthropic, events, model_calls, sink);
+        }
         match self.inner.profile.endpoint_protocol.as_str() {
             OPENAI_COMPATIBLE_CHAT_PROTOCOL | OPENAI_RESPONSES_PROTOCOL => {
                 let transport = HttpProviderTransport::new(resolver)
@@ -1131,6 +1253,9 @@ impl BoundedMarkdownProviderRun {
         ) {
             return Err(ProviderRunError::UnsupportedProtocol);
         }
+        if self.switches_model() {
+            return Err(ProviderRunError::InvalidRequest);
+        }
         let adapter = self.inner.profile.build_openai_adapter(transport)?;
         self.run_with_resolved_adapter(adapter, events, model_calls, sink)
     }
@@ -1145,6 +1270,9 @@ impl BoundedMarkdownProviderRun {
         self.validate_runtime_paths(events.path(), &model_calls.storage_paths()[0], None)?;
         if self.inner.profile.endpoint_protocol != ANTHROPIC_MESSAGES_PROTOCOL {
             return Err(ProviderRunError::UnsupportedProtocol);
+        }
+        if self.switches_model() {
+            return Err(ProviderRunError::InvalidRequest);
         }
         let adapter = AnthropicAdapter::new(
             self.inner.profile.provider.clone(),
@@ -1164,6 +1292,7 @@ impl BoundedMarkdownProviderRun {
         model_calls: ModelCallStore,
         sink: S,
     ) -> Result<ProviderRunOutcome, ProviderRunError> {
+        let switched = self.switches_model();
         let paths =
             self.validate_runtime_paths(events.path(), &model_calls.storage_paths()[0], None)?;
         let Self {
@@ -1244,7 +1373,7 @@ impl BoundedMarkdownProviderRun {
             &request.loop_run_id,
             &request.task_run_id,
             if correction.is_some() {
-                LoopBudget::new(2, 2, 2, 1, 0, 2, 2, 2)
+                LoopBudget::new(2, 2, 2, if switched { 2 } else { 1 }, 0, 2, 2, 2)
             } else if feedback.is_some() {
                 LoopBudget::new(2, 2, 2, 1, 0, 2, 2, 1)
             } else {
@@ -1295,11 +1424,14 @@ impl BoundedMarkdownProviderRun {
         let decision = if let Err(error) = authorization {
             Err(error)
         } else if let Some(correction) = correction {
-            controller.authorize_markdown_draft_correction(&correction.route).and_then(|()| {
+            controller.authorize_markdown_draft_correction(&correction.route, switched).and_then(|()| {
                 match controller.run_markdown_draft(
                     &adapter, edit_request, &inner.prompt, &inner.route, &runtime, "step-1",
                 ) {
                     Err(LoopControllerError::MarkdownDraftRejected { missing, sequence }) => {
+                        if switched {
+                            controller.switch_markdown_draft_attempt(&correction.route)?;
+                        }
                         let observation = serde_json::json!({
                             "guidance":"The prior draft had broken local links and was not written. Propose a corrected edit against the original source. Do not invent link targets.",
                             "missing_local_links":missing,

@@ -263,6 +263,7 @@ pub struct ReadOnlyLoopController {
     snapshot_store: Option<WorkspaceSnapshotStore>,
     snapshot_requires_expected: bool,
     workspace_root_hash: Option<String>,
+    draft_switch: Option<(RouteDecision, bool)>,
     snapshot_bindings: HashMap<String, SnapshotBinding>,
     model_call_store: Option<ModelCallStore>,
     approval_store: Option<ApprovalStore>,
@@ -510,6 +511,7 @@ impl ReadOnlyLoopController {
             snapshot_store: None,
             snapshot_requires_expected: false,
             workspace_root_hash: None,
+            draft_switch: None,
             snapshot_bindings: HashMap::new(),
             model_call_store: None,
             approval_store: None,
@@ -2569,20 +2571,105 @@ impl ReadOnlyLoopController {
     pub(crate) fn authorize_markdown_draft_correction(
         &mut self,
         route: &RouteDecision,
+        switched: bool,
     ) -> Result<(), LoopControllerError> {
+        let mut payload = json!({
+            "correction_step": "step-2",
+            "correction_route": {
+                "route_decision_id": route.route_decision_id,
+                "provider_id": route.selected_provider,
+                "endpoint_id": route.selected_endpoint,
+                "model_id": route.selected_model,
+            },
+        });
+        if switched {
+            payload["switched_model"] = json!(true);
+        }
         self.append_model_event(
             "markdown_draft_correction_authorized",
             "step-1:draft_correction_authorized",
+            payload,
+        )?;
+        self.draft_switch = switched.then(|| (route.clone(), false));
+        Ok(())
+    }
+
+    pub(crate) fn switch_markdown_draft_attempt(
+        &mut self,
+        route: &RouteDecision,
+    ) -> Result<(), LoopControllerError> {
+        self.prepare_step_action()?;
+        if !matches!(&self.draft_switch, Some((authorized, true)) if authorized == route)
+            || route.task_id != self.loop_run.task_run_id
+            || (!self.goal.allowed_models.is_empty()
+                && !self.goal.allowed_models.contains(&route.selected_model))
+        {
+            return Err(ModelAdapterError::ResolvedBindingMismatch {
+                field: "draft_correction_route",
+            }
+            .into());
+        }
+        if route.approval_required {
+            return Err(LoopControllerError::ModelApprovalRequired {
+                route_decision_id: route.route_decision_id.clone(),
+            });
+        }
+        // Only the actual second step charges step and model-call usage.
+        let mut remaining = self.budget.clone();
+        remaining
+            .consume_step()
+            .and_then(|_| remaining.consume_model_call())
+            .map_err(LoopControllerError::BudgetExhausted)?;
+        if remaining.consecutive_verification_failures
+            >= remaining.max_consecutive_verification_failures
+        {
+            return Err(LoopControllerError::BudgetExhausted(
+                BudgetKind::VerificationFailures,
+            ));
+        }
+        if let Some(tokens) = &self.task_run.reported_token_budget {
+            tokens.check_send(&format!("call-{}-step-2", self.loop_run.loop_run_id))?;
+        }
+
+        let parent = self
+            .current_attempt_id()
+            .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?
+            .to_owned();
+        let mut next = self.task_run.clone();
+        let previous = next
+            .attempt(&parent)
+            .ok_or_else(|| AttemptLineageError::AttemptNotFound(parent.clone()))?;
+        next.finish_attempt(
+            &parent,
+            AttemptStatus::Failed,
+            "markdown_draft_rejected",
+            previous.artifact_refs.clone(),
+            previous.evidence_refs.clone(),
+        )?;
+        let child = next.start_attempt(
+            format!(
+                "{}:attempt:retry:{}",
+                self.loop_run.loop_run_id,
+                next.attempts.len()
+            ),
+            AttemptReason::Retry,
+            Some(parent.clone()),
+        )?;
+        self.task_run = next;
+        self.budget = self.task_run.budget.clone();
+        if let Some((_, rejected)) = &mut self.draft_switch {
+            *rejected = false;
+        }
+        self.bind_attempt_route(&child.attempt_id, route)?;
+        self.append_model_event(
+            "markdown_draft_attempt_switched",
+            "step-2:draft_attempt_switched",
             json!({
-                "correction_step": "step-2",
-                "correction_route": {
-                    "route_decision_id": route.route_decision_id,
-                    "provider_id": route.selected_provider,
-                    "endpoint_id": route.selected_endpoint,
-                    "model_id": route.selected_model,
-                },
+                "parent_attempt_id": parent,
+                "route_decision_id": route.route_decision_id,
             }),
         )?;
+        self.draft_switch = None;
         Ok(())
     }
 
@@ -2595,7 +2682,13 @@ impl ReadOnlyLoopController {
         runtime: &WorkspaceEditActionRuntime<'_>,
         step_id: &str,
     ) -> Result<ModelDecision, LoopControllerError> {
-        self.run_resolved_model_step_internal(
+        if step_id == "step-2" && self.draft_switch.is_some() {
+            return Err(ModelAdapterError::ResolvedBindingMismatch {
+                field: "draft_attempt",
+            }
+            .into());
+        }
+        let result = self.run_resolved_model_step_internal(
             adapter,
             request,
             pack,
@@ -2604,8 +2697,15 @@ impl ReadOnlyLoopController {
             Some(ResolvedModelActionRuntime::MarkdownDraft(runtime)),
             // Draft correction is bounded by the shared step, model and verification budgets.
             false,
-        )
-        .map(|outcome| outcome.decision)
+        );
+        if let Some((_, rejected)) = &mut self.draft_switch {
+            *rejected = step_id == "step-1"
+                && matches!(
+                    result,
+                    Err(LoopControllerError::MarkdownDraftRejected { .. })
+                );
+        }
+        result.map(|outcome| outcome.decision)
     }
 
     /// Verify the edit and leave loop completion to the tool-free feedback step.

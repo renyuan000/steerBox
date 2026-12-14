@@ -14,7 +14,8 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   --authorize-markdown once [--authorize-source-sha256 <digest>]
   [--authorize-snapshot once]
   [--repair-loop <parent_loop> --repair-task <parent_task> --authorize-repair once]
-  [--authorize-feedback once | --authorize-draft-correction once] [--credential-source env]
+  [--authorize-feedback once | --authorize-draft-correction once [--draft-correction-model <id>]]
+  [--credential-source env]
 ```
 
 所有选项均为 flag/value 对；`--path` 可重复指定 1..256 个不同的现存普通 Markdown
@@ -95,7 +96,11 @@ store 打开或锁查询可能产生运行文件，故实际 run 不承诺零磁
 需要修正断链时，在单个 `--path`、`--authorize-markdown once` 和
 `--authorize-source-sha256 <digest>` 的基础上加 `--authorize-draft-correction once`。
 它与 `--authorize-feedback once` 互斥。首稿通过写前检查时只调用一次。
-仅当写前检查发现本地断链，才允许向同一模型再次发送已授权原文，可能额外计费。
+仅当写前检查发现本地断链，才允许再次发送已授权原文，可能额外计费。默认仍使用同一模型。
+指定 `--authorize-draft-correction once --draft-correction-model relay-backup` 时，
+须配置不同的本地模型 ID 和 `reported_token_limit`。此选项授权备用中转商接收同一原文，
+请先核对两个端点。首稿通过不调用备用模型；断链才创建直接关联首轮的 Retry Attempt。
+两次传输共享 120 秒期限。网络错误、认证失败或写入后的失败不会触发该切换。
 两次请求共用 TaskRun 和已配置的已报告 token 预算。修正提示包含断链数量和事件序号。
 设置 `reported_token_limit` 后，首稿缺少输入或输出用量时不发送第二次请求。
 可解析的部分用量保留已知值；Responses 若提供了用量对象却缺少其中一个计数，

@@ -38,6 +38,12 @@ pub trait CredentialResolver: Send + Sync {
     fn resolve(&self, auth_ref: &str) -> Result<ResolvedCredential, CredentialError>;
 }
 
+impl<R: CredentialResolver + ?Sized> CredentialResolver for &R {
+    fn resolve(&self, auth_ref: &str) -> Result<ResolvedCredential, CredentialError> {
+        R::resolve(*self, auth_ref)
+    }
+}
+
 /// Resolves only opaque environment references of the form `env:NAME`.
 ///
 /// The variable name is validated before lookup and neither the name nor the

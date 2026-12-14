@@ -866,12 +866,26 @@ fn markdown_history(
             "step-1:draft_correction_authorized",
         )?;
         let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
-        // Legacy authorizations have no route. Both formats still require the same model.
+        let switched = match authorization.payload.get("switched_model") {
+            None => false,
+            Some(flag) => flag.as_bool()?,
+        };
+        let used_alternate = switched && step == "step-2";
+        if count("markdown_draft_attempt_switched") != usize::from(used_alternate)
+            || (switched && authorization.payload.get("correction_route").is_none())
+        {
+            return None;
+        }
         if let Some(route) = authorization.payload.get("correction_route") {
             if route["route_decision_id"] != feedback_route
-                || route["provider_id"] != edited.provider_id
-                || route["endpoint_id"] != edited.endpoint_id
-                || route["model_id"] != edited.model_id
+                || ["provider_id", "endpoint_id", "model_id"]
+                    .iter()
+                    .any(|key| route[*key].as_str().is_none_or(|v| v.trim().is_empty()))
+                || (switched && !used_alternate && route["model_id"] == edited.model_id)
+                || ((!switched || used_alternate)
+                    && (route["provider_id"] != edited.provider_id
+                        || route["endpoint_id"] != edited.endpoint_id
+                        || route["model_id"] != edited.model_id))
             {
                 return None;
             }
@@ -922,6 +936,36 @@ fn markdown_history(
                 let (failed, failed_seq) = event("step_failed", "step-1:action_failed")?;
                 let (_, first, proposal) =
                     bound_calls.iter().find(|(step, _, _)| *step == "step-1")?;
+                if switched {
+                    let (switch, seq) = event(
+                        "markdown_draft_attempt_switched",
+                        "step-2:draft_attempt_switched",
+                    )?;
+                    let parent = first.attempt_id.as_deref()?;
+                    let child = edited_start.attempt_id.as_deref()?;
+                    let limit = first.payload["reported_token_limit"].as_u64()?;
+                    if parent.is_empty()
+                        || child.is_empty()
+                        || parent == child
+                        || proposal.model_id == edited.model_id
+                        || !(failed_seq < seq && seq < edited_start.sequence_no?)
+                        || switch.payload["parent_attempt_id"] != parent
+                        || switch.payload["route_decision_id"] != feedback_route
+                        || [authorization, draft, failed]
+                            .iter()
+                            .any(|e| e.attempt_id.as_deref() != Some(parent))
+                        || [switch, completed]
+                            .iter()
+                            .any(|e| e.attempt_id.as_deref() != Some(child))
+                        || edited_start.payload["reported_token_limit"].as_u64()? != limit
+                        || proposal
+                            .input_tokens?
+                            .checked_add(proposal.output_tokens?)?
+                            >= limit
+                    {
+                        return None;
+                    }
+                }
                 (correction_events == 2
                     && feedback_events == 2
                     && count("step_failed") == 1
@@ -944,9 +988,10 @@ fn markdown_history(
                     && proposal.tool_call_count == 0
                     && proposal.verification_status == "not_run"
                     && proposal.error_class.as_deref() == Some("markdown_draft_rejected")
-                    && proposal.provider_id == edited.provider_id
-                    && proposal.endpoint_id == edited.endpoint_id
-                    && proposal.model_id == edited.model_id
+                    && (switched
+                        || (proposal.provider_id == edited.provider_id
+                            && proposal.endpoint_id == edited.endpoint_id
+                            && proposal.model_id == edited.model_id))
                     && proposal.resolved_prompt_pack_id != edited.resolved_prompt_pack_id)
                     .then_some(())
             }
