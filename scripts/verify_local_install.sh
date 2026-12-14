@@ -245,6 +245,10 @@ jq -es '
     length == 1 and .[0].task_run_id == "task-disabled"
     and .[0].failure_class == "authentication"
 ' "$runtime/.steerbox/model-calls.failures.jsonl" >/dev/null || fail 'wrong failure classification'
+cli model-call failures "$config" --by-task | jq -e '
+    length == 1 and .[0].task_run_id == "task-disabled"
+    and .[0].failure_class == "authentication" and .[0].count == 1
+' >/dev/null || fail 'wrong task failure report'
 coverage=$(cli model-call coverage "$config") || fail 'failed to read call coverage'
 jq -e '
     .resolved_started_calls == 1 and .matched_failure_calls == 1

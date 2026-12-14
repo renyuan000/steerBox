@@ -224,6 +224,228 @@ fn legacy_usage_keeps_flat_model_rows_across_tasks() {
     assert!(unpriced.contains(&model_row("backup", usage(2, 0, 0, None), 2)));
 }
 
+mod failures {
+    use super::*;
+
+    fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(snapshot(&path));
+                files.push((path, Vec::new()));
+            } else {
+                files.push((path.clone(), fs::read(path).unwrap()));
+            }
+        }
+        files.sort();
+        files
+    }
+
+    fn invoke(fixture: &Fixture, args: &[&str]) -> Output {
+        let before = snapshot(fixture.dir.path());
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["model-call", "failures"])
+            .arg(fixture.config.config_path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            before == snapshot(fixture.dir.path()),
+            "query changed files"
+        );
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("PRIVATE_FIXTURE"));
+            assert!(!text.contains(fixture.dir.path().to_str().unwrap()));
+        }
+        output
+    }
+
+    fn report(fixture: &Fixture) -> Vec<Value> {
+        let output = invoke(fixture, &["--by-task"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn reject(fixture: &Fixture, args: &[&str]) {
+        let output = invoke(fixture, args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+
+    #[test]
+    fn groups_only_failures_by_all_six_keys_in_lexical_order() {
+        let fixture = Fixture::new("unused");
+        let [_, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+        let mut records = Vec::new();
+        let mut expected = Vec::new();
+        for (task, provider, endpoint, model, stage, class, count) in [
+            (
+                "run-a",
+                "p-a",
+                "e-a",
+                "m-a",
+                "provider_invocation",
+                "invalid_request",
+                1,
+            ),
+            (
+                "run-a",
+                "p-a",
+                "e-a",
+                "m-a",
+                "provider_invocation",
+                "timeout",
+                2,
+            ),
+            (
+                "run-a",
+                "p-a",
+                "e-a",
+                "m-a",
+                "provider_invocation",
+                "transport",
+                1,
+            ),
+            (
+                "run-a",
+                "p-a",
+                "e-a",
+                "m-a",
+                "provider_request",
+                "invalid_request",
+                1,
+            ),
+            (
+                "run-a",
+                "p-a",
+                "e-a",
+                "m-b",
+                "provider_invocation",
+                "timeout",
+                1,
+            ),
+            (
+                "run-a",
+                "p-a",
+                "e-b",
+                "m-a",
+                "provider_invocation",
+                "timeout",
+                1,
+            ),
+            (
+                "run-a",
+                "p-b",
+                "e-a",
+                "m-a",
+                "provider_invocation",
+                "timeout",
+                1,
+            ),
+            (
+                "run-b",
+                "p-a",
+                "e-a",
+                "m-a",
+                "provider_invocation",
+                "timeout",
+                1,
+            ),
+        ] {
+            expected.push(json!({
+                "task_run_id":task, "provider_id":provider, "endpoint_id":endpoint,
+                "model_id":model, "failure_stage":stage, "failure_class":class, "count":count
+            }));
+            for _ in 0..count {
+                let id = format!("PRIVATE_FIXTURE-{}", records.len());
+                let mut row = call(&id, task, model, true);
+                row["provider_id"] = json!(provider);
+                row["endpoint_id"] = json!(endpoint);
+                row["failure_stage"] = json!(stage);
+                row["failure_class"] = json!(class);
+                records.push(row);
+            }
+        }
+        records.reverse();
+        fs::write(failed, jsonl(&records)).unwrap();
+        assert_eq!(report(&fixture), expected);
+    }
+
+    #[test]
+    fn missing_history_and_success_only_history_return_empty_arrays() {
+        let fixture = Fixture::new("unused");
+        let [ok, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+        fs::remove_file(failed).unwrap();
+        assert!(report(&fixture).is_empty());
+        fs::remove_file(&ok).unwrap();
+        fs::remove_dir(ok.parent().unwrap()).unwrap();
+        assert!(report(&fixture).is_empty());
+    }
+
+    #[test]
+    fn duplicate_ids_within_either_ledger_or_across_ledgers_reject_the_report() {
+        for (first_failed, second_failed) in [(false, false), (true, true), (false, true)] {
+            let fixture = Fixture::new("unused");
+            let [ok, failed, ..] =
+                ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+            let mut rows = vec![call("valid", "run-a", "primary", true)];
+            rows.push(call("PRIVATE_FIXTURE", "run-a", "primary", first_failed));
+            rows.push(call("PRIVATE_FIXTURE", "run-b", "backup", second_failed));
+            let (failures, successes): (Vec<_>, Vec<_>) = rows
+                .into_iter()
+                .partition(|row| row.get("failure_class").is_some());
+            fs::write(ok, jsonl(&successes)).unwrap();
+            fs::write(failed, jsonl(&failures)).unwrap();
+            reject(&fixture, &["--by-task"]);
+        }
+    }
+
+    #[test]
+    fn unsafe_group_keys_reject_the_entire_report_without_echoing_values() {
+        let fixture = Fixture::new("unused");
+        let [_, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+        for key in [
+            "task_run_id",
+            "provider_id",
+            "endpoint_id",
+            "model_id",
+            "failure_stage",
+            "failure_class",
+        ] {
+            let mut row = call("invalid", "run-b", "backup", true);
+            row[key] = json!("env:PRIVATE_FIXTURE");
+            fs::write(
+                &failed,
+                jsonl(&[call("valid", "run-a", "primary", true), row]),
+            )
+            .unwrap();
+            reject(&fixture, &["--by-task"]);
+        }
+    }
+
+    #[test]
+    fn requires_exactly_one_by_task_flag() {
+        let fixture = Fixture::new("a-fail");
+        for args in [
+            &[][..],
+            &["--unknown"],
+            &["--by-task", "--by-task"],
+            &["--by-task", "--reconcile"],
+            &["--by-task", "--prices", "PRIVATE_FIXTURE"],
+            &["--by-task", "PRIVATE_FIXTURE"],
+        ] {
+            reject(&fixture, args);
+        }
+    }
+}
+
 mod reconcile {
     use super::*;
     use steerbox::domain::EventEnvelope;

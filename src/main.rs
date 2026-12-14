@@ -355,6 +355,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{}", serde_json::to_string_pretty(&page)?);
         }
         (Some("model-call"), Some("usage")) => model_usage_cli::run(args)?,
+        (Some("model-call"), Some("failures")) => model_usage_cli::failures(args)?,
         (Some("model-call"), Some("coverage")) => model_coverage_cli::run(args)?,
         (Some("model-call"), Some("page")) => {
             let path = args.next().ok_or("missing config path")?;
@@ -1120,6 +1121,7 @@ fn print_usage() {
     eprintln!("  steerbox agent watch <config.json> <heartbeat_timeout_ms> <interval_ms>");
     eprintln!("  steerbox execution page <config.json> <loop_run_id> <offset> <limit>");
     eprintln!("  steerbox model-call page <config.json> <offset> <limit>");
+    eprintln!("  steerbox model-call failures <config.json> --by-task");
     eprintln!("  steerbox model-call coverage <config.json> [--by-task]");
     eprintln!(
         "  steerbox model-call usage <config.json> [--by-task [--reconcile]] [--prices <call-prices.jsonl>]"

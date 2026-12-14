@@ -131,6 +131,12 @@ steerbox approval review <config.json> <request_id> <review_run_id> --credential
   历史或非 resolved 模型事件。各类缺口可能重叠，不要相加。重复调用 ID 或关联身份冲突会拒绝输出。
   空历史或缺口为零不能证明账单完整。
 
+在停止写入后，用 `steerbox model-call failures <config.json> --by-task` 查询失败原因。
+结果依次按任务运行、供应商、端点、模型、失败阶段和失败类别分组排序，`count` 为组内调用数。
+例如 `provider_invocation` 下的 `timeout` 表示调用超时，供应商是否收费仍需查账。
+查询只统计已落账的失败调用。空数组不保证任务成功，事件与账本缺口需另用
+`model-call coverage` 检查。两份账本内或跨账本重复调用 ID 会使整份查询失败。
+
 在已停止写入的项目上运行 `steerbox model-call usage <config.json>` 查看调用与缓存统计。
 需要估价时追加 `--prices <call-prices.jsonl>`，每个有历史报价的调用写一行，例如
 
