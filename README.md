@@ -16,6 +16,10 @@ cargo install --locked --path . --root "$HOME/.local"
 项目数据目录所在的文件系统须支持硬链接。初始化先写完配置，再发布 `config.json`。
 初始化只创建本地运行数据，不配置模型凭据。远程 Git 安装需先确认目标提交已推送且可访问。
 
+本地工具链可用且默认 Cargo registry 已缓存锁定依赖时，可运行 [`bash scripts/verify_local_install.sh`](./scripts/verify_local_install.sh)
+离线安装临时调试版，检查参数拒绝、合成中转模板初始化、防覆盖和 Markdown 预检。
+脚本退出时清理临时安装和测试项目，不替换日常使用的程序，也不验证真实凭据或供应商连通性。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回
