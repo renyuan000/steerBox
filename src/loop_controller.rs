@@ -2073,6 +2073,27 @@ impl ReadOnlyLoopController {
             }
             let fallback_index = attempted_models.len();
             let fallback_step_id = format!("{step_id}:fallback:{fallback_index}");
+            // Probe on a copy. Only the actual model step charges the shared budget.
+            let mut remaining = self.budget.clone();
+            if let Err(kind) = remaining
+                .consume_step()
+                .and_then(|_| remaining.consume_model_call())
+            {
+                self.append_model_event(
+                    "loop_budget_exhausted",
+                    &format!("{fallback_step_id}:budget"),
+                    json!({"budget_kind": format!("{kind:?}")}),
+                )?;
+                self.close_failed_routed_run()?;
+                return Err(LoopControllerError::BudgetExhausted(kind));
+            }
+            if let Some(tokens) = self.task_run.reported_token_budget.as_ref() {
+                let call_id = format!("call-{}-{fallback_step_id}", self.loop_run.loop_run_id);
+                if let Err(error) = tokens.check_send(&call_id) {
+                    self.close_failed_routed_run()?;
+                    return Err(error.into());
+                }
+            }
             let candidate = match resolve_candidate(&current_route, &fallback_model) {
                 Ok(candidate) => candidate,
                 Err(error) => {
@@ -2122,6 +2143,7 @@ impl ReadOnlyLoopController {
                     "to_route_decision_id": candidate.route.route_decision_id,
                     "from_model": attempted_models.last(),
                     "to_model": fallback_model,
+                    "parent_attempt_id": child_attempt.parent_attempt_id,
                     "attempt_no": child_attempt.attempt_no,
                     "attempted_models": attempted_models,
                     "error_class": retryable_model_error_class(&error),

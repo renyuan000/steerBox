@@ -422,8 +422,10 @@ fn reported_token_budget_fallback_attempt_does_not_clear_unknown_usage() {
     )
     .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
     controller.enable_reported_token_budget(100).unwrap();
+    let mut resolutions = Vec::new();
     let result =
         controller.run_resolved_routed_model_step(&primary_route, "fallback", |route, model| {
+            resolutions.push(model.to_owned());
             let (pack, route) = if model == "logical-model" {
                 (primary_pack.clone(), route.clone())
             } else {
@@ -446,7 +448,9 @@ fn reported_token_budget_fallback_attempt_does_not_clear_unknown_usage() {
     assert_eq!(sends.lock().unwrap().len(), 1);
     assert_eq!(controller.budget().model_calls_used, 1);
     assert_eq!(controller.budget().steps_used, 1);
-    assert_eq!(controller.task_run().attempts.len(), 2);
+    assert_eq!(resolutions, ["logical-model"]);
+    assert_eq!(controller.task_run().attempts.len(), 1);
+    assert_eq!(controller.budget().attempts_used, 1);
     assert_eq!(
         controller
             .task_run()
@@ -5078,12 +5082,94 @@ fn resolved_routed_retryable_failure_creates_child_and_keeps_failure_jsonl() {
         .iter()
         .find(|event| event.event_type == "model_route_fallback")
         .expect("fallback event is recorded");
+    assert_eq!(
+        fallback.payload["parent_attempt_id"],
+        controller.task_run().attempts[0].attempt_id
+    );
     assert_eq!(fallback.payload["from_route_decision_id"], "route-primary");
     assert_eq!(fallback.payload["to_route_decision_id"], "route-backup");
     assert_eq!(fallback.payload["error_class"], "transport");
     assert!(events
         .iter()
         .all(|event| !event.payload.to_string().contains("auth")));
+}
+
+#[test]
+fn resolved_routed_step_budget_exhaustion_blocks_fallback_resolution_and_attempt() {
+    assert_resolved_routed_budget_blocks_fallback(1, 2, BudgetKind::Steps);
+}
+
+#[test]
+fn resolved_routed_model_call_budget_exhaustion_blocks_fallback_resolution_and_attempt() {
+    assert_resolved_routed_budget_blocks_fallback(2, 1, BudgetKind::ModelCalls);
+}
+
+fn assert_resolved_routed_budget_blocks_fallback(
+    max_steps: u32,
+    max_model_calls: u32,
+    exhausted: BudgetKind,
+) {
+    let directory = TestDirectory::new();
+    let (primary_pack, primary_route) = resolved_fixture_for(
+        "logical-model",
+        "route-primary",
+        vec!["backup-model".into()],
+    );
+    let (fallback_pack, fallback_route) =
+        resolved_fixture_for("backup-model", "route-backup", vec![]);
+    let transport = FakeTransport::failing();
+    let sends = transport.sends.clone();
+    let store = ModelCallStore::open(directory.model_calls()).unwrap();
+    let mut controller = controller_with_budget(
+        &directory,
+        vec![".".into()],
+        LoopBudget::new(max_steps, 0, max_model_calls, 2, 0, 2, 2, 2),
+    )
+    .with_model_call_store(store.clone());
+    let mut resolved_models = Vec::new();
+
+    let result = controller.run_resolved_routed_model_step(
+        &primary_route,
+        "step-fallback-budget",
+        |route, model| {
+            resolved_models.push(model.to_owned());
+            let (pack, route) = if model == "logical-model" {
+                (primary_pack.clone(), route.clone())
+            } else {
+                (fallback_pack.clone(), fallback_route.clone())
+            };
+            Ok(steerbox::loop_controller::ResolvedProviderCandidate {
+                request: token_budget_request(&pack, "step-fallback-budget"),
+                pack,
+                route,
+                adapter: Box::new(ProviderModelAdapter::new(
+                    OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport.clone()),
+                    None,
+                )),
+            })
+        },
+    );
+
+    assert!(
+        matches!(result, Err(LoopControllerError::BudgetExhausted(kind)) if kind == exhausted),
+        "expected {exhausted:?} exhaustion, got {result:?}"
+    );
+    assert_eq!(sends.lock().unwrap().len(), 1);
+    assert_eq!(controller.budget().steps_used, 1);
+    assert_eq!(controller.budget().model_calls_used, 1);
+    assert_eq!(&controller.task_run().budget, controller.budget());
+    let failures = store.read_failures().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].model_id, "logical-model");
+    assert_eq!(
+        (
+            resolved_models,
+            controller.task_run().attempts.len(),
+            controller.budget().attempts_used,
+        ),
+        (vec!["logical-model".to_owned()], 1, 1),
+        "budget exhaustion must stop before resolving or creating a fallback attempt"
+    );
 }
 
 #[test]
