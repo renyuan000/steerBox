@@ -42,6 +42,10 @@ struct LocalServer {
 
 impl LocalServer {
     fn new(body: String, interrupted: bool) -> Self {
+        Self::scripted(vec![body], interrupted)
+    }
+
+    fn scripted(bodies: Vec<String>, interrupted: bool) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -60,6 +64,7 @@ impl LocalServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         requests.push(read_request(&mut stream));
+                        let body = &bodies[requests.len() - 1];
                         let declared = body.len() + usize::from(interrupted) * 64;
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n{body}").unwrap();
                     }
@@ -147,6 +152,10 @@ fn read_request(stream: &mut TcpStream) -> (String, Value) {
 fn response(fixture: &Fixture, protocol: &str, replacement: &str, incomplete: bool) -> String {
     let mut decision = SyntheticTransport::new(&fixture.workspace, replacement).action;
     decision["action"]["parameters"]["expected"] = json!(fixture.contents("README.md"));
+    wire_response(protocol, decision, incomplete)
+}
+
+fn wire_response(protocol: &str, decision: Value, incomplete: bool) -> String {
     let content = decision.to_string();
     match protocol {
         OPENAI_COMPATIBLE_CHAT_PROTOCOL => json!({
@@ -235,7 +244,7 @@ fn run_http_args(cli_args: Vec<String>, protocol: &str) -> Result<String, Box<dy
     )
 }
 
-fn assert_action_schema(body: &Value, protocol: &str) {
+fn developer_payload(body: &Value, protocol: &str) -> Value {
     let developer = |messages: &Value| {
         let mut entries = messages
             .as_array()
@@ -261,7 +270,11 @@ fn assert_action_schema(body: &Value, protocol: &str) {
         }
         _ => unreachable!(),
     };
-    let developer: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
+    serde_json::from_str(content.as_str().unwrap()).unwrap()
+}
+
+fn assert_action_schema(body: &Value, protocol: &str) {
+    let developer = developer_payload(body, protocol);
     assert!(!developer.to_string().contains(r"before\n"));
     let summary = &developer["tool_summary"];
     assert_eq!(summary["decision_for_action"], "complete_loop");
@@ -293,7 +306,12 @@ fn assert_action_schema(body: &Value, protocol: &str) {
 
 fn assert_request(requests: &[(String, Value)], protocol: &str) {
     assert_eq!(requests.len(), 1, "mutation must never retry");
-    let (headers, body) = &requests[0];
+    assert_wire_request(&requests[0], protocol);
+    assert_action_schema(&requests[0].1, protocol);
+}
+
+fn assert_wire_request(request: &(String, Value), protocol: &str) {
+    let (headers, body) = request;
     let suffix = match protocol {
         OPENAI_RESPONSES_PROTOCOL => "responses",
         ANTHROPIC_MESSAGES_PROTOCOL => "messages",
@@ -311,7 +329,6 @@ fn assert_request(requests: &[(String, Value)], protocol: &str) {
     }
     assert_eq!(body["model"], WIRE_MODEL, "{protocol}");
     assert_eq!(body["stream"], false);
-    assert_action_schema(body, protocol);
     let body = body.to_string();
     assert!(!body.contains(AUTH));
     assert!(!body.contains("SYNTHETIC_MARKDOWN_CLI_NOT_CONFIGURED"));
@@ -430,6 +447,91 @@ fn real_http_markdown_source_only_in_authorized_user_context() {
             let wire = body.to_string();
             assert_eq!(wire.matches(MARKER).count(), usize::from(authorized));
         }
+    }
+}
+
+#[test]
+fn real_http_authorized_source_then_tool_free_feedback_on_same_wire_model() {
+    use sha2::{Digest, Sha256};
+
+    const SOURCE: &str = "synthetic-source-862da\r\n";
+    const EDIT: &str = "synthetic-edit-943cb\n";
+    for protocol in PROTOCOLS {
+        let mut fixture = prepare_fixture(protocol);
+        fs::write(fixture.workspace.join("README.md"), SOURCE).unwrap();
+        let server = LocalServer::scripted(
+            vec![
+                response(&fixture, protocol, EDIT, false),
+                wire_response(
+                    protocol,
+                    json!({"decision":"complete_loop","summary":"verified"}),
+                    false,
+                ),
+            ],
+            false,
+        );
+        configure_http(&mut fixture, &server.endpoint);
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let mut args = http_args(&fixture);
+        args.extend([
+            "--authorize-source-sha256".into(),
+            digest.clone(),
+            "--authorize-feedback".into(),
+            "once".into(),
+        ]);
+        assert_eq!(
+            run_http_args(args, protocol).unwrap(),
+            "decision=CompleteLoop loop_status=Completed scope=markdown"
+        );
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2, "{protocol}");
+        assert_request(&requests[..1], protocol);
+        let first = &requests[0].1;
+        assert_eq!(
+            user_payload(first, protocol)["context_package"]["markdown_source"],
+            json!({"path":"README.md","content":SOURCE})
+        );
+        assert_eq!(first.to_string().matches(SOURCE.trim()).count(), 1);
+
+        assert_wire_request(&requests[1], protocol);
+        let (headers, second) = &requests[1];
+        let developer = developer_payload(second, protocol);
+        assert_eq!(developer["policy_summary"]["tool_execution"], false);
+        assert_eq!(developer["tool_summary"], json!({"tools":[]}));
+        for field in ["tools", "tool_choice", "functions", "previous_response_id"] {
+            assert!(second.get(field).is_none(), "{protocol}: {field}");
+        }
+        let user = user_payload(second, protocol);
+        assert_eq!(user["context_package"], json!({}));
+        let observation: Value =
+            serde_json::from_str(user["observation"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            observation,
+            json!({
+                "write_status":"written", "verification_status":"passed",
+                "content_hash_matches":true, "missing_local_links":0
+            })
+        );
+        let wire = second.to_string();
+        for marker in [
+            SOURCE.trim(),
+            EDIT.trim(),
+            &digest,
+            fixture.workspace.to_str().unwrap(),
+            "README.md",
+            "synthetic hidden objective",
+            "synthetic hidden observation",
+            "edit_markdown",
+            "markdown_link_check",
+        ] {
+            assert!(
+                !headers.contains(marker) && !wire.contains(marker),
+                "{protocol}: {marker}"
+            );
+        }
+        assert_eq!(fixture.contents("README.md"), EDIT);
+        assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+        assert_state(&fixture, LoopStatus::Completed, true);
     }
 }
 
