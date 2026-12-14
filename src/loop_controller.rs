@@ -194,6 +194,10 @@ impl LoopControllerError {
                 BudgetKind::SameActionRepetitions => "loop budget exhausted: SameActionRepetitions",
                 BudgetKind::VerificationFailures => "loop budget exhausted: VerificationFailures",
             },
+            Self::ModelAdapter(ModelAdapterError::Provider { .. }) => "model provider failed",
+            Self::TaskRun(AttemptLineageError::AttemptBudgetExhausted) => {
+                "attempt budget exhausted"
+            }
             Self::EventLog(_) => "loop event log failed",
             Self::EventEnvelope(_) => "loop event rejected",
             Self::StopConditionAuditFailed { .. } => "loop stop audit failed",
@@ -2012,7 +2016,7 @@ impl ReadOnlyLoopController {
                     &attempted_models,
                     &error,
                 );
-                self.append_model_event(
+                let audit = self.append_model_event(
                     "model_adaptation_stopped",
                     &format!("{}:adaptation_stopped", route.route_decision_id),
                     json!({
@@ -2023,9 +2027,8 @@ impl ReadOnlyLoopController {
                         "status": context.assessment.status,
                         "signal": context.assessment.signal,
                     }),
-                )?;
-                self.close_failed_routed_run()?;
-                return Err(error);
+                );
+                return Err(self.stop_routed_after_audit(error, audit));
             };
             if !self.goal.allowed_models.is_empty()
                 && !self
@@ -2048,7 +2051,7 @@ impl ReadOnlyLoopController {
                 ),
             )?;
             if adaptation.decision.action != AdaptationAction::Fallback {
-                self.append_model_event(
+                let audit = self.append_model_event(
                     "model_adaptation_stopped",
                     &format!("{}:adaptation_stopped", route.route_decision_id),
                     serde_json::json!({
@@ -2057,15 +2060,14 @@ impl ReadOnlyLoopController {
                         "action": adaptation.decision.action,
                         "reason": adaptation.decision.reason_code,
                     }),
-                )?;
+                );
                 let stop_error =
                     if self.task_run.budget.attempts_used >= self.task_run.budget.max_attempts {
                         LoopControllerError::TaskRun(AttemptLineageError::AttemptBudgetExhausted)
                     } else {
                         error
                     };
-                self.close_failed_routed_run()?;
-                return Err(stop_error);
+                return Err(self.stop_routed_after_audit(stop_error, audit));
             }
             let fallback_model = adaptation
                 .next_model
@@ -2084,13 +2086,14 @@ impl ReadOnlyLoopController {
                 .consume_step()
                 .and_then(|_| remaining.consume_model_call())
             {
-                self.append_model_event(
+                let audit = self.append_model_event(
                     "loop_budget_exhausted",
                     &format!("{fallback_step_id}:budget"),
                     json!({"budget_kind": format!("{kind:?}")}),
-                )?;
-                self.close_failed_routed_run()?;
-                return Err(LoopControllerError::BudgetExhausted(kind));
+                );
+                return Err(
+                    self.stop_routed_after_audit(LoopControllerError::BudgetExhausted(kind), audit)
+                );
             }
             if let Some(tokens) = self.task_run.reported_token_budget.as_ref() {
                 let call_id = format!("call-{}-{fallback_step_id}", self.loop_run.loop_run_id);
@@ -2144,20 +2147,18 @@ impl ReadOnlyLoopController {
             )?;
             let child_attempt = self.task_run.start_attempt(
                 format!(
-                    "{}:attempt:fallback:{fallback_index}",
-                    self.loop_run.loop_run_id
+                    "{}:attempt:fallback:{}",
+                    self.loop_run.loop_run_id,
+                    self.task_run.attempts.len()
                 ),
                 AttemptReason::Fallback,
                 Some(parent_attempt_id),
             )?;
             self.budget = self.task_run.budget.clone();
             self.bind_attempt_route(&child_attempt.attempt_id, &candidate.route)?;
-            self.append_model_event(
+            if let Err(audit_error) = self.append_model_event(
                 "model_route_fallback",
-                &format!(
-                    "{}:fallback:{fallback_index}",
-                    candidate.route.route_decision_id
-                ),
+                &format!("{}:route_fallback", child_attempt.attempt_id),
                 json!({
                     "from_route_decision_id": current_route.route_decision_id,
                     "to_route_decision_id": candidate.route.route_decision_id,
@@ -2168,7 +2169,9 @@ impl ReadOnlyLoopController {
                     "attempted_models": attempted_models,
                     "error_class": retryable_model_error_class(&error),
                 }),
-            )?;
+            ) {
+                return Err(self.stop_routed_after_audit(error, Err(audit_error)));
+            }
             attempted_models.push(fallback_model);
             current_route = candidate.route.clone();
             result = self
@@ -3839,6 +3842,20 @@ impl ReadOnlyLoopController {
                 },
             );
         }
+    }
+
+    fn stop_routed_after_audit(
+        &mut self,
+        cause: LoopControllerError,
+        audit: Result<u64, LoopControllerError>,
+    ) -> LoopControllerError {
+        // After a failed append, close in memory without writing to the same log again.
+        let close = if audit.is_err() {
+            self.close_failed_routed_state()
+        } else {
+            self.close_failed_routed_run()
+        };
+        Self::with_stop_audit_error(Self::with_stop_audit_error(cause, audit.map(|_| ())), close)
     }
 
     fn close_failed_routed_run(&mut self) -> Result<(), LoopControllerError> {
