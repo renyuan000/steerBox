@@ -1404,6 +1404,30 @@ mod post_write_repair {
     fn repair_across_processes() {
         use std::process::{Command, Stdio};
         const MODE: &str = "STEERBOX_TEST_REPAIR_STAGE";
+        fn coverage(config: &RuntimeConfig) -> Value {
+            serde_json::from_str(&crate::model_coverage_cli::report_json(config).unwrap()).unwrap()
+        }
+        struct ExitAfterResponse;
+        impl ProviderTransport for ExitAfterResponse {
+            fn send(
+                &self,
+                endpoint: &str,
+                auth: Option<&str>,
+                body: &str,
+                timeout: Duration,
+                streaming: bool,
+            ) -> Result<TransportResponse, TransportError> {
+                assert!(endpoint.starts_with("http://127.0.0.1:"));
+                let response = HttpProviderTransport::new(SyntheticCredential)
+                    .unwrap()
+                    .allow_loopback_http_for_tests()
+                    .send(endpoint, auth, body, timeout, streaming)?;
+                assert_eq!(response.status_code, 200);
+                assert!(!response.body.is_empty());
+                // Lose the response before the adapter can persist usage or apply the edit.
+                std::process::exit(43);
+            }
+        }
         struct ExitBeforeSend(Rc<Cell<usize>>);
         impl ProgressSink for ExitBeforeSend {
             fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
@@ -1427,6 +1451,14 @@ mod post_write_repair {
             }
             let sends = transport.sends.clone();
             let result = run_with(args.into_iter(), |prepared, _, events, calls| {
+                if stage == "response" {
+                    return prepared.run_with_transport(
+                        ExitAfterResponse,
+                        events,
+                        calls,
+                        MetadataProgress(StreamReporter::new(Vec::new())),
+                    );
+                }
                 if stage == "interrupt" {
                     return prepared.run_with_transport(
                         transport,
@@ -1460,7 +1492,7 @@ mod post_write_repair {
             std::process::exit(42);
         }
 
-        for stage in ["complete", "interrupt"] {
+        for stage in ["complete", "interrupt", "response"] {
             let mut fixture = Fixture::new(false);
             let run = |stage: &str, args: Vec<String>| {
                 let mut process = Command::new(std::env::current_exe().unwrap())
@@ -1474,7 +1506,11 @@ mod post_write_repair {
                 serde_json::to_writer(process.stdin.take().unwrap(), &args).unwrap();
                 assert_eq!(
                     process.wait().unwrap().code(),
-                    Some(if stage == "interrupt" { 41 } else { 42 })
+                    Some(match stage {
+                        "interrupt" => 41,
+                        "response" => 43,
+                        _ => 42,
+                    })
                 );
             };
             fixture.config.reported_token_limit = Some(10);
@@ -1484,7 +1520,21 @@ mod post_write_repair {
                 .unwrap();
             run("initial", fixture.args());
             assert_eq!(fixture.contents("README.md"), BROKEN);
+            // The failed verification already has a usage record but no model terminal.
+            let baseline = coverage(&fixture.config);
+            assert_eq!(baseline["resolved_started_calls"], 1);
+            assert_eq!(baseline["started_without_record"], 0);
+            assert_eq!(baseline["started_without_model_terminal"], 1);
             fixture.config.reported_token_limit = Some(20);
+            let server = (stage == "response").then(|| {
+                LocalServer::new(
+                    response(&fixture, OPENAI_COMPATIBLE_CHAT_PROTOCOL, "fixed\n", false),
+                    false,
+                )
+            });
+            if let Some(server) = &server {
+                fixture.config.model_profiles[0].endpoint = server.endpoint.clone();
+            }
             fixture
                 .config
                 .write_json(fixture.config.config_path())
@@ -1520,6 +1570,26 @@ mod post_write_repair {
                     .verified
                 );
                 fs::write(fixture.workspace.join("README.md"), BROKEN).unwrap();
+            } else if let Some(server) = &server {
+                assert_eq!(server.request_count(), 1);
+                let started: Vec<_> = child
+                    .iter()
+                    .filter(|e| e.event_type == "model_call_started")
+                    .collect();
+                assert_eq!(started.len(), 1);
+                assert_eq!(started[0].payload["reported_token_limit"], 10);
+                let coverage = coverage(&fixture.config);
+                assert_eq!(coverage["resolved_started_calls"], 2);
+                assert_eq!(coverage["started_without_record"], 1);
+                assert_eq!(coverage["started_without_model_terminal"], 2);
+                assert!(!child.iter().any(|e| matches!(
+                    e.event_type.as_str(),
+                    "model_call_completed"
+                        | "model_call_failed"
+                        | "model_action_started"
+                        | "loop_completed"
+                        | "loop_failed"
+                )));
             } else {
                 assert!(!child.iter().any(|e| matches!(
                     e.event_type.as_str(),
@@ -1533,6 +1603,9 @@ mod post_write_repair {
                 repair_args(&fixture, ORIGINAL, ("retry-loop", "retry-task")),
             );
             let after = snapshot(fixture._directory.path());
+            if let Some(server) = server {
+                assert_eq!(server.finish().len(), 1);
+            }
             // Rejected execution still projects the previous process's durable events.
             let state = StateStore::load(fixture.config.state_path()).unwrap();
             assert_eq!(state, StateStore::rebuild(&events).unwrap());
@@ -1542,7 +1615,7 @@ mod post_write_repair {
             );
             assert_eq!(
                 state.loop_run(CHILD.0).unwrap().status,
-                if stage == "interrupt" {
+                if stage != "complete" {
                     LoopStatus::Running
                 } else {
                     LoopStatus::Completed
@@ -1553,7 +1626,7 @@ mod post_write_repair {
                 before.keys().collect::<Vec<_>>()
             );
             for (path, contents) in before {
-                if stage == "interrupt" && path == fixture.config.state_path() {
+                if stage != "complete" && path == fixture.config.state_path() {
                     continue;
                 }
                 assert!(after[&path] == contents, "{stage}: changed {path:?}");

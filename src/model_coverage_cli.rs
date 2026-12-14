@@ -226,6 +226,11 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         return Err("unexpected model-call coverage argument".into());
     }
     let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
+    println!("{}", report_json(&config)?);
+    Ok(())
+}
+
+pub(super) fn report_json(config: &RuntimeConfig) -> Result<String, Box<dyn Error>> {
     let [ok, failed, ..] = ModelCallStore::storage_paths_for(config.model_calls_path());
     let events = read_jsonl(config.events_path()).map_err(|_| "invalid event history")?;
     let calls: Vec<ModelCallRecord> = read_jsonl(ok).map_err(|_| "invalid model call history")?;
@@ -236,6 +241,5 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         return Err("invalid model call history".into());
     }
     let report = reconcile(&events, &calls, &failures)?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+    Ok(serde_json::to_string_pretty(&report)?)
 }
