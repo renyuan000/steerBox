@@ -262,6 +262,7 @@ pub struct GenerationRejectionEvidence {
     pub reason: crate::model_adapter::DecisionOutputRejection,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub reported_total_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
 }
@@ -275,6 +276,7 @@ impl GenerationRejectionEvidence {
             reason,
             input_tokens: usage.and_then(|usage| usage.prompt_tokens),
             output_tokens: usage.and_then(|usage| usage.completion_tokens),
+            reported_total_tokens: usage.and_then(|usage| usage.total_tokens),
             cache_read_tokens: usage.and_then(|usage| usage.cache_read_tokens),
             cache_write_tokens: usage.and_then(|usage| usage.cache_write_tokens),
         }
@@ -578,6 +580,7 @@ impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
                         reason: crate::model_adapter::DecisionOutputRejection::UnsafeTermination,
                         input_tokens: None,
                         output_tokens: None,
+                        reported_total_tokens: None,
                         cache_read_tokens: None,
                         cache_write_tokens: None,
                     })
@@ -743,6 +746,7 @@ fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAda
                 reason: crate::provider_recovery::wire_eof_reason(body),
                 input_tokens: None,
                 output_tokens: None,
+                reported_total_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             })

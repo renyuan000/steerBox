@@ -89,6 +89,7 @@ pub(crate) fn parse(body: &str) -> Result<ProviderResponse, ProviderAdapterError
                 reason: crate::provider_recovery::wire_eof_reason(body),
                 input_tokens: None,
                 output_tokens: None,
+                reported_total_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             })

@@ -1,6 +1,7 @@
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord, RouteDecision};
 use crate::model_registry::ModelRegistry;
 use crate::model_router::{ModelRouteProfile, ModelRouter, RouteRequest};
+use crate::provider_adapter::ProviderUsage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -256,6 +257,7 @@ fn aggregate_usage<'a, K: Ord>(
             &call.model_id,
             call.input_tokens,
             call.output_tokens,
+            call.reported_total_tokens,
             call.cache_read_tokens,
             call.cache_write_tokens,
             true,
@@ -270,12 +272,13 @@ fn aggregate_usage<'a, K: Ord>(
             &call.model_id,
             call.input_tokens,
             call.output_tokens,
+            call.reported_total_tokens,
             call.cache_read_tokens,
             call.cache_write_tokens,
             false,
         )
     });
-    for (task, id, provider, endpoint, model, input, output, read, write, success) in
+    for (task, id, provider, endpoint, model, input, output, total, read, write, success) in
         success.chain(failures)
     {
         if !observed_ids.insert(id) {
@@ -292,6 +295,16 @@ fn aggregate_usage<'a, K: Ord>(
             group.successful_calls += 1;
         } else {
             group.failed_calls += 1;
+        }
+        let usage = ProviderUsage {
+            prompt_tokens: input,
+            completion_tokens: output,
+            total_tokens: total,
+            cache_read_tokens: read,
+            cache_write_tokens: write,
+        };
+        if usage.has_token_conflict() {
+            continue;
         }
         if let (Some(input), Some(read)) = (input, read) {
             if read <= input && write.is_none_or(|written| written <= input - read) {

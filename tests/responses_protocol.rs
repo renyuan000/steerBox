@@ -324,6 +324,7 @@ fn responses_wire_eof_has_no_invented_usage_and_truncation_cannot_mask_tools() {
             reason: DecisionOutputRejection::TerminationUnconfirmed,
             input_tokens: None,
             output_tokens: None,
+            reported_total_tokens: None,
             cache_read_tokens: None,
             cache_write_tokens: None,
         })
@@ -341,6 +342,7 @@ fn responses_wire_eof_has_no_invented_usage_and_truncation_cannot_mask_tools() {
             reason: DecisionOutputRejection::UnsafeTermination,
             input_tokens: None,
             output_tokens: None,
+            reported_total_tokens: None,
             cache_read_tokens: None,
             cache_write_tokens: None,
         })
@@ -474,6 +476,7 @@ fn responses_reject_partial_refusal_tools_unknown_and_ambiguous_outputs() {
                 reason,
                 input_tokens: Some(11),
                 output_tokens: Some(7),
+                reported_total_tokens: Some(18),
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             }),

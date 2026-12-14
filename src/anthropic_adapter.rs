@@ -177,6 +177,21 @@ impl<T: AnthropicTransport> AnthropicAdapter<T> {
         &self,
         request: ProviderRequest,
     ) -> Result<ProviderResponse, AnthropicAdapterError> {
+        let mut response = self.complete_with_reported_usage(request)?;
+        // Keep the convenience total out of resolved calls and rejection evidence.
+        if let Some(usage) = &mut response.usage {
+            usage.total_tokens = usage
+                .prompt_tokens
+                .zip(usage.completion_tokens)
+                .and_then(|(input, output)| input.checked_add(output));
+        }
+        Ok(response)
+    }
+
+    fn complete_with_reported_usage(
+        &self,
+        request: ProviderRequest,
+    ) -> Result<ProviderResponse, AnthropicAdapterError> {
         let auth_ref = request.auth_ref.clone().or_else(|| self.auth_ref.clone());
         let body = self.prepare_request(&request)?;
         let headers = AnthropicHeaders {
@@ -378,7 +393,7 @@ impl<T: AnthropicTransport> ResolvedModelAdapter for AnthropicAdapter<T> {
             })
         })?;
         let provider_response = self
-            .complete(provider_request)
+            .complete_with_reported_usage(provider_request)
             .map_err(|error| match error {
                 AnthropicAdapterError::GenerationRejected(evidence) => {
                     ResolvedCallFailure::after_wire_rejection(&input_context_hash, evidence)
@@ -546,9 +561,7 @@ impl From<AnthropicUsage> for ProviderUsage {
         Self {
             prompt_tokens,
             completion_tokens: usage.output_tokens,
-            total_tokens: prompt_tokens
-                .zip(usage.output_tokens)
-                .and_then(|(input, output)| input.checked_add(output)),
+            total_tokens: None,
             cache_read_tokens,
             cache_write_tokens,
         }
@@ -578,6 +591,7 @@ fn parse_response(body: &str) -> Result<AnthropicResponse, AnthropicAdapterError
                 reason: crate::provider_recovery::wire_eof_reason(body),
                 input_tokens: None,
                 output_tokens: None,
+                reported_total_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             })
@@ -690,6 +704,7 @@ fn map_transport_error(error: AnthropicTransportError) -> AnthropicAdapterError 
                 reason: DecisionOutputRejection::UnsafeTermination,
                 input_tokens: None,
                 output_tokens: None,
+                reported_total_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             })

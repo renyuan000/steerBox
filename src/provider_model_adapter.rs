@@ -43,6 +43,7 @@ pub struct ResolvedCallEvidence {
     input_context_hash: String,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    reported_total_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
     cache_write_tokens: Option<u64>,
     finish_reason: Option<&'static str>,
@@ -68,6 +69,7 @@ impl ResolvedCallEvidence {
                 .usage
                 .as_ref()
                 .and_then(|usage| usage.completion_tokens),
+            reported_total_tokens: response.usage.as_ref().and_then(|usage| usage.total_tokens),
             cache_read_tokens: response
                 .usage
                 .as_ref()
@@ -96,6 +98,10 @@ impl ResolvedCallEvidence {
 
     pub fn output_tokens(&self) -> Option<u64> {
         self.output_tokens
+    }
+
+    pub fn reported_total_tokens(&self) -> Option<u64> {
+        self.reported_total_tokens
     }
 
     pub fn cache_read_tokens(&self) -> Option<u64> {
@@ -132,6 +138,7 @@ impl ResolvedCallFailure {
                 input_context_hash: input_context_hash.to_owned(),
                 input_tokens: evidence.input_tokens,
                 output_tokens: evidence.output_tokens,
+                reported_total_tokens: evidence.reported_total_tokens,
                 cache_read_tokens: evidence.cache_read_tokens,
                 cache_write_tokens: evidence.cache_write_tokens,
                 finish_reason: None,
@@ -555,6 +562,41 @@ impl<T: ProviderTransport> ResolvedModelAdapter for ProviderModelAdapter<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_evidence_preserves_only_reported_totals() {
+        use crate::model_adapter::DecisionOutputRejection;
+        use crate::provider_adapter::{GenerationRejectionEvidence, ProviderUsage};
+
+        let hash = format!("sha256:{}", "a".repeat(64));
+        for total_tokens in [None, Some(0), Some(18)] {
+            let mut response = ProviderResponse::text("id", "fixture", "invalid decision");
+            response.usage = Some(ProviderUsage {
+                prompt_tokens: Some(11),
+                completion_tokens: Some(7),
+                total_tokens,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            });
+            let rejection = GenerationRejectionEvidence::from_usage(
+                DecisionOutputRejection::UnsafeTermination,
+                response.usage.as_ref(),
+            );
+            for failure in [
+                ResolvedCallFailure::after_wire_rejection(&hash, rejection),
+                ResolvedCallFailure::after_response(
+                    ModelAdapterError::ProviderTextUnmappable,
+                    &hash,
+                    &response,
+                ),
+            ] {
+                assert_eq!(
+                    failure.evidence().unwrap().reported_total_tokens(),
+                    total_tokens
+                );
+            }
+        }
+    }
 
     #[test]
     fn failure_evidence_rejects_non_digest_hashes_without_retaining_them() {

@@ -59,6 +59,7 @@ fn record(id: &str) -> ModelCallRecord {
         latency_ms: Some(12),
         input_tokens: Some(20),
         output_tokens: Some(30),
+        reported_total_tokens: None,
         cache_read_tokens: None,
         cache_write_tokens: None,
         estimated_cost: Some(0.0),
@@ -94,6 +95,7 @@ fn failure_record(id: &str) -> ModelCallFailureRecord {
         finish_reason: None,
         input_tokens: None,
         output_tokens: None,
+        reported_total_tokens: None,
         cache_read_tokens: None,
         cache_write_tokens: None,
         estimated_cost: None,
@@ -516,6 +518,38 @@ fn read_rejects_invalid_identity_or_cost_with_actual_line_and_no_record_text() {
             ModelCallStoreError::InvalidContractAtLine { line: 3, .. }
         ));
     }
+}
+
+#[test]
+fn both_ledgers_preserve_reported_totals_and_read_legacy_rows() {
+    let directory = TestDirectory::new();
+    let file = directory.file();
+    let failure_file = file.with_extension("failures.jsonl");
+    let legacy = record("legacy-ok");
+    let legacy_failure = failure_record("legacy-failed");
+    steerbox::audit_store::append_jsonl(&file, &legacy).unwrap();
+    steerbox::audit_store::append_jsonl(&failure_file, &legacy_failure).unwrap();
+    for path in [&file, &failure_file] {
+        assert!(!fs::read_to_string(path)
+            .unwrap()
+            .contains("reported_total_tokens"));
+    }
+
+    let mut success = record("new-ok");
+    success.reported_total_tokens = Some(50);
+    let mut failure = failure_record("new-failed");
+    failure.input_tokens = Some(20);
+    failure.output_tokens = Some(30);
+    failure.reported_total_tokens = Some(99);
+    let store = ModelCallStore::open(&file).unwrap();
+    store.append(&success).unwrap();
+    store.append_failure(&failure).unwrap();
+    let reopened = ModelCallStore::open(&file).unwrap();
+    assert_eq!(reopened.read_all().unwrap(), vec![legacy, success]);
+    assert_eq!(
+        reopened.read_failures().unwrap(),
+        vec![legacy_failure, failure]
+    );
 }
 
 #[test]

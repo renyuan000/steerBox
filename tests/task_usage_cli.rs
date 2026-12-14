@@ -146,6 +146,27 @@ fn task_usage_includes_failed_primary_and_separates_runs_in_sorted_order() {
 }
 
 #[test]
+fn conflicting_counters_prevent_complete_task_estimate_even_with_prices() {
+    let fixture = Fixture::new("a-fail");
+    let [_, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+    let mut row = call("a-fail", "run-a", "primary", true);
+    row["reported_total_tokens"] = json!(1_000_001);
+    fs::write(failed, jsonl(&[row])).unwrap();
+    let rows = fixture.report(
+        true,
+        &[
+            price("a-ok", "backup", 2),
+            price("a-fail", "primary", 3),
+            price("b-ok", "backup", 7),
+        ],
+    );
+    assert_eq!(rows[0]["usage"], usage(1, 1, 1, Some(2.0)));
+    assert_eq!(rows[0]["unpriced_calls"], 1);
+    assert_eq!(rows[0].get("complete_estimate_usd"), Some(&Value::Null));
+    assert_eq!(rows[1]["complete_estimate_usd"], 7.0);
+}
+
+#[test]
 fn missing_prices_keep_known_subtotals_but_not_complete_estimates() {
     let fixture = Fixture::new("a-fail");
     let rows = fixture.report(true, &[price("a-ok", "backup", 2)]);

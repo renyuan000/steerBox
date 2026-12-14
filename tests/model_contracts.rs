@@ -40,6 +40,7 @@ fn model_call_record() -> ModelCallRecord {
         latency_ms: Some(10),
         input_tokens: Some(20),
         output_tokens: Some(30),
+        reported_total_tokens: None,
         cache_read_tokens: None,
         cache_write_tokens: None,
         estimated_cost: Some(0.0),
@@ -75,6 +76,7 @@ fn model_call_failure_record() -> ModelCallFailureRecord {
         finish_reason: None,
         input_tokens: None,
         output_tokens: None,
+        reported_total_tokens: None,
         cache_read_tokens: None,
         cache_write_tokens: None,
         estimated_cost: None,
@@ -237,6 +239,87 @@ fn usage_cli_combines_failure_and_success_without_repricing_unmatched_calls() {
     assert!(!rejected.status.success());
     assert!(rejected.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&rejected.stderr).contains("private.invalid"));
+}
+
+#[test]
+fn task_usage_keeps_known_costs_but_excludes_conflicting_token_counts() {
+    use serde_json::{json, Value};
+    use std::{fs, process::Command};
+    use steerbox::audit_store::append_jsonl;
+    use steerbox::runtime_config::RuntimeConfig;
+
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("usage-totals-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let config =
+        RuntimeConfig::default_for_project(root.path().file_name().unwrap().to_str().unwrap())
+            .unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let log = config.model_calls_path();
+    let failures = log.with_extension("failures.jsonl");
+    let rates = root.path().join("rates.jsonl");
+    let mut hit = model_call_record();
+    hit.endpoint_id = "foreground:fixture-small".into();
+    hit.reported_total_tokens = Some(50);
+    hit.cache_read_tokens = Some(10);
+    let mut miss = model_call_failure_record();
+    miss.model_id = hit.model_id.clone();
+    miss.endpoint_id = hit.endpoint_id.clone();
+    miss.input_tokens = Some(80);
+    miss.output_tokens = Some(0);
+    miss.reported_total_tokens = Some(80);
+    miss.cache_read_tokens = Some(0);
+    let price = |id: &str| {
+        append_jsonl(&rates, &json!({"model_call_id":id,"price":{
+            "identity":{"provider_id":"fixture","endpoint_id":"foreground:fixture-small","model_id":"fixture-small"},
+            "input_usd_per_million":2.0,"output_usd_per_million":3.0,"cache_read_usd_per_million":1.0
+        }})).unwrap();
+    };
+    let report = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["model-call", "usage"])
+            .arg(config.config_path())
+            .args(["--by-task", "--prices"])
+            .arg(&rates)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.pop().unwrap()
+    };
+    append_jsonl(&log, &hit).unwrap();
+    append_jsonl(&failures, &miss).unwrap();
+    price(&hit.model_call_id);
+    price(&miss.model_call_id);
+    let complete = report();
+    assert_eq!(complete["unpriced_calls"], 0);
+    assert!((complete["complete_estimate_usd"].as_f64().unwrap() - 0.00028).abs() < 1e-12);
+
+    hit.model_call_id = "bad-success".into();
+    hit.reported_total_tokens = Some(51);
+    miss.model_call_id = "bad-failure".into();
+    miss.reported_total_tokens = Some(79);
+    append_jsonl(&log, &hit).unwrap();
+    append_jsonl(&failures, &miss).unwrap();
+    price(&hit.model_call_id);
+    price(&miss.model_call_id);
+    let partial = report();
+    assert_eq!(partial.get("complete_estimate_usd"), Some(&Value::Null));
+    assert_eq!(partial["unpriced_calls"], 2);
+    assert_eq!(partial["models"][0]["unpriced_calls"], 2);
+    let usage = &partial["usage"];
+    assert_eq!(usage["successful_calls"], 2);
+    assert_eq!(usage["failed_calls"], 2);
+    assert_eq!(usage["priced_calls"], 2);
+    assert_eq!(usage["estimated_usd"], complete["complete_estimate_usd"]);
+    assert_eq!(usage["cache_measured_calls"], 2);
+    assert_eq!(usage["cache_hit_calls"], 1);
+    assert_eq!(usage["cache_read_tokens"], 10);
+    assert_eq!(usage["input_tokens_in_cache_sample"], 100);
 }
 
 #[test]

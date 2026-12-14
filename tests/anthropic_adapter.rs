@@ -112,6 +112,10 @@ fn messages_wire_rejections_preserve_known_usage_without_private_content() {
         assert!(debug.contains(expected), "{debug}");
         assert!(debug.contains("input_tokens: Some(3)"), "{debug}");
         assert!(debug.contains("output_tokens: Some(2)"), "{debug}");
+        let AnthropicAdapterError::GenerationRejected(evidence) = &error else {
+            panic!("expected generation rejection");
+        };
+        assert_eq!(evidence.reported_total_tokens, None);
         assert!(!debug.contains("private-wire-fixture"));
         assert!(!error.to_string().contains("private-wire-fixture"));
     }
@@ -132,6 +136,7 @@ fn messages_wire_eof_is_unconfirmed_but_duplicate_block_type_is_not_recoverable(
             reason: DecisionOutputRejection::TerminationUnconfirmed,
             input_tokens: None,
             output_tokens: None,
+            reported_total_tokens: None,
             cache_read_tokens: None,
             cache_write_tokens: None,
         })

@@ -284,6 +284,15 @@ fn reported_token_budget_success_and_failure_share_one_total() {
             .known_total_tokens(),
         10
     );
+    let store = ModelCallStore::open(directory.model_calls()).unwrap();
+    assert_eq!(
+        store.read_all().unwrap()[0].reported_total_tokens,
+        Some(999)
+    );
+    assert_eq!(
+        store.read_failures().unwrap()[0].reported_total_tokens,
+        Some(999)
+    );
     let before = controller.budget().clone();
     assert!(matches!(
         controller.run_resolved_model_step(
