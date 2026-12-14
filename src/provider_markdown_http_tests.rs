@@ -14,6 +14,7 @@ use steerbox::http_transport::{
 use steerbox::runtime_config::{
     ANTHROPIC_MESSAGES_PROTOCOL, OPENAI_COMPATIBLE_CHAT_PROTOCOL, OPENAI_RESPONSES_PROTOCOL,
 };
+use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
 
 const PROTOCOLS: [&str; 3] = [
     OPENAI_COMPATIBLE_CHAT_PROTOCOL,
@@ -693,7 +694,23 @@ fn cross_protocol_draft_correction_valid_first_draft_skips_alternate() {
     check_cross_protocol_drafts(VALID_DRAFT, 10, false);
 }
 
+#[test]
+fn cross_protocol_draft_intervention_before_alternate_response() {
+    for kind in [CommandKind::Pause, CommandKind::Cancel] {
+        run_cross_protocol_drafts(BROKEN_DRAFT, 10, true, Some(kind));
+    }
+}
+
 fn check_cross_protocol_drafts(first_draft: &str, limit: u64, corrected: bool) {
+    run_cross_protocol_drafts(first_draft, limit, corrected, None);
+}
+
+fn run_cross_protocol_drafts(
+    first_draft: &str,
+    limit: u64,
+    corrected: bool,
+    stop: Option<CommandKind>,
+) {
     use steerbox::execution_query::{
         provider_markdown_summary, verify_markdown_artifact, MarkdownResultStatus,
     };
@@ -707,10 +724,30 @@ fn check_cross_protocol_drafts(first_draft: &str, limit: u64, corrected: bool) {
             let primary = LocalServer::new(response(&fixture, first, first_draft, false), false);
             let path = fixture.workspace.join("README.md");
             let expected = source.clone();
+            let commands = fixture.config.commands_path();
             let alternate = LocalServer::scripted_with_check(
                 vec![response(&fixture, second, VALID_DRAFT, false)],
                 false,
-                move || assert_eq!(fs::read_to_string(&path).unwrap(), expected),
+                move || {
+                    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+                    if let Some(kind) = stop {
+                        let command = UserCommand::new(
+                            "stop",
+                            "actor",
+                            "project",
+                            "goal",
+                            "task",
+                            "loop",
+                            kind,
+                            "stop",
+                            json!({}),
+                        )
+                        .unwrap();
+                        UserCommandInbox::open(commands.clone())
+                            .submit(command)
+                            .unwrap();
+                    }
+                },
             );
             fixture.config.reported_token_limit = Some(limit);
             fixture.config.model_profiles[0].provider = "relay-first".into();
@@ -787,7 +824,7 @@ fn check_cross_protocol_drafts(first_draft: &str, limit: u64, corrected: bool) {
             ] {
                 assert_eq!(
                     count(kind),
-                    usize::from(accepted_first || corrected),
+                    usize::from(accepted_first || (corrected && stop.is_none())),
                     "{kind}"
                 );
             }
@@ -797,6 +834,27 @@ fn check_cross_protocol_drafts(first_draft: &str, limit: u64, corrected: bool) {
             assert!(store.read_failures().unwrap().is_empty());
             assert_eq!(calls[0].model_id, LOCAL_MODEL_ID);
             assert_eq!(calls[0].provider_id, "relay-first");
+            if let Some(kind) = stop {
+                assert!(result.is_err());
+                assert_eq!(count("user_command_applied"), 1);
+                assert_eq!(
+                    count("loop_paused"),
+                    usize::from(kind == CommandKind::Pause)
+                );
+                assert_eq!(
+                    count("loop_cancelled"),
+                    usize::from(kind == CommandKind::Cancel)
+                );
+                assert_eq!(count("loop_failed"), 0);
+                assert_eq!(fixture.contents("README.md"), source);
+                assert_eq!(calls[1].model_id, ALTERNATE);
+                for call in &calls {
+                    assert_eq!((call.input_tokens, call.output_tokens), (Some(3), Some(2)));
+                    assert_eq!(call.tool_call_count, 0);
+                }
+                assert_eq!(calls[1].verification_status, "not_run");
+                continue;
+            }
             if accepted_first {
                 result.unwrap();
                 assert_eq!(count("markdown_draft_attempt_switched"), 0);
