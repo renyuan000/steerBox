@@ -225,7 +225,7 @@ RAG 负责检索证据，Wiki 负责把多个 `EvidencePack` 编译成可导航�
 
 ## 七、Phase 1 规定
 
-Phase 1 只实现：
+Phase 1 的设计范围：
 
 - durable EventLog、StateStore、TraceStore 和 checkpoint metadata；
 - `WorkingMemory` 的本地持久化与 run 级检索；
@@ -245,6 +245,47 @@ Phase 1 不实现：
 - 完整后台 dream learning、在线自改 harness 或无审批长期自进化。
 - Wiki 替代 EventLog/source corpus、无证据自动入 Wiki、global/cross-project 自动发布。
 
+### 现有基线与新增契约
+
+`c6e1f3e` 的 `MemoryCandidate` 保存候选 provenance、来源事件引用、confidence 和 lifecycle state。来源校验对调用方提供的事件检查唯一性与适用的 project/goal/task 身份。候选指纹绑定完整序列化快照，供审核和显式发布使用。`MemoryStore::reconstruct_project_memory` 重建历史接受证据。controller 的 `memory_retrieval_used` 保存 `usage=returned_metadata_only`。基线见 [候选领域对象](../src/memory.rs)、[发布重建](../src/memory_store/reconstruction.rs)、[检索入口](../src/loop_controller.rs) 和 [Phase 1 验证计划](PHASE_1_VALIDATION_PLAN.md) 的 V21/V24。
+
+以下字段、事件和场景是待实施设计。Phase 1 的采用与效果观察限于同一项目内已经显式接受并通过当次使用门禁的经验版本。候选仍可通过既有范围查询供审阅。
+
+### 来源、版本与时效
+
+| 对象或字段 | Phase 1 写入与校验规则 |
+| --- | --- |
+| `provenance`、`source_event_ids[]`、`source_artifact_refs[]` | 记录 `producer`、`source_kind`、`observed_at`。`source_kind` 区分工具失败、验证结果、用户确认与仓库证据。至少有一个来源事件。仓库证据由同项目事件引用受控 artifact，绑定仓库标识、完整 commit、相对路径和脱敏内容摘要的 hash。每条引用标注 `origin`、`support` 或 `counterevidence`，可附多条。失败事件或用户确认可触发候选，发布还需独立验证证据。 |
+| 来源与发布回链 | 宿主在授权项目快照内解析引用，校验唯一性、project/goal/task 约束和事件类型。证据必须先于引用它的审核或发布事件。缺失、越界、重复歧义或已撤销的必需证据阻断发布与采用，留下固定原因码。仅记录受控引用、脱敏摘要与其 hash。 |
+| `schema_version`、`memory_id`、`object_version`、`content_digest` | `schema_version` 解释数据格式，未知格式返回 `unsupported_schema`。`memory_id` 标识逻辑记录，`object_version` 从 1 递增。发布绑定候选 ID、候选现有指纹、审核和接受事件引用。内容、证据、适用条件或时效更新时追加新版本，同时写入被替代的 `(memory_id, object_version)`。同一版本的证据和内容不可覆盖。`supersedes_memory_id` 用于跨记录替代。`content_digest` 包含算法标识，校验脱敏后内容的精确字节。历史记录仍按原版本回放。 |
+| `applicability`、`validated_at`、`fresh_until`、`expires_at?` | `applicability` 声明作用范围，以及验证实际依赖的仓库 revision、工具版本或配置指纹。`validated_at` 来自通过验收的验证事件。`fresh_until` 由该次验证和版本化时效策略确定，须晚于 `validated_at`。`expires_at` 是可选的保留截止时间，存在时不得早于 `fresh_until`。缺少验证、时效或必需环境指纹的旧记录仅供审阅。 |
+
+宿主记录 UTC `as_of` 与可信项目日志位置，以同一快照判断状态。`as_of >= expires_at` 时进入 `expired`。到达 `fresh_until` 或必需环境指纹不匹配时视为 `stale`，阻断运行时采用。撤销、替代或归档也阻断采用。提交采用前重新检查当前策略、状态和环境，覆盖检索后发生的失效。重新验证通过后发布新版本并追加状态事件。读取、命中或采用本身不会刷新时效。
+
+### 检索、采用与效果归因
+
+| 阶段 | 最小证据与状态 |
+| --- | --- |
+| 候选检索 | 保留 `memory_retrieval_requested/filtered/used`。新增记录用 `retrieval_id` 将同一查询的请求、过滤与返回关联，保存查询 scope、`as_of`、策略引用、固定过滤原因码及允许返回的候选 ID/指纹或记忆版本引用。拒绝项仅保留授权范围内的原因及计数。成功空集与检索错误分别记为 `empty` 和 `error`。原有 `returned_metadata_only` 保持历史语义。 |
+| 实际采用 | 新增 `memory_adopted`。由宿主在实际消费点记录 `adoption_id`、`retrieval_id`、`memory_id`、`object_version`、`content_digest`、`policy_decision_ref` 和 `consumer_event_ref`。事件沿用 `EventEnvelope` 的项目与运行身份，绑定 `loop_run_id`，以及存在时的 `task_run_id`、`attempt_id`、`step_id`。`consumer_kind` 为 `model_input` 或 `local_recipe`，分别引用已提交的脱敏模型请求记录和实际应用 recipe 的执行记录。上下文候选入选或 recipe 建议均停留在检索阶段。消费记录缺失、作用域不符或写审计失败时，采用状态为待核对，统计不计为已采用，也不得为补记而重发消费动作。 |
+| 效果观察 | 新增 `memory_effect_evaluated`。记录 `evaluation_id`、参与的 `adoption_ids[]`、`outcome_event_refs[]`、版本化 `metric_spec_ref`、`baseline_ref?`、`attribution_scope`、`status` 与 `reason_code`。指标规约在评估前冻结，声明观测窗口、单位、方向和判定阈值。结果必须对应同一运行身份和窗口，并在采用之后产生。按项目记录，保留有利、无变化和有害结果。 |
+
+`status` 取 `observed`、`compared` 或 `inconclusive`。只有运行结果时记 `observed`，可报告验证结果、重试次数等实际观测值。`compared` 要求可回放的离线配对对照，绑定同一 fixture、初始状态、工具与策略版本、预算及确定性替身，仅改变被评估经验的采用条件。记录基线值、采用值和差值。多条经验共同变化时 `attribution_scope` 只能指向该组。证据缺失、窗口未闭合或对照同时改变其他条件时记 `inconclusive`，保留原因。对照结论限于该 fixture 条件。
+
+重放按独立事件身份去重。采用幂等键绑定运行身份、消费事件与记忆版本。评估幂等键绑定采用集合、指标规约和对照引用。同键不同内容报冲突。统计分别计数返回、采用、观察和有效对照，按版本保留分母和未决数量。效果证据可用于后续人工复核，适用范围、时效和发布仍走原门禁。
+
+### 离线验证场景
+
+以下为待实现验收。使用临时项目日志、合成证据、固定时钟和确定性替身。以事件顺序、关联 ID、版本与计数为断言。
+
+| 场景 | 输入与预期断言 |
+| --- | --- |
+| 来源与版本绑定 | 用同项目工具失败和后续独立验证建立候选，审核并发布 v1。分别替换来源为跨项目、缺失、重复 ID 或晚于审核的事件，发布失败且无接受事件。更换候选内容后复用旧审核也失败。重审发布 v2 后，旧采用仍回链到 v1，默认采用只可见有效 v2。 |
+| 时效与竞态 | 固定时钟覆盖 `fresh_until` 前一刻、恰好到期及 `expires_at` 边界。另在成功检索后改变工具版本或追加撤销事件。断言时效状态、阻断原因和零采用事件。验证通过并发布新版本后才恢复可采用。 |
+| 候选与消费 | 同一次查询返回候选元数据，检查 `returned_metadata_only` 且采用计数为零。丢弃上下文选择时仍为零。在同项目的有效版本确实进入替身请求或执行后，只产生一条绑定该消费事件的采用记录。跨项目或跨运行引用失败。 |
+| 观测与归因 | 固定持续时间窗，用合成 recipe 执行记录与验证结果构造仅观测、成对比较和缺失结果三组。对照组重试 2 次、采用组 1 次时，`compared` 记录差值 `-1`。额外改变工具版本时改为 `inconclusive`。两条经验一起变化只报告组合差值。另用相等值及采用组更差的值校验无变化和有害结果的保留。 |
+| 失败、重放与脱敏 | 分别注入检索、采用审计与评估写入故障。断言检索错误与空集可区分，采用未决与失败动作可追溯，缺失评估不计入有效对照。重放相同事件计数不变，同键异载荷拒绝。用合成敏感标记断言持久化、错误和统计输出均不回显原文。 |
+
 ## 八、必需事件
 
 ```text
@@ -253,6 +294,8 @@ memory_candidate_reviewed
 memory_retrieval_requested
 memory_retrieval_filtered
 memory_retrieval_used
+memory_adopted
+memory_effect_evaluated
 memory_promoted
 memory_rejected
 memory_superseded
