@@ -143,6 +143,95 @@ fn responses_accepts_relay_usage_without_a_reported_total() {
     assert_eq!(usage.total_tokens, None);
 }
 
+fn openai_usage(protocol: OpenAiWireProtocol, input: u64, total: Option<u64>) -> ProviderUsage {
+    let mut body = match protocol {
+        OpenAiWireProtocol::ChatCompletions => json!({
+            "id":"chat","model":"fixture",
+            "choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":input,"completion_tokens":2,
+                     "prompt_tokens_details":{"cached_tokens":6}}
+        }),
+        OpenAiWireProtocol::Responses => json!({
+            "object":"response","id":"resp","model":"fixture","status":"completed",
+            "output":[{"type":"message","role":"assistant","status":"completed",
+                       "content":[{"type":"output_text","text":"ok"}]}],
+            "usage":{"input_tokens":input,"output_tokens":2,
+                     "input_tokens_details":{"cached_tokens":6}}
+        }),
+    };
+    if let Some(total) = total {
+        body["usage"]["total_tokens"] = json!(total);
+    }
+    let response = OpenAiCompatibleAdapter::new("fixture", "https://example.test/v1", Reply(body))
+        .with_wire_protocol(protocol)
+        .complete(request())
+        .unwrap();
+    assert_eq!(response.text, "ok");
+    response.usage.unwrap()
+}
+
+fn assert_conflict(protocol: OpenAiWireProtocol, input: u64, total: u64) {
+    let usage = openai_usage(protocol, input, Some(total));
+    assert!(usage.has_token_conflict());
+    assert_eq!(
+        usage,
+        ProviderUsage {
+            prompt_tokens: Some(input),
+            completion_tokens: Some(2),
+            cache_read_tokens: Some(6),
+            cache_write_tokens: None,
+            total_tokens: Some(total),
+        },
+        "{protocol:?} input={input} total={total}"
+    );
+}
+
+#[test]
+fn chat_reports_conflict_without_losing_counters() {
+    for total in [11, 13] {
+        assert_conflict(OpenAiWireProtocol::ChatCompletions, 10, total);
+    }
+}
+
+#[test]
+fn responses_reports_conflict_without_losing_counters() {
+    for total in [11, 13] {
+        assert_conflict(OpenAiWireProtocol::Responses, 10, total);
+    }
+}
+
+#[test]
+fn chat_marks_overflow() {
+    assert_conflict(OpenAiWireProtocol::ChatCompletions, u64::MAX, 1);
+}
+
+#[test]
+fn responses_marks_overflow() {
+    assert_conflict(OpenAiWireProtocol::Responses, u64::MAX, 1);
+}
+
+#[test]
+fn openai_keeps_components_without_a_reported_total() {
+    for protocol in [
+        OpenAiWireProtocol::ChatCompletions,
+        OpenAiWireProtocol::Responses,
+    ] {
+        let usage = openai_usage(protocol, 10, None);
+        assert!(!usage.has_token_conflict());
+        assert_eq!(
+            usage,
+            ProviderUsage {
+                prompt_tokens: Some(10),
+                completion_tokens: Some(2),
+                cache_read_tokens: Some(6),
+                cache_write_tokens: None,
+                total_tokens: None,
+            },
+            "{protocol:?}"
+        );
+    }
+}
+
 fn messages(usage: Value) -> ProviderUsage {
     let reply = Reply(json!({
         "type":"message","id":"msg","model":"fixture","role":"assistant",

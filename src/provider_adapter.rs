@@ -630,6 +630,21 @@ struct WireUsage {
     prompt_cache_hit_tokens: Option<serde_json::Value>,
 }
 
+impl ProviderUsage {
+    /// Detect contradictory counters without dropping evidence used by the budget.
+    pub fn has_token_conflict(&self) -> bool {
+        match (self.prompt_tokens, self.completion_tokens) {
+            (Some(input), Some(output)) => input
+                .checked_add(output)
+                .is_none_or(|sum| self.total_tokens.is_some_and(|total| sum != total)),
+            (Some(value), None) | (None, Some(value)) => {
+                self.total_tokens.is_some_and(|total| value > total)
+            }
+            (None, None) => false,
+        }
+    }
+}
+
 impl From<WireUsage> for ProviderUsage {
     fn from(usage: WireUsage) -> Self {
         let within_prompt = |count: &u64| usage.prompt_tokens.is_none_or(|total| *count <= total);
