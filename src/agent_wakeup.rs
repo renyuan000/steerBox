@@ -173,6 +173,46 @@ mod tests {
     }
 
     #[test]
+    fn credit_during_approval_survives_reopen_but_never_grants_permission() {
+        for expires_at_ms in [30, 100] {
+            let (dir, store, mut guard) = fixture(false);
+            let credit = BalanceNotice {
+                expires_at_ms,
+                ..notice()
+            };
+            store
+                .update("task", |w| w.wait_for_approval("req", 21))
+                .unwrap();
+            store
+                .update("task", |w| w.notify_available(&credit, 22))
+                .unwrap();
+            drop(store);
+            let reopened = WatchStore::new(dir.path().join("watch.json"));
+            guard.expected = reopened.reports(26, u64::MAX).unwrap().pop().unwrap();
+            assert_eq!(guard.expected.status, WatchStatus::WaitingForApproval);
+            let calls = Cell::new(0);
+            let execute = |_: &str, _: &str| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            };
+            assert!(dispatch(&reopened, &guard, None, execute, || 26).is_err());
+            assert_eq!(calls.get(), 0);
+            reopened
+                .update("task", |w| w.clear_approval_wait("req", 29))
+                .unwrap();
+            guard.expected = report(&reopened);
+            guard.confirmed_at_ms = 30;
+            let valid = expires_at_ms > 30;
+            assert_eq!(
+                dispatch(&reopened, &guard, None, execute, || 30).is_ok(),
+                valid
+            );
+            assert!(dispatch(&reopened, &guard, None, execute, || 30).is_err());
+            assert_eq!(calls.get(), usize::from(valid));
+        }
+    }
+
+    #[test]
     fn only_one_concurrent_dispatch_and_no_replay_after_reopen() {
         let (dir, store, guard) = fixture(false);
         let path = dir.path().join("watch.json");
