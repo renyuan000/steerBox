@@ -214,16 +214,23 @@ fn independent_stores_cannot_consume_the_same_once_grant_twice() {
 #[test]
 fn once_approval_expires_before_consumption() {
     let dir = tempfile::tempdir().unwrap();
-    let store = ApprovalStore::open(dir.path().join("approvals.jsonl"));
+    let path = dir.path().join("approvals.jsonl");
     let now = Utc::now();
     let mut short = request("short");
-    short.created_at = now - Duration::seconds(1);
-    short.expires_at = now + Duration::milliseconds(200);
-    store.submit(short.clone()).unwrap();
-    store
-        .resolve("short", ApprovalDecision::Approve(ApprovalScope::Once))
-        .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    short.created_at = now - Duration::minutes(20);
+    short.expires_at = now - Duration::minutes(5);
+    write_replay_snapshots(
+        &path,
+        &[
+            replay_snapshot(&short, ApprovalStatus::Pending),
+            replay_snapshot(&short, ApprovalStatus::Approved),
+        ],
+    );
+    let store = ApprovalStore::open(&path);
+    assert_eq!(
+        store.latest("short").unwrap().status,
+        ApprovalStatus::Approved
+    );
     assert!(!store.consume(&short).unwrap());
     assert_eq!(
         store.latest("short").unwrap().status,
@@ -255,6 +262,93 @@ fn write_replay_snapshots(path: &std::path::Path, records: &[ApprovalRecord]) {
         encoded.push('\n');
     }
     std::fs::write(path, encoded).unwrap();
+}
+
+#[test]
+fn repeated_approval_cannot_return_an_expired_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.jsonl");
+    let mut req = request("expired-grant");
+    req.created_at = Utc::now() - Duration::minutes(20);
+    req.expires_at = req.created_at + Duration::minutes(15);
+    let approved = replay_snapshot(&req, ApprovalStatus::Approved);
+    write_replay_snapshots(
+        &path,
+        &[
+            replay_snapshot(&req, ApprovalStatus::Pending),
+            approved.clone(),
+        ],
+    );
+    let store = ApprovalStore::open(&path);
+    assert!(matches!(
+        store.resolve(
+            &req.request_id,
+            ApprovalDecision::Approve(ApprovalScope::Once)
+        ),
+        Err(steerbox::approval_contract::ApprovalError::Terminal)
+    ));
+    let expired = ApprovalStore::open(&path).latest(&req.request_id).unwrap();
+    assert_eq!(expired.status, ApprovalStatus::Expired);
+    assert_eq!(expired.resolved_at, approved.resolved_at);
+    assert_eq!(expired.scope, approved.scope);
+}
+
+#[test]
+fn expire_due_only_expires_due_project_requests_and_is_idempotent_after_reopen() {
+    use ApprovalStatus::{Approved, Consumed, Expired, Pending, Rejected};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.jsonl");
+    let now = Utc::now();
+    let mut history = Vec::new();
+    let mut expected = Vec::new();
+    for (id, project, status, due, final_status) in [
+        ("due-pending", "project-1", Pending, true, Expired),
+        ("due-approved", "project-1", Approved, true, Expired),
+        ("live-pending", "project-1", Pending, false, Pending),
+        ("live-approved", "project-1", Approved, false, Approved),
+        ("other-pending", "project-2", Pending, true, Pending),
+        ("other-approved", "project-2", Approved, true, Approved),
+        ("rejected", "project-1", Rejected, true, Rejected),
+        ("consumed", "project-1", Consumed, true, Consumed),
+        ("expired", "project-1", Expired, true, Expired),
+    ] {
+        let mut req = request(id);
+        req.project_id = project.into();
+        req.created_at = now - Duration::minutes(20);
+        req.expires_at = if due {
+            now - Duration::minutes(5)
+        } else {
+            now + Duration::minutes(15)
+        };
+        history.push(replay_snapshot(&req, Pending));
+        if status == Consumed {
+            history.push(replay_snapshot(&req, Approved));
+        }
+        if status != Pending {
+            history.push(replay_snapshot(&req, status));
+        }
+        let mut record = history.last().unwrap().clone();
+        record.status = final_status;
+        expected.push(record);
+    }
+    write_replay_snapshots(&path, &history);
+    let before = std::fs::read_to_string(&path).unwrap();
+    let store = ApprovalStore::open(&path);
+    assert_eq!(store.expire_due("project-1").unwrap(), 2);
+    drop(store);
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.starts_with(&before));
+    assert_eq!(after.lines().count(), history.len() + 2);
+    let reopened = ApprovalStore::open(&path);
+    let records = reopened.read_all().unwrap();
+    assert_eq!(records.len(), expected.len());
+    for record in expected {
+        assert!(records.contains(&record), "{}", record.request.request_id);
+    }
+    assert_eq!(reopened.expire_due("project-1").unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
 }
 
 #[test]

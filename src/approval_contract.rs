@@ -282,19 +282,22 @@ impl ApprovalStore {
             .cloned()
             .ok_or_else(|| ApprovalError::InvalidRequest("unknown request_id".into()))?;
 
+        let now = Utc::now();
         match (&current.status, decision) {
+            (ApprovalStatus::Pending | ApprovalStatus::Approved, ApprovalDecision::Approve(_))
+                if current.request.expires_at <= now =>
+            {
+                let mut expired = current;
+                expired.status = ApprovalStatus::Expired;
+                append_snapshot(&state.parent, &expired)?;
+                state.records.insert(request_id.to_owned(), expired);
+                Err(ApprovalError::Terminal)
+            }
             (ApprovalStatus::Pending, ApprovalDecision::Approve(scope)) => {
-                if current.request.expires_at <= Utc::now() {
-                    let mut expired = current;
-                    expired.status = ApprovalStatus::Expired;
-                    append_snapshot(&state.parent, &expired)?;
-                    state.records.insert(request_id.to_owned(), expired);
-                    return Err(ApprovalError::Terminal);
-                }
                 let mut approved = current;
                 approved.status = ApprovalStatus::Approved;
                 approved.scope = Some(scope);
-                approved.resolved_at = Some(Utc::now());
+                approved.resolved_at = Some(now);
                 append_snapshot(&state.parent, &approved)?;
                 state
                     .records
@@ -383,6 +386,33 @@ impl ApprovalStore {
             state.records.insert(matching_id, consumed);
         }
         Ok(true)
+    }
+
+    /// Persist each expiry under the same lock as decisions and consumption.
+    /// On error a prefix may already be durable. Reopening skips terminal records.
+    pub fn expire_due(&self, project_id: &str) -> Result<usize, ApprovalError> {
+        let mut state = self.lock_state()?;
+        self.ensure_initialized(&state)?;
+        let now = Utc::now();
+        let mut count = 0;
+        let ApprovalStateGuard { state, parent, .. } = &mut state;
+        for record in state.records.values_mut() {
+            if record.request.project_id != project_id
+                || record.request.expires_at > now
+                || !matches!(
+                    record.status,
+                    ApprovalStatus::Pending | ApprovalStatus::Approved
+                )
+            {
+                continue;
+            }
+            let mut expired = record.clone();
+            expired.status = ApprovalStatus::Expired;
+            append_snapshot(parent, &expired)?;
+            *record = expired;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn latest(&self, request_id: &str) -> Option<ApprovalRecord> {

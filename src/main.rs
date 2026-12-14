@@ -100,6 +100,17 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("approval"), Some(mode @ ("preflight" | "review"))) => {
             println!("{}", approval_cli::run(args, mode == "preflight")?);
         }
+        (Some("approval"), Some("expire-due")) => {
+            let path = args.next().ok_or("missing config")?;
+            if args.next().is_some() {
+                return Err("unexpected approval expire-due argument".into());
+            }
+            let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
+            let count = steerbox::approval_contract::ApprovalStore::open(config.approvals_path())
+                .expire_due(&config.project_ref)
+                .map_err(|_| "approval expiry failed; check ledger before retrying")?;
+            println!("expired={count}");
+        }
         (Some("approval"), Some("model")) => {
             let config = RuntimeConfig::load(args.next().ok_or("missing config path")?)?;
             let option = args.next();
@@ -1071,6 +1082,7 @@ fn print_usage() {
     eprintln!("  steerbox tool list");
     eprintln!("  steerbox tool search <query>");
     eprintln!("  steerbox approval model <config.json> [--set <model_id> | --clear]");
+    eprintln!("  steerbox approval expire-due <config.json>");
     eprintln!("  steerbox approval preflight <config.json> <request_id> <review_run_id>");
     eprintln!("  steerbox approval review <config.json> <request_id> <review_run_id> --credential-source env");
     eprintln!("  steerbox event list <config.json> [offset limit]");

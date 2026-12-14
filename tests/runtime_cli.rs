@@ -22,6 +22,60 @@ fn project_ref() -> String {
 }
 
 #[test]
+fn approval_expiry_cli_is_explicit_idempotent_and_metadata_only() {
+    use steerbox::approval_contract::{ApprovalRequest, ApprovalStatus, ApprovalStore};
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("approval-expiry-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = dir.path().file_name().unwrap().to_str().unwrap();
+    let config = RuntimeConfig::default_for_project(project).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let store = ApprovalStore::open(config.approvals_path());
+    let now = chrono::Utc::now();
+    let req = ApprovalRequest::at(
+        "hidden-request",
+        project,
+        "session",
+        "task",
+        "read_file",
+        "workspace-source",
+        "D1",
+        "hidden rationale",
+        now - chrono::Duration::minutes(20),
+        now - chrono::Duration::minutes(5),
+    )
+    .unwrap();
+    store.submit(req).unwrap();
+    let invoke = |options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["approval", "expire-due"])
+            .arg(config.config_path())
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    assert!(!invoke(&["extra"]).status.success());
+    assert_eq!(
+        store.latest("hidden-request").unwrap().status,
+        ApprovalStatus::Pending
+    );
+    for expected in ["expired=1\n", "expired=0\n"] {
+        let output = invoke(&[]);
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+    assert_eq!(
+        store.latest("hidden-request").unwrap().status,
+        ApprovalStatus::Expired
+    );
+    assert!(!config.model_calls_path().exists());
+}
+
+#[test]
 fn approval_cli_switches_registered_reviewers_and_rejects_invalid_selection() {
     fs::create_dir_all("/temp/steerbox").unwrap();
     let directory = tempfile::Builder::new()
