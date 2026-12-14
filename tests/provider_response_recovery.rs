@@ -282,14 +282,25 @@ fn transient_observation_recovers_with_separate_audited_calls_and_child_attempt(
         .iter()
         .find(|event| event.event_type == "loop_completed")
         .unwrap();
-    assert_ne!(
-        completed.attempt_id,
-        events
-            .iter()
-            .find(|event| event.event_type == "model_call_failed")
-            .unwrap()
-            .attempt_id
+    let failed = events
+        .iter()
+        .find(|event| event.event_type == "model_call_failed")
+        .unwrap();
+    let recovered = events
+        .iter()
+        .find(|event| event.event_type == "model_call_completed")
+        .unwrap();
+    for event in [failed, repair, recovered, completed] {
+        assert_eq!(event.task_run_id.as_deref(), Some("task"));
+    }
+    assert_ne!(completed.attempt_id, failed.attempt_id);
+    assert_eq!(
+        repair.payload["parent_attempt_id"],
+        failed.attempt_id.as_deref().unwrap()
     );
+    assert_eq!(repair.payload["attempt_no"], 2);
+    assert_eq!(recovered.attempt_id, repair.attempt_id);
+    assert_eq!(completed.attempt_id, repair.attempt_id);
 }
 
 #[test]
@@ -510,19 +521,46 @@ fn output_limit_recovers_once_even_without_text_and_accounts_for_both_calls() {
             Ok(TransportResponse::body(200, body.to_string())),
             answer("complete_loop"),
         ]);
+        let calls = ModelCallStore::open(dir.path().join("calls.jsonl")).unwrap();
         let outcome = ForegroundProviderRun::prepare_recovering(&cfg, request(), 30_000)
             .unwrap()
             .run_with_transport(
                 transport.clone(),
                 EventLog::open(dir.path().join("events.jsonl")).unwrap(),
-                ModelCallStore::open(dir.path().join("calls.jsonl")).unwrap(),
+                calls.clone(),
                 StreamReporter::new(Vec::new()),
             )
             .unwrap();
         assert_eq!(transport.requests.borrow().len(), 2);
         let budget = outcome.reported_token_budget().unwrap();
+        assert_eq!(budget.limit(), 10);
+        assert_eq!(budget.known_input_tokens(), 6);
+        assert_eq!(budget.known_output_tokens(), 4);
         assert_eq!(budget.known_total_tokens(), 10);
         assert_eq!(budget.records().len(), 2);
+        let failures = calls.read_failures().unwrap();
+        let successes = calls.read_all().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(successes.len(), 1);
+        assert_eq!(failures[0].task_run_id, "task");
+        assert_eq!(successes[0].task_run_id, failures[0].task_run_id);
+        assert_ne!(failures[0].model_call_id, successes[0].model_call_id);
+        assert_eq!(
+            budget.records()[0].model_call_id(),
+            failures[0].model_call_id
+        );
+        assert_eq!(
+            budget.records()[1].model_call_id(),
+            successes[0].model_call_id
+        );
+        for record in budget.records() {
+            assert_eq!(record.input_tokens(), Some(3));
+            assert_eq!(record.output_tokens(), Some(2));
+        }
+        assert_eq!(
+            budget.check_send("third-call"),
+            Err(steerbox::reported_token_budget::ReportedTokenBudgetError::Exhausted)
+        );
     }
 }
 
