@@ -20,6 +20,7 @@ pub struct BalanceNotice {
 pub enum WatchStatus {
     Running,
     Paused,
+    WaitingForApproval,
     WaitingForBalance,
     WakePending,
     WakeClaimed,
@@ -39,6 +40,8 @@ pub struct WatchReport {
     pub last_heartbeat_ms: u64,
     pub status: WatchStatus,
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval_id: Option<String>,
     pub lost: bool,
     pub side_effect_unknown: bool,
     pub waiting_since_ms: Option<u64>,
@@ -60,6 +63,8 @@ pub enum WatchError {
     Completed,
     #[error("task paused")]
     Paused,
+    #[error("task awaiting approval")]
+    WaitingForApproval,
     #[error("side effect requires reconciliation")]
     SideEffectUnknown,
     #[error("invalid watch transition")]
@@ -95,6 +100,8 @@ pub struct AgentWatch {
     last_heartbeat_ms: u64,
     running_since_ms: u64,
     paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_approval_id: Option<String>,
     cancelled: bool,
     completed: bool,
     side_effect_unknown: bool,
@@ -108,6 +115,10 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_approval_id(id: &str) -> bool {
+    id.len() <= 512 && id.split(':').all(valid_id)
 }
 
 impl AgentWatch {
@@ -128,6 +139,7 @@ impl AgentWatch {
             last_heartbeat_ms: now_ms,
             running_since_ms: now_ms,
             paused: false,
+            pending_approval_id: None,
             cancelled: false,
             completed: false,
             side_effect_unknown: false,
@@ -150,6 +162,10 @@ impl AgentWatch {
         .into_iter()
         .chain(self.accepted_notice_ids.iter().map(String::as_str))
         .all(valid_id)
+            || self
+                .pending_approval_id
+                .as_deref()
+                .is_some_and(|id| !valid_approval_id(id))
         {
             return Err(WatchError::InvalidId);
         }
@@ -157,6 +173,11 @@ impl AgentWatch {
             .claimed_notice_id
             .as_ref()
             .is_some_and(|id| self.balance.is_some() || !self.accepted_notice_ids.contains(id))
+        {
+            return Err(WatchError::InvalidSnapshot);
+        }
+        if self.pending_approval_id.is_some()
+            && (self.completed || self.cancelled || self.claimed_notice_id.is_some())
         {
             return Err(WatchError::InvalidSnapshot);
         }
@@ -264,10 +285,44 @@ impl AgentWatch {
         Ok(())
     }
 
+    /// Project one outstanding request per task. The approval store owns the decision.
+    pub fn wait_for_approval(&mut self, request: &str, now_ms: u64) -> Result<(), WatchError> {
+        self.check_safe(now_ms)?;
+        if !valid_approval_id(request) {
+            return Err(WatchError::InvalidId);
+        }
+        if self.claimed_notice_id.is_some()
+            || self
+                .pending_approval_id
+                .as_deref()
+                .is_some_and(|id| id != request)
+        {
+            return Err(WatchError::InvalidTransition);
+        }
+        self.pending_approval_id = Some(request.into());
+        self.updated_at_ms = now_ms;
+        Ok(())
+    }
+
+    /// Trusted host only, after revalidation. This is not an execution grant.
+    pub fn clear_approval_wait(&mut self, request: &str, now_ms: u64) -> Result<(), WatchError> {
+        self.check_safe(now_ms)?;
+        if self.pending_approval_id.as_deref() != Some(request) {
+            return Err(WatchError::InvalidTransition);
+        }
+        self.pending_approval_id = None;
+        self.running_since_ms = now_ms;
+        self.updated_at_ms = now_ms;
+        Ok(())
+    }
+
     pub fn complete(&mut self, now_ms: u64) -> Result<(), WatchError> {
         self.check_safe(now_ms)?;
         if self.paused {
             return Err(WatchError::Paused);
+        }
+        if self.pending_approval_id.is_some() {
+            return Err(WatchError::WaitingForApproval);
         }
         if self.balance.is_some() {
             return Err(WatchError::InvalidTransition);
@@ -283,6 +338,7 @@ impl AgentWatch {
     pub fn cancel(&mut self, now_ms: u64) -> Result<(), WatchError> {
         self.check_active(now_ms)?;
         self.cancelled = true;
+        self.pending_approval_id = None;
         self.paused = false;
         self.balance = None;
         self.updated_at_ms = now_ms;
@@ -368,6 +424,9 @@ impl AgentWatch {
         if self.paused {
             return Err(WatchError::Paused);
         }
+        if self.pending_approval_id.is_some() {
+            return Err(WatchError::WaitingForApproval);
+        }
         let wait = self.balance.as_ref().ok_or(WatchError::NoWakeup)?;
         let notice = wait.pending.as_ref().ok_or(WatchError::NoWakeup)?;
         self.check_notice(notice, wait.since_ms, now_ms)?;
@@ -394,6 +453,8 @@ impl AgentWatch {
             WatchStatus::SideEffectUnknown
         } else if self.paused {
             WatchStatus::Paused
+        } else if self.pending_approval_id.is_some() {
+            WatchStatus::WaitingForApproval
         } else if pending.is_some() {
             WatchStatus::WakePending
         } else if self.balance.is_some() {
@@ -414,6 +475,7 @@ impl AgentWatch {
             last_heartbeat_ms: self.last_heartbeat_ms,
             status,
             paused: self.paused,
+            pending_approval_id: self.pending_approval_id.clone(),
             lost: matches!(status, WatchStatus::Running | WatchStatus::WakeClaimed)
                 && now_ms.saturating_sub(monitored_since) >= timeout_ms,
             side_effect_unknown: self.side_effect_unknown,

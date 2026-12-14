@@ -32,6 +32,80 @@ fn reports_on_missing_store_create_neither_directories_nor_files() {
 }
 
 #[test]
+fn approval_wait_survives_restart_and_does_not_block_an_independent_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("watch.json");
+    let store = WatchStore::new(&path);
+    let id = "loop:step:publish:approval";
+    store.register(watch("a")).unwrap();
+    store.register(watch("b")).unwrap();
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("pending_approval_id"));
+    store.update("a", |w| w.wait_for_approval(id, 11)).unwrap();
+    store.update("b", |w| w.complete(12)).unwrap();
+    let reopened = WatchStore::new(&path);
+    let reports = reopened.reports(86_400_000, 50).unwrap();
+    assert_eq!(reports[0].status, WatchStatus::WaitingForApproval);
+    assert_eq!(reports[0].pending_approval_id.as_deref(), Some(id));
+    assert!(!reports[0].lost);
+    assert_eq!(reports[1].status, WatchStatus::Completed);
+    assert!(reopened.update("a", |w| w.complete(20)).is_err());
+    assert!(reopened
+        .update("a", |w| w.wait_for_approval("other", 20))
+        .is_err());
+    assert!(reopened
+        .update("a", |w| w.clear_approval_wait("other", 20))
+        .is_err());
+    reopened
+        .update("a", |w| w.clear_approval_wait(id, 86_400_001))
+        .unwrap();
+    assert!(!reopened.reports(86_400_002, 50).unwrap()[0].lost);
+    assert!(reopened.reports(86_400_051, 50).unwrap()[0].lost);
+}
+
+#[test]
+fn approval_is_independent_of_pause_balance_and_cancellation() {
+    let mut task = watch("a");
+    assert_eq!(
+        task.wait_for_approval("bad/id", 11),
+        Err(WatchError::InvalidId)
+    );
+    task.balance_exhausted(20).unwrap();
+    task.wait_for_approval("req", 21).unwrap();
+    task.notify_available(&notice(), 22).unwrap();
+    task.pause(23).unwrap();
+    assert_eq!(task.report(24, 1).status, WatchStatus::Paused);
+    task.resume(25).unwrap();
+    assert_eq!(task.claim_wakeup(26), Err(WatchError::WaitingForApproval));
+    let mut uncertain = task.clone();
+    uncertain.mark_side_effect_unknown(27).unwrap();
+    assert_eq!(
+        uncertain.report(28, 1).status,
+        WatchStatus::SideEffectUnknown
+    );
+    assert_eq!(
+        uncertain.clear_approval_wait("req", 28),
+        Err(WatchError::SideEffectUnknown)
+    );
+    let mut cancelled = task.clone();
+    cancelled.cancel(27).unwrap();
+    assert_eq!(
+        cancelled.clear_approval_wait("req", 28),
+        Err(WatchError::Cancelled)
+    );
+    task.pause(27).unwrap();
+    task.clear_approval_wait("req", 28).unwrap();
+    assert_eq!(task.claim_wakeup(29), Err(WatchError::Paused));
+    task.resume(30).unwrap();
+    assert_eq!(task.claim_wakeup(31).unwrap(), "notice-1");
+    assert_eq!(
+        task.wait_for_approval("req", 32),
+        Err(WatchError::InvalidTransition)
+    );
+}
+
+#[test]
 fn independent_stores_claim_one_wakeup_exactly_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("watch.json");
