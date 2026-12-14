@@ -67,7 +67,8 @@ store 打开或锁查询可能产生运行文件，故实际 run 不承诺零磁
 已开始的编辑不会被异步中断。通过 `command show` 和 `execution show` 复查生效情况。
 
 本命令至多调用一次模型，接受至多一次授权范围内的 `edit_markdown`，并要求同文件
-`markdown_link_check`。成功必须到达 `CompleteLoop`/`Completed`；`RequestHuman`、
+`markdown_link_check`。请求中的 `tool_summary.action_schema` 描述完整动作结构、原文精确匹配
+和同路径验证要求。成功必须到达 `CompleteLoop`/`Completed`；`RequestHuman`、
 无动作或其它未完成结果不算成功，返回执行失败分类，不输出成功摘要。
 不能把模型自报完成当成产物验证。
 沿用 PolicyGate、checkpoint、trace、side-effect 和模型/工具审计，不能绕过预算或授权。

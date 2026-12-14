@@ -218,6 +218,39 @@ fn markdown_outcomes_snapshot_frozen_known_usage_or_disabled_budget_for_both_pro
     }
 }
 
+fn assert_markdown_developer_contract(content: &str) {
+    let developer: serde_json::Value = serde_json::from_str(content).unwrap();
+    let schema = &developer["tool_summary"]["action_schema"];
+    assert_eq!(schema["schema_version"], 1);
+    assert_eq!(schema["tool_id"], "edit_markdown");
+    assert_eq!(
+        schema["verification"]["verifier_tool_id"],
+        "markdown_link_check"
+    );
+    for field in [
+        "/path_scope/root",
+        "/parameters/path",
+        "/parameters/expected",
+        "/parameters/replacement",
+        "/verification/parameters/path",
+    ] {
+        assert!(
+            schema
+                .pointer(field)
+                .and_then(|value| value.as_str())
+                .is_some_and(|text| !text.trim().is_empty()),
+            "missing action schema description at {field}"
+        );
+    }
+    let paths = schema["path_scope"]["allowed_paths"].as_array().unwrap();
+    assert!(!paths.is_empty());
+    assert!(paths
+        .iter()
+        .all(|path| path.as_str().is_some_and(|text| !text.trim().is_empty())));
+    // The fixture supplies the original via the user observation only.
+    assert!(!developer.to_string().contains(r"before\n"));
+}
+
 impl AnthropicTransport for &AnthropicMarkdownTransport<'_> {
     fn send(
         &self,
@@ -233,7 +266,12 @@ impl AnthropicTransport for &AnthropicMarkdownTransport<'_> {
         );
         assert!(!streaming);
         assert!(!body.contains("secret-ref:anthropic-markdown"));
-        assert!(body.contains("edit_markdown"));
+        let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+        let system = wire["system"].as_str().unwrap();
+        let (_, developer) = system
+            .rsplit_once('\n')
+            .expect("appended developer message");
+        assert_markdown_developer_contract(developer);
         let response = json!({
             "id": "anthropic-markdown-call",
             "type": "message",
@@ -410,8 +448,7 @@ impl ProviderTransport for &FakeTransport<'_> {
         assert_eq!(wire["messages"][0]["role"], "system");
         assert_eq!(wire["messages"][1]["role"], "developer");
         assert_eq!(wire["messages"][2]["role"], "user");
-        assert!(body.contains("edit_markdown"));
-        assert!(body.contains("markdown_link_check"));
+        assert_markdown_developer_contract(wire["messages"][1]["content"].as_str().unwrap());
         let mut envelope = json!({
             "id":"fixture-markdown-call", "model":"test-model",
             "choices":[{"message":{"content":json!({

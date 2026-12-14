@@ -319,7 +319,29 @@ impl ForegroundProviderRun {
                  "The only writable capability is the explicitly scoped edit_markdown recipe; never request shell commands or credentials.",
                  "Prepare a minimal exact Markdown change; do not broaden path scope.",
                  serde_json::json!({"mode":"bounded_markdown","tool_execution":true}),
-                 serde_json::json!({"allowed":["edit_markdown","markdown_link_check"]}),
+                 serde_json::json!({
+                     "allowed":["edit_markdown","markdown_link_check"],
+                     "decision_for_action":"complete_loop",
+                     "action_schema":{
+                         "schema_version":1,
+                         "action_id":"unique identifier",
+                         "tool_id":"edit_markdown",
+                         "parameters":{
+                             "path":"one relative path from context_package.allowed_paths",
+                             "expected":"exact entire original file including trailing newline if present",
+                             "replacement":"entire updated file"
+                         },
+                         "path_scope":{
+                             "root":"copy context_package.workspace exactly",
+                             "allowed_paths":["same relative path as parameters.path"]
+                         },
+                         "verification":{
+                             "verifier_tool_id":"markdown_link_check",
+                             "parameters":{"path":"same relative path as parameters.path"}
+                         }
+                     },
+                     "missing_original":"If the exact original is unknown, omit action and request_human. Never guess file contents."
+                 }),
                  "caller_supplied_workspace_edit", "medium",
                  "explicit caller-selected Markdown model profile")
         } else {
