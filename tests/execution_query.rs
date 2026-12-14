@@ -48,6 +48,10 @@ mod markdown {
     }
 
     fn seed(config: &RuntimeConfig, events: &[EventEnvelope]) {
+        seed_with_intent(config, events, Some(format!("sha256:{}", "b".repeat(64))));
+    }
+
+    fn seed_with_intent(config: &RuntimeConfig, events: &[EventEnvelope], intent: Option<String>) {
         for row in events {
             append_jsonl(config.events_path(), row).unwrap();
         }
@@ -90,8 +94,22 @@ mod markdown {
                 "checkpoint_id":format!("step-1:checkpoint:{phase}"),"loop_run_id":"loop","goal_id":"goal",
                 "step_id":"step-1","files":["/private-path/README.md"],"created_at":"time",
                 "diff_boundary":format!("before=sha256:{};after={after}", "a".repeat(64)),
+                "expected_after_hash": if phase == "before-write" { intent.as_ref() } else { None },
                 "recoverability":recovery,"side_effect_refs":["step-1:side-effect"]
             })).unwrap();
+        }
+    }
+
+    #[test]
+    fn conflicting_or_absent_write_intent_cannot_certify_success() {
+        for intent in [Some(format!("sha256:{}", "c".repeat(64))), None] {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&root);
+            seed_with_intent(&c, &history(), intent);
+            let summary = provider_markdown_summary(&c, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(summary.status, MarkdownResultStatus::Partial);
         }
     }
 

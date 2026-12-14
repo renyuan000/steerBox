@@ -120,6 +120,8 @@ steerbox execution summary <config.json> <loop_run_id> <task_run_id>
 `success` 表示历史记录支持成功结论，`partial` 表示证据不足，`failed` 和 `cancelled`
 分别表示失败和取消。身份不匹配、无法确定运行类型或日志不可读时，命令可能以非零状态退出。
 查询不访问工作区，也不会重发模型请求。当前文件内容是否仍匹配需另行核对。
+单次写入的成功证据要求按顺序记录一对检查点，写前的 `expected_after_hash` 必须与写后观察值一致。
+旧记录缺少预期哈希、两者冲突或检查点重复时，原本成功的运行只报告 `partial`。查询不会改写旧日志。
 
 ## 验证与未交付边界
 

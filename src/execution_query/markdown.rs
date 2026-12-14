@@ -1,5 +1,5 @@
 use crate::audit_store::{
-    read_jsonl, CheckpointStore, RecoveryCheckpoint, SideEffectLedger, TraceStore,
+    read_jsonl, CheckpointWithIntent, RecoveryCheckpoint, SideEffectLedger, TraceStore,
 };
 use crate::domain::{EventEnvelope, LoopStatus, PlanExecutionStage, ToolCallRecord};
 use crate::model_contracts::ModelCallRecord;
@@ -170,10 +170,9 @@ pub fn provider_markdown_summary(
     traces.retain(|t| {
         t.loop_run_id.as_deref() == Some(loop_run_id) && t.goal_id.as_deref() == Some(goal)
     });
-    let mut checkpoints = CheckpointStore::open(config.checkpoints_path())
-        .read_all()
-        .map_err(|_| UnreadableEvidence)?;
-    checkpoints.retain(|c| c.loop_run_id == loop_run_id && c.goal_id == goal);
+    let mut checkpoints: Vec<CheckpointWithIntent> =
+        read_jsonl(config.checkpoints_path()).map_err(|_| UnreadableEvidence)?;
+    checkpoints.retain(|c| c.checkpoint.loop_run_id == loop_run_id && c.checkpoint.goal_id == goal);
     let mut effects = SideEffectLedger::open(config.side_effects_path())
         .read_all()
         .map_err(|_| UnreadableEvidence)?;
@@ -277,37 +276,41 @@ pub fn provider_markdown_summary(
             })
     };
     let write_evidence = |step: Option<&str>| {
-        checkpoints.iter().any(|before| {
-            before.checkpoint_id.ends_with(":checkpoint:before-write")
-                && before.diff_boundary.ends_with(";after=pending")
-                && step.is_none_or(|step| {
-                    before.step_id.as_deref() == Some(step)
-                        && before.checkpoint_id == format!("{step}:checkpoint:before-write")
-                        && before
-                            .side_effect_refs
-                            .iter()
-                            .any(|id| id == &format!("{step}:side-effect"))
-                })
-                && checkpoints.iter().any(|after| {
-                    after.step_id == before.step_id
-                        && after.files == before.files
-                        && after.files.len() == 1
-                        && after.side_effect_refs == before.side_effect_refs
-                        && after.recoverability == "verified_local_workspace_restore_or_escalate"
-                        && after.checkpoint_id.ends_with(":checkpoint:after-write")
-                        && step.is_none_or(|step| {
-                            after.checkpoint_id == format!("{step}:checkpoint:after-write")
-                        })
-                        && after
-                            .diff_boundary
-                            .split_once(";after=")
-                            .map(|(hash, _)| hash)
-                            == before.diff_boundary.strip_suffix(";after=pending")
-                        && RecoveryCheckpoint::from_metadata(after.clone())
-                            .after_hash
-                            .is_some()
-                })
-        })
+        let [intent, observed] = checkpoints.as_slice() else {
+            return false;
+        };
+        let Some(expected) = intent.expected_after_hash.as_deref() else {
+            return false;
+        };
+        let before = &intent.checkpoint;
+        let after = &observed.checkpoint;
+        before.checkpoint_id.ends_with(":checkpoint:before-write")
+            && before.diff_boundary.ends_with(";after=pending")
+            && step.is_none_or(|step| {
+                before.step_id.as_deref() == Some(step)
+                    && before.checkpoint_id == format!("{step}:checkpoint:before-write")
+                    && before
+                        .side_effect_refs
+                        .iter()
+                        .any(|id| id == &format!("{step}:side-effect"))
+            })
+            && after.step_id == before.step_id
+            && after.files == before.files
+            && after.files.len() == 1
+            && after.side_effect_refs == before.side_effect_refs
+            && after.recoverability == "verified_local_workspace_restore_or_escalate"
+            && after.checkpoint_id.ends_with(":checkpoint:after-write")
+            && step
+                .is_none_or(|step| after.checkpoint_id == format!("{step}:checkpoint:after-write"))
+            && after
+                .diff_boundary
+                .split_once(";after=")
+                .map(|(hash, _)| hash)
+                == before.diff_boundary.strip_suffix(";after=pending")
+            && RecoveryCheckpoint::from_metadata(after.clone())
+                .after_hash
+                .as_deref()
+                == Some(expected)
     };
     let native_verification = bound_call.and_then(|(step, model_start, call)| {
         let event = |kind: &str, id: &str| {
