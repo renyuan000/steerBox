@@ -1012,7 +1012,7 @@ fn init_project(project_ref: String) -> Result<(), Box<dyn Error>> {
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  steerbox recovery inspect <events.jsonl> [--state <state.json>] [--tools <tools.jsonl>] [--side-effects <side-effects.jsonl>]");
-    eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative.md>");
+    eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative-path>");
     eprintln!("  steerbox init <project_ref>");
     eprintln!("  steerbox setup <project_ref> (alias for init)");
     eprintln!("  steerbox runtime init <project_ref>");

@@ -36,7 +36,7 @@ pub fn compare(
             .all(|c| matches!(c, Component::Normal(_)))
         || !target
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext == "markdown")
     {
         return Err(invalid);
     }

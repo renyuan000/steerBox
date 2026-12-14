@@ -98,10 +98,11 @@ A bounded provider edit records the expected replacement hash in its pre-write
 checkpoint. The checkpoint still marks the observed result as pending.
 
 ```text
-steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative.md>
+steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative-path>
 ```
 
 Use the original workspace root and the exact relative path from the run.
+The command accepts `.md` and `.markdown` paths.
 The comparison checks the caller's path against the selected checkpoint, then
 reads the file with the same bounded hash calculation used at write time.
 Results distinguish original content, expected but unverified content, identical
