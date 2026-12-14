@@ -159,6 +159,22 @@ steerbox execution summary <config.json> <loop_run_id> <task_run_id>
 单次写入的成功证据要求按顺序记录一对检查点，写前的 `expected_after_hash` 必须与写后观察值一致。
 旧记录缺少预期哈希、两者冲突或检查点重复时，原本成功的运行只报告 `partial`。查询不会改写旧日志。
 
+## 复验当前产物
+
+```sh
+steerbox execution verify-markdown <config.json> <loop_run_id> <task_run_id> <absolute-workspace> <relative-path>
+```
+
+使用执行时的两个 ID 和同一个相对路径。命令先核对历史成功记录、验证序号、文件变更
+事件和检查点，再对指定工作区里的文件计算哈希。哈希匹配后，用同一份内容检查当前
+本地链接。命令不发送模型请求、不写文件，也不将复验结果追加到历史。
+
+退出码 `0` 表示 `verified=true`。退出码 `2` 表示已输出 JSON 但未通过，
+可查看 `artifact_status` 区分证据不足、路径不符、文件不可用、内容变化和断链。
+未执行的检查返回 `null`。参数、配置或历史读取错误时退出码为 `1`。
+`verification_sequence` 指向原验证事件。检查点未绑定原工作区根目录身份，
+复验仅证明本次读取的内容和检查时的链接状态，不能授权恢复或再次写入。
+
 ## 验证与未交付边界
 
 本片验收须使用合成配置、注入式响应及临时授权 workspace，核对参数/授权先拒绝、

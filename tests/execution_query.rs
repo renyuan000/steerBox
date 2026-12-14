@@ -52,6 +52,22 @@ mod markdown {
     }
 
     fn seed_with_intent(config: &RuntimeConfig, events: &[EventEnvelope], intent: Option<String>) {
+        seed_artifact(
+            config,
+            events,
+            intent,
+            "/private-path/README.md",
+            format!("sha256:{}", "b".repeat(64)),
+        );
+    }
+
+    fn seed_artifact(
+        config: &RuntimeConfig,
+        events: &[EventEnvelope],
+        intent: Option<String>,
+        relative: &str,
+        observed: String,
+    ) {
         for row in events {
             append_jsonl(config.events_path(), row).unwrap();
         }
@@ -71,7 +87,7 @@ mod markdown {
                 );
             for status in ["started", "completed"] {
                 let row = json!({
-                    "project_id":"project-1","goal_id":"goal","loop_run_id":"loop","task_run_id":"task",
+                    "project_id":config.project_ref,"goal_id":"goal","loop_run_id":"loop","task_run_id":"task",
                     "tool_call_id":call_id,"step_id":step,"tool_id":tool,"side_effect_class":"local",
                     "status":status,"summary":"private-body","created_at":"time"
                 });
@@ -96,13 +112,13 @@ mod markdown {
             ),
             (
                 "after-write",
-                format!("sha256:{}", "b".repeat(64)),
+                observed,
                 "verified_local_workspace_restore_or_escalate",
             ),
         ] {
             append_jsonl(config.checkpoints_path(), &json!({
                 "checkpoint_id":format!("step-1:checkpoint:{phase}"),"loop_run_id":"loop","goal_id":"goal",
-                "step_id":"step-1","files":["/private-path/README.md"],"created_at":"time",
+                "step_id":"step-1","files":[relative],"created_at":"time",
                 "diff_boundary":format!("before=sha256:{};after={after}", "a".repeat(64)),
                 "expected_after_hash": if phase == "before-write" { intent.as_ref() } else { None },
                 "recoverability":recovery,"side_effect_refs":["step-1:side-effect"]
@@ -227,6 +243,113 @@ mod markdown {
         provider_markdown_summary(&c, "loop", "task")
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn verify_markdown_cli_requires_success_and_intact_content_and_links() {
+        use sha2::{Digest, Sha256};
+        use std::{collections::BTreeMap, fs, path::PathBuf, process::Command};
+
+        const FILE: &str = "private-artifact.md";
+        const LINK: &str = "private-target.md";
+        const BODY: &str = "# private-heading\r\n[private-link](private-target.md)\r\n";
+        fs::create_dir_all("/temp/steerbox").unwrap();
+        for complete in [true, false] {
+            let root = tempfile::Builder::new()
+                .prefix("artifact-cli-")
+                .tempdir_in("/temp/steerbox")
+                .unwrap();
+            let mut c = config(&root);
+            c.project_ref = root.path().file_name().unwrap().to_str().unwrap().into();
+            c.write_json(c.config_path()).unwrap();
+            let workspace = root.path().join("private-workspace");
+            fs::create_dir(&workspace).unwrap();
+            fs::write(workspace.join(FILE), BODY).unwrap();
+            fs::write(workspace.join(LINK), "private-destination").unwrap();
+            let mut events = feedback_history();
+            assert_eq!(events[5].event_type, "file_change_recorded");
+            events[5].payload["path"] = json!(FILE);
+            for event in &mut events {
+                event.project_id = Some(c.project_ref.clone());
+            }
+            if !complete {
+                events.pop();
+            }
+            let digest = Sha256::digest(format!("{FILE}\0{BODY}").as_bytes());
+            let hash = format!("sha256:{digest:x}");
+            seed_artifact(&c, &events, Some(hash.clone()), FILE, hash);
+            append_jsonl(
+                c.model_calls_path(),
+                &call(1, "software_developer", 2, "passed"),
+            )
+            .unwrap();
+            append_jsonl(c.model_calls_path(), &call(2, "observer", 0, "not_run")).unwrap();
+            let summary = provider_markdown_summary(&c, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(summary.status == MarkdownResultStatus::Success, complete);
+
+            let snapshot = || {
+                let mut files = BTreeMap::<PathBuf, _>::new();
+                let mut dirs = vec![root.path().to_owned()];
+                while let Some(dir) = dirs.pop() {
+                    for entry in fs::read_dir(dir).unwrap() {
+                        let entry = entry.unwrap();
+                        let path = entry.path();
+                        let data = if entry.file_type().unwrap().is_dir() {
+                            dirs.push(path.clone());
+                            None
+                        } else {
+                            assert!(entry.file_type().unwrap().is_file());
+                            Some(fs::read(&path).unwrap())
+                        };
+                        files.insert(path, (entry.metadata().unwrap().modified().unwrap(), data));
+                    }
+                }
+                files
+            };
+            let check = |expected: bool, status: &str| {
+                let before = snapshot();
+                let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+                    .env_clear()
+                    .current_dir(root.path())
+                    .args(["execution", "verify-markdown"])
+                    .arg(c.config_path())
+                    .args(["loop", "task"])
+                    .arg(&workspace)
+                    .arg(FILE)
+                    .output()
+                    .unwrap();
+                assert!(snapshot() == before, "verification modified the fixture");
+                for stream in [&output.stdout, &output.stderr] {
+                    let text = std::str::from_utf8(stream).unwrap();
+                    for marker in ["private-", "/temp/steerbox", &c.project_ref, "config.json"] {
+                        assert!(!text.contains(marker), "verification leaked fixture data");
+                    }
+                }
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["verified"].as_bool(), Some(expected));
+                assert_eq!(report["artifact_status"], status);
+                assert_eq!(output.status.code(), Some(if expected { 0 } else { 2 }));
+                assert!(output.stderr.is_empty(), "unexpected verification stderr");
+                report
+            };
+            if complete {
+                let intact = check(true, "matches_checkpoint");
+                assert_eq!(intact["missing_local_links"], 0);
+                fs::write(workspace.join(FILE), "# private-tampered\r\n").unwrap();
+                let changed = check(false, "content_changed");
+                assert_eq!(changed["content_hash_matches"], false);
+                fs::write(workspace.join(FILE), BODY).unwrap();
+                fs::remove_file(workspace.join(LINK)).unwrap();
+                let broken = check(false, "links_failed");
+                assert_eq!(broken["content_hash_matches"], true);
+                assert_eq!(broken["missing_local_links"], 1);
+            } else {
+                check(false, "insufficient_evidence");
+            }
+        }
     }
 
     #[test]

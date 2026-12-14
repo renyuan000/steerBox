@@ -13,7 +13,9 @@ use steerbox::domain::{
     PlanExecutionState, PlanRevision, RiskLevel,
 };
 use steerbox::event_log::EventLog;
-use steerbox::execution_query::{provider_markdown_summary, ExecutionQuery};
+use steerbox::execution_query::{
+    provider_markdown_summary, verify_markdown_artifact, ExecutionQuery,
+};
 use steerbox::http_transport::{
     CredentialError, CredentialResolver, EnvironmentCredentialResolver, ResolvedCredential,
 };
@@ -225,6 +227,25 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             let summary = provider_markdown_summary(&config, &loop_run_id, &task_run_id)?
                 .ok_or("Markdown execution not found")?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        (Some("execution"), Some("verify-markdown")) => {
+            let args: Vec<_> = args.take(6).collect();
+            let [path, loop_id, task_id, workspace, relative] = args.as_slice() else {
+                return Err("invalid execution verify-markdown arguments".into());
+            };
+            let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
+            let report = verify_markdown_artifact(
+                &config,
+                loop_id,
+                task_id,
+                std::path::Path::new(workspace),
+                relative,
+            )
+            .map_err(|_| "Markdown artifact verification unavailable")?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.verified {
+                return Err(Box::new(recovery_inspect_cli::FindingsReported));
+            }
         }
         (Some("agent"), Some(mode @ ("status" | "watch"))) => {
             let path = args.next().ok_or("missing config path")?;
@@ -1044,6 +1065,7 @@ fn print_usage() {
     eprintln!("  steerbox execution list <config.json>");
     eprintln!("  steerbox execution show <config.json> <loop_run_id>");
     eprintln!("  steerbox execution summary <config.json> <loop_run_id> <task_run_id>");
+    eprintln!("  steerbox execution verify-markdown <config.json> <loop_run_id> <task_run_id> <absolute-workspace> <relative-path>");
     eprintln!("  steerbox agent status <config.json> <heartbeat_timeout_ms>");
     eprintln!("  steerbox agent watch <config.json> <heartbeat_timeout_ms> <interval_ms>");
     eprintln!("  steerbox execution page <config.json> <loop_run_id> <offset> <limit>");

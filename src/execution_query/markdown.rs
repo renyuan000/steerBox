@@ -6,7 +6,12 @@ use crate::model_call_store::ModelCallStore;
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use crate::runtime_config::RuntimeConfig;
 use crate::state_store::StateStore;
+use crate::workspace_edit::{check_markdown_link_targets, safe_relative_path};
+use crate::workspace_read::{
+    read_single_link_regular_bounded, workspace_content_hash, MAX_WORKSPACE_VERIFICATION_BYTES,
+};
 use serde::Serialize;
+use std::path::{Component, Path};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -72,6 +77,104 @@ pub enum MarkdownSummaryError {
 const EDIT: &str = "edit_markdown";
 const VERIFY: &str = "markdown_link_check";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkdownArtifactStatus {
+    InsufficientEvidence,
+    PathMismatch,
+    Unavailable,
+    ContentChanged,
+    LinksFailed,
+    MatchesCheckpoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarkdownArtifactReport {
+    pub verified: bool,
+    pub history_status: MarkdownResultStatus,
+    pub verification_sequence: Option<u64>,
+    pub artifact_status: MarkdownArtifactStatus,
+    pub content_hash_matches: Option<bool>,
+    pub missing_local_links: Option<usize>,
+}
+
+// Keep the target private and tied to the same history read as the summary.
+struct MarkdownHistory {
+    summary: ProviderMarkdownSummary,
+    target: Option<(String, String)>,
+}
+
+/// Check the caller-selected workspace, not the identity of the original root.
+/// The sequence refers to the historical verification; no new event is emitted.
+pub fn verify_markdown_artifact(
+    config: &RuntimeConfig,
+    loop_run_id: &str,
+    task_run_id: &str,
+    workspace: &Path,
+    relative: &str,
+) -> Result<MarkdownArtifactReport, MarkdownSummaryError> {
+    let history = markdown_history(config, loop_run_id, task_run_id)?
+        .ok_or(MarkdownSummaryError::InvalidIdentity)?;
+    Ok(history.verify(workspace, relative))
+}
+
+impl MarkdownHistory {
+    fn verify(&self, workspace: &Path, relative: &str) -> MarkdownArtifactReport {
+        use MarkdownArtifactStatus as Status;
+        let mut report = MarkdownArtifactReport {
+            verified: false,
+            history_status: self.summary.status,
+            verification_sequence: self.summary.verification_sequence,
+            artifact_status: Status::InsufficientEvidence,
+            content_hash_matches: None,
+            missing_local_links: None,
+        };
+        let Some((recorded, expected)) = &self.target else {
+            return report;
+        };
+        if self.summary.status != MarkdownResultStatus::Success
+            || self.summary.verification_sequence.is_none()
+        {
+            return report;
+        }
+        if recorded != relative
+            || !workspace.is_absolute()
+            || workspace.parent().is_none()
+            || workspace.components().any(|c| c == Component::ParentDir)
+            || safe_relative_path(relative).as_deref() != Some(relative)
+            || relative.chars().any(char::is_control)
+            || !(relative.ends_with(".md") || relative.ends_with(".markdown"))
+        {
+            report.artifact_status = Status::PathMismatch;
+            return report;
+        }
+        let path = workspace.join(relative);
+        report.artifact_status = Status::Unavailable;
+        let Ok(bytes) = read_single_link_regular_bounded(&path, MAX_WORKSPACE_VERIFICATION_BYTES)
+        else {
+            return report;
+        };
+        let matches = workspace_content_hash(relative, &bytes) == *expected;
+        report.content_hash_matches = Some(matches);
+        if !matches {
+            report.artifact_status = Status::ContentChanged;
+            return report;
+        }
+        let Ok(content) = std::str::from_utf8(&bytes) else {
+            return report;
+        };
+        let links = check_markdown_link_targets(workspace, &path, content);
+        report.missing_local_links = Some(links.missing_links.len());
+        report.verified = links.passed;
+        report.artifact_status = if links.passed {
+            Status::MatchesCheckpoint
+        } else {
+            Status::LinksFailed
+        };
+        report
+    }
+}
+
 /// Read a detached observation without opening writers or creating lock files.
 /// A loop ID must identify a unique start before linking task-less audit rows.
 pub fn provider_markdown_summary(
@@ -79,6 +182,14 @@ pub fn provider_markdown_summary(
     loop_run_id: &str,
     task_run_id: &str,
 ) -> Result<Option<ProviderMarkdownSummary>, MarkdownSummaryError> {
+    Ok(markdown_history(config, loop_run_id, task_run_id)?.map(|history| history.summary))
+}
+
+fn markdown_history(
+    config: &RuntimeConfig,
+    loop_run_id: &str,
+    task_run_id: &str,
+) -> Result<Option<MarkdownHistory>, MarkdownSummaryError> {
     use MarkdownSummaryError::{InconsistentHistory, UnreadableEvidence};
     if loop_run_id.trim().is_empty() || task_run_id.trim().is_empty() {
         return Err(MarkdownSummaryError::InvalidIdentity);
@@ -607,7 +718,7 @@ pub fn provider_markdown_summary(
             }
         }
     });
-    Ok(Some(ProviderMarkdownSummary {
+    let summary = ProviderMarkdownSummary {
         status,
         feedback_status,
         loop_status: execution.status,
@@ -615,5 +726,122 @@ pub fn provider_markdown_summary(
         verification_status,
         verification_sequence,
         evidence,
-    }))
+    };
+    let target = native_verification.and_then(|sequence| {
+        let (step, _, _) = bound_call?;
+        let [intent, observed] = checkpoints.as_slice() else {
+            return None;
+        };
+        let [path] = observed.checkpoint.files.as_slice() else {
+            return None;
+        };
+        let (change, _) = event(
+            "file_change_recorded",
+            &format!("{step}:file_change_recorded"),
+        )?;
+        // Both checkpoints name the target. Reject conflicting event metadata.
+        if verification_sequence != Some(sequence)
+            || change
+                .payload
+                .get("path")
+                .is_some_and(|value| value != path)
+        {
+            return None;
+        }
+        Some((path.clone(), intent.expected_after_hash.clone()?))
+    });
+    Ok(Some(MarkdownHistory { summary, target }))
+}
+
+#[cfg(all(test, unix))]
+mod artifact_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    const FILE: &str = "private-note.md";
+    const BODY: &str = "[private-label](private-target.md)\r\n";
+
+    fn history() -> MarkdownHistory {
+        MarkdownHistory {
+            summary: ProviderMarkdownSummary {
+                status: MarkdownResultStatus::Success,
+                loop_status: LoopStatus::Completed,
+                plan_stage: None,
+                verification_status: MarkdownVerificationStatus::Passed,
+                verification_sequence: Some(19),
+                feedback_status: None,
+                evidence: MarkdownEvidenceCounts {
+                    policy: 2,
+                    route: 1,
+                    tools: 4,
+                    trace: 2,
+                    checkpoint: 2,
+                    effects: 2,
+                },
+            },
+            target: Some((FILE.into(), workspace_content_hash(FILE, BODY.as_bytes()))),
+        }
+    }
+
+    #[test]
+    fn current_links_and_exact_bytes_are_independent_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(FILE);
+        fs::write(&file, BODY).unwrap();
+        let history = history();
+        let verify = || history.verify(root.path(), FILE);
+        let missing = verify();
+        assert!(!missing.verified);
+        assert_eq!(missing.artifact_status, MarkdownArtifactStatus::LinksFailed);
+        assert_eq!(missing.content_hash_matches, Some(true));
+        assert_eq!(missing.missing_local_links, Some(1));
+        assert!(!serde_json::to_string(&missing)
+            .unwrap()
+            .contains("private-"));
+
+        fs::write(root.path().join("private-target.md"), "ok").unwrap();
+        let intact = verify();
+        assert!(intact.verified);
+        assert_eq!(intact.verification_sequence, Some(19));
+        assert_eq!(intact.missing_local_links, Some(0));
+        fs::write(&file, BODY.trim_end()).unwrap();
+        let changed = verify();
+        assert!(!changed.verified);
+        assert_eq!(changed.content_hash_matches, Some(false));
+        assert_eq!(changed.missing_local_links, None);
+    }
+
+    #[test]
+    fn artifact_requires_success_and_bound_target() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(FILE), BODY).unwrap();
+        fs::write(root.path().join("private-target.md"), "ok").unwrap();
+        let mut history = history();
+        for status in [
+            MarkdownResultStatus::Partial,
+            MarkdownResultStatus::Failed,
+            MarkdownResultStatus::Cancelled,
+        ] {
+            history.summary.status = status;
+            let report = history.verify(root.path(), FILE);
+            assert!(!report.verified);
+            assert_eq!(report.content_hash_matches, None);
+        }
+        history.summary.status = MarkdownResultStatus::Success;
+        assert!(!history.verify(root.path(), "other.md").verified);
+        history.target = None;
+        assert!(!history.verify(root.path(), FILE).verified);
+    }
+
+    #[test]
+    fn artifact_refuses_linked_source_even_with_matching_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let alias = root.path().join("private-target.md");
+        fs::write(&alias, BODY).unwrap();
+        symlink(alias, root.path().join(FILE)).unwrap();
+        let report = history().verify(root.path(), FILE);
+        assert!(!report.verified);
+        assert_eq!(report.artifact_status, MarkdownArtifactStatus::Unavailable);
+        assert_eq!(report.content_hash_matches, None);
+    }
 }

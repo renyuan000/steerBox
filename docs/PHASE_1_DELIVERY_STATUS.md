@@ -11,7 +11,7 @@
 |---|---|---|
 | 1 供应商 | [单一第三方 Chat 观察和只读工具](LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md) | Responses、Messages 真实服务验证 |
 | 2 路由和审计 | 请求绑定、调用审计和本地 fallback 测试 | 生产切换路径、Attempt 父链及累计预算实测 |
-| 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)，单文件原文授权、[可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)已有离线回归 | 受预算限制的修正与真实产物复验，双调用真实服务验收 |
+| 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)，单文件原文授权、[三协议可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)和[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归 | 受预算限制的修正、双调用真实服务验收及真实任务的产物复验 |
 | 4 可用入口 | 本地隔离安装、中转模板初始化、预检、取消、运行结果查询 | 远程安装及低风险真实开发任务的成功、失败和取消端到端复盘 |
 | 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预 |
 | 6 项目知识 | 候选、审核、授权发布和接受证据重建 | 运行期记忆、已验证的本地 recipe、Wiki 来源和失效复核 |
