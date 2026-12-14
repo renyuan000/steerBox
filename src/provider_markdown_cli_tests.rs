@@ -168,6 +168,303 @@ fn execute(
     }
 }
 
+mod feedback {
+    use super::*;
+    use steerbox::execution_query::{
+        provider_markdown_summary, MarkdownFeedbackStatus, MarkdownResultStatus,
+    };
+    use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
+
+    struct Exchange {
+        first: SyntheticTransport,
+        second: Value,
+        requests: RefCell<Vec<Value>>,
+    }
+
+    impl Exchange {
+        fn new(fixture: &Fixture) -> Self {
+            Self {
+                first: SyntheticTransport::new(&fixture.workspace, "verified edit\n"),
+                second: json!({"decision":"complete_loop","summary":"verified"}),
+                requests: RefCell::default(),
+            }
+        }
+
+        fn run(&self, fixture: &Fixture, cancel: bool) -> Result<String, Box<dyn Error>> {
+            let mut args = fixture.args();
+            args.extend(["--authorize-feedback".into(), "once".into()]);
+            run_with(args.into_iter(), |prepared, credentials, events, calls| {
+                assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
+                let sink = CancelAfterEdit(
+                    cancel.then(|| UserCommandInbox::open(fixture.config.commands_path())),
+                );
+                let result = prepared.run_with_transport(self, events, calls, sink);
+                if fixture.config.reported_token_limit == Some(5) {
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(ProviderRunError::Controller(
+                                LoopControllerError::ReportedTokenBudget(_)
+                            ))
+                        ),
+                        "{result:?}"
+                    );
+                }
+                result
+            })
+        }
+    }
+
+    impl ProviderTransport for &Exchange {
+        fn send(
+            &self,
+            endpoint: &str,
+            _: Option<&str>,
+            body: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert_eq!(
+                endpoint,
+                "https://synthetic.example.test/v1/chat/completions"
+            );
+            assert!(!streaming);
+            let request: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(request["model"], "fixture-model");
+            let mut requests = self.requests.borrow_mut();
+            requests.push(request);
+            match requests.len() {
+                1 => Ok(self.first.response(false)),
+                2 => Ok(SyntheticTransport {
+                    action: self.second.clone(),
+                    sends: Rc::default(),
+                }
+                .response(false)),
+                _ => panic!("unexpected retry or third model call"),
+            }
+        }
+    }
+
+    struct CancelAfterEdit(Option<UserCommandInbox>);
+
+    impl ProgressSink for CancelAfterEdit {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Model && event.status == ProgressStatus::Completed
+            {
+                if let Some(inbox) = self.0.take() {
+                    let command = UserCommand::new(
+                        "cancel",
+                        "actor",
+                        "project",
+                        "goal",
+                        "task",
+                        "loop",
+                        CommandKind::Cancel,
+                        "cancel",
+                        json!({}),
+                    )
+                    .unwrap();
+                    inbox.submit(command).unwrap();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn assert_edit(fixture: &Fixture, expected: &str, status: LoopStatus) {
+        assert_eq!(fixture.contents("README.md"), expected);
+        assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        assert_eq!(state.loop_run("loop").unwrap().status, status);
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+        assert_eq!(count("model_action_started"), 1);
+        assert_eq!(
+            count("loop_completed"),
+            usize::from(status == LoopStatus::Completed)
+        );
+    }
+
+    #[test]
+    fn feedback_requires_separate_once_and_write_grants() {
+        let fixture = Fixture::new(false);
+        let mut args = fixture.args();
+        args.extend(["--authorize-feedback".into(), "once".into()]);
+        assert!(parse(args.clone().into_iter(), true).is_ok());
+        let mut duplicate = args.clone();
+        duplicate.extend(["--authorize-feedback".into(), "once".into()]);
+        assert!(parse(duplicate.into_iter(), true).is_err());
+        let mut invalid = args.clone();
+        *invalid.last_mut().unwrap() = "always".into();
+        assert!(parse(invalid.into_iter(), true).is_err());
+        let pos = args
+            .iter()
+            .position(|v| v == "--authorize-markdown")
+            .unwrap();
+        args.drain(pos..pos + 2);
+        assert!(parse(args.clone().into_iter(), true).is_err());
+        assert!(parse(args.into_iter(), false).is_err());
+    }
+
+    #[test]
+    fn feedback_sends_only_verification_metadata_and_projects_success() {
+        let fixture = Fixture::new(false);
+        let exchange = Exchange::new(&fixture);
+        exchange.run(&fixture, false).unwrap();
+        let requests = exchange.requests.borrow();
+        assert_eq!(requests.len(), 2);
+        let body = requests[1].to_string();
+        for marker in [
+            "synthetic hidden objective",
+            "synthetic hidden observation",
+            fixture.workspace.to_str().unwrap(),
+            "README.md",
+            "verified edit",
+            "untrusted model summary",
+        ] {
+            assert!(
+                !body.contains(marker),
+                "unexpected feedback input: {marker}"
+            );
+        }
+        let mut users = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user");
+        let user: Value =
+            serde_json::from_str(users.next().unwrap()["content"].as_str().unwrap()).unwrap();
+        assert!(users.next().is_none());
+        let observation: Value =
+            serde_json::from_str(user["observation"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            observation,
+            json!({
+                "write_status":"written", "verification_status":"passed",
+                "content_hash_matches":true, "missing_local_links":0
+            })
+        );
+        assert_edit(&fixture, "verified edit\n", LoopStatus::Completed);
+        let calls = ModelCallStore::open(fixture.config.model_calls_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0].model_call_id, calls[1].model_call_id);
+        assert!(calls
+            .iter()
+            .all(|call| call.model_id == "fixture-model" && call.task_run_id == "task"));
+        let summary = provider_markdown_summary(&fixture.config, "loop", "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.status, MarkdownResultStatus::Success);
+        assert_eq!(
+            summary.feedback_status,
+            Some(MarkdownFeedbackStatus::Completed)
+        );
+        assert!(summary.verification_sequence.is_some());
+    }
+
+    #[test]
+    fn feedback_reports_unchanged_when_the_edit_is_a_noop() {
+        let fixture = Fixture::new(false);
+        let mut exchange = Exchange::new(&fixture);
+        exchange.first.action["action"]["parameters"]["replacement"] = json!("before\n");
+        exchange.run(&fixture, false).unwrap();
+        let requests = exchange.requests.borrow();
+        assert_eq!(requests.len(), 2);
+        let user: Value =
+            serde_json::from_str(requests[1]["messages"][2]["content"].as_str().unwrap()).unwrap();
+        let observation: Value =
+            serde_json::from_str(user["observation"].as_str().unwrap()).unwrap();
+        assert_eq!(observation["write_status"], "unchanged");
+        assert_edit(&fixture, "before\n", LoopStatus::Completed);
+    }
+
+    #[test]
+    fn feedback_rejects_another_edit_or_nonterminal_decision() {
+        for decision in ["complete_loop", "request_human", "continue_observation"] {
+            let fixture = Fixture::new(false);
+            let mut exchange = Exchange::new(&fixture);
+            if decision == "complete_loop" {
+                exchange.second = exchange.first.action.clone();
+                let action = &mut exchange.second["action"];
+                action["action_id"] = json!("edit-2");
+                action["parameters"]["expected"] = json!("verified edit\n");
+                action["parameters"]["replacement"] = json!("unauthorized edit\n");
+            } else {
+                exchange.second["decision"] = json!(decision);
+            }
+            exchange.run(&fixture, false).unwrap_err();
+            assert_eq!(exchange.requests.borrow().len(), 2);
+            assert_edit(&fixture, "verified edit\n", LoopStatus::Failed);
+            let report = provider_markdown_summary(&fixture.config, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(report.feedback_status, Some(MarkdownFeedbackStatus::Failed));
+            assert!(report.verification_sequence.is_some());
+        }
+    }
+
+    #[test]
+    fn feedback_stops_at_reported_token_limit() {
+        let mut fixture = Fixture::new(false);
+        // The first reply reports three input and two output tokens.
+        fixture.config.reported_token_limit = Some(5);
+        fixture
+            .config
+            .write_json(fixture.config.config_path())
+            .unwrap();
+        let exchange = Exchange::new(&fixture);
+        exchange.run(&fixture, false).unwrap_err();
+        assert_eq!(exchange.requests.borrow().len(), 1);
+        assert_edit(&fixture, "verified edit\n", LoopStatus::Failed);
+    }
+
+    #[test]
+    fn feedback_skips_summary_after_rejected_first_action() {
+        let fixture = Fixture::new(false);
+        let mut exchange = Exchange::new(&fixture);
+        exchange.first.action["action"]["parameters"]["path"] = json!("OTHER.md");
+        exchange.run(&fixture, false).unwrap_err();
+        assert_eq!(exchange.requests.borrow().len(), 1);
+        assert_eq!(fixture.contents("README.md"), "before\n");
+        assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+        assert!(!fixture.config.checkpoints_path().exists());
+        assert!(!fixture.config.side_effects_path().exists());
+    }
+
+    #[test]
+    fn feedback_skips_summary_after_failed_verification() {
+        let fixture = Fixture::new(false);
+        let mut exchange = Exchange::new(&fixture);
+        let broken = "[missing](missing.md)\n";
+        exchange.first.action["action"]["parameters"]["replacement"] = json!(broken);
+        exchange.run(&fixture, false).unwrap_err();
+        assert_eq!(exchange.requests.borrow().len(), 1);
+        assert_edit(&fixture, broken, LoopStatus::Failed);
+    }
+
+    #[test]
+    fn feedback_cancel_after_verified_edit_prevents_second_send() {
+        let fixture = Fixture::new(false);
+        let exchange = Exchange::new(&fixture);
+        exchange.run(&fixture, true).unwrap_err();
+        assert_eq!(exchange.requests.borrow().len(), 1);
+        assert_edit(&fixture, "verified edit\n", LoopStatus::Cancelled);
+        let report = provider_markdown_summary(&fixture.config, "loop", "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report.feedback_status,
+            Some(MarkdownFeedbackStatus::Skipped)
+        );
+    }
+}
+
 #[test]
 fn markdown_summary_checks_explicit_verification_reference_and_legacy_history() {
     use steerbox::execution_query::{provider_markdown_summary, MarkdownResultStatus};

@@ -60,6 +60,7 @@ struct Arguments {
     paths: Vec<String>,
     credentials: CliCredentialResolver,
     source_digest: Option<String>,
+    feedback: bool,
 }
 
 fn parse(
@@ -86,6 +87,7 @@ fn parse(
     let mut authorized = false;
     let mut credentials = None;
     let mut source_digest = None;
+    let mut feedback = false;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(invalid)?;
         match flag.as_str() {
@@ -112,6 +114,9 @@ fn parse(
             }
             "--authorize-markdown" if executing && !authorized && value == "once" => {
                 authorized = true;
+            }
+            "--authorize-feedback" if executing && !feedback && value == "once" => {
+                feedback = true;
             }
             "--credential-source" if executing && credentials.is_none() && value == "env" => {
                 credentials = Some(CliCredentialResolver::Environment);
@@ -142,6 +147,7 @@ fn parse(
         paths,
         credentials: credentials.unwrap_or(CliCredentialResolver::Unconfigured),
         source_digest,
+        feedback,
     })
 }
 
@@ -250,6 +256,13 @@ fn run_with(
         None => ForegroundProviderRun::prepare_markdown(&config, args.request, run),
     }
     .map_err(|_| SCOPE_FAILED)?;
+    let prepared = if args.feedback {
+        prepared
+            .with_feedback_once(&config)
+            .map_err(|_| SCOPE_FAILED)?
+    } else {
+        prepared
+    };
     let events_path = config.events_path();
     let paths = prepared
         .validate_runtime_paths(

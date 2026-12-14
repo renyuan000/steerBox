@@ -59,10 +59,20 @@ mod markdown {
             ("edit_markdown", "step-1"),
             ("markdown_link_check", "step-1:verification"),
         ] {
+            let call_id = events
+                .iter()
+                .find(|e| {
+                    e.event_id == format!("{step}:action_started")
+                        || e.event_id == format!("{step}:tool_requested")
+                })
+                .map_or_else(
+                    || step.to_owned(),
+                    |e| format!("loop:tool:{}:{step}:{tool}", e.sequence_no.unwrap()),
+                );
             for status in ["started", "completed"] {
                 let row = json!({
                     "project_id":"project-1","goal_id":"goal","loop_run_id":"loop","task_run_id":"task",
-                    "tool_call_id":step,"step_id":step,"tool_id":tool,"side_effect_class":"local",
+                    "tool_call_id":call_id,"step_id":step,"tool_id":tool,"side_effect_class":"local",
                     "status":status,"summary":"private-body","created_at":"time"
                 });
                 append_jsonl(config.tool_calls_path(), &row).unwrap();
@@ -97,6 +107,219 @@ mod markdown {
                 "expected_after_hash": if phase == "before-write" { intent.as_ref() } else { None },
                 "recoverability":recovery,"side_effect_refs":["step-1:side-effect"]
             })).unwrap();
+        }
+    }
+
+    #[test]
+    fn markdown_feedback_history_requires_ordered_bound_calls_and_preserves_edit() {
+        let call = |step: u8, role: &str, tools: u32, verification: &str| {
+            json!({
+                "model_call_id":format!("call-loop-step-{step}"),"task_id":"task",
+                "task_run_id":"task","agent_role":role,"provider_id":"provider",
+                "endpoint_id":"endpoint","model_id":"model",
+                "route_decision_id":format!("loop:route:step-{step}"),
+                "resolved_prompt_pack_id":format!("pack-{step}"),
+                "input_context_hash":"digest","output_artifact_ref":"ref",
+                "streaming":false,"finish_reason":"stop","tool_call_count":tools,
+                "verification_status":verification,"started_at":"time","created_at":"time"
+            })
+        };
+        let edit = call(1, "software_developer", 2, "passed");
+        let observer = call(2, "observer", 0, "not_run");
+        let model = |step| {
+            json!({
+                "model_id":"model","provider_id":"provider","endpoint_id":"endpoint",
+                "route_decision_id":format!("loop:route:step-{step}"),
+                "resolved_prompt_pack_id":format!("pack-{step}"),
+                "model_call_id":format!("call-loop-step-{step}"),"decision":"complete_loop"
+            })
+        };
+        let rows = [
+            ("loop_started", "loop:started", json!({"status":"running"})),
+            (
+                "markdown_feedback_authorized",
+                "step-1:feedback_authorized",
+                json!({"feedback_step":"step-2"}),
+            ),
+            ("model_call_started", "step-1:model_started", model(1)),
+            (
+                "policy_decision",
+                "edit-policy",
+                json!({"tool_id":"edit_markdown","decision":"allow"}),
+            ),
+            (
+                "model_action_started",
+                "step-1:action_started",
+                json!({"tool_id":"edit_markdown","action_id":"edit"}),
+            ),
+            (
+                "file_change_recorded",
+                "step-1:file_change_recorded",
+                json!({"tool_id":"edit_markdown","action_id":"edit"}),
+            ),
+            (
+                "policy_decision",
+                "verify-policy",
+                json!({"tool_id":"markdown_link_check","decision":"allow"}),
+            ),
+            (
+                "tool_call_requested",
+                "step-1:verification:tool_requested",
+                json!({"tool_id":"markdown_link_check"}),
+            ),
+            (
+                "tool_call_completed",
+                "step-1:verification:tool_completed",
+                json!({"tool_id":"markdown_link_check"}),
+            ),
+            (
+                "model_action_verified",
+                "step-1:action_verified",
+                json!({"tool_id":"edit_markdown","action_id":"edit","verifier_tool_id":"markdown_link_check","verification_sequence":9}),
+            ),
+            ("model_call_completed", "step-1:model_completed", model(1)),
+            (
+                "markdown_feedback_ready",
+                "step-1:feedback_ready",
+                json!({"verification_sequence":9}),
+            ),
+            ("model_call_started", "step-2:model_started", model(2)),
+            ("model_call_completed", "step-2:model_completed", model(2)),
+            (
+                "loop_completed",
+                "loop:completed",
+                json!({"status":"completed"}),
+            ),
+        ];
+        let events: Vec<_> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (kind, id, payload))| {
+                let mut row = event(i as u64 + 1, id, kind, "loop_run", "loop", payload);
+                row.loop_run_id = Some("loop".into());
+                row.task_run_id = Some("task".into());
+                row.goal_id = Some("goal".into());
+                row.step_id = match id {
+                    "edit-policy" => Some("step-1".into()),
+                    "verify-policy" => Some("step-1:verification".into()),
+                    _ => None,
+                };
+                row
+            })
+            .collect();
+        let query = |rows: &[EventEnvelope], replies: &[&serde_json::Value]| {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&root);
+            seed(&c, rows);
+            append_jsonl(c.model_calls_path(), &edit).unwrap();
+            for reply in replies {
+                append_jsonl(c.model_calls_path(), reply).unwrap();
+            }
+            provider_markdown_summary(&c, "loop", "task")
+                .unwrap()
+                .unwrap()
+        };
+        let result = query(&events, &[&observer]);
+        assert_eq!(result.status, MarkdownResultStatus::Success);
+        assert_eq!(result.evidence.route, 2);
+        assert_eq!(result.verification_sequence, Some(9));
+        let mut legacy = events.clone();
+        legacy.drain(11..14);
+        legacy.remove(1);
+        legacy[8]
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("verification_sequence");
+        assert_eq!(query(&legacy, &[]).status, MarkdownResultStatus::Success);
+        let mut misplaced = events[1].clone();
+        misplaced.task_run_id = Some("other".into());
+        let mut wrong_task = legacy.clone();
+        wrong_task.insert(1, misplaced);
+        assert_eq!(
+            query(&wrong_task, &[]).status,
+            MarkdownResultStatus::Partial
+        );
+        assert_eq!(
+            query(&legacy, &[&observer]).status,
+            MarkdownResultStatus::Partial
+        );
+        for replies in [vec![], vec![&observer, &observer]] {
+            assert_eq!(
+                query(&events, &replies).status,
+                MarkdownResultStatus::Partial
+            );
+        }
+        for (field, value) in [
+            ("task_run_id", json!("other")),
+            ("agent_role", json!("software_developer")),
+            ("model_call_id", json!("other")),
+            ("route_decision_id", json!("other")),
+            ("resolved_prompt_pack_id", json!("pack-1")),
+            ("model_id", json!("other")),
+            ("provider_id", json!("other")),
+            ("endpoint_id", json!("other")),
+            ("tool_call_count", json!(1)),
+            ("verification_status", json!("passed")),
+            ("error_class", json!("failed")),
+        ] {
+            let mut bad = observer.clone();
+            bad[field] = value;
+            assert_eq!(
+                query(&events, &[&bad]).status,
+                MarkdownResultStatus::Partial,
+                "{field}"
+            );
+        }
+        for case in 0..11 {
+            let mut rows = events.clone();
+            match case {
+                0 => {
+                    rows.remove(1);
+                }
+                1 => {
+                    rows.remove(11);
+                }
+                2 => rows[11].payload["verification_sequence"] = json!(8),
+                3 => rows[12].task_run_id = Some("other".into()),
+                4 => rows[13].payload["decision"] = json!("request_human"),
+                5 => rows[13].sequence_no = Some(16),
+                6 => rows.push(rows[11].clone()),
+                7 => rows[9].payload["verification_sequence"] = json!(null),
+                8 => rows[1].payload["feedback_step"] = json!("step-3"),
+                9 => {
+                    rows[9]
+                        .payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("verification_sequence");
+                }
+                _ => rows.push(rows[13].clone()),
+            }
+            let result = query(&rows, &[&observer]);
+            assert_eq!(result.status, MarkdownResultStatus::Partial, "case {case}");
+            if matches!(case, 7 | 9) {
+                assert_eq!(result.verification_sequence, None);
+                assert_eq!(
+                    result.verification_status,
+                    MarkdownVerificationStatus::Unconfirmed
+                );
+            }
+        }
+        for (kind, status) in [
+            ("loop_failed", MarkdownResultStatus::Failed),
+            ("loop_cancelled", MarkdownResultStatus::Cancelled),
+        ] {
+            let mut rows = events[..13].to_vec();
+            rows[12].event_type = kind.into();
+            rows[12].event_id = format!("loop:{kind}");
+            let result = query(&rows, &[]);
+            assert_eq!(result.status, status);
+            assert_eq!(
+                result.verification_status,
+                MarkdownVerificationStatus::Passed
+            );
+            assert_eq!(result.verification_sequence, Some(9));
         }
     }
 

@@ -6,8 +6,9 @@ use thiserror::Error;
 
 mod markdown;
 pub use markdown::{
-    provider_markdown_summary, MarkdownEvidenceCounts, MarkdownResultStatus, MarkdownSummaryError,
-    MarkdownVerificationStatus, ProviderMarkdownSummary,
+    provider_markdown_summary, MarkdownEvidenceCounts, MarkdownFeedbackStatus,
+    MarkdownResultStatus, MarkdownSummaryError, MarkdownVerificationStatus,
+    ProviderMarkdownSummary,
 };
 
 /// Placement of an event in the detached execution surface.

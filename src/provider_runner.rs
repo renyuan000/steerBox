@@ -183,6 +183,7 @@ impl<T: ProviderTransport> ProviderTransport for SharedProviderTransport<T> {
 /// path; this type merely binds the Markdown prompt and explicit audit paths.
 pub struct BoundedMarkdownProviderRun {
     inner: ForegroundProviderRun,
+    feedback: Option<ForegroundProviderRun>,
     run: BoundedMarkdownRunConfig,
     workspace_identity: markdown_paths::MarkdownWorkspaceIdentity,
     source_digest: Option<String>,
@@ -284,6 +285,7 @@ impl ForegroundProviderRun {
         }
         Ok(BoundedMarkdownProviderRun {
             inner,
+            feedback: None,
             run,
             workspace_identity,
             source_digest: source_digest.map(str::to_owned),
@@ -958,7 +960,57 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for MarkdownBoundAdapter<'_, 
     }
 }
 
+struct FeedbackAdapter<'a, A>(&'a MarkdownBoundAdapter<'a, A>)
+where
+    A: ResolvedModelAdapter;
+
+impl<A: ResolvedModelAdapter> ResolvedModelAdapter for FeedbackAdapter<'_, A> {
+    fn complete_resolved_with_action(
+        &self,
+        request: ModelRequest,
+        pack: &ResolvedPromptPack,
+    ) -> Result<ResolvedModelResponseWithAction, ResolvedCallFailure> {
+        self.0
+            .paths
+            .revalidate()
+            .map_err(|_| ResolvedCallFailure::new(ModelAdapterError::ProviderTextUnmappable))?;
+        let response = self.0.inner.complete_resolved_with_action(request, pack)?;
+        if self.0.paths.revalidate().is_err()
+            || response.response.action.is_some()
+            || response.response.decision != ModelDecision::CompleteLoop
+        {
+            return Err(ResolvedCallFailure::after_response(
+                ModelAdapterError::ProviderTextUnmappable,
+                &response.input_context_hash,
+                &response.provider_response,
+            ));
+        }
+        Ok(response)
+    }
+}
+
 impl BoundedMarkdownProviderRun {
+    /// Separately authorize one tool-free report on a successful local verification.
+    pub fn with_feedback_once(mut self, config: &RuntimeConfig) -> Result<Self, ProviderRunError> {
+        if !self.run.approved || self.feedback.is_some() {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let mut request = self.inner.request.clone();
+        request.objective = "Summarize only the supplied local Markdown verification results. Return complete_loop without an action.".into();
+        request.observation.clear();
+        let mut route = ForegroundProviderRun::prepare(config, request.clone())?.route;
+        route.route_decision_id = format!("{}:route:step-2", request.loop_run_id);
+        let feedback =
+            ForegroundProviderRun::prepare_internal(config, request, None, Some(&route), None)?;
+        if feedback.profile != self.inner.profile
+            || feedback.reported_token_limit != self.inner.reported_token_limit
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        self.feedback = Some(feedback);
+        Ok(self)
+    }
+
     /// Resolve credentials only at the existing HTTPS transport boundary.
     /// This does not enable retries, fallback or a different approval policy.
     pub fn run_with_resolver<R: CredentialResolver, S: ProgressSink + 'static>(
@@ -1038,12 +1090,23 @@ impl BoundedMarkdownProviderRun {
             inner,
             run,
             source_digest,
+            feedback,
             ..
         } = self;
         let tool_calls_path = tool_call_store_path(events.path());
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         paths.revalidate()?;
         reject_reused_run_identity(&events, &model_calls, &inner.request)?;
+        if feedback.is_some()
+            && model_calls
+                .contains_run_identity(
+                    &inner.request.task_run_id,
+                    &format!("call-{}-step-2", inner.request.loop_run_id),
+                )
+                .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
+        {
+            return Err(ProviderRunError::DuplicateRunIdentity);
+        }
         let tool_calls = ToolCallRecordStore::open(&tool_calls_path)?;
         let request = inner.request;
         let mut goal = GoalContract::new(
@@ -1061,7 +1124,11 @@ impl BoundedMarkdownProviderRun {
             goal,
             &request.loop_run_id,
             &request.task_run_id,
-            LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1),
+            if feedback.is_some() {
+                LoopBudget::new(2, 2, 2, 1, 0, 2, 2, 1)
+            } else {
+                LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1)
+            },
             sink,
         )?
         .with_model_call_store(model_calls)
@@ -1086,21 +1153,62 @@ impl BoundedMarkdownProviderRun {
             &run.workspace,
             run.approved,
         );
-        let decision = controller.run_resolved_model_step_with_workspace_edit(
-            &adapter,
-            ModelRequest {
-                model_id: request.model_id,
-                goal_id: request.goal_id,
-                loop_run_id: request.loop_run_id,
-                step_id: "step-1".into(),
-                objective: request.objective,
-                observation: request.observation,
-            },
-            &inner.prompt,
-            &inner.route,
-            &runtime,
-            "step-1",
-        );
+        let edit_request = ModelRequest {
+            model_id: request.model_id,
+            goal_id: request.goal_id,
+            loop_run_id: request.loop_run_id,
+            step_id: "step-1".into(),
+            objective: request.objective,
+            observation: request.observation,
+        };
+        let decision = if let Some(feedback) = feedback {
+            controller
+                .run_markdown_for_feedback(
+                    &adapter,
+                    edit_request,
+                    &inner.prompt,
+                    &inner.route,
+                    &runtime,
+                )
+                .and_then(|changed| {
+                    // Only this successful checkpoint can produce the fixed, path-free report.
+                    let observation = serde_json::json!({
+                        "write_status": if changed { "written" } else { "unchanged" },
+                        "verification_status": "passed",
+                        "content_hash_matches": true,
+                        "missing_local_links": 0,
+                    })
+                    .to_string();
+                    let pack = feedback.prompt.next_step(&observation).map_err(|_| {
+                        ModelAdapterError::ResolvedBindingMismatch {
+                            field: "markdown_feedback",
+                        }
+                    })?;
+                    controller.run_resolved_model_step(
+                        &FeedbackAdapter(&adapter),
+                        ModelRequest {
+                            model_id: feedback.request.model_id,
+                            goal_id: feedback.request.goal_id,
+                            loop_run_id: feedback.request.loop_run_id,
+                            step_id: "step-2".into(),
+                            objective: feedback.request.objective,
+                            observation,
+                        },
+                        &pack,
+                        &feedback.route,
+                        "step-2",
+                    )
+                })
+        } else {
+            controller.run_resolved_model_step_with_workspace_edit(
+                &adapter,
+                edit_request,
+                &inner.prompt,
+                &inner.route,
+                &runtime,
+                "step-1",
+            )
+        };
         let (original_error, summary) = match decision {
             Ok(ModelDecision::CompleteLoop) => {
                 return Ok(ProviderRunOutcome {

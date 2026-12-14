@@ -307,6 +307,7 @@ impl LoopStopCondition {
 struct ResolvedStepOutcome {
     decision: ModelDecision,
     action_execution: Option<ModelActionExecution>,
+    verified_edit: Option<(u64, bool)>,
     response: crate::model_adapter::ModelResponse,
 }
 
@@ -334,6 +335,7 @@ struct ModelActionFailure {
 #[derive(Default)]
 struct WorkspaceActionProgress {
     verification_sequence: Option<u64>,
+    changed: bool,
     tool_calls: u32,
     verification_started: bool,
     verification_passed: bool,
@@ -2459,6 +2461,44 @@ impl ReadOnlyLoopController {
         .map(|outcome| outcome.decision)
     }
 
+    /// Verify the edit and leave loop completion to the tool-free feedback step.
+    pub(crate) fn run_markdown_for_feedback<A: ResolvedModelAdapter + ?Sized>(
+        &mut self,
+        adapter: &A,
+        request: ModelRequest,
+        pack: &ResolvedPromptPack,
+        route: &RouteDecision,
+        runtime: &WorkspaceEditActionRuntime<'_>,
+    ) -> Result<bool, LoopControllerError> {
+        self.append_model_event(
+            "markdown_feedback_authorized",
+            "step-1:feedback_authorized",
+            json!({"feedback_step": "step-2"}),
+        )?;
+        let outcome = self.run_resolved_model_step_controlled(
+            adapter,
+            request,
+            pack,
+            route,
+            "step-1",
+            Some(ResolvedModelActionRuntime::WorkspaceEdit(runtime)),
+            true,
+            false,
+        )?;
+        let (sequence, changed) = outcome.verified_edit.ok_or_else(|| {
+            LoopControllerError::WorkspaceToolExecution(
+                "missing passed Markdown verification sequence".into(),
+            )
+        })?;
+        self.append_model_event(
+            "markdown_feedback_ready",
+            "step-1:feedback_ready",
+            json!({"verification_sequence": sequence, "changed": changed}),
+        )?;
+        self.no_progress.reset_after_progress();
+        Ok(changed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_resolved_model_step_internal<A: ResolvedModelAdapter + ?Sized>(
         &mut self,
@@ -2844,6 +2884,7 @@ impl ReadOnlyLoopController {
         };
         let mut action_failure = None;
         let mut action_execution = None;
+        let mut verified_edit = None;
         let mut tool_call_count = 0;
         let mut verification_status = "not_run".to_owned();
         let mut error_class = None;
@@ -2880,6 +2921,11 @@ impl ReadOnlyLoopController {
                         &mut progress,
                     );
                     workspace_verification_passed = progress.verification_passed;
+                    if progress.verification_passed {
+                        verified_edit = progress
+                            .verification_sequence
+                            .map(|seq| (seq, progress.changed));
+                    }
                     result.err().map(|error| ModelActionFailure {
                         error,
                         attempted_tool_calls: progress.tool_calls,
@@ -3107,6 +3153,7 @@ impl ReadOnlyLoopController {
         Ok(ResolvedStepOutcome {
             decision,
             action_execution,
+            verified_edit,
             response,
         })
     }
@@ -4197,7 +4244,7 @@ impl ReadOnlyLoopController {
             self.sync_task_run_budget();
         }
         progress.tool_calls += 1;
-        let _action_output = match workspace_executor.execute(
+        let action_output = match workspace_executor.execute(
             registry,
             workspace,
             &self.goal,
@@ -4278,6 +4325,7 @@ impl ReadOnlyLoopController {
                 ));
             }
         };
+        progress.changed = action_output.changed;
         let after_hash = workspace_file_hash(workspace, relative_path)?;
         self.append_model_event(
             "file_change_recorded",
