@@ -935,6 +935,110 @@ fn real_http_markdown_snapshot_survives_post_write_verification_failure() {
 }
 
 #[test]
+fn failed_markdown_diagnosis_requires_matching_snapshot_references() {
+    use steerbox::execution_query::{
+        diagnose_failed_markdown, MarkdownArtifactStatus, MarkdownResultStatus,
+    };
+
+    let fixture = Fixture::new(false);
+    let transport = SyntheticTransport::new(&fixture.workspace, "[broken](missing.md)\n");
+    let sends = transport.sends.clone();
+    let mut args = fixture.args();
+    args.extend([
+        "--authorize-snapshot".into(),
+        "once".into(),
+        "--authorize-source-sha256".into(),
+        source_sha256(fixture.contents("README.md").as_bytes()),
+    ]);
+    let result = run_with(args.into_iter(), |prepared, _, events, calls| {
+        execute(prepared, events, calls, transport, false)
+    });
+    assert_eq!(result.unwrap_err().to_string(), EXECUTION_FAILED);
+
+    let diagnose = || {
+        let before = snapshot(fixture._directory.path());
+        let report = diagnose_failed_markdown(
+            &fixture.config,
+            "loop",
+            "task",
+            &fixture.workspace,
+            "README.md",
+        )
+        .unwrap();
+        assert_eq!(report.history_status, MarkdownResultStatus::Failed);
+        assert!(!report.verified);
+        assert_eq!(sends.get(), 1);
+        assert!(snapshot(fixture._directory.path()) == before);
+        report
+    };
+    let intact = diagnose();
+    assert_eq!(intact.artifact_status, MarkdownArtifactStatus::LinksFailed);
+    assert_eq!(intact.missing_local_links, Some(1));
+
+    let path = fixture.config.events_path();
+    let original = EventLog::open(&path).unwrap().read_all().unwrap();
+    let captured = original
+        .iter()
+        .find(|event| event.event_type == "workspace_snapshot_captured")
+        .unwrap();
+    let id = captured.payload["snapshot_id"].as_str().unwrap();
+    let reference = format!("snapshot:{id}");
+    // Keep the actual snapshot and checkpoints intact. A recovery hint alone
+    // cannot substitute for the snapshot reference shared with the checkpoints.
+    for case in [
+        "missing-ref",
+        "wrong-ref",
+        "wrong-id",
+        "wrong-hash",
+        "wrong-path",
+    ] {
+        let mut events = original.clone();
+        let recovery = events
+            .iter_mut()
+            .find(|event| event.event_type == "workspace_recovery_required")
+            .unwrap();
+        assert_eq!(recovery.payload["snapshot_id"], id);
+        let refs = recovery.payload["side_effect_refs"].as_array_mut().unwrap();
+        let index = refs
+            .iter()
+            .position(|v| v.as_str() == Some(reference.as_str()))
+            .unwrap();
+        match case {
+            "missing-ref" => {
+                refs.remove(index);
+            }
+            "wrong-ref" => refs[index] = json!("snapshot:another-snapshot"),
+            "wrong-id" => recovery.payload["snapshot_id"] = json!("another-snapshot"),
+            _ => {
+                let capture = events
+                    .iter_mut()
+                    .find(|e| e.event_type == "workspace_snapshot_captured")
+                    .unwrap();
+                let field = if case == "wrong-hash" {
+                    "before_hash"
+                } else {
+                    "relative_path"
+                };
+                capture.payload[field] = json!("mismatch");
+            }
+        }
+        let mut bytes = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut bytes, &event).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(&path, bytes).unwrap();
+        let report = diagnose();
+        assert_eq!(
+            report.artifact_status,
+            MarkdownArtifactStatus::InsufficientEvidence
+        );
+        assert_eq!(report.content_hash_matches, None);
+        assert_eq!(report.missing_local_links, None);
+    }
+}
+
+#[test]
 fn real_http_markdown_snapshot_requires_source_sha256_and_capture_failure_blocks_write() {
     for protocol in PROTOCOLS {
         let mut fixture = prepare_fixture(protocol);

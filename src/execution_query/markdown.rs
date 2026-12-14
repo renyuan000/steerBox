@@ -981,6 +981,40 @@ fn markdown_history(
             &format!("{step}:workspace_recovery_required"),
         )?;
         let (write, started) = event("model_action_started", &format!("{step}:action_started"))?;
+        let mut captures = events
+            .iter()
+            .filter(|e| e.event_type == "workspace_snapshot_captured");
+        let mut snapshots = intent
+            .checkpoint
+            .side_effect_refs
+            .iter()
+            .filter_map(|reference| reference.strip_prefix("snapshot:"));
+        match snapshots.next() {
+            Some(id) => {
+                let (capture, captured) = event(
+                    "workspace_snapshot_captured",
+                    &format!("{step}:snapshot_captured"),
+                )?;
+                if id.is_empty()
+                    || snapshots.next().is_some()
+                    || captures.count() != 1
+                    || captured >= started
+                    || recovery.payload["snapshot_id"] != id
+                    || capture.payload["snapshot_id"] != id
+                    || capture.payload["relative_path"] != *path
+                    // Snapshot hashes cover bytes only; checkpoint hashes include the path.
+                    || crate::workspace_snapshot::validate_content_hash(
+                        capture.payload["before_hash"].as_str()?,
+                    ).is_err()
+                {
+                    return None;
+                }
+            }
+            None if captures.next().is_some() || !recovery.payload["snapshot_id"].is_null() => {
+                return None;
+            }
+            None => {}
+        }
         let sequence = verification_sequence?;
         let side_effect = format!("{step}:side-effect");
         (intent.checkpoint.checkpoint_id == format!("{step}:checkpoint:before-write")
