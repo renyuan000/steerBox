@@ -287,6 +287,306 @@ fn explicit_call_id_matches_success_and_counts_orphan_records() {
     fixture.check(expected);
 }
 
+fn draft_payload() -> Value {
+    json!({
+        "model_call_id":"opaque", "provider_id":"provider", "endpoint_id":"endpoint",
+        "model_id":"model", "route_decision_id":"route-edit", "resolved_prompt_pack_id":"pack-edit",
+        "draft_rejection_sequence":2
+    })
+}
+
+fn draft_terminal(fixture: &Fixture, payload: Value) {
+    fixture.event(
+        "model_call_draft_rejected",
+        "edit:model_draft_rejected",
+        payload,
+    );
+}
+
+fn draft_record() -> Value {
+    let mut row = record("edit", "opaque", false);
+    row["error_class"] = json!("markdown_draft_rejected");
+    row
+}
+
+fn draft_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.start("edit", Some("opaque"));
+    fixture.records(&[draft_record()], &[]);
+    fixture.event(
+        "markdown_draft_rejected",
+        "edit:draft_rejected",
+        json!({"missing_local_links":1}),
+    );
+    fixture
+}
+
+#[test]
+fn rejected_draft_closes_successful_call_but_legacy_action_rejection_does_not() {
+    let fixture = draft_fixture();
+    let mut expected = counts();
+    expected["resolved_started_calls"] = json!(1);
+    expected["matched_success_calls"] = json!(1);
+    expected["started_without_model_terminal"] = json!(1);
+    fixture.check(expected.clone());
+
+    draft_terminal(&fixture, draft_payload());
+    expected["started_without_model_terminal"] = json!(0);
+    fixture.check(expected.clone());
+    let output = fixture.invoke_with(&["--by-task"]);
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!([{"task_run_id":"run","coverage":expected}])
+    );
+}
+
+#[test]
+fn draft_terminal_requires_explicit_identity_and_positive_integer_sequence() {
+    let payload = draft_payload();
+    for field in payload.as_object().unwrap().keys() {
+        let fixture = draft_fixture();
+        let mut missing = payload.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        draft_terminal(&fixture, missing);
+        fixture.rejected();
+    }
+    for sequence in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("2"),
+        Value::Null,
+        json!(1),
+        json!(3),
+        json!(999),
+    ] {
+        let fixture = draft_fixture();
+        let mut invalid = payload.clone();
+        invalid["draft_rejection_sequence"] = sequence;
+        draft_terminal(&fixture, invalid);
+        fixture.rejected();
+    }
+    for id in [
+        "edit:model_completed",
+        ":model_draft_rejected",
+        "other:model_draft_rejected",
+    ] {
+        let fixture = draft_fixture();
+        fixture.event("model_call_draft_rejected", id, payload.clone());
+        fixture.rejected();
+    }
+}
+
+#[test]
+fn draft_terminal_rejects_identity_conflicts_and_failure_records() {
+    for field in [
+        "model_call_id",
+        "provider_id",
+        "endpoint_id",
+        "model_id",
+        "route_decision_id",
+        "resolved_prompt_pack_id",
+    ] {
+        for value in [" ", "other"] {
+            let fixture = draft_fixture();
+            let mut payload = draft_payload();
+            payload[field] = json!(value);
+            draft_terminal(&fixture, payload);
+            fixture.rejected();
+        }
+    }
+    let fixture = draft_fixture();
+    draft_terminal(&fixture, draft_payload());
+    fixture.records(&[], &[record("edit", "opaque", true)]);
+    fixture.rejected();
+}
+
+#[test]
+fn duplicate_or_competing_draft_terminals_are_rejected() {
+    for kind in [
+        "model_call_draft_rejected",
+        "model_call_completed",
+        "model_call_failed",
+    ] {
+        let fixture = draft_fixture();
+        draft_terminal(&fixture, draft_payload());
+        fixture.event(
+            kind,
+            &format!("edit:{}", kind.replace("model_call_", "model_")),
+            draft_payload(),
+        );
+        fixture.rejected();
+    }
+}
+
+#[test]
+fn draft_rejection_requires_one_real_event_in_the_same_context_and_step() {
+    for (field, value) in [
+        ("event_type", "model_action_failed"),
+        ("event_id", "other:draft_rejected"),
+        ("project_id", "other-project"),
+        ("goal_id", "other-goal"),
+        ("task_run_id", "other-task"),
+        ("loop_run_id", "other-loop"),
+        ("attempt_id", "other-attempt"),
+    ] {
+        let fixture = draft_fixture();
+        draft_terminal(&fixture, draft_payload());
+        let path = fixture.config.events_path();
+        let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
+        let mut forged = serde_json::to_value(&events[1]).unwrap();
+        forged[field] = json!(value);
+        events[1] = serde_json::from_value(forged).unwrap();
+        write_events(&path, &events);
+        fixture.rejected();
+    }
+}
+
+fn write_events(path: &std::path::Path, events: &[EventEnvelope]) {
+    let body: String = events
+        .iter()
+        .map(|event| format!("{}\n", serde_json::to_string(event).unwrap()))
+        .collect();
+    fs::write(path, body).unwrap();
+}
+
+#[test]
+fn draft_rejection_must_be_unique_and_ordered_in_both_sequence_and_history() {
+    for case in [
+        "duplicate",
+        "before",
+        "after",
+        "late-start",
+        "early-terminal",
+        "missing",
+    ] {
+        let fixture = draft_fixture();
+        draft_terminal(&fixture, draft_payload());
+        let path = fixture.config.events_path();
+        let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
+        match case {
+            "duplicate" => events.push(events[1].clone()),
+            "before" => events.swap(0, 1),
+            "after" => events.swap(1, 2),
+            "late-start" => events[0].sequence_no = Some(4),
+            "early-terminal" => events[2].sequence_no = Some(1),
+            "missing" => events[1].sequence_no = None,
+            _ => unreachable!(),
+        }
+        write_events(&path, &events);
+        fixture.rejected();
+    }
+}
+
+#[test]
+fn completed_terminal_cannot_close_a_draft_rejection_record() {
+    let fixture = Fixture::new();
+    fixture.start("edit", Some("opaque"));
+    fixture.records(&[draft_record()], &[]);
+    fixture.event(
+        "model_call_completed",
+        "edit:model_completed",
+        json!({"model_call_id":"opaque"}),
+    );
+    fixture.rejected();
+}
+
+fn change_draft_history(change: impl FnOnce(&mut Vec<EventEnvelope>)) -> Fixture {
+    let fixture = draft_fixture();
+    draft_terminal(&fixture, draft_payload());
+    let path = fixture.config.events_path();
+    let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
+    change(&mut events);
+    write_events(&path, &events);
+    fixture
+}
+
+#[test]
+fn draft_rejection_requires_a_positive_missing_link_count() {
+    for payload in [
+        json!({}),
+        json!({"missing_local_links":null}),
+        json!({"missing_local_links":0}),
+        json!({"missing_local_links":-1}),
+        json!({"missing_local_links":1.5}),
+        json!({"missing_local_links":"1"}),
+    ] {
+        change_draft_history(|events| events[1].payload = payload).rejected();
+    }
+}
+
+#[test]
+fn draft_chain_checks_explicit_step_and_loop_envelope_on_each_event() {
+    let fixture = change_draft_history(|events| {
+        for event in events {
+            event.step_id = Some("edit".into());
+        }
+    });
+    let mut expected = counts();
+    expected["resolved_started_calls"] = json!(1);
+    expected["matched_success_calls"] = json!(1);
+    fixture.check(expected);
+
+    for index in 0..3 {
+        for change in [
+            |e: &mut EventEnvelope| e.step_id = Some("other".into()),
+            |e: &mut EventEnvelope| e.aggregate_type = "loop_step".into(),
+            |e: &mut EventEnvelope| e.aggregate_id = "other".into(),
+            |e: &mut EventEnvelope| e.correlation_id = "other".into(),
+        ] {
+            change_draft_history(|events| change(&mut events[index])).rejected();
+        }
+    }
+    change_draft_history(|events| {
+        for event in events {
+            event.correlation_id = "unrelated".into();
+        }
+    })
+    .rejected();
+}
+
+#[test]
+fn later_events_cannot_reuse_draft_chain_sequences_or_repeat_the_rejection() {
+    for index in 0..3 {
+        change_draft_history(|events| {
+            let mut unrelated = events[index].clone();
+            unrelated.event_type = "observation".into();
+            unrelated.event_id = "later".into();
+            events.push(unrelated);
+        })
+        .rejected();
+    }
+    change_draft_history(|events| {
+        let mut duplicate = events[1].clone();
+        duplicate.sequence_no = Some(4);
+        events.push(duplicate);
+    })
+    .rejected();
+}
+
+#[test]
+fn draft_terminal_requires_rejection_without_tool_execution_or_verification() {
+    let missing = draft_fixture();
+    draft_terminal(&missing, draft_payload());
+    missing.records(&[], &[]);
+    missing.rejected();
+
+    for (field, value) in [
+        ("error_class", Value::Null),
+        ("error_class", json!("policy_denied")),
+        ("verification_status", json!("passed")),
+        ("tool_call_count", json!(1)),
+    ] {
+        let fixture = draft_fixture();
+        draft_terminal(&fixture, draft_payload());
+        let mut row = draft_record();
+        row[field] = value;
+        fixture.records(&[row], &[]);
+        fixture.rejected();
+    }
+}
+
 #[test]
 fn explicit_terminal_without_start_only_counts_the_orphan_terminal() {
     let fixture = Fixture::new();

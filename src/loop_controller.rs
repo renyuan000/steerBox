@@ -3377,6 +3377,19 @@ impl ReadOnlyLoopController {
                 ..
             } = &error
             {
+                self.append_model_event(
+                    "model_call_draft_rejected",
+                    &format!("{step_id}:model_draft_rejected"),
+                    json!({
+                        "model_call_id": model_call_id,
+                        "provider_id": record.provider_id,
+                        "endpoint_id": record.endpoint_id,
+                        "model_id": record.model_id,
+                        "route_decision_id": record.route_decision_id,
+                        "resolved_prompt_pack_id": record.resolved_prompt_pack_id,
+                        "draft_rejection_sequence": sequence,
+                    }),
+                )?;
                 json!({
                     "summary": "Markdown draft rejected",
                     "draft_rejection_sequence": sequence,
@@ -5239,6 +5252,7 @@ impl ReadOnlyLoopController {
                 | "model_call_started"
                 | "model_call_failed"
                 | "model_call_completed"
+                | "model_call_draft_rejected"
                 | "model_quality_assessed"
                 | "model_effect_upgraded"
                 | "model_adaptation_stopped"

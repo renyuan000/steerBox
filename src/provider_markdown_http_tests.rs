@@ -834,6 +834,26 @@ fn run_cross_protocol_drafts(
             assert!(store.read_failures().unwrap().is_empty());
             assert_eq!(calls[0].model_id, LOCAL_MODEL_ID);
             assert_eq!(calls[0].provider_id, "relay-first");
+            assert_eq!(
+                count("model_call_draft_rejected"),
+                usize::from(!accepted_first)
+            );
+            if !accepted_first {
+                let terminal = events
+                    .iter()
+                    .find(|e| e.event_type == "model_call_draft_rejected")
+                    .unwrap();
+                let rejection = events
+                    .iter()
+                    .find(|e| e.event_type == "markdown_draft_rejected")
+                    .unwrap();
+                assert_eq!(terminal.payload["model_call_id"], calls[0].model_call_id);
+                assert_eq!(
+                    terminal.payload["draft_rejection_sequence"],
+                    rejection.sequence_no.unwrap()
+                );
+                assert!(terminal.sequence_no > rejection.sequence_no);
+            }
             if let Some(kind) = stop {
                 assert!(result.is_err());
                 assert_eq!(count("user_command_applied"), 1);
@@ -918,8 +938,70 @@ fn run_cross_protocol_drafts(
             )
             .unwrap();
             assert!(artifact.verified);
+            if let Some(bin) = std::env::var_os("STEERBOX_TEST_INSTALLED_BIN") {
+                verify_installed_report(&fixture, &calls, &bin);
+            }
         }
     }
+}
+
+fn verify_installed_report(
+    fixture: &Fixture,
+    calls: &[steerbox::model_contracts::ModelCallRecord],
+    bin: &std::ffi::OsStr,
+) {
+    use std::process::Command;
+    assert!(std::path::Path::new(bin).is_absolute());
+    let config = fixture.config.config_path();
+    let prices = config.with_file_name("prices.jsonl");
+    let mut rows = String::new();
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!((call.input_tokens, call.output_tokens), (Some(3), Some(2)));
+        let row = json!({
+            "model_call_id":call.model_call_id,
+            "price":{
+                "identity":{"provider_id":call.provider_id,"endpoint_id":call.endpoint_id,"model_id":call.model_id},
+                "input_usd_per_million": index + 1,
+                "output_usd_per_million": 2
+            }
+        });
+        rows.push_str(&row.to_string());
+        rows.push('\n');
+    }
+    fs::write(&prices, rows).unwrap();
+    let output = Command::new(bin)
+        .env_clear()
+        .args(["execution", "verify-markdown"])
+        .arg(&config)
+        .args(["loop", "task"])
+        .arg(&fixture.workspace)
+        .arg("README.md")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let artifact: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(artifact["verified"], true);
+    let output = Command::new(bin)
+        .env_clear()
+        .args(["model-call", "usage"])
+        .arg(&config)
+        .args(["--by-task", "--reconcile", "--prices"])
+        .arg(prices)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let reports: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0];
+    assert_eq!(report["task_run_id"], "task");
+    assert_eq!(report["coverage"]["matched_success_calls"], 2);
+    assert_eq!(report["usage"]["priced_calls"], 2);
+    assert_eq!(report["unpriced_calls"], 0);
+    assert_eq!(
+        report["coverage"]["started_without_model_terminal"], 0,
+        "{report}"
+    );
+    assert!((report["complete_estimate_usd"].as_f64().unwrap() - 0.000017).abs() < 1e-12);
 }
 
 #[test]

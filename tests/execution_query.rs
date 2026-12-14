@@ -324,10 +324,184 @@ mod markdown {
             .unwrap()
             .unwrap();
         if result.status == MarkdownResultStatus::Success {
-            assert_eq!(result.verification_sequence, Some(13));
+            let check = rows
+                .iter()
+                .find(|e| e.event_id == "step-2:verification:tool_completed")
+                .unwrap();
+            assert_eq!(result.verification_sequence, check.sequence_no);
+            let has_terminal = rows.iter().any(|e| {
+                e.loop_run_id.as_deref() == Some("loop")
+                    && e.event_type == "model_call_draft_rejected"
+            });
+            assert_eq!(
+                result.verification_sequence,
+                Some(if has_terminal { 14 } else { 13 })
+            );
             assert_eq!(result.refs.model_rows, [1, 2]);
         }
         result
+    }
+
+    fn correction_with_terminal() -> Vec<EventEnvelope> {
+        let mut rows = correction_history();
+        let mut terminal = rows[3].clone();
+        terminal.event_type = "model_call_draft_rejected".into();
+        terminal.event_id = "step-1:model_draft_rejected".into();
+        terminal.payload["draft_rejection_sequence"] = json!(5);
+        rows.insert(5, terminal);
+        for row in &mut rows[1..=6] {
+            row.attempt_id = Some("parent".into());
+            row.correlation_id = "loop".into();
+            if matches!(row.event_type.as_str(), "step_started" | "step_failed") {
+                row.aggregate_type = "loop_step".into();
+                row.aggregate_id = "step-1".into();
+            }
+        }
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.sequence_no = Some(i as u64 + 1);
+            if row.event_type == "model_action_verified" {
+                row.payload["verification_sequence"] = json!(14);
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn draft_terminal_requires_production_context_across_the_chain() {
+        let rows = correction_with_terminal();
+        let partial = |events: &[EventEnvelope]| {
+            assert_eq!(
+                correction_status(events, |_| {}, &[]),
+                MarkdownResultStatus::Partial
+            );
+        };
+        for attempt in [None, Some("   ".to_owned())] {
+            let mut wrong = rows.clone();
+            for e in &mut wrong[1..=6] {
+                e.attempt_id = attempt.clone();
+            }
+            partial(&wrong);
+        }
+        let mut wrong = rows.clone();
+        for e in &mut wrong[1..=6] {
+            e.correlation_id = "foreign".into();
+        }
+        partial(&wrong);
+        for index in [1, 3, 4, 5, 6] {
+            for change in [
+                |e: &mut EventEnvelope| e.attempt_id = None,
+                |e: &mut EventEnvelope| e.correlation_id = "foreign".into(),
+                |e: &mut EventEnvelope| e.aggregate_type = "other".into(),
+                |e: &mut EventEnvelope| e.aggregate_id = "other".into(),
+                |e: &mut EventEnvelope| e.step_id = Some("step-2".into()),
+            ] {
+                let mut wrong = rows.clone();
+                change(&mut wrong[index]);
+                if index == 6 && wrong[index].step_id.as_deref() == Some("step-2") {
+                    let root = tempfile::tempdir().unwrap();
+                    let c = config(&root);
+                    seed(&c, &wrong);
+                    assert!(matches!(
+                        provider_markdown_summary(&c, "loop", "task"),
+                        Err(MarkdownSummaryError::InconsistentHistory)
+                    ));
+                } else {
+                    partial(&wrong);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draft_correction_binds_optional_terminal_to_original_proposal() {
+        let mut rows = correction_with_terminal();
+        let status = |events: &[EventEnvelope]| correction_status(events, |_| {}, &[]);
+        assert_eq!(status(&correction_history()), MarkdownResultStatus::Success);
+        assert_eq!(status(&rows), MarkdownResultStatus::Success);
+        for field in [
+            "model_call_id",
+            "route_decision_id",
+            "resolved_prompt_pack_id",
+            "provider_id",
+            "endpoint_id",
+            "model_id",
+        ] {
+            let mut wrong = rows.clone();
+            wrong[5].payload[field] = json!("other");
+            assert_eq!(status(&wrong), MarkdownResultStatus::Partial, "{field}");
+        }
+        for change in [
+            |e: &mut EventEnvelope| e.loop_run_id = Some("other".into()),
+            |e: &mut EventEnvelope| e.task_run_id = Some("other".into()),
+            |e: &mut EventEnvelope| e.goal_id = Some("other".into()),
+            |e: &mut EventEnvelope| e.project_id = Some("other".into()),
+            |e: &mut EventEnvelope| e.attempt_id = Some("child".into()),
+            |e: &mut EventEnvelope| e.step_id = Some("step-2".into()),
+            |e: &mut EventEnvelope| e.event_id = "step-2:model_draft_rejected".into(),
+            |e: &mut EventEnvelope| e.payload["draft_rejection_sequence"] = json!(4),
+            |e: &mut EventEnvelope| e.payload["audit_failure"] = json!(true),
+        ] {
+            let mut wrong = rows.clone();
+            change(&mut wrong[5]);
+            assert_eq!(status(&wrong), MarkdownResultStatus::Partial);
+        }
+        let mut late = rows.clone();
+        late.swap(5, 6);
+        late[5].sequence_no = Some(6);
+        late[6].sequence_no = Some(7);
+        assert_eq!(status(&late), MarkdownResultStatus::Partial);
+
+        let mut other = rows[5].clone();
+        other.loop_run_id = Some("other".into());
+        other.correlation_id = "other".into();
+        other.aggregate_id = "other".into();
+        other.task_run_id = Some("other".into());
+        other.sequence_no = Some(100);
+        rows.push(other);
+        assert_eq!(status(&rows), MarkdownResultStatus::Partial);
+        let other = rows.last_mut().unwrap();
+        other.payload["model_call_id"] = json!("call-other-step-1");
+        other.payload["route_decision_id"] = json!("other:route:step-1");
+        assert_eq!(status(&rows), MarkdownResultStatus::Success);
+        rows.last_mut().unwrap().sequence_no = Some(6);
+        assert_eq!(status(&rows), MarkdownResultStatus::Partial);
+    }
+
+    #[test]
+    fn draft_correction_isolates_proven_other_loop_in_same_task() {
+        let base = correction_with_terminal();
+        for mut rows in [correction_history(), base.clone()] {
+            for index in [3, 4, 5] {
+                let mut other = base[index].clone();
+                other.loop_run_id = Some("other".into());
+                other.correlation_id = "other".into();
+                other.aggregate_id = "other".into();
+                other.sequence_no = Some(100 + index as u64);
+                if index != 4 {
+                    other.payload["model_call_id"] = json!("call-other-step-1");
+                    other.payload["route_decision_id"] = json!("other:route:step-1");
+                }
+                if index == 5 {
+                    other.payload["draft_rejection_sequence"] = json!(104);
+                }
+                rows.push(other);
+            }
+            let mut other = call(1, "software_developer", 0, "not_run");
+            other["model_call_id"] = json!("call-other-step-1");
+            other["route_decision_id"] = json!("other:route:step-1");
+            other["error_class"] = json!("markdown_draft_rejected");
+            let status = |events: &[EventEnvelope]| {
+                correction_status(events, |calls| calls.push(other.clone()), &[])
+            };
+            assert_eq!(status(&rows), MarkdownResultStatus::Success);
+            for field in ["model_call_id", "route_decision_id"] {
+                let mut collision = rows.clone();
+                collision.last_mut().unwrap().payload[field] = model(1)[field].clone();
+                assert_eq!(status(&collision), MarkdownResultStatus::Partial);
+            }
+            rows.remove(rows.len() - 3);
+            assert_eq!(status(&rows), MarkdownResultStatus::Partial);
+        }
     }
 
     #[test]

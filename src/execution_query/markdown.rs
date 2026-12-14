@@ -397,6 +397,30 @@ fn markdown_history(
         })
         .count();
     let correction = correction_events != 0;
+    // Call journals have no loop column. Only exclude another loop's rows
+    // when its start binds both IDs. Keep ambiguous task rows fail-closed.
+    let other_calls: std::collections::BTreeSet<_> = history
+        .iter()
+        .filter(|e| {
+            correction
+                && e.event_type == "model_call_started"
+                && e.task_run_id.as_deref() == Some(task_run_id)
+        })
+        .filter_map(|e| {
+            let run = e.loop_run_id.as_deref()?;
+            let step = e.event_id.strip_suffix(":model_started")?;
+            let id = e.payload["model_call_id"].as_str()?;
+            let route = e.payload["route_decision_id"].as_str()?;
+            (run != loop_run_id
+                && !run.trim().is_empty()
+                && id == format!("call-{run}-{step}")
+                && route == format!("{run}:route:{step}"))
+            .then_some((id, route))
+        })
+        .collect();
+    let task_row = |task: &str, id: &str, route: &str| {
+        task == task_run_id && !other_calls.contains(&(id, route))
+    };
     let feedback =
         !correction && (!feedback_calls.is_empty() || feedback_events != 0 || feedback_failure);
     // The bounded provider runner persists route lineage in the call record
@@ -485,8 +509,12 @@ fn markdown_history(
     effects.retain(matching_effect);
     let refs = MarkdownEvidenceRefs {
         event_sequences: events.iter().filter_map(|e| e.sequence_no).collect(),
-        model_rows: matching_rows(&calls, |c| c.task_run_id == task_run_id),
-        failure_rows: matching_rows(&failures, |f| f.task_run_id == task_run_id),
+        model_rows: matching_rows(&calls, |c| {
+            task_row(&c.task_run_id, &c.model_call_id, &c.route_decision_id)
+        }),
+        failure_rows: matching_rows(&failures, |f| {
+            task_row(&f.task_run_id, &f.model_call_id, &f.route_decision_id)
+        }),
         tool_rows,
         trace_rows,
         checkpoint_rows,
@@ -844,20 +872,39 @@ fn markdown_history(
         let edit_route = format!("{loop_run_id}:route:step-1");
         !feedback_failure
             && !failures.iter().any(|f| {
-                f.task_run_id == task_run_id
+                task_row(&f.task_run_id, &f.model_call_id, &f.route_decision_id)
                     || f.model_call_id == edit_id
                     || f.route_decision_id == edit_route
             })
             && calls
                 .iter()
                 .filter(|c| {
-                    c.task_run_id == task_run_id
+                    task_row(&c.task_run_id, &c.model_call_id, &c.route_decision_id)
                         || c.model_call_id == edit_id
                         || c.route_decision_id == edit_route
                 })
                 .count()
                 == 1 + usize::from(feedback || correction && !feedback_calls.is_empty())
     };
+    // Search before filtering by run identity so a mismatched terminal cannot
+    // silently turn a new recording into a legacy one.
+    let draft_terminal = "model_call_draft_rejected";
+    let draft_terminal_id = "step-1:model_draft_rejected";
+    let proposal_id = format!("call-{loop_run_id}-step-1");
+    let proposal_route = format!("{loop_run_id}:route:step-1");
+    let draft_terminals = history
+        .iter()
+        .filter(|e| {
+            (e.event_type == draft_terminal || e.event_id == draft_terminal_id)
+                && (e.loop_run_id.as_deref() == Some(loop_run_id)
+                    || e.aggregate_id == loop_run_id
+                    || e.correlation_id == loop_run_id
+                    || e.payload["model_call_id"] == proposal_id
+                    || e.payload["route_decision_id"] == proposal_route
+                    || e.payload["model_call_id"] == feedback_call_id
+                    || e.payload["route_decision_id"] == feedback_route)
+        })
+        .count();
     let correction_complete = || {
         let (step, edited_start, edited) = bound_call?;
         let (completed, edit_end) = edit_complete()?;
@@ -929,7 +976,8 @@ fn markdown_history(
             return None;
         }
         match step {
-            "step-1" => (correction_events == 1
+            "step-1" => (draft_terminals == 0
+                && correction_events == 1
                 && feedback_events == 0
                 && count("model_call_started") == 1
                 && authorized < edited_start.sequence_no?
@@ -941,6 +989,41 @@ fn markdown_history(
                 let (failed, failed_seq) = event("step_failed", "step-1:action_failed")?;
                 let (_, first, proposal) =
                     bound_calls.iter().find(|(step, _, _)| *step == "step-1")?;
+                // Older histories only linked step_failed to the rejected draft.
+                if draft_terminals != 0 {
+                    let (terminal, seq) = event(draft_terminal, draft_terminal_id)?;
+                    let (_, started) = event("model_call_started", "step-1:model_started")?;
+                    let payload = &terminal.payload;
+                    let attempt = first
+                        .attempt_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty())?;
+                    let model_events = [authorization, first, draft, terminal];
+                    if draft_terminals != 1
+                        || !(started < rejected && rejected < seq && seq < failed_seq)
+                        || model_events.iter().any(|e| {
+                            e.aggregate_type != "loop_run" || e.aggregate_id != loop_run_id
+                        })
+                        || failed.aggregate_type != "loop_step"
+                        || failed.aggregate_id != "step-1"
+                        || model_events.into_iter().chain([failed]).any(|e| {
+                            e.attempt_id.as_deref() != Some(attempt)
+                                || e.correlation_id != loop_run_id
+                                || e.step_id.as_deref().is_some_and(|id| id != "step-1")
+                        })
+                        || first.payload["model_call_id"] != proposal.model_call_id
+                        || payload["draft_rejection_sequence"].as_u64() != Some(rejected)
+                        || payload["model_call_id"] != proposal.model_call_id
+                        || payload["route_decision_id"] != proposal.route_decision_id
+                        || payload["resolved_prompt_pack_id"] != proposal.resolved_prompt_pack_id
+                        || payload["provider_id"] != proposal.provider_id
+                        || payload["endpoint_id"] != proposal.endpoint_id
+                        || payload["model_id"] != proposal.model_id
+                        || payload.get("audit_failure").is_some()
+                    {
+                        return None;
+                    }
+                }
                 if used_alternate {
                     let (switch, seq) = event(
                         "markdown_draft_attempt_switched",
@@ -988,7 +1071,7 @@ fn markdown_history(
                     && draft.payload["missing_local_links"].as_u64()? > 0
                     && failed.payload["draft_rejection_sequence"].as_u64() == Some(rejected)
                     && failed.payload["model_call_id"] == proposal.model_call_id
-                    && proposal.route_decision_id == format!("{loop_run_id}:route:step-1")
+                    && proposal.route_decision_id == proposal_route
                     && edited.route_decision_id == feedback_route
                     && proposal.tool_call_count == 0
                     && proposal.verification_status == "not_run"
@@ -1005,6 +1088,8 @@ fn markdown_history(
     };
     let complete_evidence = if correction {
         correction_complete().is_some()
+    } else if draft_terminals != 0 {
+        false
     } else if feedback {
         plan.is_none() && feedback_complete().is_some() && consistent_calls()
     } else if plan.is_some() {
@@ -1240,7 +1325,9 @@ fn markdown_history(
                     && (e.payload["audit_failure"] == true
                         || matches!(
                             e.event_type.as_str(),
-                            "model_call_completed" | "model_call_failed"
+                            "model_call_completed"
+                                | "model_call_failed"
+                                | "model_call_draft_rejected"
                         )
                         || (e.event_type == "model_call_started"
                             && e.sequence_no != Some(sequence)))

@@ -167,6 +167,20 @@ steerbox model-call usage "$config" --by-task --reconcile --prices call-prices.j
 例如首笔估价 2 美元，备用模型仅有开始事件，已知小计仍为 2 美元，完整估价未知。
 三个日志分开读取，运行中出现缺口应在任务停止写入后复查。证据冲突时命令拒绝输出。
 
+写入前发现 Markdown 草案含断链时，`markdown_draft_rejected` 记录断链数。
+成功调用账本写入后，`model_call_draft_rejected` 通过 `draft_rejection_sequence`
+引用该证据，随后记录 `step_failed`。此调用计入 `matched_success_calls` 和费用，
+工具执行次数为零。判断任务交付还需单独验证最终产物。旧历史缺少该调用终态时，
+仍计入 `started_without_model_terminal`，不能仅凭断链事件补齐完整估价。
+
+可用以下命令复验六种跨协议修正组合。请求由测试进程在本机回环发送，
+同版本安装程序只读核对产物与账本。两次调用使用合成报价，预期合计 0.000017 美元。
+
+```bash
+STEERBOX_TEST_INSTALLED_BIN="$(command -v steerbox)" cargo test --offline --locked \
+  --bin steerbox cross_protocol_draft_correction_writes_once
+```
+
 - `model_economics::usage_by_model` 按 `(provider_id, endpoint_id, model_id)` 汇总成功和失败调用，
   拒绝重复的 `model_call_id`。Chat 支持 `prompt_tokens_details.cached_tokens` 和中转字段
   `prompt_cache_hit_tokens`，两者冲突时读缓存量未知。Responses 读取 `input_tokens_details.cached_tokens`。

@@ -1,7 +1,7 @@
 //! Read-only reconciliation of resolved call events and both call journals.
 use crate::profile_cli::{private_fields, safe_id};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use steerbox::audit_store::read_jsonl;
 use steerbox::domain::EventEnvelope;
@@ -10,6 +10,15 @@ use steerbox::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use steerbox::runtime_config::RuntimeConfig;
 
 const CONFLICT: &str = "duplicate or conflicting model call evidence";
+const DRAFT_REJECTED: &str = "model_call_draft_rejected";
+const CALL_IDS: [&str; 6] = [
+    "model_call_id",
+    "provider_id",
+    "endpoint_id",
+    "model_id",
+    "route_decision_id",
+    "resolved_prompt_pack_id",
+];
 
 #[derive(Default, Serialize)]
 pub(super) struct Coverage {
@@ -45,6 +54,7 @@ struct TaskCoverage<'a> {
 #[derive(Default)]
 struct Evidence<'a> {
     start: Option<&'a EventEnvelope>,
+    start_position: usize,
     terminal: Option<&'a EventEnvelope>,
 }
 
@@ -52,6 +62,7 @@ fn step(event: &EventEnvelope) -> Option<&str> {
     let suffix = match event.event_type.as_str() {
         "model_call_started" => ":model_started",
         "model_call_completed" => ":model_completed",
+        DRAFT_REJECTED => ":model_draft_rejected",
         "model_call_failed" if event.payload["audit_failure"] == true => ":audit_failed",
         "model_call_failed" => ":model_failed",
         _ => return None,
@@ -75,6 +86,21 @@ fn event_key(event: &EventEnvelope) -> Result<Option<String>, &'static str> {
         .map(|(step, run)| format!("call-{run}-{step}")))
 }
 
+fn same_context(a: &EventEnvelope, b: &EventEnvelope) -> bool {
+    a.task_run_id == b.task_run_id
+        && a.loop_run_id == b.loop_run_id
+        && a.attempt_id == b.attempt_id
+        && a.project_id == b.project_id
+        && a.goal_id == b.goal_id
+}
+
+fn draft_envelope(event: &EventEnvelope, run: &str, draft_step: &str) -> bool {
+    event.aggregate_type == "loop_run"
+        && event.aggregate_id == run
+        && event.correlation_id == run
+        && event.step_id.as_deref().is_none_or(|id| id == draft_step)
+}
+
 pub(super) fn reconcile<'a>(
     events: &'a [EventEnvelope],
     successes: &'a [ModelCallRecord],
@@ -85,13 +111,82 @@ pub(super) fn reconcile<'a>(
     let group = |id: Option<&'a str>| id.filter(|s| by_task && !s.trim().is_empty());
     let mut reports = BTreeMap::<_, Coverage>::new();
     let mut evidence = BTreeMap::<String, Evidence>::new();
-    for event in events {
+    let mut draft_steps = BTreeMap::new();
+    let mut sequence_counts = BTreeMap::<u64, usize>::new();
+    let mut rejections = BTreeMap::new();
+    for (index, event) in events.iter().enumerate() {
+        if let Some(seq) = event.sequence_no {
+            *sequence_counts.entry(seq).or_default() += 1;
+        }
         let kind = event.event_type.as_str();
+        if kind == "markdown_draft_rejected" {
+            if let (Some(run), Some(id)) = (
+                event.loop_run_id.as_deref(),
+                event.event_id.strip_suffix(":draft_rejected"),
+            ) {
+                // A second rejection for this step makes the reference ambiguous.
+                rejections
+                    .entry((run, id))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(index));
+            }
+            continue;
+        }
         if !matches!(
             kind,
-            "model_call_started" | "model_call_failed" | "model_call_completed"
+            "model_call_started" | "model_call_failed" | "model_call_completed" | DRAFT_REJECTED
         ) {
             continue;
+        }
+        let valid = |key: &str| {
+            event.payload[key]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        if kind == DRAFT_REJECTED {
+            let draft_step = step(event)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(CONFLICT)?;
+            let run = event
+                .loop_run_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(CONFLICT)?;
+            let id = event.payload["model_call_id"].as_str().ok_or(CONFLICT)?;
+            if CALL_IDS.iter().any(|field| !valid(field)) {
+                return Err(CONFLICT);
+            }
+            let row = evidence.get(id).ok_or(CONFLICT)?;
+            let start = row.start.ok_or(CONFLICT)?;
+            let sequence = event.payload["draft_rejection_sequence"]
+                .as_u64()
+                .ok_or(CONFLICT)?;
+            let key = (run, draft_step);
+            let position = rejections.get(&key).copied().flatten().ok_or(CONFLICT)?;
+            let rejection = &events[position];
+            let started = start.sequence_no.ok_or(CONFLICT)?;
+            let ended = event.sequence_no.ok_or(CONFLICT)?;
+            if position <= row.start_position
+                || !(0 < started && started < sequence && sequence < ended)
+                || rejection.sequence_no != Some(sequence)
+                || !matches!(rejection.payload["missing_local_links"].as_u64(), Some(1..))
+                || step(start) != Some(draft_step)
+                || ![start, rejection, event]
+                    .iter()
+                    .all(|e| draft_envelope(e, run, draft_step))
+                || !same_context(rejection, event)
+                || [&event.project_id, &event.attempt_id]
+                    .iter()
+                    .any(|id| id.as_deref().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Err(CONFLICT);
+            }
+            if draft_steps
+                .insert(key, (id, [started, sequence, ended]))
+                .is_some()
+            {
+                return Err(CONFLICT);
+            }
         }
         let report = reports
             .entry(group(event.task_run_id.as_deref()))
@@ -108,11 +203,6 @@ pub(super) fn reconcile<'a>(
             return Err(CONFLICT);
         }
         let explicit = event.payload.get("model_call_id").is_some();
-        let valid = |key: &str| {
-            event.payload[key]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty())
-        };
         let resolved = explicit || valid("resolved_prompt_pack_id");
         if kind == "model_call_started" {
             if !resolved {
@@ -137,6 +227,7 @@ pub(super) fn reconcile<'a>(
             if entry.terminal.is_some() || entry.start.replace(event).is_some() {
                 return Err(CONFLICT);
             }
+            entry.start_position = index;
             report.resolved_started_calls += 1;
         } else {
             if !resolved && !evidence.contains_key(&key) {
@@ -148,17 +239,17 @@ pub(super) fn reconcile<'a>(
                 return Err(CONFLICT);
             }
             if let Some(start) = entry.start {
-                if start.task_run_id != event.task_run_id
-                    || start.loop_run_id != event.loop_run_id
-                    || start.attempt_id != event.attempt_id
-                    || start.project_id != event.project_id
-                    || start.goal_id != event.goal_id
+                if !same_context(start, event)
                     || step(start).zip(step(event)).is_some_and(|(a, b)| a != b)
                 {
                     return Err(CONFLICT);
                 }
-                for field in ["route_decision_id", "model_id", "resolved_prompt_pack_id"] {
+                for field in CALL_IDS {
+                    if kind != DRAFT_REJECTED && matches!(field, "provider_id" | "endpoint_id") {
+                        continue;
+                    }
                     if event.payload.get(field).is_some()
+                        && start.payload.get(field).is_some()
                         && event.payload[field] != start.payload[field]
                     {
                         return Err(CONFLICT);
@@ -177,7 +268,7 @@ pub(super) fn reconcile<'a>(
             .or_default()
             .started_without_model_terminal += 1;
     }
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let ok = successes.iter().map(|r| {
         (
             &r.model_call_id,
@@ -187,7 +278,7 @@ pub(super) fn reconcile<'a>(
             &r.model_id,
             &r.provider_id,
             &r.endpoint_id,
-            true,
+            Some(r),
         )
     });
     let failed = failures.iter().map(|r| {
@@ -199,11 +290,11 @@ pub(super) fn reconcile<'a>(
             &r.model_id,
             &r.provider_id,
             &r.endpoint_id,
-            false,
+            None,
         )
     });
     for (id, task, route, pack, model, provider, endpoint, success) in ok.chain(failed) {
-        if !seen.insert(id) {
+        if !seen.insert(id.as_str()) {
             return Err(CONFLICT);
         }
         let row = evidence.get(id);
@@ -229,19 +320,37 @@ pub(super) fn reconcile<'a>(
                 }
             }
         }
-        if terminal.is_some_and(|event| {
-            event.payload["audit_failure"] != true
-                && (event.event_type == "model_call_completed") != success
+        if terminal.is_some_and(|event| match event.event_type.as_str() {
+            DRAFT_REJECTED => success.is_none_or(|record| {
+                record.error_class.as_deref() != Some("markdown_draft_rejected")
+                    || record.verification_status != "not_run"
+                    || record.tool_call_count != 0
+            }),
+            "model_call_completed" => success.is_none_or(|record| {
+                record.error_class.as_deref() == Some("markdown_draft_rejected")
+            }),
+            _ => event.payload["audit_failure"] != true && success.is_some(),
         }) {
             return Err(CONFLICT);
         }
         let report = reports.entry(group(Some(task))).or_default();
         if start.is_none() {
             report.record_without_start += 1;
-        } else if success {
+        } else if success.is_some() {
             report.matched_success_calls += 1;
         } else {
             report.matched_failure_calls += 1;
+        }
+    }
+    // Check the final counts so duplicates after the terminal also invalidate the chain.
+    for (key, (id, sequences)) in draft_steps {
+        if !seen.contains(id)
+            || rejections[&key].is_none()
+            || sequences
+                .iter()
+                .any(|seq| sequence_counts.get(seq) != Some(&1))
+        {
+            return Err(CONFLICT);
         }
     }
     for report in reports.values_mut() {
