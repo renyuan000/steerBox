@@ -4367,18 +4367,13 @@ impl ReadOnlyLoopController {
                 return Err(error);
             }
         };
-        if verification_output
-            .result
-            .get("missing_local_links")
-            .and_then(|value| value.as_array())
-            .is_some_and(|missing| !missing.is_empty())
-        {
+        if let Err(reason) = check_markdown_links(&verification_output.result) {
             self.record_tool_audit(
                 registry,
                 &action.tool_id,
                 &step_id,
                 "verification_failed",
-                "workspace edit verification reported missing local links",
+                reason,
             )?;
             self.append_model_event(
                 "model_action_failed",
@@ -4405,9 +4400,7 @@ impl ReadOnlyLoopController {
                 &checkpoint_side_effect_refs,
                 crate::audit_store::RecoveryAction::RestoreRequired,
             )?;
-            return Err(LoopControllerError::WorkspaceToolExecution(
-                "workspace edit verification reported missing local links".into(),
-            ));
+            return Err(LoopControllerError::WorkspaceToolExecution(reason.into()));
         }
         progress.verification_passed = true;
         if let Some(store) = &self.checkpoint_store {
@@ -4548,11 +4541,9 @@ impl ReadOnlyLoopController {
                     .and_then(|value| value.as_i64())
                     == Some(0)
             }
-            Some("markdown-link-check") => verification_output
-                .result
-                .get("missing_local_links")
-                .and_then(|value| value.as_array())
-                .is_some_and(|missing| missing.is_empty()),
+            Some("markdown-link-check") => {
+                check_markdown_links(&verification_output.result).is_ok()
+            }
             _ => true,
         };
         if !verification_passed {
@@ -5080,9 +5071,9 @@ impl ReadOnlyLoopController {
             Some((&mut progress, true)),
             Some(&hash),
         )?;
-        let stage = match output.result["missing_local_links"].as_array() {
-            Some(missing) if missing.is_empty() => PlanExecutionStage::Completed,
-            _ => PlanExecutionStage::Failed,
+        let stage = match check_markdown_links(&output.result) {
+            Ok(()) => PlanExecutionStage::Completed,
+            Err(_) => PlanExecutionStage::Failed,
         };
         self.transition_plan(stage, progress.verification_sequence, None)
     }
@@ -6002,6 +5993,14 @@ pub(crate) fn workspace_file_hash(
     Ok(workspace_content_hash(relative_path, &contents))
 }
 
+fn check_markdown_links(result: &serde_json::Value) -> Result<(), &'static str> {
+    match result["missing_local_links"].as_array() {
+        Some(missing) if missing.is_empty() => Ok(()),
+        Some(_) => Err("workspace edit verification reported missing local links"),
+        None => Err("workspace edit verification returned invalid link evidence"),
+    }
+}
+
 fn controller_snapshot_id(loop_run_id: &str, step_id: &str, action_id: &str) -> String {
     let seed = format!("{loop_run_id}:{step_id}:{action_id}");
     format!("snapshot-{:x}", Sha256::digest(seed.as_bytes()))
@@ -6133,6 +6132,20 @@ fn append_step_event(
     event.loop_run_id = Some(loop_run.loop_run_id.clone());
     event.step_id = Some(step.step_id.clone());
     Ok(event_log.append(event)?)
+}
+
+#[test]
+fn markdown_verification_requires_an_explicit_empty_missing_list() {
+    assert!(check_markdown_links(&json!({"missing_local_links":[]})).is_ok());
+    for invalid in [
+        json!({}),
+        json!({"missing_local_links":null}),
+        json!({"missing_local_links":false}),
+        json!({"missing_local_links":"[]"}),
+        json!({"missing_local_links":["missing.md"]}),
+    ] {
+        assert!(check_markdown_links(&invalid).is_err());
+    }
 }
 
 #[cfg(all(test, unix))]
