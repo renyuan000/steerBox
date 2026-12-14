@@ -4,20 +4,30 @@ use std::error::Error;
 use steerbox::event_log::EventLog;
 use steerbox::model_call_store::ModelCallStore;
 use steerbox::provider_runner::{
-    ForegroundProviderRun, ForegroundRecoveryProviderRun, ProviderRunError, ProviderRunOutcome,
-    ProviderRunRequest,
+    ForegroundProviderRun, ForegroundRecoveryProviderRun, ForegroundRoutedProviderRun,
+    ProviderRunError, ProviderRunOutcome, ProviderRunRequest,
 };
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::StreamReporter;
 
-const INVALID: &str = "invalid provider options; use [--credential-source env] [--recover-once --total-timeout-ms <1..120000>]; no inline credentials";
+const INVALID: &str = "invalid provider options; use [--credential-source env] [--recover-once --total-timeout-ms <1..120000> | --fallback-model <id> [--fallback-model <id>] [--total-timeout-ms <1..120000>]]; no inline credentials";
+const MAX_TIMEOUT_MS: u64 = 120_000;
+
+enum Mode {
+    Single,
+    Recovering(u64),
+    Routed {
+        models: Vec<String>,
+        timeout_ms: u64,
+    },
+}
 
 struct Arguments {
     config_path: String,
     request: ProviderRunRequest,
     credentials: CliCredentialResolver,
-    recovery_timeout_ms: Option<u64>,
+    mode: Mode,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static str> {
@@ -33,7 +43,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
     };
     let mut credentials = None;
     let mut recover_once = false;
-    let mut recovery_timeout_ms = None;
+    let mut fallback_models = Vec::new();
+    let mut total_timeout_ms = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--credential-source" if credentials.is_none() => {
@@ -45,42 +56,68 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
                 credentials = Some(CliCredentialResolver::Environment);
             }
             "--recover-once" if !recover_once => recover_once = true,
-            "--total-timeout-ms" if recovery_timeout_ms.is_none() => {
+            "--fallback-model" if fallback_models.len() < 2 => {
+                let model = args.next().ok_or(INVALID)?;
+                if model.trim().is_empty()
+                    || model.starts_with("--")
+                    || model == request.model_id
+                    || fallback_models.contains(&model)
+                {
+                    return Err(INVALID);
+                }
+                fallback_models.push(model);
+            }
+            "--total-timeout-ms" if total_timeout_ms.is_none() => {
                 let value = args.next().ok_or(INVALID)?;
                 if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
                     return Err(INVALID);
                 }
                 let value = value.parse::<u64>().map_err(|_| INVALID)?;
-                if !(1..=120_000).contains(&value) {
+                if !(1..=MAX_TIMEOUT_MS).contains(&value) {
                     return Err(INVALID);
                 }
-                recovery_timeout_ms = Some(value);
+                total_timeout_ms = Some(value);
             }
             _ => return Err(INVALID),
         }
     }
-    if recover_once != recovery_timeout_ms.is_some() {
-        return Err(INVALID);
-    }
+    let mode = match (recover_once, fallback_models.is_empty(), total_timeout_ms) {
+        (false, true, None) => Mode::Single,
+        (true, true, Some(timeout)) => Mode::Recovering(timeout),
+        (false, false, timeout) => Mode::Routed {
+            models: fallback_models,
+            timeout_ms: timeout.unwrap_or(MAX_TIMEOUT_MS),
+        },
+        _ => return Err(INVALID),
+    };
     Ok(Arguments {
         config_path,
         request,
         credentials: credentials.unwrap_or(CliCredentialResolver::Unconfigured),
-        recovery_timeout_ms,
+        mode,
     })
 }
 
 enum Prepared {
     Single(Box<ForegroundProviderRun>),
     Recovering(Box<ForegroundRecoveryProviderRun>),
+    Routed(Box<ForegroundRoutedProviderRun>),
 }
 
 fn prepare(config: &RuntimeConfig, args: &Arguments) -> Result<Prepared, ProviderRunError> {
-    match args.recovery_timeout_ms {
-        Some(timeout) => Ok(Prepared::Recovering(Box::new(
-            ForegroundProviderRun::prepare_recovering(config, args.request.clone(), timeout)?,
+    match &args.mode {
+        Mode::Routed { models, timeout_ms } => Ok(Prepared::Routed(Box::new(
+            ForegroundProviderRun::prepare_routed(
+                config,
+                args.request.clone(),
+                models.clone(),
+                *timeout_ms,
+            )?,
         ))),
-        None => Ok(Prepared::Single(Box::new(ForegroundProviderRun::prepare(
+        Mode::Recovering(timeout) => Ok(Prepared::Recovering(Box::new(
+            ForegroundProviderRun::prepare_recovering(config, args.request.clone(), *timeout)?,
+        ))),
+        Mode::Single => Ok(Prepared::Single(Box::new(ForegroundProviderRun::prepare(
             config,
             args.request.clone(),
         )?))),
@@ -92,9 +129,13 @@ pub fn preflight(args: impl Iterator<Item = String>) -> Result<String, Box<dyn E
     let args = parse(args)?;
     let config = RuntimeConfig::load(&args.config_path)?;
     let _prepared = prepare(&config, &args)?;
-    let recovery = match args.recovery_timeout_ms {
-        Some(timeout) => format!("once total_timeout_ms={timeout}"),
-        None => "disabled".into(),
+    let recovery = match args.mode {
+        Mode::Routed { models, timeout_ms } => format!(
+            "disabled fallback_count={} total_timeout_ms={timeout_ms}",
+            models.len()
+        ),
+        Mode::Recovering(timeout) => format!("once total_timeout_ms={timeout}"),
+        Mode::Single => "disabled".into(),
     };
     Ok(format!("preflight=passed scope=observation recovery={recovery} credentials=not_checked transport=not_checked history=not_checked"))
 }
@@ -110,6 +151,12 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>>
                 StreamReporter::new(std::io::stdout()),
             ),
             Prepared::Recovering(run) => run.run_with_resolver(
+                credentials,
+                events,
+                calls,
+                StreamReporter::new(std::io::stdout()),
+            ),
+            Prepared::Routed(run) => run.run_with_resolver(
                 credentials,
                 events,
                 calls,
@@ -247,8 +294,9 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct Transport {
-        replies: RefCell<VecDeque<Result<TransportResponse, TransportError>>>,
+        replies: Rc<RefCell<VecDeque<Result<TransportResponse, TransportError>>>>,
         sends: Rc<Cell<usize>>,
     }
 
@@ -257,7 +305,7 @@ mod tests {
             let sends = Rc::new(Cell::new(0));
             (
                 Self {
-                    replies: RefCell::new(replies.into()),
+                    replies: Rc::new(RefCell::new(replies.into())),
                     sends: sends.clone(),
                 },
                 sends,
@@ -324,6 +372,9 @@ mod tests {
             (Prepared::Recovering(run), true) => {
                 run.run_anthropic_with_transport(transport, events, calls, sink)
             }
+            (Prepared::Routed(run), _) => {
+                run.run_with_transports(transport.clone(), transport, events, calls, sink)
+            }
         }
     }
 
@@ -348,6 +399,56 @@ mod tests {
             }
         };
         Ok(TransportResponse::body(200, wire.to_string()))
+    }
+
+    #[test]
+    fn routed_observation_preserves_order_and_reports_shared_timeout() {
+        let mut fixture = Fixture::new(PROTOCOLS[0]);
+        for (id, protocol) in [("second", PROTOCOLS[2]), ("third", PROTOCOLS[1])] {
+            let mut profile = fixture.config.model_profiles[0].clone();
+            profile.model_id = id.into();
+            profile.endpoint_protocol = protocol.into();
+            profile.wire_model = Some("fixture-model".into());
+            fixture.config.model_profiles.push(profile);
+        }
+        fixture
+            .config
+            .write_json(fixture.config.config_path())
+            .unwrap();
+        let args = || {
+            fixture.args(false).chain(
+                ["--fallback-model", "second", "--fallback-model", "third"].map(String::from),
+            )
+        };
+        let options = |flag: &str, value: &str| args().chain([flag.to_owned(), value.to_owned()]);
+        assert!(matches!(
+            parse(options("--fallback-model", "fourth")),
+            Err(INVALID)
+        ));
+        assert!(preflight(args())
+            .unwrap()
+            .contains("fallback_count=2 total_timeout_ms=120000"));
+        assert!(preflight(options("--total-timeout-ms", "5000"))
+            .unwrap()
+            .contains("fallback_count=2 total_timeout_ms=5000 credentials=not_checked transport=not_checked history=not_checked"));
+        assert!(!fixture.config.events_path().exists());
+        let (transport, sends) = Transport::new(vec![
+            Err(TransportError::Timeout),
+            Err(TransportError::Timeout),
+            answer(PROTOCOLS[1], "complete_loop"),
+        ]);
+        let output = run_with(args(), |prepared, credentials, events, calls| {
+            assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
+            execute(prepared, fixture.protocol, transport, events, calls)
+        })
+        .unwrap();
+        assert_eq!(output, "decision=CompleteLoop loop_status=Completed");
+        assert_eq!(sends.get(), 3);
+        let failures = fixture.calls().read_failures().unwrap();
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].model_id, "fixture-model");
+        assert_eq!(failures[1].model_id, "second");
+        assert_eq!(fixture.calls().read_all().unwrap()[0].model_id, "third");
     }
 
     #[test]

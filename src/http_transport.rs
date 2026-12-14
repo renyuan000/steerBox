@@ -11,7 +11,7 @@ use reqwest::redirect::Policy;
 use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -95,9 +95,17 @@ impl fmt::Display for HttpTransportBuildError {
     }
 }
 
+fn remaining_timeout(timeout: Duration, deadline: Option<Instant>) -> Option<Duration> {
+    let remaining = deadline.map_or(timeout, |end| {
+        timeout.min(end.saturating_duration_since(Instant::now()))
+    });
+    (!remaining.is_zero()).then_some(remaining)
+}
+
 pub struct HttpProviderTransport<R: CredentialResolver> {
     client: Client,
     resolver: Arc<R>,
+    deadline: Option<Instant>,
     max_response_bytes: usize,
     allow_loopback_http: bool,
 }
@@ -124,9 +132,15 @@ impl<R: CredentialResolver> HttpProviderTransport<R> {
         Ok(Self {
             client,
             resolver: Arc::new(resolver),
+            deadline: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             allow_loopback_http: false,
         })
+    }
+
+    pub(crate) fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 
     pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
@@ -198,11 +212,11 @@ impl<R: CredentialResolver> ProviderTransport for HttpProviderTransport<R> {
         let mut request = self
             .client
             .post(endpoint)
-            .timeout(timeout)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "application/json")
             .body(request_body.to_owned());
         if let Some(auth_ref) = auth_ref {
+            remaining_timeout(timeout, self.deadline).ok_or(TransportError::Timeout)?;
             let credential = self
                 .resolver
                 .resolve(auth_ref)
@@ -212,7 +226,8 @@ impl<R: CredentialResolver> ProviderTransport for HttpProviderTransport<R> {
                 format!("Bearer {}", credential.0),
             );
         }
-        let response = request.send().map_err(|error| {
+        let timeout = remaining_timeout(timeout, self.deadline).ok_or(TransportError::Timeout)?;
+        let response = request.timeout(timeout).send().map_err(|error| {
             if error.is_timeout() {
                 TransportError::Timeout
             } else {
@@ -239,6 +254,7 @@ impl<R: CredentialResolver> ProviderTransport for HttpProviderTransport<R> {
 pub struct HttpAnthropicTransport<R: CredentialResolver> {
     client: Client,
     resolver: Arc<R>,
+    deadline: Option<Instant>,
     max_response_bytes: usize,
     allow_loopback_http: bool,
 }
@@ -265,9 +281,15 @@ impl<R: CredentialResolver> HttpAnthropicTransport<R> {
         Ok(Self {
             client,
             resolver: Arc::new(resolver),
+            deadline: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             allow_loopback_http: false,
         })
+    }
+
+    pub(crate) fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 
     pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
@@ -335,6 +357,7 @@ impl<R: CredentialResolver> AnthropicTransport for HttpAnthropicTransport<R> {
             return Err(AnthropicTransportError::Timeout);
         }
         let endpoint = self.validate_endpoint(endpoint)?;
+        remaining_timeout(timeout, self.deadline).ok_or(AnthropicTransportError::Timeout)?;
         let credential = headers
             .api_key_ref
             .as_deref()
@@ -347,7 +370,6 @@ impl<R: CredentialResolver> AnthropicTransport for HttpAnthropicTransport<R> {
         let request = self
             .client
             .post(endpoint)
-            .timeout(timeout)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "application/json")
             .header(
@@ -359,7 +381,9 @@ impl<R: CredentialResolver> AnthropicTransport for HttpAnthropicTransport<R> {
                 headers.anthropic_version.as_str(),
             )
             .body(request_body.to_owned());
-        let response = request.send().map_err(|error| {
+        let timeout =
+            remaining_timeout(timeout, self.deadline).ok_or(AnthropicTransportError::Timeout)?;
+        let response = request.timeout(timeout).send().map_err(|error| {
             if error.is_timeout() {
                 AnthropicTransportError::Timeout
             } else {
@@ -406,7 +430,70 @@ fn is_loopback_host(host: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::interrupted_body_has_stop_signal;
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SlowResolver(Arc<AtomicUsize>);
+
+    impl CredentialResolver for SlowResolver {
+        fn resolve(&self, _: &str) -> Result<ResolvedCredential, CredentialError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(120));
+            ResolvedCredential::bearer("synthetic")
+        }
+    }
+
+    #[test]
+    fn deadline_only_shortens_the_request_timeout() {
+        let timeout = Duration::from_secs(10);
+        assert_eq!(remaining_timeout(timeout, None), Some(timeout));
+        let later = Instant::now() + Duration::from_secs(30);
+        assert_eq!(remaining_timeout(timeout, Some(later)), Some(timeout));
+        let sooner = Instant::now() + Duration::from_secs(2);
+        let capped = remaining_timeout(timeout, Some(sooner)).unwrap();
+        assert!(capped <= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn deadline_blocks_both_transports_before_and_after_resolution() {
+        for expired in [true, false] {
+            for messages in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let url = format!("http://{}/", listener.local_addr().unwrap());
+                let calls = Arc::new(AtomicUsize::new(0));
+                let resolver = SlowResolver(calls.clone());
+                let timeout = Duration::from_secs(1);
+                let deadline =
+                    || Instant::now() + Duration::from_millis(if expired { 0 } else { 100 });
+                if messages {
+                    let headers = AnthropicHeaders {
+                        api_key_ref: Some("secret-ref:fixture".into()),
+                        anthropic_version: "2023-06-01".into(),
+                    };
+                    let result = HttpAnthropicTransport::new(resolver)
+                        .unwrap()
+                        .allow_loopback_http_for_tests()
+                        .with_deadline(deadline())
+                        .send(&url, &headers, "{}", timeout, false);
+                    assert!(matches!(result, Err(AnthropicTransportError::Timeout)));
+                } else {
+                    let result = HttpProviderTransport::new(resolver)
+                        .unwrap()
+                        .allow_loopback_http_for_tests()
+                        .with_deadline(deadline())
+                        .send(&url, Some("secret-ref:fixture"), "{}", timeout, false);
+                    assert!(matches!(result, Err(TransportError::Timeout)));
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), usize::from(!expired));
+                assert_eq!(
+                    listener.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+        }
+    }
 
     #[test]
     fn split_utf8_tail_preserves_earlier_stop_evidence_but_not_prose() {

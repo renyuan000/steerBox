@@ -114,6 +114,8 @@ pub enum LoopControllerError {
     ModelRouter(#[from] ModelRouterError),
     #[error("no adapter registered for routed model: {0}")]
     ModelAdapterNotFound(String),
+    #[error("routed observation deadline exhausted before candidate dispatch")]
+    RouteDeadlineExceeded,
     #[error("model route requires human approval: {route_decision_id}")]
     ModelApprovalRequired { route_decision_id: String },
     #[error("route decision serialization failed: {0}")]

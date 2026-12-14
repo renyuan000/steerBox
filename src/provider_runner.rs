@@ -52,12 +52,14 @@ const MAX_MARKDOWN_SOURCE_BYTES: usize = 16 * 1024;
 mod markdown_paths;
 mod readonly;
 mod recovery;
+mod routed;
 pub use markdown_paths::MarkdownRuntimePathCheck;
 pub use readonly::{
     BoundedReadOnlyProviderRun, BoundedReadOnlyProviderRunOutcome, BoundedReadOnlyRunConfig,
     ReadOnlyRuntimePathCheck,
 };
 pub use recovery::ForegroundRecoveryProviderRun;
+pub use routed::ForegroundRoutedProviderRun;
 
 #[derive(Debug, Error)]
 pub enum ProviderRunError {
@@ -303,6 +305,17 @@ impl ForegroundProviderRun {
         exact_route: Option<&RouteDecision>,
         readonly: Option<&BoundedReadOnlyRunConfig>,
     ) -> Result<Self, ProviderRunError> {
+        Self::prepare_bound(config, request, markdown, exact_route, readonly, |_| {})
+    }
+
+    fn prepare_bound(
+        config: &RuntimeConfig,
+        request: ProviderRunRequest,
+        markdown: Option<(&BoundedMarkdownRunConfig, Option<&str>)>,
+        exact_route: Option<&RouteDecision>,
+        readonly: Option<&BoundedReadOnlyRunConfig>,
+        bind_route: impl FnOnce(&mut RouteDecision),
+    ) -> Result<Self, ProviderRunError> {
         // RuntimeConfig fields are public; revalidate caller-mutated configs
         // before accepting endpoint/auth metadata for a provider invocation.
         let encoded =
@@ -456,7 +469,7 @@ impl ForegroundProviderRun {
             )
             .map_err(|_| ProviderRunError::InvalidRequest)?;
         let now = chrono::Utc::now().to_rfc3339();
-        let route = exact_route.cloned().unwrap_or_else(|| RouteDecision {
+        let mut route = exact_route.cloned().unwrap_or_else(|| RouteDecision {
             route_decision_id: format!("{}:route:step-1", request.loop_run_id),
             task_id: request.task_run_id.clone(),
             task_type: task.into(),
@@ -477,6 +490,7 @@ impl ForegroundProviderRun {
             approval_required: false,
             created_at: now.clone(),
         });
+        bind_route(&mut route);
         let fragment = |id: &str, content: &str| VersionedPromptFragment {
             id: id.into(),
             version: 1,

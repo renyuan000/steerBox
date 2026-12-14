@@ -1,4 +1,4 @@
-# 纯观察 Provider CLI 与显式一次恢复
+# 纯观察 Provider CLI
 
 日期：2026-11-30；实施基线 `8cbf27b`。承接已交付的纯观察恢复库入口，
 本片不扩展工具/文件权限，不进行真实或付费模型调用。
@@ -32,6 +32,23 @@ steerbox loop preflight-provider <与 provider 相同的参数>
 限制：preflight 不是运行历史验收、完整路径竞态防护或凭据可用性证明；
 输入 objective/observation 仍是用户授权的数据，不能放入密钥或其它禁止外发内容。
 本片不交付生产流式、后台 worker、自动续跑、真实写入验收或完整 Phase 1。
+
+## 显式备用模型
+
+`loop provider` 和 `loop preflight-provider` 支持按顺序指定一个或两个备用配置。
+
+```text
+--fallback-model <profile-id> [--fallback-model <profile-id>] [--total-timeout-ms <1..120000>]
+```
+
+- 使用配置中的逻辑模型 ID。主模型和备用模型必须各不相同，且有文本能力和凭据引用。
+  每个模型使用自己的端点、协议、wire model 和凭据引用。选项与 `--recover-once` 互斥。
+- 调用者指定备用模型即允许将同一目标与观察发送给对应端点。每次实际发送可能计费。
+  只有可重试的限流、超时、传输和上游故障会触发切换。认证失败会停止。
+- 一条链共用 TaskRun、Attempt 父链、调用次数和 token 预算。启用严格 reported-token 预算时，
+  失败调用用量不明可以阻断下一次发送。共享发送时限默认 120000 ms，日志收尾可在时限之后结束。
+- 预检只验证已配置的主备绑定，回显备用数量、发送时限和未检查项。
+  当前跨协议切换通过离线合成测试，真实中转链路和跨进程预算恢复尚待验收。
 
 ## 取消纯观察任务
 

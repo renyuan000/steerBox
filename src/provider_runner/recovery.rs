@@ -252,9 +252,9 @@ impl ForegroundRecoveryProviderRun {
     }
 }
 
-struct DeadlineTransport<T> {
-    inner: Rc<T>,
-    deadline: Instant,
+pub(super) struct DeadlineTransport<T> {
+    pub(super) inner: Rc<T>,
+    pub(super) deadline: Instant,
 }
 
 impl<T: ProviderTransport> ProviderTransport for DeadlineTransport<T> {
