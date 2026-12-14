@@ -453,6 +453,9 @@ fn real_http_markdown_source_only_in_authorized_user_context() {
 #[test]
 fn real_http_authorized_source_then_tool_free_feedback_on_same_wire_model() {
     use sha2::{Digest, Sha256};
+    use steerbox::execution_query::{
+        verify_markdown_artifact, MarkdownArtifactStatus, MarkdownResultStatus,
+    };
 
     const SOURCE: &str = "synthetic-source-862da\r\n";
     const EDIT: &str = "synthetic-edit-943cb\n";
@@ -532,6 +535,50 @@ fn real_http_authorized_source_then_tool_free_feedback_on_same_wire_model() {
         assert_eq!(fixture.contents("README.md"), EDIT);
         assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
         assert_state(&fixture, LoopStatus::Completed, true);
+
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let check = events
+            .iter()
+            .find(|event| event.event_id == "step-1:verification:tool_completed")
+            .unwrap();
+        assert_eq!(check.event_type, "tool_call_completed");
+        assert_eq!(check.payload["tool_id"], "markdown_link_check");
+        let sequence = check.sequence_no.unwrap();
+        let verify = || {
+            verify_markdown_artifact(
+                &fixture.config,
+                "loop",
+                "task",
+                &fixture.workspace,
+                "README.md",
+            )
+            .unwrap()
+        };
+        let intact = verify();
+        assert!(intact.verified, "{protocol}: {intact:?}");
+        assert_eq!(intact.history_status, MarkdownResultStatus::Success);
+        assert_eq!(intact.verification_sequence, Some(sequence));
+        assert_eq!(
+            intact.artifact_status,
+            MarkdownArtifactStatus::MatchesCheckpoint
+        );
+        assert_eq!(intact.content_hash_matches, Some(true));
+        assert_eq!(intact.missing_local_links, Some(0));
+
+        fs::write(fixture.workspace.join("README.md"), EDIT.trim_end()).unwrap();
+        let changed = verify();
+        assert!(!changed.verified, "{protocol}: {changed:?}");
+        assert_eq!(changed.history_status, MarkdownResultStatus::Success);
+        assert_eq!(changed.verification_sequence, Some(sequence));
+        assert_eq!(
+            changed.artifact_status,
+            MarkdownArtifactStatus::ContentChanged
+        );
+        assert_eq!(changed.content_hash_matches, Some(false));
+        assert_eq!(changed.missing_local_links, None);
     }
 }
 
