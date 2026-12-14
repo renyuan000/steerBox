@@ -21,6 +21,8 @@ const PROTOCOLS: [&str; 3] = [
     ANTHROPIC_MESSAGES_PROTOCOL,
 ];
 const AUTH: &str = "synthetic-markdown-http-credential";
+const LOCAL_MODEL_ID: &str = "fixture-relay-markdown";
+const WIRE_MODEL: &str = "synthetic-relay/markdown-editor";
 
 struct SyntheticCredential;
 
@@ -148,13 +150,13 @@ fn response(fixture: &Fixture, protocol: &str, replacement: &str, incomplete: bo
         .to_string();
     match protocol {
         OPENAI_COMPATIBLE_CHAT_PROTOCOL => json!({
-            "id":"local-response","model":"fixture-model",
+            "id":"local-response","model":WIRE_MODEL,
             "choices":[{"message":{"role":"assistant","content":content},
                 "finish_reason":if incomplete {"length"} else {"stop"}}],
             "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}
         }),
         OPENAI_RESPONSES_PROTOCOL => json!({
-            "object":"response","id":"local-response","model":"fixture-model",
+            "object":"response","id":"local-response","model":WIRE_MODEL,
             "status":if incomplete {"incomplete"} else {"completed"},
             "incomplete_details":if incomplete {json!({"reason":"max_output_tokens"})} else {Value::Null},
             "output":[{"type":"message","role":"assistant","status":"completed",
@@ -162,7 +164,7 @@ fn response(fixture: &Fixture, protocol: &str, replacement: &str, incomplete: bo
             "usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}
         }),
         ANTHROPIC_MESSAGES_PROTOCOL => json!({
-            "id":"local-response","type":"message","role":"assistant","model":"fixture-model",
+            "id":"local-response","type":"message","role":"assistant","model":WIRE_MODEL,
             "content":[{"type":"text","text":content}],
             "stop_reason":if incomplete {"max_tokens"} else {"end_turn"},
             "usage":{"input_tokens":3,"output_tokens":2}
@@ -176,8 +178,18 @@ fn prepare_fixture(protocol: &str) -> Fixture {
     let workspace = fixture.workspace.with_file_name("开发 workspace");
     fs::rename(&fixture.workspace, &workspace).unwrap();
     fixture.workspace = workspace;
-    fixture.config.model_profiles[0].endpoint_protocol = protocol.into();
+    let profile = &mut fixture.config.model_profiles[0];
+    profile.endpoint_protocol = protocol.into();
+    profile.model_id = LOCAL_MODEL_ID.into();
+    profile.wire_model = Some(WIRE_MODEL.into());
     fixture
+}
+
+fn http_args(fixture: &Fixture) -> Vec<String> {
+    let mut args = fixture.args();
+    assert_eq!(args[5], "fixture-model");
+    args[5] = LOCAL_MODEL_ID.into();
+    args
 }
 
 fn configure_http(fixture: &mut Fixture, endpoint: &str) {
@@ -192,7 +204,7 @@ fn run_http(fixture: &Fixture, protocol: &str) -> Result<String, Box<dyn Error>>
     // Only this existing private CLI test seam opts into plain loopback HTTP.
     // Production run_with_resolver continues to require HTTPS and real caller credentials.
     run_with(
-        fixture.args().into_iter(),
+        http_args(fixture).into_iter(),
         |prepared, credentials, events, calls| {
             assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
             let sink = MetadataProgress(StreamReporter::new(Vec::new()));
@@ -293,7 +305,7 @@ fn assert_request(requests: &[(String, Value)], protocol: &str) {
         assert!(headers.contains(&format!("authorization: bearer {AUTH}\r\n")));
         assert!(!headers.contains("x-api-key:"));
     }
-    assert_eq!(body["model"], "fixture-model");
+    assert_eq!(body["model"], WIRE_MODEL, "{protocol}");
     assert_eq!(body["stream"], false);
     assert_action_schema(body, protocol);
     let body = body.to_string();
@@ -354,7 +366,7 @@ fn real_http_markdown_three_protocols_edit_verify_project_and_reject_replay() {
         let server = LocalServer::new(response(&fixture, protocol, "after\n", false), false);
         configure_http(&mut fixture, &server.endpoint);
         let before = snapshot(fixture._directory.path());
-        let mut args = fixture.args();
+        let mut args = http_args(&fixture);
         let flag = args
             .iter()
             .position(|arg| arg == "--authorize-markdown")
@@ -379,7 +391,7 @@ fn real_http_markdown_three_protocols_edit_verify_project_and_reject_replay() {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].verification_status, "passed");
         assert_eq!(records[0].task_run_id, "task");
-        assert_eq!(records[0].model_id, "fixture-model");
+        assert_eq!(records[0].model_id, LOCAL_MODEL_ID);
         assert!(calls.read_failures().unwrap().is_empty());
         let checkpoints = CheckpointStore::open(fixture.config.checkpoints_path())
             .read_all()
@@ -442,7 +454,9 @@ fn real_http_incomplete_markdown_action_never_mutates_or_retries() {
         assert!(!fixture.config.side_effects_path().exists());
         let calls = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
         assert!(calls.read_all().unwrap().is_empty());
-        assert_eq!(calls.read_failures().unwrap().len(), 1);
+        let failures = calls.read_failures().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].model_id, LOCAL_MODEL_ID);
         assert_state(&fixture, LoopStatus::Failed, false);
         assert_request(&server.finish(), protocol);
     }
@@ -467,7 +481,9 @@ fn real_http_interrupted_markdown_body_never_mutates_or_retries() {
         assert!(!fixture.config.side_effects_path().exists());
         let calls = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
         assert!(calls.read_all().unwrap().is_empty());
-        assert_eq!(calls.read_failures().unwrap().len(), 1);
+        let failures = calls.read_failures().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].model_id, LOCAL_MODEL_ID);
         assert_state(&fixture, LoopStatus::Failed, false);
         assert_request(&server.finish(), protocol);
     }
@@ -492,6 +508,7 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
             .unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].verification_status, "failed");
+        assert_eq!(calls[0].model_id, LOCAL_MODEL_ID);
         assert!(fixture.config.checkpoints_path().is_file());
         assert!(fixture.config.side_effects_path().is_file());
         assert_state(&fixture, LoopStatus::Failed, false);
