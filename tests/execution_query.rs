@@ -110,30 +110,29 @@ mod markdown {
         }
     }
 
-    #[test]
-    fn markdown_feedback_history_requires_ordered_bound_calls_and_preserves_edit() {
-        let call = |step: u8, role: &str, tools: u32, verification: &str| {
-            json!({
-                "model_call_id":format!("call-loop-step-{step}"),"task_id":"task",
-                "task_run_id":"task","agent_role":role,"provider_id":"provider",
-                "endpoint_id":"endpoint","model_id":"model",
-                "route_decision_id":format!("loop:route:step-{step}"),
-                "resolved_prompt_pack_id":format!("pack-{step}"),
-                "input_context_hash":"digest","output_artifact_ref":"ref",
-                "streaming":false,"finish_reason":"stop","tool_call_count":tools,
-                "verification_status":verification,"started_at":"time","created_at":"time"
-            })
-        };
-        let edit = call(1, "software_developer", 2, "passed");
-        let observer = call(2, "observer", 0, "not_run");
-        let model = |step| {
-            json!({
-                "model_id":"model","provider_id":"provider","endpoint_id":"endpoint",
-                "route_decision_id":format!("loop:route:step-{step}"),
-                "resolved_prompt_pack_id":format!("pack-{step}"),
-                "model_call_id":format!("call-loop-step-{step}"),"decision":"complete_loop"
-            })
-        };
+    fn call(step: u8, role: &str, tools: u32, verification: &str) -> serde_json::Value {
+        json!({
+            "model_call_id":format!("call-loop-step-{step}"),"task_id":"task",
+            "task_run_id":"task","agent_role":role,"provider_id":"provider",
+            "endpoint_id":"endpoint","model_id":"model",
+            "route_decision_id":format!("loop:route:step-{step}"),
+            "resolved_prompt_pack_id":format!("pack-{step}"),
+            "input_context_hash":format!("digest-{step}"),"output_artifact_ref":format!("ref-{step}"),
+            "streaming":false,"finish_reason":"stop","tool_call_count":tools,
+            "verification_status":verification,"started_at":"time","created_at":"time"
+        })
+    }
+
+    fn model(step: u8) -> serde_json::Value {
+        json!({
+            "model_id":"model","provider_id":"provider","endpoint_id":"endpoint",
+            "route_decision_id":format!("loop:route:step-{step}"),
+            "resolved_prompt_pack_id":format!("pack-{step}"),
+            "model_call_id":format!("call-loop-step-{step}"),"decision":"complete_loop"
+        })
+    }
+
+    fn feedback_history() -> Vec<EventEnvelope> {
         let rows = [
             ("loop_started", "loop:started", json!({"status":"running"})),
             (
@@ -191,11 +190,15 @@ mod markdown {
                 json!({"status":"completed"}),
             ),
         ];
-        let events: Vec<_> = rows
-            .into_iter()
+        rows.into_iter()
             .enumerate()
             .map(|(i, (kind, id, payload))| {
                 let mut row = event(i as u64 + 1, id, kind, "loop_run", "loop", payload);
+                if kind == "model_call_completed" {
+                    let step = if id == "step-1:model_completed" { 1 } else { 2 };
+                    row.payload["input_context_hash"] = json!(format!("digest-{step}"));
+                    row.payload["output_artifact_ref"] = json!(format!("ref-{step}"));
+                }
                 row.loop_run_id = Some("loop".into());
                 row.task_run_id = Some("task".into());
                 row.goal_id = Some("goal".into());
@@ -206,23 +209,220 @@ mod markdown {
                 };
                 row
             })
-            .collect();
-        let query = |rows: &[EventEnvelope], replies: &[&serde_json::Value]| {
-            let root = tempfile::tempdir().unwrap();
-            let c = config(&root);
-            seed(&c, rows);
-            append_jsonl(c.model_calls_path(), &edit).unwrap();
-            for reply in replies {
-                append_jsonl(c.model_calls_path(), reply).unwrap();
+            .collect()
+    }
+
+    fn query(
+        rows: &[EventEnvelope],
+        replies: &[&serde_json::Value],
+    ) -> steerbox::execution_query::ProviderMarkdownSummary {
+        let edit = call(1, "software_developer", 2, "passed");
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&root);
+        seed(&c, rows);
+        append_jsonl(c.model_calls_path(), &edit).unwrap();
+        for reply in replies {
+            append_jsonl(c.model_calls_path(), reply).unwrap();
+        }
+        provider_markdown_summary(&c, "loop", "task")
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn feedback_rejects_duplicate_edit_identity_and_orphan_calls() {
+        let mut events = feedback_history();
+        let observer = call(2, "observer", 0, "not_run");
+        let mut duplicate = call(1, "software_developer", 2, "passed");
+        duplicate["agent_role"] = json!("observer");
+        let third = call(3, "observer", 0, "not_run");
+        for extra in [&duplicate, &third] {
+            assert_eq!(
+                query(&events, &[&observer, extra]).status,
+                MarkdownResultStatus::Partial
+            );
+        }
+        events.drain(11..14);
+        events.remove(1);
+        assert_eq!(query(&events, &[]).status, MarkdownResultStatus::Success);
+        assert_eq!(
+            query(&events, &[&third]).status,
+            MarkdownResultStatus::Partial
+        );
+    }
+
+    #[test]
+    fn feedback_rejects_extra_write_and_completion_events() {
+        let observer = call(2, "observer", 0, "not_run");
+        for (index, id) in [
+            (4, "step-2:action_started"),
+            (5, "step-2:file_change_recorded"),
+            (13, "step-3:model_completed"),
+        ] {
+            let mut rows = feedback_history();
+            let mut extra = rows[index].clone();
+            extra.event_id = id.into();
+            extra.sequence_no = Some(16);
+            rows.push(extra);
+            assert_eq!(
+                query(&rows, &[&observer]).status,
+                MarkdownResultStatus::Partial,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn feedback_duplicate_loop_completion_is_inconsistent_history() {
+        let mut rows = feedback_history();
+        let mut extra = rows.last().unwrap().clone();
+        extra.event_id = "loop:second_completion".into();
+        extra.sequence_no = Some(16);
+        rows.push(extra);
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&root);
+        seed(&c, &rows);
+        append_jsonl(
+            c.model_calls_path(),
+            &call(1, "software_developer", 2, "passed"),
+        )
+        .unwrap();
+        append_jsonl(c.model_calls_path(), &call(2, "observer", 0, "not_run")).unwrap();
+        assert_eq!(
+            provider_markdown_summary(&c, "loop", "task"),
+            Err(MarkdownSummaryError::InconsistentHistory)
+        );
+    }
+
+    #[test]
+    fn feedback_accepts_implicit_steps_but_rejects_conflicting_explicit_steps() {
+        let mut rows = feedback_history();
+        let observer = call(2, "observer", 0, "not_run");
+        assert_eq!(
+            query(&rows, &[&observer]).status,
+            MarkdownResultStatus::Success
+        );
+        let mut mismatches = Vec::new();
+        for (index, step, wrong) in [
+            (2, "step-1", "step-2"),
+            (10, "step-1", "step-2"),
+            (12, "step-2", "step-1"),
+            (13, "step-2", "step-1"),
+        ] {
+            assert!(rows[index].step_id.is_none());
+            rows[index].step_id = Some(wrong.into());
+            let status = query(&rows, &[&observer]).status;
+            if status != MarkdownResultStatus::Partial {
+                mismatches.push((rows[index].event_id.clone(), status));
             }
-            provider_markdown_summary(&c, "loop", "task")
-                .unwrap()
-                .unwrap()
-        };
+            rows[index].step_id = Some(step.into());
+        }
+        assert_eq!(
+            query(&rows, &[&observer]).status,
+            MarkdownResultStatus::Success
+        );
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
+    #[test]
+    fn feedback_completion_must_match_each_calls_hash_and_artifact() {
+        let observer = call(2, "observer", 0, "not_run");
+        for (index, other) in [(10, 13), (13, 10)] {
+            for field in ["input_context_hash", "output_artifact_ref"] {
+                let mut rows = feedback_history();
+                rows[index].payload[field] = rows[other].payload[field].clone();
+                assert_eq!(
+                    query(&rows, &[&observer]).status,
+                    MarkdownResultStatus::Partial,
+                    "{index} {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn feedback_missing_edit_completion_preserves_local_verification() {
+        let mut rows = feedback_history();
+        assert_eq!(rows.remove(10).event_id, "step-1:model_completed");
+        let result = query(&rows, &[&call(2, "observer", 0, "not_run")]);
+        assert_eq!(result.status, MarkdownResultStatus::Partial);
+        assert_eq!(
+            result.verification_status,
+            MarkdownVerificationStatus::Passed
+        );
+        assert_eq!(result.verification_sequence, Some(9));
+    }
+
+    #[test]
+    fn feedback_ignores_unrelated_task_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&root);
+        seed(&c, &feedback_history());
+        append_jsonl(
+            c.model_calls_path(),
+            &call(1, "software_developer", 2, "passed"),
+        )
+        .unwrap();
+        append_jsonl(c.model_calls_path(), &call(2, "observer", 0, "not_run")).unwrap();
+        let failure = json!({
+            "schema_version":1,"task_id":"other","task_run_id":"other",
+            "agent_role":"observer","model_id":"model","provider_id":"provider","endpoint_id":"endpoint",
+            "model_call_id":"call-other-step-2","route_decision_id":"other:route:step-2",
+            "resolved_prompt_pack_id":"other-pack","started_at":"time","ended_at":"time",
+            "failure_stage":"transport","failure_class":"timeout"
+        });
+        append_jsonl(
+            c.model_calls_path().with_extension("failures.jsonl"),
+            &failure,
+        )
+        .unwrap();
+        let result = provider_markdown_summary(&c, "loop", "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, MarkdownResultStatus::Success);
+        assert_eq!(result.verification_sequence, Some(9));
+    }
+
+    #[test]
+    fn markdown_feedback_history_requires_ordered_bound_calls_and_preserves_edit() {
+        let events = feedback_history();
+        let edit = call(1, "software_developer", 2, "passed");
+        let observer = call(2, "observer", 0, "not_run");
         let result = query(&events, &[&observer]);
         assert_eq!(result.status, MarkdownResultStatus::Success);
         assert_eq!(result.evidence.route, 2);
         assert_eq!(result.verification_sequence, Some(9));
+        for step in [1, 2, 3] {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&root);
+            seed(&c, &events);
+            append_jsonl(c.model_calls_path(), &edit).unwrap();
+            append_jsonl(c.model_calls_path(), &observer).unwrap();
+            let mut failure = model(step);
+            failure["schema_version"] = json!(1);
+            failure["task_id"] = json!("task");
+            failure["task_run_id"] = json!("task");
+            failure["agent_role"] = json!(if step == 1 {
+                "software_developer"
+            } else {
+                "observer"
+            });
+            failure["started_at"] = json!("time");
+            failure["ended_at"] = json!("time");
+            failure["failure_stage"] = json!("transport");
+            failure["failure_class"] = json!("timeout");
+            failure.as_object_mut().unwrap().remove("decision");
+            append_jsonl(
+                c.model_calls_path().with_extension("failures.jsonl"),
+                &failure,
+            )
+            .unwrap();
+            let result = provider_markdown_summary(&c, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.status, MarkdownResultStatus::Partial, "step {step}");
+            assert_eq!(result.verification_sequence, Some(9));
+        }
         let mut legacy = events.clone();
         legacy.drain(11..14);
         legacy.remove(1);

@@ -2,7 +2,8 @@ use crate::audit_store::{
     read_jsonl, CheckpointWithIntent, RecoveryCheckpoint, SideEffectLedger, TraceStore,
 };
 use crate::domain::{EventEnvelope, LoopStatus, PlanExecutionStage, ToolCallRecord};
-use crate::model_contracts::ModelCallRecord;
+use crate::model_call_store::ModelCallStore;
+use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use crate::runtime_config::RuntimeConfig;
 use crate::state_store::StateStore;
 use serde::Serialize;
@@ -149,7 +150,13 @@ pub fn provider_markdown_summary(
         .iter()
         .filter(|e| e.loop_run_id.as_deref() == Some(loop_run_id) && feedback_event(e))
         .count();
-    let feedback = !feedback_calls.is_empty() || feedback_events != 0;
+    let [_, failure_path, _, _] = ModelCallStore::storage_paths_for(config.model_calls_path());
+    let failures: Vec<ModelCallFailureRecord> =
+        read_jsonl(failure_path).map_err(|_| UnreadableEvidence)?;
+    let feedback_failure = failures
+        .iter()
+        .any(|f| f.model_call_id == feedback_call_id || f.route_decision_id == feedback_route);
+    let feedback = !feedback_calls.is_empty() || feedback_events != 0 || feedback_failure;
     // The bounded provider runner persists route lineage in the call record
     // and the model-start event, even when cancelled after receiving a reply.
     let mut bound_calls = calls.iter().filter_map(|call| {
@@ -410,22 +417,26 @@ pub fn provider_markdown_summary(
                     &verification_step,
                     &format!("{loop_run_id}:tool:{request_seq}:{verification_step}:{VERIFY}"),
                 )),
-            )
-            && event("model_call_completed", &format!("{step}:model_completed")).is_some_and(
-                |(model_end, seq)| {
-                    seq > verified_seq
-                        && model_end.payload["model_call_id"] == call.model_call_id
-                        && model_end.payload["route_decision_id"] == call.route_decision_id
-                        && model_end.payload["resolved_prompt_pack_id"]
-                            == call.resolved_prompt_pack_id
-                        && model_end.payload["decision"] == "complete_loop"
-                        && (feedback
-                            || event("loop_completed", &format!("{loop_run_id}:completed"))
-                                .is_some_and(|(_, end)| end > seq))
-                },
             ))
-        .then_some(check_seq)
+        .then_some((check_seq, verified_seq))
     });
+    let edit_complete = || {
+        let (step, _, call) = bound_call?;
+        let (_, verified_seq) = native_verification?;
+        event("model_call_completed", &format!("{step}:model_completed")).filter(
+            |(model_end, seq)| {
+                *seq > verified_seq
+                    && model_end.payload["model_call_id"] == call.model_call_id
+                    && model_end.payload["route_decision_id"] == call.route_decision_id
+                    && model_end.payload["resolved_prompt_pack_id"] == call.resolved_prompt_pack_id
+                    && model_end.payload["decision"] == "complete_loop"
+                    && (feedback
+                        || event("loop_completed", &format!("{loop_run_id}:completed"))
+                            .is_some_and(|(_, end)| end > *seq))
+            },
+        )
+    };
+    let native_verification = native_verification.map(|(seq, _)| seq);
     let feedback_complete = || {
         let ("step-1", _, edit) = bound_call? else {
             return None;
@@ -436,8 +447,8 @@ pub fn provider_markdown_summary(
         let check_seq = native_verification?;
         let (authorization, authorized) =
             event("markdown_feedback_authorized", "step-1:feedback_authorized")?;
-        let (_, first) = event("model_call_started", "step-1:model_started")?;
-        let (edited, edit_end) = event("model_call_completed", "step-1:model_completed")?;
+        let (edit_start, first) = event("model_call_started", "step-1:model_started")?;
+        let (edited, edit_end) = edit_complete()?;
         let (ready, ready_seq) = event("markdown_feedback_ready", "step-1:feedback_ready")?;
         let (started, second) = event("model_call_started", "step-2:model_started")?;
         let (completed, second_end) = event("model_call_completed", "step-2:model_completed")?;
@@ -445,6 +456,11 @@ pub fn provider_markdown_summary(
         let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
         (start.sequence_no? < authorized
             && authorized < first
+            && edit_start
+                .step_id
+                .as_deref()
+                .is_none_or(|id| id == "step-1")
+            && started.step_id.as_deref().is_none_or(|id| id == "step-2")
             && edit_end < ready_seq
             && ready_seq < second
             && second < second_end
@@ -458,6 +474,11 @@ pub fn provider_markdown_summary(
             && count("markdown_feedback_ready") == 1
             && count("model_call_started") == 2
             && count("model_call_completed") == 2
+            && count("model_action_started") == 1
+            && count("file_change_recorded") == 1
+            && count("tool_call_requested") == 1
+            && count("tool_call_completed") == 1
+            && count("tool_call_failed") == 0
             && count("model_action_verified") == 1
             && tools.len() == 4
             && authorization.payload["feedback_step"] == "step-2"
@@ -482,11 +503,20 @@ pub fn provider_markdown_summary(
             && completed.payload["route_decision_id"] == feedback_route
             && completed.payload["resolved_prompt_pack_id"] == observer.resolved_prompt_pack_id
             && completed.payload["decision"] == "complete_loop"
-            && [edited, completed].iter().all(|e| {
-                e.payload["provider_id"] == edit.provider_id
-                    && e.payload["endpoint_id"] == edit.endpoint_id
-                    && e.payload["model_id"] == edit.model_id
-            }))
+            && [(edited, edit, "step-1"), (completed, *observer, "step-2")]
+                .iter()
+                .all(|(e, call, step)| {
+                    e.payload["provider_id"] == edit.provider_id
+                        && e.payload["endpoint_id"] == edit.endpoint_id
+                        && e.payload["model_id"] == edit.model_id
+                        && e.step_id.as_deref().is_none_or(|id| id == *step)
+                        && e.payload
+                            .get("input_context_hash")
+                            .is_none_or(|hash| hash == &call.input_context_hash)
+                        && e.payload
+                            .get("output_artifact_ref")
+                            .is_none_or(|artifact| artifact == &call.output_artifact_ref)
+                }))
         .then_some(())
     };
     let verification_status = if verification_failed {
@@ -501,8 +531,29 @@ pub fn provider_markdown_summary(
     } else {
         native_verification
     };
+    // A bounded run has no retries. A conflicting failure invalidates overall
+    // success without erasing independently recorded local verification.
+    let consistent_calls = || {
+        let edit_id = format!("call-{loop_run_id}-step-1");
+        let edit_route = format!("{loop_run_id}:route:step-1");
+        !feedback_failure
+            && !failures.iter().any(|f| {
+                f.task_run_id == task_run_id
+                    || f.model_call_id == edit_id
+                    || f.route_decision_id == edit_route
+            })
+            && calls
+                .iter()
+                .filter(|c| {
+                    c.task_run_id == task_run_id
+                        || c.model_call_id == edit_id
+                        || c.route_decision_id == edit_route
+                })
+                .count()
+                == 1 + usize::from(feedback)
+    };
     let complete_evidence = if feedback {
-        plan.is_none() && feedback_complete().is_some()
+        plan.is_none() && feedback_complete().is_some() && consistent_calls()
     } else if plan.is_some() {
         plan_stage == Some(PlanExecutionStage::Completed)
             && explicit_verification.is_some()
@@ -510,7 +561,7 @@ pub fn provider_markdown_summary(
             && tool_evidence(EDIT, None)
             && tool_evidence(VERIFY, None)
     } else {
-        native_verification.is_some()
+        edit_complete().is_some() && consistent_calls()
     };
     let status = if execution.status == LoopStatus::Cancelled {
         MarkdownResultStatus::Cancelled
