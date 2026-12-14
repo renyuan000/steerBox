@@ -7,6 +7,11 @@
 按[成功标准](PHASE_1_IMPLEMENTATION_SCOPE.md#第一阶段成功标准)及下方六包验收。历史记录中的旧待办以本节和当前测试为准。
 六包均有可运行部分，仍需分别核对下列交付证据。包号不代表工作量。
 
+包 2 已支持[调用对账与任务估价](PROVIDER_PROTOCOL_MATRIX.md#中转成本与缓存计量)。
+停止写入后先用 `model-call coverage` 检查日志缺口，再用 `model-call usage --by-task`
+汇总已记录的成功和失败调用、估价及缓存命中率。即使缺口为零，仍需中转商账单和独立交付验收
+才能核算每个成功任务的实际成本。
+
 | 包 | 当前证据 | 剩余验收重点 |
 |---|---|---|
 | 1 供应商 | [单一第三方 Chat 观察和只读工具](LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md) | Responses、Messages 真实服务验证 |
