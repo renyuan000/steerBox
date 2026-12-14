@@ -598,6 +598,192 @@ fn run_with_progress(
     (result, calls)
 }
 
+mod markdown_source {
+    use super::*;
+
+    const SOURCE: &str = "# summary-echo-731\r\naction-echo-492\r\n";
+    const CHANGED: &str = "concurrent edit\r\n";
+    const REPLACEMENT: &str = "# updated\r\n";
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Scenario {
+        Success,
+        WrongDigest,
+        BeforeSend,
+        DuringSend,
+        PartialExpected,
+    }
+
+    struct SourceTransport<'a> {
+        root: &'a Path,
+        scenario: Scenario,
+        sends: Cell<usize>,
+    }
+
+    impl ProviderTransport for &SourceTransport<'_> {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            body: &str,
+            _: Duration,
+            _: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            self.sends.set(self.sends.get() + 1);
+            let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+            let user = &wire["messages"][2];
+            assert_eq!(user["role"], "user");
+            let prompt: serde_json::Value =
+                serde_json::from_str(user["content"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                prompt["context_package"]["markdown_source"],
+                json!({"path":"README.md","content":SOURCE})
+            );
+            if self.scenario == Scenario::DuringSend {
+                fs::write(self.root.join("README.md"), CHANGED).unwrap();
+            }
+            // A matching substring could otherwise be applied as a normal exact edit.
+            let expected = if self.scenario == Scenario::PartialExpected {
+                "action-echo-492"
+            } else {
+                SOURCE
+            };
+            let reply = json!({
+                "decision":"complete_loop","summary":"summary-echo-731",
+                "action":{"schema_version":1,"action_id":"action-echo-492","tool_id":"edit_markdown",
+                    "parameters":{"path":"README.md","expected":expected,"replacement":REPLACEMENT},
+                    "path_scope":{"root":self.root,"allowed_paths":["README.md"]},
+                    "verification":{"verifier_tool_id":"markdown_link_check","parameters":{"path":"README.md"}}}
+            });
+            let envelope = json!({
+                "id":"fixture-source","model":"test-model",
+                "choices":[{"message":{"content":reply.to_string()},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":2}
+            });
+            Ok(TransportResponse::body(200, envelope.to_string()))
+        }
+    }
+
+    fn exercise(scenario: Scenario) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let target = root.join("README.md");
+        fs::write(&target, SOURCE).unwrap();
+        let config = RuntimeConfig::from_json_str(&json!({
+            "schema_version":1,"project_ref":"source-test","data_root":"/temp/steerbox/source-test",
+            "model_profiles":[{"model_id":"test-model","provider":"openai-compatible",
+                "endpoint":"https://fixture.example.test/v1","auth_ref":"secret-ref:synthetic","capabilities":["text"]}]
+        }).to_string()).unwrap();
+        let request = ProviderRunRequest {
+            project_id: "project".into(),
+            goal_id: "goal".into(),
+            loop_run_id: "loop".into(),
+            task_run_id: "task".into(),
+            model_id: "test-model".into(),
+            objective: "Update README.md".into(),
+            observation: "synthetic observation".into(),
+        };
+        let run = BoundedMarkdownRunConfig {
+            workspace: root.into(),
+            allowed_paths: vec!["README.md".into()],
+            checkpoint_path: root.join("checkpoints.jsonl"),
+            trace_path: root.join("traces.jsonl"),
+            side_effect_path: root.join("effects.jsonl"),
+            approved: true,
+            human_steering_mode: HumanSteeringMode::HumanSteerableLoop,
+        };
+        let bytes = fs::read(&target).unwrap();
+        let digest = if scenario == Scenario::WrongDigest {
+            format!(
+                "{:x}",
+                Sha256::digest(b"# summary-echo-731\naction-echo-492\n")
+            )
+        } else {
+            format!("{:x}", Sha256::digest(&bytes))
+        };
+        let prepared =
+            ForegroundProviderRun::prepare_markdown_with_source(&config, request, run, &digest);
+        if scenario == Scenario::WrongDigest {
+            assert!(matches!(prepared, Err(ProviderRunError::InvalidRequest)));
+            assert_eq!(fs::read(&target).unwrap(), bytes);
+            return;
+        }
+        let prepared = prepared.unwrap();
+        if scenario == Scenario::BeforeSend {
+            fs::write(&target, CHANGED).unwrap();
+        }
+        let transport = SourceTransport {
+            root,
+            scenario,
+            sends: Cell::new(0),
+        };
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let result = prepared.run_with_transport(
+            &transport,
+            EventLog::open(root.join("events.jsonl")).unwrap(),
+            calls.clone(),
+            StreamReporter::new(Vec::new()),
+        );
+        assert_eq!(
+            transport.sends.get(),
+            usize::from(scenario != Scenario::BeforeSend)
+        );
+        let events = fs::read_to_string(root.join("events.jsonl")).unwrap();
+        if scenario == Scenario::Success {
+            assert_eq!(result.unwrap().loop_status, LoopStatus::Completed);
+            assert_eq!(fs::read(&target).unwrap(), REPLACEMENT.as_bytes());
+            assert!(events.contains("model_action_verified"));
+            assert_eq!(calls.read_all().unwrap()[0].verification_status, "passed");
+        } else {
+            assert!(result.is_err());
+            let retained = if scenario == Scenario::PartialExpected {
+                SOURCE
+            } else {
+                CHANGED
+            };
+            assert_eq!(fs::read(&target).unwrap(), retained.as_bytes());
+            assert!(tool_call_records(root).is_empty());
+            assert!(calls.read_all().unwrap().is_empty());
+            assert!(!events.contains("model_action_verified"));
+            assert!(!events.contains("loop_completed"));
+        }
+        for entry in fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path != target && path.is_file() {
+                let audit = fs::read_to_string(&path).unwrap();
+                for marker in ["summary-echo-731", "action-echo-492"] {
+                    assert!(!audit.contains(marker), "source echo in {path:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_source_reaches_model_without_audit_echo() {
+        exercise(Scenario::Success);
+    }
+
+    #[test]
+    fn normalized_digest_cannot_authorize_raw_bytes() {
+        exercise(Scenario::WrongDigest);
+    }
+
+    #[test]
+    fn change_after_prepare_blocks_send() {
+        exercise(Scenario::BeforeSend);
+    }
+
+    #[test]
+    fn change_during_response_blocks_edit() {
+        exercise(Scenario::DuringSend);
+    }
+
+    #[test]
+    fn partial_expected_blocks_edit() {
+        exercise(Scenario::PartialExpected);
+    }
+}
+
 fn tool_call_records(root: &Path) -> Vec<steerbox::domain::ToolCallRecord> {
     ToolCallRecordStore::open(root.join("tool-calls.jsonl"))
         .unwrap()

@@ -579,6 +579,109 @@ fn markdown_cli_reports_cancel_and_compound_errors_without_inner_text() {
 }
 
 #[test]
+fn markdown_cli_source_requires_one_path_and_explicit_write_authorization() {
+    let fixture = Fixture::new(false);
+    let flag = "--authorize-source-sha256";
+    let digest = source_sha256(b"before\n");
+    let mut args = fixture.args();
+    args.extend([flag.into(), digest.clone()]);
+    let mut without_write = fixture.args();
+    without_write.drain(8..10);
+    preflight(without_write.clone().into_iter()).unwrap();
+    without_write.extend([flag.into(), digest.clone()]);
+    assert_eq!(
+        preflight(without_write.clone().into_iter())
+            .unwrap_err()
+            .to_string(),
+        INVALID
+    );
+    assert_source_rejected(&fixture, without_write);
+    for extra in [["--path", "OTHER.md"], [flag, &digest]] {
+        let mut invalid = args.clone();
+        invalid.extend(extra.map(String::from));
+        assert_source_rejected(&fixture, invalid);
+    }
+    for invalid in [
+        String::new(),
+        "a".repeat(63),
+        "a".repeat(65),
+        digest.to_ascii_uppercase(),
+        "g".repeat(64),
+        format!("sha256:{digest}"),
+    ] {
+        let mut args = fixture.args();
+        args.extend([flag.into(), invalid]);
+        assert!(parse(args.clone().into_iter(), true).is_err());
+        assert_source_rejected(&fixture, args);
+    }
+}
+
+fn source_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn assert_source_rejected(fixture: &Fixture, args: Vec<String>) {
+    let target = fixture.workspace.join("README.md");
+    let before = fs::read(&target).unwrap();
+    let error = run_with(args.into_iter(), |_, _, _, _| {
+        panic!("rejected source reached execution")
+    })
+    .unwrap_err();
+    assert!(!error.to_string().contains("synthetic-private-marker"));
+    assert_eq!(fs::read(target).unwrap(), before);
+    assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+    assert!(!fixture.config.events_path().exists());
+    assert!(!fixture.config.model_calls_path().exists());
+    assert!(!fixture.config.state_path().exists());
+}
+
+#[test]
+fn markdown_cli_source_rejects_changed_sensitive_invalid_and_oversized_bytes() {
+    let fixture = Fixture::new(false);
+    let target = fixture.workspace.join("README.md");
+    let mut stale = fixture.args();
+    stale.extend([
+        "--authorize-source-sha256".into(),
+        source_sha256(b"before\n"),
+    ]);
+    fs::write(&target, b"before\r\n").unwrap();
+    assert_source_rejected(&fixture, stale);
+
+    for bytes in [
+        b"password=synthetic-private-marker\n".to_vec(),
+        b"invalid \xff\n".to_vec(),
+        vec![b'x'; 16 * 1024 + 1],
+    ] {
+        fs::write(&target, &bytes).unwrap();
+        let mut args = fixture.args();
+        args.extend(["--authorize-source-sha256".into(), source_sha256(&bytes)]);
+        assert_source_rejected(&fixture, args);
+    }
+}
+
+#[test]
+fn markdown_cli_source_accepts_raw_digest_at_limit_without_credentials() {
+    let fixture = Fixture::new(false);
+    let target = fixture.workspace.join("README.md");
+    let mut bytes = vec![b'x'; 16 * 1024 - 2];
+    bytes.extend_from_slice(b"\r\n");
+    fs::write(&target, &bytes).unwrap();
+    let mut args = fixture.args();
+    args.extend(["--authorize-source-sha256".into(), source_sha256(&bytes)]);
+    let reached = Cell::new(false);
+    run_with(args.into_iter(), |_, credentials, _, _| {
+        assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
+        reached.set(true);
+        Err(ProviderRunError::TransportBuild)
+    })
+    .unwrap_err();
+    assert!(reached.get());
+    assert_eq!(fs::read(target).unwrap(), bytes);
+    assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+}
+
+#[test]
 fn markdown_cli_selects_credentials_without_resolving_environment() {
     let fixture = Fixture::new(false);
     let defaults = parse(fixture.args().into_iter(), true).unwrap();

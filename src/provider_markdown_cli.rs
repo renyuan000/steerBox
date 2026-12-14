@@ -59,6 +59,7 @@ struct Arguments {
     workspace: PathBuf,
     paths: Vec<String>,
     credentials: CliCredentialResolver,
+    source_digest: Option<String>,
 }
 
 fn parse(
@@ -84,6 +85,7 @@ fn parse(
     let mut paths = Vec::new();
     let mut authorized = false;
     let mut credentials = None;
+    let mut source_digest = None;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(invalid)?;
         match flag.as_str() {
@@ -114,10 +116,23 @@ fn parse(
             "--credential-source" if executing && credentials.is_none() && value == "env" => {
                 credentials = Some(CliCredentialResolver::Environment);
             }
+            "--authorize-source-sha256"
+                if executing
+                    && source_digest.is_none()
+                    && value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                source_digest = Some(value);
+            }
             _ => return Err(invalid),
         }
     }
-    if paths.is_empty() || (executing && !authorized) {
+    if paths.is_empty()
+        || (executing && !authorized)
+        || (source_digest.is_some() && paths.len() != 1)
+    {
         return Err(invalid);
     }
     Ok(Arguments {
@@ -126,6 +141,7 @@ fn parse(
         workspace: workspace.ok_or(invalid)?,
         paths,
         credentials: credentials.unwrap_or(CliCredentialResolver::Unconfigured),
+        source_digest,
     })
 }
 
@@ -218,19 +234,21 @@ fn run_with(
         .map_err(|_| "invalid provider-markdown configuration")?;
     // Only the complete CLI parse grants this invocation's scope authorization.
     // This is not an ApprovalStore grant or a permission to retry/resume.
-    let prepared = ForegroundProviderRun::prepare_markdown(
-        &config,
-        args.request,
-        BoundedMarkdownRunConfig {
-            workspace: args.workspace.clone(),
-            allowed_paths: args.paths,
-            checkpoint_path: config.checkpoints_path(),
-            trace_path: config.traces_path(),
-            side_effect_path: config.side_effects_path(),
-            approved: true,
-            human_steering_mode: HumanSteeringMode::HumanSteerableLoop,
-        },
-    )
+    let run = BoundedMarkdownRunConfig {
+        workspace: args.workspace.clone(),
+        allowed_paths: args.paths,
+        checkpoint_path: config.checkpoints_path(),
+        trace_path: config.traces_path(),
+        side_effect_path: config.side_effects_path(),
+        approved: true,
+        human_steering_mode: HumanSteeringMode::HumanSteerableLoop,
+    };
+    let prepared = match args.source_digest.as_deref() {
+        Some(digest) => {
+            ForegroundProviderRun::prepare_markdown_with_source(&config, args.request, run, digest)
+        }
+        None => ForegroundProviderRun::prepare_markdown(&config, args.request, run),
+    }
     .map_err(|_| SCOPE_FAILED)?;
     let events_path = config.events_path();
     let paths = prepared

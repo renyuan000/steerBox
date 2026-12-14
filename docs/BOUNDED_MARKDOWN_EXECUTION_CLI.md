@@ -11,7 +11,7 @@
 steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   <loop_run_id> <task_run_id> <model_id> <objective> <observation>
   --workspace <absolute-path> --path <relative.md>...
-  --authorize-markdown once [--credential-source env]
+  --authorize-markdown once [--authorize-source-sha256 <digest>] [--credential-source env]
 ```
 
 所有选项均为 flag/value 对；`--path` 可重复指定 1..256 个不同的现存普通 Markdown
@@ -27,6 +27,23 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
 没有可恢复的消费账本、跨进程去重或重新执行许可。失败不会自动退款、回滚或重试；
 不确定现场必须人工核对，不能给同一任务换新 ID 后盲目重跑。
 
+## 单文件原文授权
+
+默认仅授权编辑。需要让所选模型看到原文时，先检查配置的中转地址、上游模型和文件内容，
+确认整个文件均允许外发。对已经审核的版本运行 `sha256sum README.md`，把结果中
+64 位小写十六进制摘要作为 `--authorize-source-sha256` 的值。这里使用文件原始字节，
+保留换行和编码细节。不要用包含相对路径的检查点哈希。原文作为用户消息中的
+`context_package.markdown_source.content` 发送给当前模型，第三方中转服务也会收到正文。
+
+该选项只用于本次 `provider-markdown`，需要同时给出 `--authorize-markdown once` 和
+唯一一个 `--path`。预检拒绝原文授权参数。当前仅允许 Unix 下属于当前有效用户的单链接普通文件，
+拒绝特殊权限位、组或其他用户可写、非 UTF-8、超过 16 KiB、脱敏失败或脱敏后变化的内容。
+渲染后的各消息内容合计上限为 64 KiB。模式匹配无法识别所有敏感信息，调用者仍须检查原文。
+
+准备、模型调用前和响应返回后均核对原文摘要，模型提供的 `expected` 也须匹配。
+发现变化时停止执行，已发送的请求仍可能计费。上述检查无法阻止其他进程并发写入。
+此模式使用宿主生成的固定动作标识和摘要，避免模型在这两个审计字段中回显原文。
+
 ## 配置、凭据与运行前检查
 
 - Markdown 预检和执行都要求所选 profile 配置 `auth_ref`，包括 OpenAI-compatible
@@ -39,7 +56,7 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   不验证凭据可用性。见[合成配置](../examples/relay-profile.json)及
   [首次配置和预检命令](../README.md#首次配置与离线-markdown-预检)。已有项目只合并单个
   profile，保留原配置的项目身份、路径及其他 profile。
-- 当前模型请求包含 `objective`、调用者提供的 `observation` 和工作区、授权路径等元数据，
+- 默认模型请求包含 `objective`、调用者提供的 `observation` 和工作区、授权路径等元数据，
   不会自动读入目标文件原文。`--path` 用于限定操作范围。编辑时模型返回的 `expected`
   仍须精确匹配实际原文。演练只使用可公开的合成 README 内容。勿将实际文件正文或秘密
   粘贴到参数、shell 历史或 `observation`。

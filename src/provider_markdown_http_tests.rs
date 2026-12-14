@@ -145,9 +145,9 @@ fn read_request(stream: &mut TcpStream) -> (String, Value) {
 }
 
 fn response(fixture: &Fixture, protocol: &str, replacement: &str, incomplete: bool) -> String {
-    let content = SyntheticTransport::new(&fixture.workspace, replacement)
-        .action
-        .to_string();
+    let mut decision = SyntheticTransport::new(&fixture.workspace, replacement).action;
+    decision["action"]["parameters"]["expected"] = json!(fixture.contents("README.md"));
+    let content = decision.to_string();
     match protocol {
         OPENAI_COMPATIBLE_CHAT_PROTOCOL => json!({
             "id":"local-response","model":WIRE_MODEL,
@@ -201,10 +201,14 @@ fn configure_http(fixture: &mut Fixture, endpoint: &str) {
 }
 
 fn run_http(fixture: &Fixture, protocol: &str) -> Result<String, Box<dyn Error>> {
+    run_http_args(http_args(fixture), protocol)
+}
+
+fn run_http_args(cli_args: Vec<String>, protocol: &str) -> Result<String, Box<dyn Error>> {
     // Only this existing private CLI test seam opts into plain loopback HTTP.
     // Production run_with_resolver continues to require HTTPS and real caller credentials.
     run_with(
-        http_args(fixture).into_iter(),
+        cli_args.into_iter(),
         |prepared, credentials, events, calls| {
             assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
             let sink = MetadataProgress(StreamReporter::new(Vec::new()));
@@ -357,6 +361,76 @@ fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>
         }
     }
     entries
+}
+
+fn user_payload(body: &Value, protocol: &str) -> Value {
+    let messages = match protocol {
+        OPENAI_RESPONSES_PROTOCOL => &body["input"],
+        _ => &body["messages"],
+    };
+    let mut users = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user");
+    let content = &users.next().unwrap()["content"];
+    assert!(users.next().is_none());
+    let text = match protocol {
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL => content,
+        OPENAI_RESPONSES_PROTOCOL | ANTHROPIC_MESSAGES_PROTOCOL => {
+            assert_eq!(content.as_array().unwrap().len(), 1);
+            &content[0]["text"]
+        }
+        _ => unreachable!(),
+    };
+    serde_json::from_str(text.as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn real_http_markdown_source_only_in_authorized_user_context() {
+    use sha2::{Digest, Sha256};
+
+    const MARKER: &str = "synthetic-original-58f31";
+    let source = format!("# {MARKER}\r\nQuoted \"text\"\r\n");
+    for protocol in PROTOCOLS {
+        for authorized in [false, true] {
+            let mut fixture = prepare_fixture(protocol);
+            let path = fixture.workspace.join("README.md");
+            fs::write(&path, &source).unwrap();
+            let server = LocalServer::new(response(&fixture, protocol, "after\n", false), false);
+            configure_http(&mut fixture, &server.endpoint);
+            let mut args = http_args(&fixture);
+            if authorized {
+                let digest = Sha256::digest(fs::read(&path).unwrap());
+                args.extend(["--authorize-source-sha256".into(), format!("{digest:x}")]);
+            }
+            assert_eq!(
+                run_http_args(args, protocol).unwrap(),
+                "decision=CompleteLoop loop_status=Completed scope=markdown"
+            );
+            assert_eq!(fixture.contents("README.md"), "after\n");
+            assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+            assert_state(&fixture, LoopStatus::Completed, true);
+
+            let requests = server.finish();
+            assert_request(&requests, protocol);
+            let (headers, body) = &requests[0];
+            let user = user_payload(body, protocol);
+            let context = user["context_package"].as_object().unwrap();
+            if authorized {
+                assert_eq!(
+                    context["markdown_source"],
+                    json!({"path": "README.md", "content": source})
+                );
+            } else {
+                assert!(!context.contains_key("markdown_source"));
+            }
+            // Count across the entire wire body, including system and developer text.
+            assert!(!headers.contains(MARKER));
+            let wire = body.to_string();
+            assert_eq!(wire.matches(MARKER).count(), usize::from(authorized));
+        }
+    }
 }
 
 #[test]

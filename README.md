@@ -54,8 +54,9 @@ cargo install --locked --path . --root "$HOME/.local"
 ```
 
 预检通过时会标记 `credentials=not_checked transport=not_checked history=not_checked`。
-当前 CLI 不会把授权文件的正文自动装入模型请求。文件内容的上下文仅来自调用者提供的
-`observation`，请求还包含目标和授权路径等元数据。示例的 observation 只描述合成文件。
+默认请求只含目标、调用者提供的 `observation`、授权路径等信息。示例的 observation 只描述合成文件。
+编辑非空文件时，可在确认内容允许发给所选中转商和上游模型后，使用
+[`--authorize-source-sha256` 单次授权](./docs/BOUNDED_MARKDOWN_EXECUTION_CLI.md#单文件原文授权)。
 请勿将实际文件正文或秘密填入命令行、shell 历史或模型输入。实际执行所需的
 `auth_ref` 和授权参数见[受限 Markdown 执行合同](./docs/BOUNDED_MARKDOWN_EXECUTION_CLI.md)。
 
