@@ -253,6 +253,7 @@ pub struct ReadOnlyLoopController {
     tool_call_store: Option<ToolCallRecordStore>,
     snapshot_store: Option<WorkspaceSnapshotStore>,
     snapshot_requires_expected: bool,
+    workspace_root_hash: Option<String>,
     snapshot_bindings: HashMap<String, SnapshotBinding>,
     model_call_store: Option<ModelCallStore>,
     approval_store: Option<ApprovalStore>,
@@ -499,6 +500,7 @@ impl ReadOnlyLoopController {
             tool_call_store: None,
             snapshot_store: None,
             snapshot_requires_expected: false,
+            workspace_root_hash: None,
             snapshot_bindings: HashMap::new(),
             model_call_store: None,
             approval_store: None,
@@ -962,6 +964,11 @@ impl ReadOnlyLoopController {
     pub fn with_snapshot_store(mut self, root: impl Into<std::path::PathBuf>) -> Self {
         self.snapshot_store = Some(WorkspaceSnapshotStore::open(root));
         self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn bind_workspace_root(&mut self, hash: String) {
+        self.workspace_root_hash = Some(hash);
     }
 
     pub(crate) fn with_expected_snapshot_store(self, root: impl Into<std::path::PathBuf>) -> Self {
@@ -4436,10 +4443,14 @@ impl ReadOnlyLoopController {
             },
             expected_hash.clone(),
         )?;
+        let mut start_payload = json!({"action_id": action.action_id, "tool_id": action.tool_id});
+        if let Some(hash) = &self.workspace_root_hash {
+            start_payload["workspace_root_hash"] = json!(hash);
+        }
         let mutation_started_sequence = self.append_model_event(
             "model_action_started",
             &format!("{step_id}:action_started"),
-            json!({"action_id": action.action_id, "tool_id": action.tool_id}),
+            start_payload,
         )?;
         let tool_call_id = tool_call_identity(
             &self.loop_run.loop_run_id,

@@ -955,28 +955,75 @@ fn failed_markdown_diagnosis_requires_matching_snapshot_references() {
     });
     assert_eq!(result.unwrap_err().to_string(), EXECUTION_FAILED);
 
-    let diagnose = || {
+    let diagnose = |workspace: &Path| {
         let before = snapshot(fixture._directory.path());
-        let report = diagnose_failed_markdown(
-            &fixture.config,
-            "loop",
-            "task",
-            &fixture.workspace,
-            "README.md",
-        )
-        .unwrap();
+        let report =
+            diagnose_failed_markdown(&fixture.config, "loop", "task", workspace, "README.md")
+                .unwrap();
         assert_eq!(report.history_status, MarkdownResultStatus::Failed);
         assert!(!report.verified);
         assert_eq!(sends.get(), 1);
         assert!(snapshot(fixture._directory.path()) == before);
         report
     };
-    let intact = diagnose();
+    let intact = diagnose(&fixture.workspace);
+    assert_eq!(intact.workspace_root_matches, Some(true));
     assert_eq!(intact.artifact_status, MarkdownArtifactStatus::LinksFailed);
     assert_eq!(intact.missing_local_links, Some(1));
 
+    let copy = fixture._directory.path().join("workspace-copy");
+    fs::create_dir(&copy).unwrap();
+    fs::copy(fixture.workspace.join("README.md"), copy.join("README.md")).unwrap();
+    let copied = diagnose(&copy);
+    assert_eq!(copied.workspace_root_matches, Some(false));
+    assert_eq!(copied.content_hash_matches, Some(true));
+    assert_eq!(copied.artifact_status, intact.artifact_status);
+    assert_eq!(copied.missing_local_links, intact.missing_local_links);
+
     let path = fixture.config.events_path();
     let original = EventLog::open(&path).unwrap().read_all().unwrap();
+    let replay = |events: &[steerbox::domain::EventEnvelope]| {
+        let mut bytes = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut bytes, event).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(&path, bytes).unwrap();
+        diagnose(&fixture.workspace)
+    };
+    let mut legacy = original.clone();
+    let write = legacy
+        .iter_mut()
+        .find(|event| event.event_type == "model_action_started")
+        .unwrap();
+    assert!(write
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace_root_hash")
+        .is_some());
+    let report = replay(&legacy);
+    assert_eq!(report.workspace_root_matches, None);
+    assert_eq!(report.artifact_status, intact.artifact_status);
+    assert_eq!(report.missing_local_links, intact.missing_local_links);
+
+    for invalid in [Value::Null, json!("invalid")] {
+        let mut corrupt = original.clone();
+        let write = corrupt
+            .iter_mut()
+            .find(|event| event.event_type == "model_action_started")
+            .unwrap();
+        write.payload["workspace_root_hash"] = invalid;
+        let report = replay(&corrupt);
+        assert_eq!(
+            report.artifact_status,
+            MarkdownArtifactStatus::InsufficientEvidence
+        );
+        assert_eq!(report.workspace_root_matches, None);
+        assert_eq!(report.content_hash_matches, None);
+        assert_eq!(report.missing_local_links, None);
+    }
+
     let captured = original
         .iter()
         .find(|event| event.event_type == "workspace_snapshot_captured")
@@ -1022,13 +1069,7 @@ fn failed_markdown_diagnosis_requires_matching_snapshot_references() {
                 capture.payload[field] = json!("mismatch");
             }
         }
-        let mut bytes = Vec::new();
-        for event in events {
-            serde_json::to_writer(&mut bytes, &event).unwrap();
-            bytes.push(b'\n');
-        }
-        fs::write(&path, bytes).unwrap();
-        let report = diagnose();
+        let report = replay(&events);
         assert_eq!(
             report.artifact_status,
             MarkdownArtifactStatus::InsufficientEvidence

@@ -9,6 +9,17 @@ use std::{
 
 pub(crate) const MAX_WORKSPACE_VERIFICATION_BYTES: usize = 2 * 1024 * 1024;
 
+#[cfg(unix)]
+pub(crate) fn workspace_root_hash(canonical: &Path, device: u64, inode: u64) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut hash = Sha256::new();
+    hash.update(b"steerbox:workspace:v1\0");
+    hash.update(device.to_be_bytes());
+    hash.update(inode.to_be_bytes());
+    hash.update(canonical.as_os_str().as_bytes());
+    format!("sha256:{:x}", hash.finalize())
+}
+
 pub(crate) fn workspace_content_hash(relative_path: &str, contents: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(relative_path.as_bytes());

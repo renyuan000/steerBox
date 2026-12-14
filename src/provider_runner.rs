@@ -1198,6 +1198,8 @@ impl BoundedMarkdownProviderRun {
         .with_command_inbox(inbox)
         .with_checkpoint_store(&run.checkpoint_path)
         .with_audit_stores(&run.trace_path, &run.side_effect_path);
+        #[cfg(unix)]
+        controller.bind_workspace_root(paths.root_hash());
         if snapshot_once {
             controller = controller.with_expected_snapshot_store(snapshot_root);
         }

@@ -206,6 +206,11 @@ steerbox execution diagnose-markdown <config.json> <loop_run_id> <task_run_id> <
 此命令核对写前意图、失败检查点、已完成的写入和恢复事件，然后检查指定工作区的当前文件。
 内容仍匹配检查点时，退出码 `0` 表示已完成链接检查。
 查看 `artifact_status` 和 `missing_local_links` 判断当前链接是否通过。
+新版本在 Markdown 编辑开始事件中记录预检工作区的根目录指纹（规范路径、设备号和 inode 的摘要）。
+失败诊断的 `workspace_root_matches` 为 `true` 表示当前目录身份匹配，`false` 表示不同，
+旧记录或无法比对时省略。指纹存在但格式损坏时按证据不足处理（退出码 `2`）。
+副本即使内容相同也可能不匹配。目录比对结果本身不改变只读诊断退出码，
+不证明目录在两次检查之间未被替换，也不授予后续修正权限。
 内容漂移、路径不符、文件不可用或证据不足时返回 `2`。
 参数、配置或读取历史失败时返回 `1`。输出保留 `history_status=failed` 和
 `verified=false`。命令只读，恢复授权和实际恢复需要另行处理。

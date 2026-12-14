@@ -117,6 +117,8 @@ pub struct MarkdownArtifactReport {
     pub verification_sequence: Option<u64>,
     pub artifact_status: MarkdownArtifactStatus,
     pub content_hash_matches: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_root_matches: Option<bool>,
     pub missing_local_links: Option<usize>,
 }
 
@@ -125,6 +127,7 @@ struct MarkdownHistory {
     summary: ProviderMarkdownSummary,
     target: Option<(String, String)>,
     failed_target: Option<(String, String)>,
+    failed_root_hash: Option<String>,
 }
 
 /// Check the caller-selected workspace, not the identity of the original root.
@@ -163,6 +166,7 @@ impl MarkdownHistory {
             verification_sequence: self.summary.verification_sequence,
             artifact_status: Status::InsufficientEvidence,
             content_hash_matches: None,
+            workspace_root_matches: None,
             missing_local_links: None,
         };
         let target = match (failed, self.summary.status) {
@@ -191,6 +195,20 @@ impl MarkdownHistory {
             return report;
         };
         let matches = workspace_content_hash(relative, &bytes) == *expected;
+        #[cfg(unix)]
+        if failed {
+            use std::os::unix::fs::MetadataExt;
+            report.workspace_root_matches = self.failed_root_hash.as_ref().and_then(|recorded| {
+                let metadata = workspace.metadata().ok()?;
+                let canonical = workspace.canonicalize().ok()?;
+                let actual = crate::workspace_read::workspace_root_hash(
+                    &canonical,
+                    metadata.dev(),
+                    metadata.ino(),
+                );
+                Some(&actual == recorded)
+            });
+        }
         report.content_hash_matches = Some(matches);
         if !matches {
             report.artifact_status = Status::ContentChanged;
@@ -950,6 +968,7 @@ fn markdown_history(
         }
         Some((path.clone(), intent.expected_after_hash.clone()?))
     });
+    let mut failed_root_hash = None;
     let failed_target = (summary.status == MarkdownResultStatus::Failed
         && plan.is_none()
         && verification_sequence.is_some())
@@ -981,6 +1000,11 @@ fn markdown_history(
             &format!("{step}:workspace_recovery_required"),
         )?;
         let (write, started) = event("model_action_started", &format!("{step}:action_started"))?;
+        if let Some(value) = write.payload.get("workspace_root_hash") {
+            let hash = value.as_str()?;
+            crate::workspace_snapshot::validate_content_hash(hash).ok()?;
+            failed_root_hash = Some(hash.to_owned());
+        }
         let mut captures = events
             .iter()
             .filter(|e| e.event_type == "workspace_snapshot_captured");
@@ -1052,6 +1076,7 @@ fn markdown_history(
         summary,
         target,
         failed_target,
+        failed_root_hash,
     }))
 }
 
@@ -1084,6 +1109,7 @@ mod artifact_tests {
             },
             target: Some((FILE.into(), workspace_content_hash(FILE, BODY.as_bytes()))),
             failed_target: None,
+            failed_root_hash: None,
         }
     }
 

@@ -21,6 +21,15 @@ pub struct MarkdownRuntimePathCheck {
 }
 
 impl MarkdownRuntimePathCheck {
+    #[cfg(unix)]
+    pub(super) fn root_hash(&self) -> String {
+        crate::workspace_read::workspace_root_hash(
+            &self.identity.canonical,
+            self.identity.device,
+            self.identity.inode,
+        )
+    }
+
     pub fn revalidate(&self) -> Result<(), ProviderRunError> {
         if validate_scope(&self.run)? != self.identity {
             return Err(ProviderRunError::InvalidRequest);
