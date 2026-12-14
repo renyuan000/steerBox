@@ -1208,8 +1208,6 @@ impl BoundedMarkdownProviderRun {
                 &source,
             )
             .ok_or(ProviderRunError::InvalidRequest)?;
-            paths.revalidate()?;
-            claim_markdown_repair(events.path(), &parent_loop, request)?;
             Some((budget, parent_loop, parent_task))
         } else {
             None
@@ -1225,6 +1223,10 @@ impl BoundedMarkdownProviderRun {
             return Err(ProviderRunError::DuplicateRunIdentity);
         }
         let tool_calls = ToolCallRecordStore::open(&tool_calls_path)?;
+        if let Some((_, parent_loop, _)) = &inherited {
+            paths.revalidate()?;
+            claim_markdown_repair(events.path(), parent_loop, &inner.request)?;
+        }
         let request = inner.request;
         let mut goal = GoalContract::new(
             &request.goal_id,
@@ -1508,7 +1510,11 @@ fn claim_markdown_repair(
         ("parent", parent_loop),
     ] {
         let key = Sha256::digest(id.as_bytes());
-        let path = events.with_file_name(format!("markdown-repair-{kind}-{key:x}.claim"));
+        let path = if kind == "parent" {
+            crate::execution_query::repair_slot(events, id)
+        } else {
+            events.with_file_name(format!("markdown-repair-{kind}-{key:x}.claim"))
+        };
         if kind == "parent" {
             let prior = events.with_file_name(format!("markdown-repair-loop-{key:x}.claim"));
             if prior

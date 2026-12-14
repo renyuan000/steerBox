@@ -12,6 +12,7 @@ use crate::workspace_read::{
     read_single_link_regular_bounded, workspace_content_hash, MAX_WORKSPACE_VERIFICATION_BYTES,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::path::{Component, Path};
 use thiserror::Error;
 
@@ -122,6 +123,8 @@ pub struct MarkdownArtifactReport {
     pub workspace_root_matches: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining_reported_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair_slot_occupied: Option<bool>,
     pub missing_local_links: Option<usize>,
 }
 
@@ -133,6 +136,20 @@ struct MarkdownHistory {
     failed_root_hash: Option<String>,
     failed_budget: Option<ReportedTokenBudget>,
     owner: (String, String),
+}
+
+pub(crate) fn repair_slot(events: &Path, parent: &str) -> std::path::PathBuf {
+    let key = Sha256::digest(parent.as_bytes());
+    events.with_file_name(format!("markdown-repair-parent-{key:x}.claim"))
+}
+
+fn slot_occupied(config: &RuntimeConfig, parent: &str) -> Result<bool, MarkdownSummaryError> {
+    // Even an incomplete file or dangling link blocks exclusive creation.
+    match repair_slot(&config.events_path(), parent).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(MarkdownSummaryError::UnreadableEvidence),
+    }
 }
 
 pub(crate) fn repair_budget(
@@ -148,6 +165,7 @@ pub(crate) fn repair_budget(
     if history.owner.0 != owner.0
         || history.owner.1 != owner.1
         || workspace_content_hash(relative, source.as_bytes()) != *expected
+        || slot_occupied(config, parent.0).ok()?
     {
         return None;
     }
@@ -185,7 +203,15 @@ pub fn diagnose_failed_markdown(
 ) -> Result<MarkdownArtifactReport, MarkdownSummaryError> {
     let history = markdown_history(config, loop_run_id, task_run_id)?
         .ok_or(MarkdownSummaryError::InvalidIdentity)?;
-    Ok(history.inspect(workspace, relative, true))
+    let mut report = history.inspect(workspace, relative, true);
+    if history.failed_target.is_some() {
+        let occupied = slot_occupied(config, loop_run_id)?;
+        report.repair_slot_occupied = Some(occupied);
+        if occupied {
+            report.remaining_reported_tokens = None;
+        }
+    }
+    Ok(report)
 }
 
 impl MarkdownHistory {
@@ -199,6 +225,7 @@ impl MarkdownHistory {
             content_hash_matches: None,
             workspace_root_matches: None,
             remaining_reported_tokens: None,
+            repair_slot_occupied: None,
             missing_local_links: None,
         };
         let target = match (failed, self.summary.status) {

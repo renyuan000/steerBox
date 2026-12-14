@@ -5,13 +5,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod markdown;
-pub(crate) use markdown::repair_budget;
 pub use markdown::{
     diagnose_failed_markdown, provider_markdown_summary, verify_markdown_artifact,
     MarkdownArtifactReport, MarkdownArtifactStatus, MarkdownEvidenceCounts, MarkdownEvidenceRefs,
     MarkdownFeedbackStatus, MarkdownResultStatus, MarkdownSummaryError, MarkdownVerificationStatus,
     ProviderMarkdownSummary,
 };
+pub(crate) use markdown::{repair_budget, repair_slot};
 
 /// Placement of an event in the detached execution surface.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

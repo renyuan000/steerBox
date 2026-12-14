@@ -1574,7 +1574,20 @@ mod post_write_repair {
             .map(|event| event.event_type.as_str())
             .collect();
         assert_eq!(child_events, ["loop_started"]);
+        let before = snapshot(path.parent().unwrap());
+        let report = steerbox::execution_query::diagnose_failed_markdown(
+            &fixture.config,
+            ORIGINAL.0,
+            ORIGINAL.1,
+            &fixture.workspace,
+            "README.md",
+        )
+        .unwrap();
+        assert_eq!(report.repair_slot_occupied, Some(true));
+        assert_eq!(report.remaining_reported_tokens, None);
+        assert_eq!(snapshot(path.parent().unwrap()), before);
         assert!(repair(&fixture, ORIGINAL, ("again", "again-task"), "fixed\n", 0).is_err());
+        assert_eq!(snapshot(path.parent().unwrap()), before);
     }
 
     #[test]
