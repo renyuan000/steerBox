@@ -5095,6 +5095,338 @@ fn resolved_routed_retryable_failure_creates_child_and_keeps_failure_jsonl() {
 }
 
 #[test]
+fn resolved_routed_fallback_preserves_task_before_child_attempt() {
+    for boundary in [
+        "objective",
+        "observation",
+        "policy",
+        "context",
+        "prompt",
+        "tool",
+        "risk",
+        "privacy",
+        "duplicate",
+    ] {
+        let dir = TestDirectory::new();
+        let (primary, route) =
+            resolved_fixture_for("logical-model", "r1", vec!["backup-model".into()]);
+        let (backup, next) = resolved_fixture_with_boundary(
+            "backup-model",
+            if boundary == "duplicate" { "r1" } else { "r2" },
+            vec![],
+            "openai",
+            boundary,
+        );
+        let transport = FakeTransport::failing();
+        let mut controller = controller_with_budget(
+            &dir,
+            vec![".".into()],
+            LoopBudget::new(2, 0, 2, 2, 0, 2, 2, 2),
+        )
+        .with_model_call_store(ModelCallStore::open(dir.model_calls()).unwrap());
+        let result = controller.run_resolved_routed_model_step(&route, "bound", |_, model| {
+            let (pack, selected) = if model == "logical-model" {
+                (&primary, &route)
+            } else {
+                (&backup, &next)
+            };
+            Ok(allowlist_resolved_candidate(
+                pack.clone(),
+                selected.clone(),
+                transport.clone(),
+            ))
+        });
+        assert!(
+            matches!(
+                result,
+                Err(LoopControllerError::ModelAdapter(
+                    ModelAdapterError::ResolvedBindingMismatch {
+                        field: "fallback_boundary"
+                    }
+                ))
+            ),
+            "{boundary}: {result:?}"
+        );
+        assert_eq!(transport.sends.lock().unwrap().len(), 1);
+        assert_eq!(controller.task_run().attempts.len(), 1);
+    }
+}
+
+#[test]
+fn resolved_routed_rejects_primary_route_mismatch_before_send() {
+    let directory = TestDirectory::new();
+    let (pack, candidate_route) = resolved_fixture_for("logical-model", "primary", vec![]);
+    let mut entry = candidate_route.clone();
+    entry.approval_required = true;
+    let transport = FakeTransport::valid();
+    let store = ModelCallStore::open(directory.model_calls()).unwrap();
+    let mut controller = controller(&directory).with_model_call_store(store.clone());
+    let before = controller.budget().clone();
+
+    let result = controller.run_resolved_routed_model_step(&entry, "primary", |_, model| {
+        assert_eq!(model, "logical-model");
+        let mut candidate =
+            allowlist_resolved_candidate(pack.clone(), candidate_route.clone(), transport.clone());
+        candidate.request.step_id = "primary".into();
+        Ok(candidate)
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(LoopControllerError::ModelAdapter(
+                ModelAdapterError::ResolvedBindingMismatch { field: "route" }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert!(transport.sends.lock().unwrap().is_empty());
+    assert_eq!(controller.budget(), &before);
+    assert_eq!(controller.task_run().attempts.len(), 1);
+    assert_eq!(controller.status(), steerbox::domain::LoopStatus::Failed);
+    assert!(store.read_all().unwrap().is_empty());
+    assert!(store.read_failures().unwrap().is_empty());
+}
+
+#[test]
+fn resolved_routed_rejects_second_hop_reusing_first_fallback_route_id() {
+    let directory = TestDirectory::new();
+    let (primary, entry) = resolved_fixture_for(
+        "logical-model",
+        "primary",
+        vec!["backup-model".into(), "last-model".into()],
+    );
+    let (backup, first) = resolved_fixture_for("backup-model", "fallback-1", vec![]);
+    let (last, duplicate) = resolved_fixture_for("last-model", "fallback-1", vec![]);
+    let failed = FakeTransport::failing();
+    let rejected = FakeTransport::valid();
+    let store = ModelCallStore::open(directory.model_calls()).unwrap();
+    let mut controller = controller_with_budget(
+        &directory,
+        vec![".".into()],
+        LoopBudget::new(3, 0, 3, 3, 0, 3, 3, 3),
+    )
+    .with_model_call_store(store.clone());
+    let before = controller.budget().clone();
+    let mut resolved = Vec::new();
+    let result = controller.run_resolved_routed_model_step(&entry, "reuse", |_, model| {
+        resolved.push(model.to_owned());
+        let (pack, route, transport, step) = match model {
+            "logical-model" => (&primary, &entry, &failed, "reuse"),
+            "backup-model" => (&backup, &first, &failed, "reuse:fallback:1"),
+            "last-model" => (&last, &duplicate, &rejected, "reuse:fallback:2"),
+            _ => panic!("unexpected model: {model}"),
+        };
+        let mut candidate =
+            allowlist_resolved_candidate(pack.clone(), route.clone(), transport.clone());
+        candidate.request.step_id = step.into();
+        Ok(candidate)
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(LoopControllerError::ModelAdapter(
+                ModelAdapterError::ResolvedBindingMismatch {
+                    field: "fallback_boundary"
+                }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(resolved, ["logical-model", "backup-model", "last-model"]);
+    assert_eq!(failed.sends.lock().unwrap().len(), 2);
+    assert!(rejected.sends.lock().unwrap().is_empty());
+    let run = controller.task_run();
+    assert_eq!(controller.status(), steerbox::domain::LoopStatus::Failed);
+    assert_eq!(run.status, steerbox::domain::TaskRunStatus::Failed);
+    assert_eq!(run.attempts.len(), 2);
+    assert_eq!(
+        run.attempts[1].status,
+        steerbox::domain::AttemptStatus::Failed
+    );
+    assert_eq!(run.budget.steps_used, before.steps_used + 2);
+    assert_eq!(run.budget.model_calls_used, before.model_calls_used + 2);
+    assert_eq!(run.budget.attempts_used, before.attempts_used + 1);
+    assert_eq!(&run.budget, controller.budget());
+    assert!(store.read_all().unwrap().is_empty());
+    let failures = store.read_failures().unwrap();
+    assert_eq!(failures.len(), 2);
+    assert_eq!(failures[0].model_id, "logical-model");
+    assert_eq!(failures[1].model_id, "backup-model");
+    assert_eq!(failures[1].route_decision_id, "fallback-1");
+}
+
+#[test]
+fn resolved_routed_two_hops_succeed_after_two_transport_failures() {
+    assert_resolved_routed_two_hops(true);
+}
+
+#[test]
+fn resolved_routed_two_hops_exhaust_chain_after_three_transport_failures() {
+    assert_resolved_routed_two_hops(false);
+}
+
+fn assert_resolved_routed_two_hops(last_succeeds: bool) {
+    use steerbox::domain::{AttemptReason, AttemptStatus, LoopStatus, TaskRunStatus};
+
+    let directory = TestDirectory::new();
+    let models = ["logical-model", "backup-model", "last-model"];
+    let routes = ["route-primary", "route-backup", "route-last"];
+    let steps = ["two-hop", "two-hop:fallback:1", "two-hop:fallback:2"];
+    let fixtures = [
+        resolved_fixture_for(
+            models[0],
+            routes[0],
+            vec![models[1].into(), models[2].into()],
+        ),
+        resolved_fixture_for(models[1], routes[1], vec![]),
+        resolved_fixture_for(models[2], routes[2], vec![]),
+    ];
+    let transports = [
+        FakeTransport::failing(),
+        FakeTransport::failing(),
+        if last_succeeds {
+            FakeTransport::with_decision_content(
+                r#"{"decision":"complete_loop","summary":"last model done"}"#.into(),
+            )
+        } else {
+            FakeTransport::failing()
+        },
+    ];
+    let mut controller = controller_with_budget(
+        &directory,
+        vec![".".into()],
+        LoopBudget::new(3, 0, 3, 3, 0, 3, 3, 3),
+    )
+    .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+    let before = controller.budget().clone();
+    let mut resolved = 0usize;
+    let result =
+        controller.run_resolved_routed_model_step(&fixtures[0].1, steps[0], |from, model| {
+            let i = resolved;
+            assert_eq!(model, models[i]);
+            assert_eq!(from.route_decision_id, routes[i.saturating_sub(1)]);
+            resolved += 1;
+            let (pack, route) = &fixtures[i];
+            let mut candidate =
+                allowlist_resolved_candidate(pack.clone(), route.clone(), transports[i].clone());
+            candidate.request.step_id = steps[i].into();
+            Ok(candidate)
+        });
+
+    let run = controller.task_run();
+    if last_succeeds {
+        assert_eq!(result.unwrap(), ModelDecision::CompleteLoop);
+        assert_eq!(controller.status(), LoopStatus::Completed);
+        assert_eq!(run.status, TaskRunStatus::Succeeded);
+    } else {
+        assert!(matches!(
+            result,
+            Err(LoopControllerError::ModelAdapter(
+                ModelAdapterError::Provider {
+                    class: steerbox::provider_adapter::ProviderErrorClass::Transport,
+                }
+            ))
+        ));
+        assert_eq!(controller.status(), LoopStatus::Failed);
+        assert_eq!(run.status, TaskRunStatus::Failed);
+    }
+    assert_eq!(resolved, 3);
+    assert_eq!(controller.budget().steps_used, before.steps_used + 3);
+    assert_eq!(
+        controller.budget().model_calls_used,
+        before.model_calls_used + 3
+    );
+    assert_eq!(controller.budget().attempts_used, before.attempts_used + 2);
+    assert_eq!(&run.budget, controller.budget());
+    assert_eq!(run.attempts.len(), 3);
+    assert_eq!(run.attempts[0].reason, AttemptReason::Initial);
+    assert_eq!(run.attempts[0].parent_attempt_id, None);
+
+    let store = ModelCallStore::open(directory.model_calls()).unwrap();
+    let failures = store.read_failures().unwrap();
+    let successes = store.read_all().unwrap();
+    assert_eq!(successes.len(), usize::from(last_succeeds));
+    assert_eq!(failures.len(), 3 - successes.len());
+    let events = EventLog::open(directory.events())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let by_type = |kind: &str| {
+        events
+            .iter()
+            .filter(|e| e.event_type == kind)
+            .collect::<Vec<_>>()
+    };
+    let hops = by_type("model_route_fallback");
+    let started = by_type("model_call_started");
+    let failed = by_type("model_call_failed");
+    let completed = by_type("model_call_completed");
+    let stopped = by_type("model_adaptation_stopped");
+    assert_eq!(hops.len(), 2);
+    assert_eq!(started.len(), 3);
+    assert_eq!(failed.len(), failures.len());
+    assert_eq!(completed.len(), successes.len());
+    assert_eq!(by_type("loop_failed").len(), usize::from(!last_succeeds));
+    assert_eq!(stopped.len(), usize::from(!last_succeeds));
+    if !last_succeeds {
+        assert_eq!(stopped[0].payload["reason"], "fallback_chain_exhausted");
+        assert_eq!(stopped[0].payload["route_decision_id"], routes[0]);
+    }
+
+    for (i, attempt) in run.attempts.iter().enumerate() {
+        assert_eq!(transports[i].sends.lock().unwrap().len(), 1);
+        assert_eq!(attempt.attempt_no, (i + 1) as u32);
+        assert_eq!(attempt.route_decision_id.as_deref(), Some(routes[i]));
+        let pack_id = &fixtures[i].0.metadata().prompt_pack_id;
+        assert_eq!(started[i].attempt_id.as_ref(), Some(&attempt.attempt_id));
+        assert_eq!(started[i].payload["model_id"], models[i]);
+        assert_eq!(started[i].payload["route_decision_id"], routes[i]);
+        assert_eq!(started[i].payload["resolved_prompt_pack_id"], *pack_id);
+        if i > 0 {
+            let parent = &run.attempts[i - 1].attempt_id;
+            assert_eq!(attempt.reason, AttemptReason::Fallback);
+            assert_eq!(attempt.parent_attempt_id.as_ref(), Some(parent));
+            let hop = hops[i - 1];
+            assert_eq!(hop.attempt_id.as_ref(), Some(&attempt.attempt_id));
+            assert_eq!(hop.payload["parent_attempt_id"], *parent);
+            assert_eq!(hop.payload["attempt_no"], attempt.attempt_no);
+            assert_eq!(hop.payload["from_route_decision_id"], routes[i - 1]);
+            assert_eq!(hop.payload["to_route_decision_id"], routes[i]);
+            assert_eq!(hop.payload["from_model"], models[i - 1]);
+            assert_eq!(hop.payload["to_model"], models[i]);
+            assert_eq!(hop.payload["attempted_models"], json!(&models[..i]));
+            assert_eq!(hop.payload["error_class"], "transport");
+        }
+
+        let call_id = format!("call-loop-model-audit-{}", steps[i]);
+        let event = if i < failures.len() {
+            assert_eq!(attempt.status, AttemptStatus::Failed);
+            let record = &failures[i];
+            assert_eq!(record.failure_class, "transport");
+            assert_eq!(record.model_call_id, call_id);
+            assert_eq!(record.model_id, models[i]);
+            assert_eq!(record.route_decision_id, routes[i]);
+            assert_eq!(&record.resolved_prompt_pack_id, pack_id);
+            assert!(attempt.evidence_refs.contains(&failed[i].event_id));
+            failed[i]
+        } else {
+            assert_eq!(attempt.status, AttemptStatus::Succeeded);
+            let record = &successes[0];
+            assert_eq!(record.model_call_id, call_id);
+            assert_eq!(record.model_id, models[i]);
+            assert_eq!(record.route_decision_id, routes[i]);
+            assert_eq!(&record.resolved_prompt_pack_id, pack_id);
+            assert_eq!(completed[0].payload["model_call_id"], call_id);
+            completed[0]
+        };
+        assert_eq!(event.attempt_id.as_ref(), Some(&attempt.attempt_id));
+        assert_eq!(event.payload["route_decision_id"], routes[i]);
+    }
+}
+
+#[test]
 fn resolved_routed_step_budget_exhaustion_blocks_fallback_resolution_and_attempt() {
     assert_resolved_routed_budget_blocks_fallback(1, 2, BudgetKind::Steps);
 }

@@ -125,6 +125,7 @@ pub struct ResolvedPromptMetadata {
 /// getters: deserialization cannot bypass the registry and compatibility checks.
 #[derive(Clone)]
 pub struct ResolvedPromptPack {
+    base_digest: String,
     provider_id: String,
     endpoint_id: String,
     endpoint_base_url: String,
@@ -151,6 +152,30 @@ impl std::fmt::Debug for ResolvedPromptPack {
 }
 
 impl ResolvedPromptPack {
+    /// Provider and model instructions may differ, but the task must not.
+    pub(crate) fn same_fallback_task(&self, other: &Self) -> bool {
+        let a = &self.metadata;
+        let b = &other.metadata;
+        self.base_digest == other.base_digest
+            && a.base_prompt == b.base_prompt
+            && a.role_prompt == b.role_prompt
+            && a.task_prompt == b.task_prompt
+            && a.skills == b.skills
+            && a.output_contract == b.output_contract
+            && a.agent_role == b.agent_role
+            && a.task_type == b.task_type
+            && self
+                .messages
+                .iter()
+                .filter(|m| m.role != "system")
+                .map(|m| (&m.role, &m.content))
+                .eq(other
+                    .messages
+                    .iter()
+                    .filter(|m| m.role != "system")
+                    .map(|m| (&m.role, &m.content)))
+    }
+
     pub fn provider_id(&self) -> &str {
         &self.provider_id
     }
@@ -225,6 +250,7 @@ impl ResolvedPromptPack {
         metadata.prompt_pack_id =
             prompt_pack_id(&metadata, &self.endpoint_base_url, &self.model_name)?;
         Ok(Self {
+            base_digest: self.base_digest.clone(),
             provider_id: self.provider_id.clone(),
             endpoint_id: self.endpoint_id.clone(),
             endpoint_base_url: self.endpoint_base_url.clone(),
@@ -476,6 +502,7 @@ pub fn resolve_prompt(
     // just claimed fragment versions. Endpoint/model wire bindings are covered.
     metadata.prompt_pack_id = prompt_pack_id(&metadata, &endpoint.base_url, &model.model_name)?;
     Ok(ResolvedPromptPack {
+        base_digest: hash_json(&input.base.content)?,
         provider_id: provider.provider_id.clone(),
         endpoint_id: endpoint.endpoint_id.clone(),
         endpoint_base_url: endpoint.base_url.clone(),

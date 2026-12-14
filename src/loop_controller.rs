@@ -1978,7 +1978,12 @@ impl ReadOnlyLoopController {
             self.close_failed_routed_run()?;
             return Err(error);
         }
+        if primary.route != *route {
+            self.close_failed_routed_run()?;
+            return Err(ModelAdapterError::ResolvedBindingMismatch { field: "route" }.into());
+        }
         self.bind_current_attempt_route(&primary.route)?;
+        let mut route_ids = vec![primary.route.route_decision_id.clone()];
         let mut result = self
             .run_resolved_model_step_internal(
                 primary.adapter.as_ref(),
@@ -2105,6 +2110,21 @@ impl ReadOnlyLoopController {
                 self.close_failed_routed_run()?;
                 return Err(error);
             }
+            if route_ids.contains(&candidate.route.route_decision_id)
+                || !primary.pack.same_fallback_task(&candidate.pack)
+                || candidate.route.privacy_requirement != route.privacy_requirement
+                || candidate.route.risk_level != route.risk_level
+                || candidate.route.approval_required != route.approval_required
+                || candidate.request.goal_id != self.goal.goal_id
+                || candidate.request.loop_run_id != self.loop_run.loop_run_id
+            {
+                self.close_failed_routed_run()?;
+                return Err(ModelAdapterError::ResolvedBindingMismatch {
+                    field: "fallback_boundary",
+                }
+                .into());
+            }
+            route_ids.push(candidate.route.route_decision_id.clone());
 
             let parent_attempt_id =
                 self.task_run.current_attempt_id.clone().ok_or_else(|| {
