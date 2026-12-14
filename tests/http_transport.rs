@@ -65,7 +65,22 @@ fn read_request(stream: &mut TcpStream) -> String {
             break;
         }
         bytes.extend_from_slice(&buffer[..read]);
-        if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            let length = std::str::from_utf8(&bytes[..end])
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .expect("fixture request content length");
+            assert!(length <= 256 * 1024);
+            let received = bytes.len();
+            bytes.resize(end + 4 + length, 0);
+            stream
+                .read_exact(&mut bytes[received..])
+                .expect("read request body");
             break;
         }
     }
@@ -343,7 +358,8 @@ fn malformed_and_empty_success_bodies_are_response_parse_errors_without_body_ech
         let server = thread::spawn({
             let body = body.to_owned();
             move || {
-                let (stream, _) = listener.accept().expect("accept parse request");
+                let (mut stream, _) = listener.accept().expect("accept parse request");
+                read_request(&mut stream);
                 write_response(stream, "200 OK", "", &body);
             }
         });
