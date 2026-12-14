@@ -716,7 +716,7 @@ fn real_http_interrupted_markdown_body_never_mutates_or_retries() {
 fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_success() {
     for protocol in PROTOCOLS {
         let mut fixture = prepare_fixture(protocol);
-        let replacement = "after\n[missing](missing.md)\n";
+        let replacement = "after\n[a](private-broken-a.md)\n[b](private-broken-b.md)\n";
         let server = LocalServer::new(response(&fixture, protocol, replacement, false), false);
         configure_http(&mut fixture, &server.endpoint);
         assert_eq!(
@@ -732,6 +732,33 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].verification_status, "failed");
         assert_eq!(calls[0].model_id, LOCAL_MODEL_ID);
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let mut failures = events.iter().filter(|event| {
+            event.event_type == "model_action_failed" && event.payload["phase"] == "verification"
+        });
+        let failure = failures.next().unwrap();
+        assert!(failures.next().is_none());
+        assert_eq!(
+            failure.payload["verification_failure"],
+            "missing_local_links"
+        );
+        assert_eq!(failure.payload["missing_local_links"].as_u64(), Some(2));
+        let sequence = failure.payload["verification_sequence"].as_u64().unwrap();
+        let check = events
+            .iter()
+            .find(|event| event.sequence_no == Some(sequence))
+            .unwrap();
+        assert_eq!(check.event_id, "step-1:verification:tool_completed");
+        assert_eq!(check.event_type, "tool_call_completed");
+        assert_eq!(check.payload["tool_id"], "markdown_link_check");
+        assert!(sequence < failure.sequence_no.unwrap());
+        let history = snapshot(fixture.config.events_path().parent().unwrap());
+        for bytes in history.values().flatten() {
+            assert!(!String::from_utf8_lossy(bytes).contains("private-broken-"));
+        }
         assert!(fixture.config.checkpoints_path().is_file());
         assert!(fixture.config.side_effects_path().is_file());
         assert_state(&fixture, LoopStatus::Failed, false);

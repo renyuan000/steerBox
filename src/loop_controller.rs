@@ -4435,7 +4435,19 @@ impl ReadOnlyLoopController {
                 return Err(error);
             }
         };
-        if let Err(reason) = check_markdown_links(&verification_output.result) {
+        if let Err(failure) = check_markdown_links(&verification_output.result) {
+            let (class, count, reason) = match failure {
+                MarkdownLinkFailure::Missing(count) => (
+                    "missing_local_links",
+                    Some(count),
+                    "workspace edit verification reported missing local links",
+                ),
+                MarkdownLinkFailure::InvalidEvidence => (
+                    "invalid_link_evidence",
+                    None,
+                    "workspace edit verification returned invalid link evidence",
+                ),
+            };
             self.record_tool_audit(
                 registry,
                 &action.tool_id,
@@ -4446,7 +4458,15 @@ impl ReadOnlyLoopController {
             self.append_model_event(
                 "model_action_failed",
                 &format!("{step_id}:verification_failed"),
-                json!({"action_id": action.action_id, "tool_id": action.tool_id, "recipe_ref": recipe_ref, "phase": "verification"}),
+                json!({
+                    "action_id": action.action_id,
+                    "tool_id": action.tool_id,
+                    "recipe_ref": recipe_ref,
+                    "phase": "verification",
+                    "verification_failure": class,
+                    "missing_local_links": count,
+                    "verification_sequence": progress.verification_sequence,
+                }),
             )?;
             if let Some(store) = &self.checkpoint_store {
                 store.append(&CheckpointMetadata {
@@ -6061,11 +6081,23 @@ pub(crate) fn workspace_file_hash(
     Ok(workspace_content_hash(relative_path, &contents))
 }
 
-fn check_markdown_links(result: &serde_json::Value) -> Result<(), &'static str> {
+#[derive(Debug, PartialEq, Eq)]
+enum MarkdownLinkFailure {
+    Missing(usize),
+    InvalidEvidence,
+}
+
+fn check_markdown_links(result: &serde_json::Value) -> Result<(), MarkdownLinkFailure> {
     match result["missing_local_links"].as_array() {
         Some(missing) if missing.is_empty() => Ok(()),
-        Some(_) => Err("workspace edit verification reported missing local links"),
-        None => Err("workspace edit verification returned invalid link evidence"),
+        Some(missing)
+            if missing
+                .iter()
+                .all(|link| link.as_str().is_some_and(|s| !s.trim().is_empty())) =>
+        {
+            Err(MarkdownLinkFailure::Missing(missing.len()))
+        }
+        _ => Err(MarkdownLinkFailure::InvalidEvidence),
     }
 }
 
@@ -6205,14 +6237,22 @@ fn append_step_event(
 #[test]
 fn markdown_verification_requires_an_explicit_empty_missing_list() {
     assert!(check_markdown_links(&json!({"missing_local_links":[]})).is_ok());
+    assert_eq!(
+        check_markdown_links(&json!({"missing_local_links":["one.md","two.md"]})),
+        Err(MarkdownLinkFailure::Missing(2))
+    );
     for invalid in [
         json!({}),
         json!({"missing_local_links":null}),
         json!({"missing_local_links":false}),
         json!({"missing_local_links":"[]"}),
-        json!({"missing_local_links":["missing.md"]}),
+        json!({"missing_local_links":["missing.md",null]}),
+        json!({"missing_local_links":[" "]}),
     ] {
-        assert!(check_markdown_links(&invalid).is_err());
+        assert_eq!(
+            check_markdown_links(&invalid),
+            Err(MarkdownLinkFailure::InvalidEvidence)
+        );
     }
 }
 
