@@ -223,3 +223,209 @@ fn legacy_usage_keeps_flat_model_rows_across_tasks() {
     assert_eq!(unpriced.len(), 2);
     assert!(unpriced.contains(&model_row("backup", usage(2, 0, 0, None), 2)));
 }
+
+mod reconcile {
+    use super::*;
+    use steerbox::domain::EventEnvelope;
+    use steerbox::event_log::EventLog;
+
+    fn invoke(fixture: &Fixture, command: &str, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["model-call", command])
+            .arg(fixture.config.config_path())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn rows(fixture: &Fixture, command: &str, args: &[&str]) -> Vec<Value> {
+        let output = invoke(fixture, command, args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn event(fixture: &Fixture, row: &Value, kind: &str) {
+        let task = row["task_run_id"].as_str().unwrap();
+        let id = row["model_call_id"].as_str().unwrap();
+        let suffix = kind.strip_prefix("model_call_").unwrap();
+        let mut payload = json!({});
+        for key in [
+            "model_call_id",
+            "provider_id",
+            "endpoint_id",
+            "model_id",
+            "route_decision_id",
+            "resolved_prompt_pack_id",
+        ] {
+            payload[key] = row[key].clone();
+        }
+        let event_id = format!("{id}:model_{suffix}");
+        let mut event =
+            EventEnvelope::new("loop_run", event_id, kind, task, task, payload).unwrap();
+        event.task_run_id = Some(task.into());
+        event.loop_run_id = Some(task.into());
+        event.attempt_id = Some(format!("attempt-{id}"));
+        EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .append(event)
+            .unwrap();
+    }
+
+    fn assert_coverage(fixture: &Fixture, report: &[Value]) {
+        let expected = rows(fixture, "coverage", &["--by-task"]);
+        assert_eq!(report.len(), expected.len());
+        for (row, reference) in report.iter().zip(expected) {
+            assert_eq!(row["task_run_id"], reference["task_run_id"]);
+            assert_eq!(row["coverage"], reference["coverage"]);
+        }
+    }
+
+    #[test]
+    fn mixed_providers_keep_subtotals_and_require_complete_evidence_per_task() {
+        let fixture = Fixture::new("a-fail");
+        let [ok, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+        let mut primary = call("a-fail", "run-a", "primary", true);
+        primary["provider_id"] = json!("other-relay");
+        let mut primary_price = price("a-fail", "primary", 3);
+        primary_price["price"]["identity"]["provider_id"] = json!("other-relay");
+        event(&fixture, &primary, "model_call_started");
+        event(&fixture, &primary, "model_call_failed");
+        fs::write(failed, jsonl(&[primary])).unwrap();
+
+        let mut records = Vec::new();
+        let mut prices = vec![primary_price];
+        for (task, id) in [
+            ("run-a", "a-ok"),
+            ("run-b", "b-ok"),
+            ("run-c", "c-ok"),
+            ("run-d", "d-ok"),
+            ("run-d", "d-missing"),
+        ] {
+            let row = call(id, task, "backup", false);
+            if task != "run-b" {
+                event(&fixture, &row, "model_call_started");
+            }
+            if task != "run-c" {
+                event(&fixture, &row, "model_call_completed");
+            }
+            if id != "d-missing" {
+                records.push(row);
+                prices.push(price(id, "backup", 2));
+            }
+        }
+        fs::write(ok, jsonl(&records)).unwrap();
+        let path = fixture.dir.path().join("prices.jsonl");
+        fs::write(&path, jsonl(&prices)).unwrap();
+        let path = path.to_str().unwrap();
+        let baseline = rows(&fixture, "usage", &["--by-task", "--prices", path]);
+        let report = rows(
+            &fixture,
+            "usage",
+            &["--by-task", "--reconcile", "--prices", path],
+        );
+        assert_coverage(&fixture, &report);
+        assert_eq!(report.len(), 4);
+        assert_eq!(baseline.len(), 4);
+        for (row, mut original) in report.iter().zip(baseline) {
+            let task = row["task_run_id"].as_str().unwrap();
+            assert_eq!(original["task_run_id"], task);
+            assert!(original.get("coverage").is_none());
+            if task == "run-a" {
+                assert_eq!(original["complete_estimate_usd"], 5.0);
+                assert_eq!(row["models"].as_array().unwrap().len(), 2);
+            } else {
+                let gap = match task {
+                    "run-b" => "record_without_start",
+                    "run-c" => "started_without_model_terminal",
+                    "run-d" => "started_without_record",
+                    _ => panic!("unexpected task {task}"),
+                };
+                assert_eq!(row["coverage"][gap], 1);
+                assert_eq!(original["complete_estimate_usd"], 2.0);
+                original["complete_estimate_usd"] = Value::Null;
+            }
+            original["coverage"] = row["coverage"].clone();
+            assert_eq!(row, &original);
+        }
+    }
+
+    #[test]
+    fn event_only_task_is_visible_without_records_or_prices() {
+        let fixture = Fixture::new("a-fail");
+        let [ok, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+        fs::write(ok, "").unwrap();
+        fs::write(failed, "").unwrap();
+        let row = call("pending", "run-only", "primary", false);
+        event(&fixture, &row, "model_call_started");
+        let report = rows(&fixture, "usage", &["--by-task", "--reconcile"]);
+        assert_coverage(&fixture, &report);
+        assert_eq!(report.len(), 1);
+        let task = &report[0];
+        assert_eq!(task["task_run_id"], "run-only");
+        assert_eq!(task["coverage"]["started_without_record"], 1);
+        assert_eq!(task["coverage"]["started_without_model_terminal"], 1);
+        assert_eq!(task["usage"], usage(0, 0, 0, None));
+        assert_eq!(task["models"], json!([]));
+        assert_eq!(task.get("complete_estimate_usd"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn unattributed_legacy_event_prevents_claiming_complete_cost() {
+        let fixture = Fixture::new("a-fail");
+        let row = call("b-ok", "run-b", "backup", false);
+        event(&fixture, &row, "model_call_started");
+        event(&fixture, &row, "model_call_completed");
+        let legacy = EventEnvelope::new(
+            "loop_run",
+            "legacy",
+            "model_call_started",
+            "old",
+            "old",
+            json!({}),
+        )
+        .unwrap();
+        EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .append(legacy)
+            .unwrap();
+        let path = fixture.dir.path().join("prices.jsonl");
+        fs::write(&path, jsonl(&[price("b-ok", "backup", 7)])).unwrap();
+        let report = rows(
+            &fixture,
+            "usage",
+            &[
+                "--by-task",
+                "--reconcile",
+                "--prices",
+                path.to_str().unwrap(),
+            ],
+        );
+        assert_coverage(&fixture, &report);
+        assert_eq!(report[0]["task_run_id"], Value::Null);
+        assert_eq!(report[0]["coverage"]["unclassified_legacy_events"], 1);
+        assert_eq!(report[2]["task_run_id"], "run-b");
+        assert_eq!(report[2]["usage"]["estimated_usd"], 7.0);
+        assert_eq!(report[2].get("complete_estimate_usd"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn invalid_reconciliation_arguments_emit_no_report() {
+        let fixture = Fixture::new("a-fail");
+        for args in [
+            &["--reconcile"][..],
+            &["--by-task", "--reconcile", "--reconcile"],
+            &["--by-task", "--reconcile", "--by-task"],
+            &["--by-task", "--reconcile", "--prices"],
+            &["--by-task", "--reconcile", "--unknown"],
+        ] {
+            let output = invoke(&fixture, "usage", args);
+            assert!(!output.status.success(), "{args:?}");
+            assert!(output.stdout.is_empty(), "{args:?}");
+        }
+    }
+}

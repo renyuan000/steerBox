@@ -12,7 +12,7 @@ use steerbox::runtime_config::RuntimeConfig;
 const CONFLICT: &str = "duplicate or conflicting model call evidence";
 
 #[derive(Default, Serialize)]
-struct Coverage {
+pub(super) struct Coverage {
     resolved_started_calls: usize,
     matched_success_calls: usize,
     matched_failure_calls: usize,
@@ -22,6 +22,18 @@ struct Coverage {
     terminal_without_start: usize,
     audit_write_failures: usize,
     unclassified_legacy_events: usize,
+}
+
+impl Coverage {
+    pub(super) fn complete(&self) -> bool {
+        self.resolved_started_calls > 0
+            && self.started_without_record == 0
+            && self.record_without_start == 0
+            && self.started_without_model_terminal == 0
+            && self.terminal_without_start == 0
+            && self.audit_write_failures == 0
+            && self.unclassified_legacy_events == 0
+    }
 }
 
 #[derive(Serialize)]
@@ -63,7 +75,7 @@ fn event_key(event: &EventEnvelope) -> Result<Option<String>, &'static str> {
         .map(|(step, run)| format!("call-{run}-{step}")))
 }
 
-fn reconcile<'a>(
+pub(super) fn reconcile<'a>(
     events: &'a [EventEnvelope],
     successes: &'a [ModelCallRecord],
     failures: &'a [ModelCallFailureRecord],

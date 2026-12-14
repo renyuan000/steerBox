@@ -148,6 +148,19 @@ steerbox approval review <config.json> <request_id> <review_run_id> --credential
 `complete_estimate_usd` 才有值。根任务的验收结果、未落盘的调用、账单和非模型费用
 仍需单独对账，才能计算每个成功交付的实际成本。
 
+核对中断、重试或跨模型修正的费用时，建议同时检查事件和调用记录。
+
+```bash
+steerbox model-call usage "$config" --by-task --reconcile --prices call-prices.jsonl
+```
+
+每行增加与 `coverage --by-task` 一致的 `coverage`。缺开始事件、终态事件或调用记录，
+审计写入失败、旧事件无法分类，都会使该任务的 `complete_estimate_usd` 为 `null`。
+无法归属任务的事件单列为 `task_run_id: null`，此时所有任务只报告小计。
+仅有事件的任务也会显示，`models` 为空，记录数为零不代表免费。
+例如首笔估价 2 美元，备用模型仅有开始事件，已知小计仍为 2 美元，完整估价未知。
+三个日志分开读取，运行中出现缺口应在任务停止写入后复查。证据冲突时命令拒绝输出。
+
 - `model_economics::usage_by_model` 按 `(provider_id, endpoint_id, model_id)` 汇总成功和失败调用，
   拒绝重复的 `model_call_id`。Chat 支持 `prompt_tokens_details.cached_tokens` 和中转字段
   `prompt_cache_hit_tokens`，两者冲突时读缓存量未知。Responses 读取 `input_tokens_details.cached_tokens`。
