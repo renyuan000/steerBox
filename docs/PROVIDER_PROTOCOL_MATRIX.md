@@ -120,6 +120,7 @@ steerbox approval review <config.json> <request_id> <review_run_id> --credential
 用 `steerbox model-call coverage <config.json> --by-task` 定位缺口。返回按 `task_run_id`
 升序排列的数组，每行的 `coverage` 包含与汇总相同的九项计数。无法归属的历史事件归入
 首行 `task_run_id: null`，空历史返回空数组。跨任务重复调用 ID 仍拒绝输出。
+与按任务用量查询一样，任务 ID 不符合公开标识规则时拒绝整个分组输出；默认汇总不展示 ID。
 与 `usage --by-task` 按任务 ID 核对时保留只有启动事件的任务；没有用量行不代表费用为零。
 
 - `resolved_started_calls` 为可识别的启动数，等于 `matched_success_calls`、

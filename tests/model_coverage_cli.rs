@@ -207,6 +207,30 @@ fn coverage_by_task_rejects_duplicate_call_ids_across_tasks() {
 }
 
 #[test]
+fn unsafe_task_id_is_not_echoed_even_for_unclassified_history() {
+    let fixture = Fixture::new();
+    fixture.task_event(
+        Some("private/path"),
+        "old-loop",
+        "model_call_started",
+        "old:model_started",
+        json!({}),
+    );
+    let mut expected = counts();
+    expected["unclassified_legacy_events"] = json!(1);
+    let aggregate = fixture.invoke();
+    assert!(aggregate.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&aggregate.stdout).unwrap(),
+        expected
+    );
+    let grouped = fixture.invoke_with(&["--by-task"]);
+    assert!(!grouped.status.success());
+    assert!(grouped.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&grouped.stderr).contains("private/path"));
+}
+
+#[test]
 fn coverage_by_task_rejects_extra_arguments() {
     let fixture = Fixture::new();
     for extra in ["extra", "--by-task", "--unknown"] {

@@ -1,4 +1,5 @@
 //! Read-only reconciliation of resolved call events and both call journals.
+use crate::profile_cli::{private_fields, safe_id};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -266,6 +267,14 @@ pub(super) fn report_json(config: &RuntimeConfig, by_task: bool) -> Result<Strin
         return Ok(serde_json::to_string_pretty(
             &reports.remove(&None).unwrap_or_default(),
         )?);
+    }
+    let private = private_fields(config);
+    if reports
+        .keys()
+        .flatten()
+        .any(|id| private.contains(id) || !safe_id(id, false))
+    {
+        return Err("unsafe coverage metadata".into());
     }
     let rows: Vec<_> = reports
         .into_iter()

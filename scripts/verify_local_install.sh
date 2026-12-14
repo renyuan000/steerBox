@@ -103,6 +103,7 @@ cli execution show "$config" loop-preview | jq -e '
 cli model-call coverage "$config" | jq -e '
     type == "object" and length == 9 and all(.[]; . == 0)
 ' >/dev/null || fail 'expected zero call evidence'
+cli model-call coverage "$config" --by-task | jq -e '. == []' >/dev/null || fail 'unexpected task coverage after cancellation'
 cli model-call usage "$config" --by-task | jq -e '. == []' >/dev/null || fail 'unexpected usage'
 diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'cancelled execution changed workspace'
 printf 'cancel_before_send=applied recorded_calls=0 workspace=unchanged\n'
@@ -129,10 +130,14 @@ jq -es '
     length == 1 and .[0].task_run_id == "task-disabled"
     and .[0].failure_class == "authentication"
 ' "$runtime/.steerbox/model-calls.failures.jsonl" >/dev/null || fail 'wrong failure classification'
-cli model-call coverage "$config" | jq -e '
+coverage=$(cli model-call coverage "$config") || fail 'failed to read call coverage'
+jq -e '
     .resolved_started_calls == 1 and .matched_failure_calls == 1
     and (del(.resolved_started_calls, .matched_failure_calls) | length == 7 and all(.[]; . == 0))
-' >/dev/null || fail 'unmatched failed attempt'
+' <<<"$coverage" >/dev/null || fail 'unmatched failed attempt'
+cli model-call coverage "$config" --by-task | jq -e --argjson total "$coverage" '
+    . == [{task_run_id: "task-disabled", coverage: $total}]
+' >/dev/null || fail 'unexpected task coverage after authentication failure'
 cli model-call usage "$config" --by-task | jq -e '
     length == 1 and .[0].task_run_id == "task-disabled"
     and .[0].usage.failed_calls == 1 and .[0].usage.successful_calls == 0
