@@ -1,4 +1,7 @@
 pub mod adaptive_routing;
+pub mod agent_wakeup;
+pub mod agent_watch;
+pub mod agent_watch_store;
 pub mod anthropic_adapter;
 pub mod approval_contract;
 pub mod approval_model;

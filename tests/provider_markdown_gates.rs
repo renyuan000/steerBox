@@ -701,7 +701,57 @@ fn markdown_cancel_before_send_or_after_response_never_starts_edit() {
             "model_action_started" | "loop_completed" | "loop_failed"
         )));
         assert_eq!(calls.read_all().unwrap().len(), usize::from(!prestart));
+        if !prestart {
+            assert_eq!(summary_cli(&fixture)["status"], "cancelled");
+        }
     }
+}
+
+fn summary_cli(fixture: &Fixture) -> serde_json::Value {
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("summary-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let config = root.path().join("config.json");
+    fs::write(
+        &config,
+        json!({
+            "schema_version":1,
+            "project_ref":root.path().file_name().unwrap().to_str().unwrap(),
+            "data_root":root.path(),
+            "model_profiles":[]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let runtime = root.path().join(".steerbox");
+    fs::create_dir(&runtime).unwrap();
+    for entry in fs::read_dir(&fixture.runtime).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let target = match name.to_str().unwrap() {
+            "effects.jsonl" => "side-effects.jsonl",
+            "calls.jsonl" => "model-calls.jsonl",
+            other => other,
+        };
+        fs::copy(entry.path(), runtime.join(target)).unwrap();
+    }
+    let before = snapshot(root.path());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .args(["execution", "summary"])
+        .arg(config)
+        .args(["loop", "task"])
+        .output()
+        .unwrap();
+    assert_eq!(before, snapshot(root.path()));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("README.md"));
+    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 #[test]
@@ -718,6 +768,10 @@ fn markdown_valid_control_reaches_verified_edit() {
         fs::read(fixture.workspace.join("README.md")).unwrap(),
         b"after\n"
     );
+    let summary = summary_cli(&fixture);
+    assert_eq!(summary["status"], "success", "{summary}");
+    fs::remove_file(fixture.run().checkpoint_path).unwrap();
+    assert_eq!(summary_cli(&fixture)["status"], "partial");
 }
 
 #[test]

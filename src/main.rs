@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::env;
 use std::error::Error;
 use std::process;
+use steerbox::agent_watch_store::WatchStore;
 use steerbox::audit_store::{
     CheckpointMetadata, CheckpointStore, RunSummary, SideEffectLedger, SideEffectRecord,
     TraceRecord, TraceStore,
@@ -12,7 +13,7 @@ use steerbox::domain::{
     PlanExecutionState, PlanRevision, RiskLevel,
 };
 use steerbox::event_log::EventLog;
-use steerbox::execution_query::ExecutionQuery;
+use steerbox::execution_query::{provider_markdown_summary, ExecutionQuery};
 use steerbox::http_transport::{
     CredentialError, CredentialResolver, EnvironmentCredentialResolver, ResolvedCredential,
 };
@@ -202,6 +203,61 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 .surface_snapshot(&loop_run_id)
                 .ok_or_else(|| format!("execution not found: {loop_run_id}"))?;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        }
+        (Some("execution"), Some("summary")) => {
+            let path = args.next().ok_or("missing config path")?;
+            let loop_run_id = args.next().ok_or("missing loop_run_id")?;
+            let task_run_id = args.next().ok_or("missing task_run_id")?;
+            if args.next().is_some() {
+                return Err("unexpected execution summary argument".into());
+            }
+            let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
+            let summary = provider_markdown_summary(&config, &loop_run_id, &task_run_id)?
+                .ok_or("Markdown execution not found")?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        (Some("agent"), Some(mode @ ("status" | "watch"))) => {
+            let path = args.next().ok_or("missing config path")?;
+            let timeout_ms: u64 = args.next().ok_or("missing heartbeat timeout")?.parse()?;
+            let interval = if mode == "watch" {
+                let ms: u64 = args.next().ok_or("missing report interval")?.parse()?;
+                if !(100..=86_400_000).contains(&ms) {
+                    return Err("report interval must be 100..86400000 ms".into());
+                }
+                Some(std::time::Duration::from_millis(ms))
+            } else {
+                None
+            };
+            if timeout_ms == 0 || args.next().is_some() {
+                return Err("invalid agent status arguments".into());
+            }
+            let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
+            let watch_path = config.events_path().with_file_name("agent-watch.json");
+            let store = WatchStore::new(watch_path);
+            use std::io::Write;
+            let mut output = std::io::stdout().lock();
+            loop {
+                let now_ms = u64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis(),
+                )?;
+                let reports = store.reports(now_ms, timeout_ms);
+                let Some(interval) = interval else {
+                    let reports = reports.map_err(|_| "agent watch snapshot could not be read")?;
+                    writeln!(output, "{}", serde_json::to_string_pretty(&reports)?)?;
+                    break;
+                };
+                let frame = match reports {
+                    Ok(tasks) => serde_json::json!({"observed_at_ms":now_ms,"tasks":tasks}),
+                    Err(_) => {
+                        serde_json::json!({"observed_at_ms":now_ms,"error":"snapshot_unavailable"})
+                    }
+                };
+                writeln!(output, "{frame}")?;
+                output.flush()?;
+                std::thread::sleep(interval);
+            }
         }
         (Some("execution"), Some("page")) => {
             let path = args.next().ok_or("missing config path")?;
@@ -970,6 +1026,9 @@ fn print_usage() {
     eprintln!("  steerbox event append <config.json> <event_type> <aggregate_type> <aggregate_id> <event_id> <correlation_id> [payload_json]");
     eprintln!("  steerbox execution list <config.json>");
     eprintln!("  steerbox execution show <config.json> <loop_run_id>");
+    eprintln!("  steerbox execution summary <config.json> <loop_run_id> <task_run_id>");
+    eprintln!("  steerbox agent status <config.json> <heartbeat_timeout_ms>");
+    eprintln!("  steerbox agent watch <config.json> <heartbeat_timeout_ms> <interval_ms>");
     eprintln!("  steerbox execution page <config.json> <loop_run_id> <offset> <limit>");
     eprintln!("  steerbox model-call page <config.json> <offset> <limit>");
     eprintln!("  steerbox tool-call page <config.json> <offset> <limit>");

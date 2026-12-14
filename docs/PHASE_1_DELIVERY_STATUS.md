@@ -4,6 +4,10 @@
 
 ### 2026-12-14 当前入口
 
+[子代理监管](AGENT_SUPERVISION.md) 提供宿主登记的任务快照和持续报告。
+通过 `agent status` 查看当前状态，或用 `agent watch` 订阅周期输出。
+当前需宿主接入心跳、余额通知和执行器，CLI 不会自动发现外部进程。
+
 | 能力 | 已验证范围 | 仍需验收 |
 |---|---|---|
 | [用户取消](BOUNDED_READONLY_PROVIDER_CLI.md#查询与取消) | 只读循环、[单次观察和一次恢复](PROVIDER_OBSERVATION_CLI.md#取消纯观察任务)、[受限 Markdown 编辑](BOUNDED_MARKDOWN_EXECUTION_CLI.md#动作验证与结果)在安全边界处理排队命令 | HTTP 等待期间的即时响应、进程退出后的命令处理、跨文件崩溃一致性 |

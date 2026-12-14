@@ -4,6 +4,12 @@ use crate::state_store::{LoopState, StateStore, StateStoreError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod markdown;
+pub use markdown::{
+    provider_markdown_summary, MarkdownEvidenceCounts, MarkdownResultStatus, MarkdownSummaryError,
+    MarkdownVerificationStatus, ProviderMarkdownSummary,
+};
+
 /// Placement of an event in the detached execution surface.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

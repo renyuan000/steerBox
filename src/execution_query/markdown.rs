@@ -1,0 +1,436 @@
+use crate::audit_store::{
+    read_jsonl, CheckpointStore, RecoveryCheckpoint, SideEffectLedger, TraceStore,
+};
+use crate::domain::{EventEnvelope, LoopStatus, PlanExecutionStage, ToolCallRecord};
+use crate::model_contracts::ModelCallRecord;
+use crate::runtime_config::RuntimeConfig;
+use crate::state_store::StateStore;
+use serde::Serialize;
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkdownResultStatus {
+    Success,
+    Partial,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkdownVerificationStatus {
+    Passed,
+    Failed,
+    Unconfirmed,
+}
+
+/// Counts of audit rows, including started and terminal rows for each tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarkdownEvidenceCounts {
+    pub policy: usize,
+    pub route: usize,
+    pub tools: usize,
+    pub trace: usize,
+    pub checkpoint: usize,
+    pub effects: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderMarkdownSummary {
+    pub status: MarkdownResultStatus,
+    pub loop_status: LoopStatus,
+    pub plan_stage: Option<PlanExecutionStage>,
+    pub verification_status: MarkdownVerificationStatus,
+    pub verification_sequence: Option<u64>,
+    pub evidence: MarkdownEvidenceCounts,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum MarkdownSummaryError {
+    #[error("explicit loop and task run identities are required")]
+    InvalidIdentity,
+    #[error("inconsistent execution history")]
+    InconsistentHistory,
+    #[error("execution evidence could not be read")]
+    UnreadableEvidence,
+}
+
+const EDIT: &str = "edit_markdown";
+const VERIFY: &str = "markdown_link_check";
+
+/// Read a detached observation without opening writers or creating lock files.
+/// A loop ID must identify a unique start before linking task-less audit rows.
+pub fn provider_markdown_summary(
+    config: &RuntimeConfig,
+    loop_run_id: &str,
+    task_run_id: &str,
+) -> Result<Option<ProviderMarkdownSummary>, MarkdownSummaryError> {
+    use MarkdownSummaryError::{InconsistentHistory, UnreadableEvidence};
+    if loop_run_id.trim().is_empty() || task_run_id.trim().is_empty() {
+        return Err(MarkdownSummaryError::InvalidIdentity);
+    }
+    let history: Vec<EventEnvelope> =
+        read_jsonl(config.events_path()).map_err(|_| UnreadableEvidence)?;
+    let mut starts = history.iter().filter(|e| {
+        e.event_type == "loop_started" && e.loop_run_id.as_deref() == Some(loop_run_id)
+    });
+    let Some(start) = starts.next() else {
+        return Ok(None);
+    };
+    if starts.next().is_some() {
+        return Err(InconsistentHistory);
+    }
+    if start.task_run_id.as_deref() != Some(task_run_id) {
+        return Ok(None);
+    }
+    let project = start
+        .project_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(InconsistentHistory)?;
+    let goal = start
+        .goal_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(InconsistentHistory)?;
+    let events: Vec<_> = history
+        .iter()
+        .filter(|e| {
+            e.loop_run_id.as_deref() == Some(loop_run_id)
+                && e.task_run_id.as_deref() == Some(task_run_id)
+                && e.project_id.as_deref() == Some(project)
+                && e.goal_id.as_deref() == Some(goal)
+        })
+        .cloned()
+        .collect();
+    let has = |kind: &str| events.iter().any(|e| e.event_type == kind);
+    let explicit_routes = events
+        .iter()
+        .filter(|e| {
+            e.event_type == "model_route_decided"
+                && e.payload["task_type"] == "bounded_markdown_edit"
+        })
+        .count();
+    let calls: Vec<ModelCallRecord> =
+        read_jsonl(config.model_calls_path()).map_err(|_| UnreadableEvidence)?;
+    // The bounded provider runner persists route lineage in the call record
+    // and the model-start event, even when cancelled after receiving a reply.
+    let mut bound_calls = calls.iter().filter_map(|call| {
+        if call.task_run_id != task_run_id
+            || call.task_id != task_run_id
+            || call.agent_role != "software_developer"
+        {
+            return None;
+        }
+        let mut starts = events.iter().filter(|event| {
+            event.event_type == "model_call_started"
+                && event.payload["route_decision_id"] == call.route_decision_id
+                && event.payload["resolved_prompt_pack_id"] == call.resolved_prompt_pack_id
+                && event.payload["model_id"] == call.model_id
+        });
+        let start = starts.next()?;
+        let step = start.event_id.strip_suffix(":model_started")?;
+        let call_id = format!("call-{loop_run_id}-{step}");
+        (starts.next().is_none() && call.model_call_id == call_id).then_some((step, start, call))
+    });
+    let bound_call = bound_calls.next().filter(|_| bound_calls.next().is_none());
+    let routes = if explicit_routes == 0 {
+        usize::from(bound_call.is_some())
+    } else {
+        explicit_routes
+    };
+    if routes == 0
+        && !events.iter().any(|e| {
+            matches!(
+                e.event_type.as_str(),
+                "policy_decision" | "model_action_started" | "model_action_verified"
+            ) && e.payload["tool_id"] == EDIT
+        })
+    {
+        return Ok(None);
+    }
+    let state = StateStore::rebuild(&events).map_err(|_| InconsistentHistory)?;
+    let execution = state.loop_run(loop_run_id).ok_or(InconsistentHistory)?;
+    if execution.task_run_id != task_run_id || execution.goal_id != goal {
+        return Err(InconsistentHistory);
+    }
+
+    let mut tools: Vec<ToolCallRecord> =
+        read_jsonl(config.tool_calls_path()).map_err(|_| UnreadableEvidence)?;
+    tools.retain(|t| {
+        t.loop_run_id == loop_run_id
+            && t.task_run_id == task_run_id
+            && t.goal_id == goal
+            && t.project_id == project
+    });
+    let mut traces = TraceStore::open(config.traces_path())
+        .read_all()
+        .map_err(|_| UnreadableEvidence)?;
+    traces.retain(|t| {
+        t.loop_run_id.as_deref() == Some(loop_run_id) && t.goal_id.as_deref() == Some(goal)
+    });
+    let mut checkpoints = CheckpointStore::open(config.checkpoints_path())
+        .read_all()
+        .map_err(|_| UnreadableEvidence)?;
+    checkpoints.retain(|c| c.loop_run_id == loop_run_id && c.goal_id == goal);
+    let mut effects = SideEffectLedger::open(config.side_effects_path())
+        .read_all()
+        .map_err(|_| UnreadableEvidence)?;
+    effects.retain(|e| e.loop_run_id == loop_run_id && e.goal_id == goal);
+    let policies: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "policy_decision")
+        .collect();
+    let evidence = MarkdownEvidenceCounts {
+        policy: policies.len(),
+        route: routes,
+        tools: tools.len(),
+        trace: traces.len(),
+        checkpoint: checkpoints.len(),
+        effects: effects.len(),
+    };
+
+    let plan = events.iter().rev().find(|e| {
+        matches!(
+            e.event_type.as_str(),
+            "plan_execution_started"
+                | "plan_execution_stage_changed"
+                | "plan_execution_completed"
+                | "plan_execution_failed"
+                | "goal_revised_and_plan_replaced"
+        )
+    });
+    let plan_stage = plan.and_then(|e| match e.event_type.as_str() {
+        "plan_execution_started" | "goal_revised_and_plan_replaced" => {
+            Some(PlanExecutionStage::Planning)
+        }
+        "plan_execution_completed" => Some(PlanExecutionStage::Completed),
+        "plan_execution_failed" => Some(PlanExecutionStage::Failed),
+        _ => serde_json::from_value(e.payload["to_stage"].clone()).ok(),
+    });
+    let terminal = plan.filter(|e| {
+        matches!(
+            e.event_type.as_str(),
+            "plan_execution_completed" | "plan_execution_failed"
+        )
+    });
+    let explicit_verification = terminal.and_then(|end| {
+        let seq = end.payload["verification_sequence"].as_u64()?;
+        if seq == 0 || seq >= end.sequence_no? {
+            return None;
+        }
+        let mut matching = history.iter().filter(|e| e.sequence_no == Some(seq));
+        let check = matching.next()?;
+        (matching.next().is_none()
+            && check.event_type == "tool_call_completed"
+            && check.payload["tool_id"] == VERIFY
+            && events.iter().any(|e| e.sequence_no == Some(seq)))
+        .then_some(seq)
+    });
+    let verified = events.iter().any(|e| {
+        e.event_type == "model_action_verified"
+            && e.payload["tool_id"] == EDIT
+            && e.payload["verifier_tool_id"] == VERIFY
+    });
+    let verification_failed = events
+        .iter()
+        .any(|e| e.event_type == "model_action_failed" && e.payload["phase"] == "verification")
+        || (plan_stage == Some(PlanExecutionStage::Failed) && explicit_verification.is_some());
+    let verification_status = if verification_failed {
+        MarkdownVerificationStatus::Failed
+    } else if verified {
+        MarkdownVerificationStatus::Passed
+    } else {
+        MarkdownVerificationStatus::Unconfirmed
+    };
+    let tool_evidence = |tool: &str, identity: Option<(&str, &str)>| {
+        let mut calls = tools.iter().filter(|t| t.tool_id == tool);
+        let Some(first) = calls.next() else {
+            return false;
+        };
+        first.status == "started"
+            && identity.is_none_or(|(step, call_id)| {
+                first.step_id == step && first.tool_call_id == call_id
+            })
+            && calls.next().is_some_and(|t| {
+                t.tool_call_id == first.tool_call_id
+                    && t.step_id == first.step_id
+                    && t.status == "completed"
+            })
+            && calls.next().is_none()
+            && policies.iter().any(|e| {
+                e.payload["tool_id"] == tool
+                    && e.step_id.as_deref() == Some(first.step_id.as_str())
+                    && matches!(
+                        e.payload["decision"].as_str(),
+                        Some("allow" | "warn" | "require_checkpoint" | "require_human_approval")
+                    )
+            })
+            && traces.iter().any(|t| {
+                t.kind == "tool_completed" && t.step_id.as_deref() == Some(first.step_id.as_str())
+            })
+            && effects.iter().any(|e| {
+                e.tool_id == tool
+                    && e.status == "completed"
+                    && e.side_effect_id == format!("{}:side-effect", first.step_id)
+            })
+    };
+    let write_evidence = |step: Option<&str>| {
+        checkpoints.iter().any(|before| {
+            before.checkpoint_id.ends_with(":checkpoint:before-write")
+                && before.diff_boundary.ends_with(";after=pending")
+                && step.is_none_or(|step| {
+                    before.step_id.as_deref() == Some(step)
+                        && before.checkpoint_id == format!("{step}:checkpoint:before-write")
+                        && before
+                            .side_effect_refs
+                            .iter()
+                            .any(|id| id == &format!("{step}:side-effect"))
+                })
+                && checkpoints.iter().any(|after| {
+                    after.step_id == before.step_id
+                        && after.files == before.files
+                        && after.files.len() == 1
+                        && after.side_effect_refs == before.side_effect_refs
+                        && after.recoverability == "verified_local_workspace_restore_or_escalate"
+                        && after.checkpoint_id.ends_with(":checkpoint:after-write")
+                        && step.is_none_or(|step| {
+                            after.checkpoint_id == format!("{step}:checkpoint:after-write")
+                        })
+                        && after
+                            .diff_boundary
+                            .split_once(";after=")
+                            .map(|(hash, _)| hash)
+                            == before.diff_boundary.strip_suffix(";after=pending")
+                        && RecoveryCheckpoint::from_metadata(after.clone())
+                            .after_hash
+                            .is_some()
+                })
+        })
+    };
+    let native_verification = bound_call.and_then(|(step, model_start, call)| {
+        let event = |kind: &str, id: &str| {
+            let mut matches = events
+                .iter()
+                .filter(|e| e.event_type == kind && e.event_id == id);
+            let row = matches.next()?;
+            let sequence = row.sequence_no?;
+            (matches.next().is_none()
+                && sequence > 0
+                && history
+                    .iter()
+                    .filter(|e| e.sequence_no == Some(sequence))
+                    .count()
+                    == 1)
+                .then_some((row, sequence))
+        };
+        let verification_step = format!("{step}:verification");
+        let (write, write_seq) = event("model_action_started", &format!("{step}:action_started"))?;
+        let (change, change_seq) = event(
+            "file_change_recorded",
+            &format!("{step}:file_change_recorded"),
+        )?;
+        let (request, request_seq) = event(
+            "tool_call_requested",
+            &format!("{verification_step}:tool_requested"),
+        )?;
+        let (check, check_seq) = event(
+            "tool_call_completed",
+            &format!("{verification_step}:tool_completed"),
+        )?;
+        let (verified, verified_seq) =
+            event("model_action_verified", &format!("{step}:action_verified"))?;
+        let action = write.payload["action_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())?;
+        (model_start.sequence_no? < write_seq
+            && write_seq < change_seq
+            && change_seq < request_seq
+            && request_seq < check_seq
+            && check_seq < verified_seq
+            && write.payload["tool_id"] == EDIT
+            && change.payload["tool_id"] == EDIT
+            && change.payload["action_id"] == action
+            && verified.payload["action_id"] == action
+            && verified.payload["tool_id"] == EDIT
+            && verified.payload["verifier_tool_id"] == VERIFY
+            && request.payload["tool_id"] == VERIFY
+            && check.payload["tool_id"] == VERIFY
+            && call.verification_status == "passed"
+            && call.tool_call_count == 2
+            && call.error_class.is_none()
+            && write_evidence(Some(step))
+            && tool_evidence(
+                EDIT,
+                Some((
+                    step,
+                    &format!("{loop_run_id}:tool:{write_seq}:{step}:{EDIT}"),
+                )),
+            )
+            && tool_evidence(
+                VERIFY,
+                Some((
+                    &verification_step,
+                    &format!("{loop_run_id}:tool:{request_seq}:{verification_step}:{VERIFY}"),
+                )),
+            )
+            && event("model_call_completed", &format!("{step}:model_completed")).is_some_and(
+                |(model_end, seq)| {
+                    seq > verified_seq
+                        && model_end.payload["model_call_id"] == call.model_call_id
+                        && model_end.payload["route_decision_id"] == call.route_decision_id
+                        && model_end.payload["resolved_prompt_pack_id"]
+                            == call.resolved_prompt_pack_id
+                        && model_end.payload["decision"] == "complete_loop"
+                        && event("loop_completed", &format!("{loop_run_id}:completed"))
+                            .is_some_and(|(_, end)| end > seq)
+                },
+            ))
+        .then_some(check_seq)
+    });
+    let verification_sequence = if plan.is_some() {
+        explicit_verification
+    } else {
+        native_verification
+    };
+    let complete_evidence = if plan.is_some() {
+        plan_stage == Some(PlanExecutionStage::Completed)
+            && explicit_verification.is_some()
+            && write_evidence(None)
+            && tool_evidence(EDIT, None)
+            && tool_evidence(VERIFY, None)
+    } else {
+        native_verification.is_some()
+    };
+    let status = if execution.status == LoopStatus::Cancelled {
+        MarkdownResultStatus::Cancelled
+    } else if execution.status == LoopStatus::Failed
+        || plan_stage == Some(PlanExecutionStage::Failed)
+        || has("model_action_failed")
+        || verification_failed
+    {
+        MarkdownResultStatus::Failed
+    } else if execution.status == LoopStatus::Completed
+        && complete_evidence
+        && verified
+        && routes == 1
+        && !has("workspace_recovery_required")
+        && !has("model_call_failed")
+        && effects
+            .iter()
+            .all(|e| matches!(e.status.as_str(), "started" | "completed"))
+    {
+        MarkdownResultStatus::Success
+    } else {
+        MarkdownResultStatus::Partial
+    };
+    Ok(Some(ProviderMarkdownSummary {
+        status,
+        loop_status: execution.status,
+        plan_stage,
+        verification_status,
+        verification_sequence,
+        evidence,
+    }))
+}

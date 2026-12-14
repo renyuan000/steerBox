@@ -110,6 +110,17 @@ EventLog/ModelCall/Checkpoint/SideEffect 审计和 State 投影；使用合成 b
 本片仍不是独立进程 CLI、TLS、真实供应商、真实凭据或 live mutation 验收；loopback
 明文 HTTP 仅由测试专用 transport builder 显式开启，生产 HTTPS 校验未放宽。
 
+## 查询执行结果
+
+```sh
+steerbox execution summary <config.json> <loop_run_id> <task_run_id>
+```
+
+使用本次运行的两个 ID 查询历史证据。查询成功时读取 JSON 的 `status` 字段判断任务结果。
+`success` 表示历史记录支持成功结论，`partial` 表示证据不足，`failed` 和 `cancelled`
+分别表示失败和取消。身份不匹配、无法确定运行类型或日志不可读时，命令可能以非零状态退出。
+查询不访问工作区，也不会重发模型请求。当前文件内容是否仍匹配需另行核对。
+
 ## 验证与未交付边界
 
 本片验收须使用合成配置、注入式响应及临时授权 workspace，核对参数/授权先拒绝、
