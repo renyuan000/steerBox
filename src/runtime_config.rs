@@ -19,6 +19,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+mod import;
+
 const DATA_ROOT_PREFIX: &str = "/temp/steerbox";
 
 pub const OPENAI_COMPATIBLE_CHAT_PROTOCOL: &str = "openai-compatible-chat";

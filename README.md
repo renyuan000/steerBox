@@ -29,9 +29,20 @@ cargo install --locked --path . --root "$HOME/.local"
 也不解析凭据或探测服务。
 
 [合成 Chat 中转配置](./examples/relay-profile.json) 可直接用 `config validate` 检查。
-其中的 `relay.example.invalid`、模型名和 `env:` 引用均为演练占位值。配置已有项目时，
-将示例的单个 profile 合并进原配置的 `model_profiles`，保留原来的 `project_ref`、
-`data_root` 和其他 profile。实际中转地址和上游模型名按授权服务的要求设置。
+其中的 `relay.example.invalid`、模型名和 `env:` 引用均为演练占位值。已有项目可以单独
+导入一个模型。接入真实服务时请先准备可信模板，核对中转地址、上游模型名和凭据引用。
+下面的演练会把占位模型加入指定项目，请使用测试项目。
+
+```bash
+config=/temp/steerbox/my-first-project/config.json
+"$HOME/.local/bin/steerbox" config import-profile "$config" --template examples/relay-profile.json --model relay-chat
+"$HOME/.local/bin/steerbox" config profiles "$config"
+```
+
+首次导入输出 `profile=imported`。同 ID 同配置返回 `profile=unchanged`，冲突则拒绝覆盖。
+导入保留项目身份、数据目录、预算和已有模型。模板的预算不会随模型导入。
+导入时不解析凭据或联网。命令使用同目录下的 `config.json.lock` 协调多个导入进程，
+请避免同时用编辑器改写配置。若报告发布后目录同步失败，先检查现有配置。
 
 新项目可用 `setup` 或 `init` 的 `--template` 选项。模板通过校验后，初始化会沿用
 `model_profiles` 和可选的 `reported_token_limit`，按新项目名生成 `project_ref` 与

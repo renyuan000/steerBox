@@ -26,6 +26,171 @@ fn run(command: &[&str], args: &[&str]) -> Output {
 
 const RELAY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/relay-profile.json");
 
+mod import_profile {
+    use super::*;
+    use std::path::Path;
+
+    const MODEL: &str = "selected-model";
+
+    fn template() -> (tempfile::TempDir, RuntimeConfig) {
+        let (dir, mut source) = project();
+        let mut selected = RuntimeConfig::load(RELAY).unwrap().model_profiles.remove(0);
+        selected.model_id = MODEL.into();
+        selected.endpoint = "https://private-import.example.invalid/v1".into();
+        selected.auth_ref = Some("env:SYNTHETIC_IMPORT_PRIVATE".into());
+        let mut other = selected.clone();
+        other.model_id = "unselected-model".into();
+        source.model_profiles = vec![other, selected];
+        source.reported_token_limit = Some(999);
+        source.write_json(source.config_path()).unwrap();
+        (dir, source)
+    }
+
+    fn invoke(target: &Path, args: &[&str], expected: Option<&str>) {
+        let before = fs::read(target).unwrap();
+        let output = run(
+            &["config", "import-profile", target.to_str().unwrap()],
+            args,
+        );
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for marker in [
+                "private-import",
+                "SYNTHETIC_IMPORT_PRIVATE",
+                "private-argument",
+                "unselected-model",
+                "/temp/steerbox/",
+            ] {
+                assert!(!text.contains(marker), "import leaked fixture metadata");
+            }
+        }
+        if let Some(message) = expected {
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            assert!(output.stdout == message.as_bytes());
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+        }
+        if expected != Some("profile=imported\n") {
+            assert!(fs::read(target).unwrap() == before);
+        }
+    }
+
+    #[test]
+    fn busy_project_rejects_import_then_accepts_it_after_unlock() {
+        let (_dir, dest) = project();
+        assert!(run(&["init"], &[&dest.project_ref]).status.success());
+        let target = dest.config_path();
+        let lock = fs::File::create(dest.data_root.join("config.json.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let args = ["--template", RELAY, "--model", "relay-chat"];
+        invoke(&target, &args, None);
+        drop(lock);
+        invoke(&target, &args, Some("profile=imported\n"));
+        assert_no_staged_config(&dest);
+    }
+
+    #[test]
+    fn imports_only_selected_profile_into_empty_and_populated_projects() {
+        let (_source_dir, source) = template();
+        let template_path = source.config_path();
+        let original = fs::read(&template_path).unwrap();
+        let template = template_path.to_str().unwrap();
+        let args = ["--template", template, "--model", MODEL];
+        for populated in [false, true] {
+            let (_dir, mut expected) = project();
+            let mut init = vec![expected.project_ref.as_str()];
+            let seed = source.data_root.join("seed.json");
+            if populated {
+                let mut existing = RuntimeConfig::load(RELAY).unwrap();
+                existing.reported_token_limit = Some(123);
+                existing.write_json(&seed).unwrap();
+                init.extend(["--template", seed.to_str().unwrap()]);
+                expected.model_profiles = existing.model_profiles;
+                expected.reported_token_limit = Some(123);
+            }
+            assert!(run(&["init"], &init).status.success());
+            let target = expected.config_path();
+            assert!(RuntimeConfig::load(&target).unwrap() == expected);
+            invoke(&target, &args, Some("profile=imported\n"));
+            let mut actual = RuntimeConfig::load(&target).unwrap();
+            let selected = actual
+                .model_profiles
+                .iter()
+                .position(|p| p.model_id == MODEL)
+                .expect("selected profile was imported");
+            assert!(actual.model_profiles.remove(selected) == source.model_profiles[1]);
+            assert!(actual == expected);
+            invoke(&target, &args, Some("profile=unchanged\n"));
+            assert!(fs::read(&template_path).unwrap() == original);
+            assert_no_staged_config(&expected);
+        }
+    }
+
+    #[test]
+    fn rejects_conflicts_missing_models_and_invalid_arguments_without_writes() {
+        let (_source_dir, mut source) = template();
+        let (_dir, dest) = project();
+        let path = source.config_path();
+        let template = path.to_str().unwrap();
+        let target = dest.config_path();
+        assert!(run(&["init"], &[&dest.project_ref]).status.success());
+        for args in [
+            &["--template", template, "--model", "private-argument"][..],
+            &["--template", template],
+            &["--model", MODEL],
+            &["--template", template, "--model"],
+            &["--template", template, "--model", MODEL, "--model", MODEL],
+            &[
+                "--template",
+                template,
+                "--model",
+                MODEL,
+                "--template",
+                template,
+            ],
+            &["--template", template, "--model", MODEL, "--unknown"],
+        ] {
+            invoke(&target, args, None);
+        }
+        let args = ["--template", template, "--model", MODEL];
+        invoke(&target, &args, Some("profile=imported\n"));
+        source.model_profiles[1].endpoint =
+            "https://private-import-conflict.example.invalid/v1".into();
+        source.write_json(&path).unwrap();
+        invoke(&target, &args, None);
+        assert_no_staged_config(&dest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_destination_and_template_without_replacing_links() {
+        use std::os::unix::fs::symlink;
+
+        for link_target in [true, false] {
+            let (_source_dir, source) = template();
+            let (_dir, dest) = project();
+            assert!(run(&["init"], &[&dest.project_ref]).status.success());
+            let target = dest.config_path();
+            let template = source.config_path();
+            let original = fs::read(&template).unwrap();
+            let link = if link_target { &target } else { &template };
+            let backing = link.with_file_name("private-import-backing.json");
+            fs::rename(link, &backing).unwrap();
+            symlink(&backing, link).unwrap();
+            invoke(
+                &target,
+                &["--template", template.to_str().unwrap(), "--model", MODEL],
+                None,
+            );
+            assert!(fs::read_link(link).unwrap() == backing);
+            assert!(fs::read(&template).unwrap() == original);
+            assert_no_staged_config(&dest);
+        }
+    }
+}
+
 #[test]
 fn relay_template_initializes_a_new_project_and_passes_offline_preflight() {
     let source = RuntimeConfig::load(RELAY).unwrap();
@@ -167,6 +332,7 @@ fn assert_no_staged_config(config: &RuntimeConfig) {
     for entry in fs::read_dir(&config.data_root).unwrap() {
         let name = entry.unwrap().file_name();
         assert!(!name.to_string_lossy().starts_with(".config-"), "{name:?}");
+        assert!(!name.to_string_lossy().starts_with(".profile-"), "{name:?}");
     }
 }
 

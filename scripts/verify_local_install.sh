@@ -7,7 +7,11 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 tmp=$(mktemp -d /tmp/steerbox-install-XXXXXXXX)
 runtime=
 draft_runtime=
+import_runtime=
 cleanup() {
+    if [[ -n $import_runtime ]]; then
+        rm -rf -- "$import_runtime"
+    fi
     if [[ -n $draft_runtime ]]; then
         rm -rf -- "$draft_runtime"
     fi
@@ -52,6 +56,33 @@ cli runtime init "$project" --template "$template" >"$tmp/out" 2>"$tmp/err" || s
 grep -Fq 'unexpected init argument' "$tmp/err" || fail 'wrong runtime init error'
 [[ -z $(ls -A "$runtime") ]] || fail 'rejected runtime init wrote project files'
 printf 'runtime_init_extra_args=rejected exit=1 directory=empty\n'
+
+# Import the first profile into a default project, independently of template init.
+import_runtime=$(mktemp -d /temp/steerbox/install-import-XXXXXXXX)
+import_project=${import_runtime##*/}
+import_config="$import_runtime/config.json"
+cli init "$import_project"
+validation=$(cli config validate "$import_config")
+[[ $validation == "valid project=$import_project data_root=$import_runtime model_profiles=0" ]] || fail 'default project should have no profiles'
+import_args=(config import-profile "$import_config" --template "$template" --model relay-chat)
+result=$(cli "${import_args[@]}")
+[[ " $result " == *" profile=imported "* ]] || fail 'first profile import did not report imported'
+cp -a -- "$import_runtime" "$tmp/import-before"
+cp -a -- "$tmp/workspace" "$tmp/import-workspace-before"
+result=$(cli "${import_args[@]}")
+[[ " $result " == *" profile=unchanged "* ]] || fail 'repeated profile import did not report unchanged'
+diff -qr -- "$tmp/import-before" "$import_runtime" || fail 'repeated profile import changed the project'
+cli config profiles "$import_config" | jq -e '
+    length == 1 and .[0].model_id == "relay-chat" and .[0].credential_ref_configured == true
+' >/dev/null || fail 'expected exactly one imported relay-chat profile'
+diff -qr -- "$tmp/import-before" "$import_runtime" || fail 'listing imported profiles changed the project'
+result=$(cli loop preflight-markdown "$import_config" "$import_project" goal-import loop-import task-import \
+    relay-chat "Add a heading" "The synthetic README.md is empty." \
+    --workspace "$tmp/workspace" --path README.md)
+[[ $result == 'preflight=passed scope=markdown execution=disabled credentials=not_checked transport=not_checked history=not_checked' ]] || fail 'unexpected imported profile preflight result'
+diff -qr -- "$tmp/import-before" "$import_runtime" || fail 'import preflight changed the project'
+diff -qr -- "$tmp/import-workspace-before" "$tmp/workspace" || fail 'import checks changed the workspace'
+printf 'profile=imported repeat_profile=unchanged model=relay-chat preflight=passed content=unchanged\n'
 
 cli init "$project" --template "$template"
 validation=$(cli config validate "$config")

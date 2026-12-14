@@ -80,6 +80,23 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             init_project(project_ref.to_owned(), template)?;
         }
         (Some("config"), Some("profiles")) => profile_cli::profiles(args)?,
+        (Some("config"), Some("import-profile")) => {
+            let invalid = "expected config import-profile <config.json> --template <template.json> --model <id>";
+            let path = args.next().ok_or(invalid)?;
+            if args.next().as_deref() != Some("--template") {
+                return Err(invalid.into());
+            }
+            let template = args.next().ok_or(invalid)?;
+            if args.next().as_deref() != Some("--model") {
+                return Err(invalid.into());
+            }
+            let id = args.next().ok_or(invalid)?;
+            if args.next().is_some() || id.starts_with("--") || !profile_cli::safe_id(&id, true) {
+                return Err(invalid.into());
+            }
+            let changed = RuntimeConfig::import_profile(path.as_ref(), template.as_ref(), &id)?;
+            println!("profile={}", if changed { "imported" } else { "unchanged" });
+        }
         (Some("config"), Some("validate")) => {
             let path = args.next().ok_or("missing config path")?;
             let config = RuntimeConfig::load(path)?;
@@ -1076,6 +1093,9 @@ fn print_usage() {
     eprintln!("  steerbox recovery inspect <events.jsonl> [--state <state.json>] [--tools <tools.jsonl>] [--side-effects <side-effects.jsonl>]");
     eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative-path>");
     eprintln!("  steerbox init <project_ref> [--template <config.json>]");
+    eprintln!(
+        "  steerbox config import-profile <config.json> --template <template.json> --model <id>"
+    );
     eprintln!("  steerbox setup <project_ref> [--template <config.json>] (alias for init)");
     eprintln!("  steerbox runtime init <project_ref>");
     eprintln!("  steerbox config validate <config.json>");
