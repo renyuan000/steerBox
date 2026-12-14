@@ -173,6 +173,8 @@ steerbox execution summary <config.json> <loop_run_id> <task_run_id>
 分别索引工具、跟踪、检查点与副作用日志。每份 JSONL 从第一条非空记录开始编号为 1，
 先编号再筛选，空行不计入。引用用于定位当前日志中的记录，文件重排后需要重新查询。
 失败和证据不足的执行也能有引用，判断结果仍需检查 `status`。
+写后验证失败时，如果失败记录能关联同一步骤已完成的链接检查，
+`verification_sequence` 指向该检查。此引用用于诊断，历史结果仍为 `failed`。
 
 ## 复验当前产物
 

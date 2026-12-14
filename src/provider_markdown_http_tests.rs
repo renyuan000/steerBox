@@ -913,6 +913,15 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
         assert_eq!(check.event_type, "tool_call_completed");
         assert_eq!(check.payload["tool_id"], "markdown_link_check");
         assert!(sequence < failure.sequence_no.unwrap());
+        let summary =
+            steerbox::execution_query::provider_markdown_summary(&fixture.config, "loop", "task")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            summary.status,
+            steerbox::execution_query::MarkdownResultStatus::Failed
+        );
+        assert_eq!(summary.verification_sequence, Some(sequence));
         let history = snapshot(fixture.config.events_path().parent().unwrap());
         for bytes in history.values().flatten() {
             assert!(!String::from_utf8_lossy(bytes).contains("private-broken-"));

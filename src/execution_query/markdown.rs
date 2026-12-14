@@ -705,8 +705,38 @@ fn markdown_history(
     } else {
         MarkdownVerificationStatus::Unconfirmed
     };
+    // A failed link check still has a completed verifier event. Its sequence
+    // is diagnostic only and must never establish an artifact target.
+    let failed_verification = || {
+        let mut failures = events.iter().filter(|e| {
+            e.event_type == "model_action_failed" && e.payload["phase"] == "verification"
+        });
+        let failure = failures.next()?;
+        let step = failure.event_id.strip_suffix(":verification_failed")?;
+        let (_, failed) = event("model_action_failed", &failure.event_id)?;
+        let (write, started) = event("model_action_started", &format!("{step}:action_started"))?;
+        let (check, checked) = event(
+            "tool_call_completed",
+            &format!("{step}:verification:tool_completed"),
+        )?;
+        (failures.next().is_none()
+            && !verified
+            && started < checked
+            && checked < failed
+            && write.payload["tool_id"] == EDIT
+            && write.payload["action_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+            && failure.payload["action_id"] == write.payload["action_id"]
+            && failure.payload["tool_id"] == EDIT
+            && failure.payload["verification_sequence"].as_u64() == Some(checked)
+            && check.payload["tool_id"] == VERIFY)
+            .then_some(checked)
+    };
     let verification_sequence = if plan.is_some() && !feedback {
         explicit_verification
+    } else if verification_failed {
+        failed_verification()
     } else {
         native_verification
     };
