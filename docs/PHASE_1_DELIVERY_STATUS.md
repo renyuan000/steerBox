@@ -14,9 +14,19 @@
 六包均有可运行部分，仍需分别核对下列交付证据。包号不代表工作量。
 
 包 2 已支持[调用对账与任务估价](PROVIDER_PROTOCOL_MATRIX.md#中转成本与缓存计量)。
-停止写入后先用 `model-call coverage` 检查日志缺口，再用 `model-call usage --by-task`
-汇总已记录的成功和失败调用、估价及缓存命中率。即使缺口为零，仍需中转商账单和独立交付验收
+停止写入后用 `steerbox model-call usage "$config" --by-task --reconcile --prices call-prices.jsonl`
+同时检查事件缺口、估价和缓存命中率（`39472be`）。只有事件的任务也保留，证据不全时
+完整估价为空。即使缺口为零，仍需中转商账单和独立交付验收
 才能核算每个成功任务的实际成本。
+
+包 2–4 离线复验（代码基线 `39472be`）覆盖以下边界。
+
+- `bash scripts/verify_local_install.sh` 在独立目录安装并验证双模型配置。
+  未授权修正被拒，发送前取消时零调用、无切换、工作区不变（`9d0722c`）。
+- `cargo test --offline --locked --bin steerbox cross_protocol_draft` 覆盖备用请求已发、
+  响应尚未返回时暂停或取消，保留两笔已知用量且无写入（`fb36a21`）。
+- `cargo test --offline --locked --test task_usage_cli --test model_coverage_cli` 通过 25 项。
+  全量离线测试以 `--test-threads=1` 运行通过 1,701 项。真实中转和远程安装仍待验收。
 
 | 包 | 当前证据 | 剩余验收重点 |
 |---|---|---|
