@@ -665,6 +665,27 @@ impl ReadOnlyLoopController {
         &self.task_run
     }
 
+    pub(crate) fn inherit_repair_budget(
+        &mut self,
+        budget: ReportedTokenBudget,
+        parent_loop: &str,
+        parent_task: &str,
+    ) -> Result<(), LoopControllerError> {
+        if self.budget.model_calls_used != 0 || self.task_run.reported_token_budget.is_some() {
+            return Err(ReportedTokenBudgetError::EnableRejected.into());
+        }
+        let inherited_tokens = budget.known_total_tokens();
+        let limit = budget.limit();
+        self.task_run.reported_token_budget = Some(budget);
+        self.append_model_event(
+            "markdown_repair_claimed",
+            "step-1:repair_claimed",
+            json!({"parent_loop_run_id": parent_loop, "parent_task_run_id": parent_task,
+                "inherited_tokens": inherited_tokens, "limit": limit}),
+        )?;
+        Ok(())
+    }
+
     pub fn enable_reported_token_budget(&mut self, limit: u64) -> Result<(), LoopControllerError> {
         if self.budget.model_calls_used != 0 || self.task_run.reported_token_budget.is_some() {
             return Err(ReportedTokenBudgetError::EnableRejected.into());

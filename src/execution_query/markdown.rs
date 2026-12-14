@@ -132,6 +132,33 @@ struct MarkdownHistory {
     failed_target: Option<(String, String)>,
     failed_root_hash: Option<String>,
     failed_budget: Option<ReportedTokenBudget>,
+    owner: (String, String),
+}
+
+pub(crate) fn repair_budget(
+    config: &RuntimeConfig,
+    parent: (&str, &str),
+    owner: (&str, &str),
+    workspace: &Path,
+    relative: &str,
+    source: &str,
+) -> Option<ReportedTokenBudget> {
+    let history = markdown_history(config, parent.0, parent.1).ok()??;
+    let (_, expected) = history.failed_target.as_ref()?;
+    if history.owner.0 != owner.0
+        || history.owner.1 != owner.1
+        || workspace_content_hash(relative, source.as_bytes()) != *expected
+    {
+        return None;
+    }
+    let report = history.inspect(workspace, relative, true);
+    if report.artifact_status != MarkdownArtifactStatus::LinksFailed
+        || report.workspace_root_matches != Some(true)
+        || report.remaining_reported_tokens? == 0
+    {
+        return None;
+    }
+    history.failed_budget
 }
 
 /// Check the caller-selected workspace, not the identity of the original root.
@@ -1095,6 +1122,18 @@ fn markdown_history(
             .as_deref()
             .filter(|id| !id.trim().is_empty())?;
         if step != "step-1"
+            || has("markdown_repair_claimed")
+            || history.iter().any(|e| {
+                e.event_type == "markdown_repair_claimed"
+                    && (e.payload["parent_loop_run_id"] == loop_run_id
+                        || e.payload["parent_task_run_id"] == task_run_id)
+            })
+            || events.iter().any(|e| {
+                matches!(
+                    e.event_type.as_str(),
+                    "model_action_failed" | "workspace_recovery_required" | "file_change_recorded"
+                ) && e.attempt_id.as_deref() != Some(attempt)
+            })
             || correction
             || feedback
             || !consistent_calls()
@@ -1137,6 +1176,7 @@ fn markdown_history(
         failed_target,
         failed_root_hash,
         failed_budget,
+        owner: (project.to_owned(), goal.to_owned()),
     }))
 }
 
@@ -1171,6 +1211,7 @@ mod artifact_tests {
             failed_target: None,
             failed_root_hash: None,
             failed_budget: None,
+            owner: Default::default(),
         }
     }
 

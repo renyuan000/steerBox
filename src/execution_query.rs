@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod markdown;
+pub(crate) use markdown::repair_budget;
 pub use markdown::{
     diagnose_failed_markdown, provider_markdown_summary, verify_markdown_artifact,
     MarkdownArtifactReport, MarkdownArtifactStatus, MarkdownEvidenceCounts, MarkdownEvidenceRefs,

@@ -1331,3 +1331,124 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
         assert_request(&server.finish(), protocol);
     }
 }
+
+mod post_write_repair {
+    use super::*;
+
+    const BROKEN: &str = "[broken](missing.md)\n";
+    const ORIGINAL: (&str, &str) = ("loop", "task");
+    const CHILD: (&str, &str) = ("repair-loop", "repair-task");
+
+    fn failed_run() -> Fixture {
+        let mut fixture = Fixture::new(false);
+        fixture.config.reported_token_limit = Some(10);
+        fixture
+            .config
+            .write_json(fixture.config.config_path())
+            .unwrap();
+        let transport = SyntheticTransport::new(&fixture.workspace, BROKEN);
+        let sends = transport.sends.clone();
+        assert_eq!(
+            fixture.run(transport).unwrap_err().to_string(),
+            EXECUTION_FAILED
+        );
+        assert_eq!(sends.get(), 1);
+        assert_eq!(fixture.contents("README.md"), BROKEN);
+        fixture
+    }
+
+    fn repair(
+        fixture: &Fixture,
+        parent: (&str, &str),
+        child: (&str, &str),
+        replacement: &str,
+        expected_sends: usize,
+    ) -> Result<String, Box<dyn Error>> {
+        let current = fixture.contents("README.md");
+        let mut args = fixture.args();
+        args[3] = child.0.into();
+        args[4] = child.1.into();
+        args.extend([
+            "--repair-loop".into(),
+            parent.0.into(),
+            "--repair-task".into(),
+            parent.1.into(),
+            "--authorize-repair".into(),
+            "once".into(),
+            "--authorize-source-sha256".into(),
+            source_sha256(current.as_bytes()),
+        ]);
+        let mut transport = SyntheticTransport::new(&fixture.workspace, replacement);
+        transport.action["action"]["parameters"]["expected"] = json!(current);
+        let sends = transport.sends.clone();
+        let result = run_with(args.into_iter(), |prepared, _, events, calls| {
+            let outcome = execute(prepared, events, calls, transport, false)?;
+            let budget = outcome.reported_token_budget().unwrap();
+            assert_eq!(budget.known_total_tokens(), 10);
+            Ok(outcome)
+        });
+        assert_eq!(sends.get(), expected_sends);
+        if expected_sends == 0 {
+            assert_eq!(fixture.contents("README.md"), current);
+        }
+        result
+    }
+
+    #[test]
+    fn repair_completes_with_cumulative_usage() {
+        let fixture = failed_run();
+        assert_eq!(
+            repair(&fixture, ORIGINAL, CHILD, "fixed\n", 1).unwrap(),
+            "decision=CompleteLoop loop_status=Completed scope=markdown"
+        );
+        assert_eq!(fixture.contents("README.md"), "fixed\n");
+        let report = steerbox::execution_query::verify_markdown_artifact(
+            &fixture.config,
+            CHILD.0,
+            CHILD.1,
+            &fixture.workspace,
+            "README.md",
+        )
+        .unwrap();
+        assert!(report.verified);
+        let parent = steerbox::execution_query::provider_markdown_summary(
+            &fixture.config,
+            ORIGINAL.0,
+            ORIGINAL.1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parent.loop_status, LoopStatus::Failed);
+    }
+
+    #[test]
+    fn failed_repair_rejects_chaining_and_new_child_replay() {
+        let fixture = failed_run();
+        let broken_again = "[still broken](absent.md)\n";
+        assert_eq!(
+            repair(&fixture, ORIGINAL, CHILD, broken_again, 1)
+                .unwrap_err()
+                .to_string(),
+            EXECUTION_FAILED
+        );
+        assert_eq!(fixture.contents("README.md"), broken_again);
+        let next = ("next-loop", "next-task");
+        assert!(repair(&fixture, CHILD, next, "fixed\n", 0).is_err());
+
+        // Restore the original failed bytes so stale source cannot explain rejection.
+        fs::write(fixture.workspace.join("README.md"), BROKEN).unwrap();
+        let replay = ("replay-loop", "replay-task");
+        assert!(repair(&fixture, ORIGINAL, replay, "fixed\n", 0).is_err());
+    }
+
+    #[test]
+    fn current_limit_already_spent_blocks_repair_before_send() {
+        let mut fixture = failed_run();
+        fixture.config.reported_token_limit = Some(5);
+        fixture
+            .config
+            .write_json(fixture.config.config_path())
+            .unwrap();
+        assert!(repair(&fixture, ORIGINAL, CHILD, "fixed\n", 0).is_err());
+    }
+}

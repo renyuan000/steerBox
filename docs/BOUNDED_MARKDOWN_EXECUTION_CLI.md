@@ -13,6 +13,7 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   --workspace <absolute-path> --path <relative.md>...
   --authorize-markdown once [--authorize-source-sha256 <digest>]
   [--authorize-snapshot once]
+  [--repair-loop <parent_loop> --repair-task <parent_task> --authorize-repair once]
   [--authorize-feedback once | --authorize-draft-correction once] [--credential-source env]
 ```
 
@@ -158,6 +159,27 @@ EventLog/ModelCall/Checkpoint/SideEffect 审计和 State 投影；使用合成 b
 生成截断、声明长度大于正文的 HTTP 中断、验证失败后保留已发生编辑且不报成功。
 本片仍不是独立进程 CLI、TLS、真实供应商、真实凭据或 live mutation 验收；loopback
 明文 HTTP 仅由测试专用 transport builder 显式开启，生产 HTTPS 校验未放宽。
+
+## 写后单次修正
+
+适用于原运行单次调用已写入、链接验证失败，且当前仍有断链的情况。先运行
+`execution diagnose-markdown` 确认原工作区、路径、内容和剩余预算。核实原写入结果后，
+以相同项目和目标、新的 Loop 与 TaskRun ID 调用 `loop provider-markdown`，追加：
+
+```text
+--repair-loop <原Loop> --repair-task <原TaskRun> --authorize-repair once
+--authorize-markdown once --authorize-source-sha256 <当前失败文件的SHA256>
+```
+
+只允许一个文件，不能同时请求草案修正或反馈。当前文件将发给所选模型，可能产生费用。
+原运行和当前配置都须有 reported token 上限，取较小值，继承原用量。额度未知或耗尽不发送；
+单次响应仍可能超过剩余值。原运行保留失败状态，用新运行 ID 查询结果及复验产物。
+
+同一运行目录内，修正先独占创建子 Loop、子 TaskRun 和父 Loop 对应的
+`markdown-repair-*.claim`，再启动子运行并记录 `markdown_repair_claimed`。
+领取后取消、失败或崩溃不自动释放，不支持链式修正。部分领取可能占用新 ID；
+应核对事件、调用和工作区，不要删除领取文件重试。备份恢复须保留完整运行目录。
+这不是普通运行与修正之间的全局写锁，仍需避免其他写入者并发操作同一项目。
 
 ## 查询执行结果
 

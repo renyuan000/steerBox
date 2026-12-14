@@ -1108,6 +1108,7 @@ fn print_usage() {
     eprintln!("  steerbox loop provider-markdown <same scope arguments as preflight-markdown> --authorize-markdown once [--authorize-source-sha256 <digest>] [--authorize-snapshot once] [--authorize-feedback once | --authorize-draft-correction once] [--credential-source env]");
     eprintln!("    Snapshot capture requires --authorize-source-sha256 and stores a local copy of the original with restricted permissions.");
     eprintln!("    Draft correction requires --authorize-source-sha256, excludes feedback and may resend the source for an extra charge.");
+    eprintln!("    For one post-write repair add --repair-loop <parent_loop> --repair-task <parent_task> --authorize-repair once with fresh run IDs and --authorize-source-sha256; excludes feedback and draft correction.");
     eprintln!("    Authorizes only this one-shot Markdown scope; no persistent approval, retries or automatic rollback.");
     eprintln!("  steerbox dev markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <path> <expected> <replacement> <auto|ask|approved>");
 }

@@ -62,6 +62,7 @@ struct Arguments {
     source_digest: Option<String>,
     feedback: bool,
     draft_correction: bool,
+    repair: Option<(String, String)>,
     snapshot_once: bool,
 }
 
@@ -91,6 +92,9 @@ fn parse(
     let mut source_digest = None;
     let mut feedback = false;
     let mut draft_correction = false;
+    let mut repair_loop = None;
+    let mut repair_task = None;
+    let mut repair_authorized = false;
     let mut snapshot_once = false;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(invalid)?;
@@ -125,6 +129,11 @@ fn parse(
             "--authorize-draft-correction" if executing && !draft_correction && value == "once" => {
                 draft_correction = true;
             }
+            "--repair-loop" if executing && repair_loop.is_none() => repair_loop = Some(value),
+            "--repair-task" if executing && repair_task.is_none() => repair_task = Some(value),
+            "--authorize-repair" if executing && !repair_authorized && value == "once" => {
+                repair_authorized = true;
+            }
             "--authorize-snapshot" if executing && !snapshot_once && value == "once" => {
                 snapshot_once = true;
             }
@@ -152,6 +161,20 @@ fn parse(
     {
         return Err(invalid);
     }
+    let repair = match (repair_loop, repair_task, repair_authorized) {
+        (None, None, false) => None,
+        (Some(parent_loop), Some(parent_task), true)
+            if source_digest.is_some()
+                && !feedback
+                && !draft_correction
+                && [&parent_loop, &parent_task]
+                    .iter()
+                    .all(|id| !id.trim().is_empty() && !id.starts_with("--")) =>
+        {
+            Some((parent_loop, parent_task))
+        }
+        _ => return Err(invalid),
+    };
     Ok(Arguments {
         config_path,
         request,
@@ -161,6 +184,7 @@ fn parse(
         source_digest,
         feedback,
         draft_correction,
+        repair,
         snapshot_once,
     })
 }
@@ -298,6 +322,13 @@ fn run_with(
     let events = EventLog::open(&events_path).map_err(|_| EXECUTION_FAILED)?;
     let calls = ModelCallStore::open(config.model_calls_path()).map_err(|_| EXECUTION_FAILED)?;
     revalidate(&paths, &args.workspace, &events_path).map_err(|_| EXECUTION_FAILED)?;
+    let prepared = if let Some((parent_loop, parent_task)) = args.repair {
+        prepared
+            .with_repair_once(&config, &parent_loop, &parent_task)
+            .map_err(|_| SCOPE_FAILED)?
+    } else {
+        prepared
+    };
     let result = execute(prepared, args.credentials, events, calls);
     // Project actual events even on execution failure. Never retry the mutation.
     let projection = (|| -> Result<(), Box<dyn Error>> {
@@ -324,3 +355,78 @@ fn run_with(
 #[cfg(all(test, unix))]
 #[path = "provider_markdown_cli_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod repair_args_tests {
+    use super::*;
+
+    fn base() -> Vec<String> {
+        "config project goal loop task model objective observation --workspace /work --path README.md"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn repair() -> Vec<String> {
+        let mut args = base();
+        args.extend("--authorize-markdown once --repair-loop previous-loop --repair-task previous-task --authorize-repair once --authorize-source-sha256".split_whitespace().map(str::to_owned));
+        args.push("a".repeat(64));
+        args
+    }
+
+    #[test]
+    fn repair_accepts_snapshot_and_preserves_parent_ids() {
+        for snapshot in [false, true] {
+            let mut args = repair();
+            if snapshot {
+                args.extend(["--authorize-snapshot".into(), "once".into()]);
+            }
+            let parsed = parse(args.into_iter(), true).unwrap();
+            assert_eq!(parsed.snapshot_once, snapshot);
+            assert_eq!(
+                parsed.repair,
+                Some(("previous-loop".into(), "previous-task".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn repair_requires_each_flag_once_and_rejects_preflight() {
+        for flag in [
+            "--repair-loop",
+            "--repair-task",
+            "--authorize-repair",
+            "--authorize-markdown",
+            "--authorize-source-sha256",
+        ] {
+            let mut args = repair();
+            let pos = args.iter().position(|arg| arg == flag).unwrap();
+            let pair: Vec<_> = args.drain(pos..pos + 2).collect();
+            assert!(parse(args.into_iter(), true).is_err(), "missing {flag}");
+            assert!(parse(repair().into_iter().chain(pair.clone()), true).is_err());
+            assert!(parse(base().into_iter().chain(pair), false).is_err());
+        }
+    }
+
+    #[test]
+    fn repair_rejects_invalid_values_and_incompatible_modes() {
+        for (flag, value) in [
+            ("--repair-loop", " "),
+            ("--repair-task", ""),
+            ("--authorize-repair", "always"),
+            ("--authorize-source-sha256", "bad"),
+        ] {
+            let mut args = repair();
+            let pos = args.iter().position(|arg| arg == flag).unwrap();
+            args[pos + 1] = value.into();
+            assert!(parse(args.into_iter(), true).is_err(), "{flag}");
+        }
+        for pair in [
+            ["--path", "OTHER.md"],
+            ["--authorize-feedback", "once"],
+            ["--authorize-draft-correction", "once"],
+        ] {
+            assert!(parse(repair().into_iter().chain(pair.map(String::from)), true).is_err());
+        }
+    }
+}

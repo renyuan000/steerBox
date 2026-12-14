@@ -191,6 +191,7 @@ pub struct BoundedMarkdownProviderRun {
     workspace_identity: markdown_paths::MarkdownWorkspaceIdentity,
     source_digest: Option<String>,
     snapshot_once: bool,
+    repair: Option<(RuntimeConfig, String, String)>,
 }
 
 impl ForegroundProviderRun {
@@ -295,6 +296,7 @@ impl ForegroundProviderRun {
             workspace_identity,
             source_digest: source_digest.map(str::to_owned),
             snapshot_once: false,
+            repair: None,
         })
     }
 
@@ -1008,6 +1010,27 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for FeedbackAdapter<'_, A> {
 }
 
 impl BoundedMarkdownProviderRun {
+    pub fn with_repair_once(
+        mut self,
+        config: &RuntimeConfig,
+        parent_loop: &str,
+        parent_task: &str,
+    ) -> Result<Self, ProviderRunError> {
+        let request = &self.inner.request;
+        if self.repair.is_some()
+            || self.source_digest.is_none()
+            || parent_loop.trim().is_empty()
+            || parent_task.trim().is_empty()
+            || request.loop_run_id == parent_loop
+            || request.task_run_id == parent_task
+            || config.reported_token_limit != self.inner.reported_token_limit
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        self.repair = Some((config.clone(), parent_loop.into(), parent_task.into()));
+        Ok(self)
+    }
+
     pub fn with_snapshot_once(mut self) -> Result<Self, ProviderRunError> {
         if self.source_digest.is_none() || self.snapshot_once {
             return Err(ProviderRunError::InvalidRequest);
@@ -1150,6 +1173,7 @@ impl BoundedMarkdownProviderRun {
             feedback,
             correction,
             snapshot_once,
+            repair,
             ..
         } = self;
         let tool_calls_path = tool_call_store_path(events.path());
@@ -1157,6 +1181,39 @@ impl BoundedMarkdownProviderRun {
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         paths.revalidate()?;
         reject_reused_run_identity(&events, &model_calls, &inner.request)?;
+        let inherited = if let Some((config, parent_loop, parent_task)) = repair {
+            if feedback.is_some()
+                || correction.is_some()
+                || events.path() != config.events_path()
+                || model_calls.storage_paths()[0] != config.model_calls_path()
+                || run.checkpoint_path != config.checkpoints_path()
+                || run.trace_path != config.traces_path()
+                || run.side_effect_path != config.side_effects_path()
+            {
+                return Err(ProviderRunError::InvalidRequest);
+            }
+            let source = authorized_markdown_source(
+                &run,
+                source_digest
+                    .as_deref()
+                    .ok_or(ProviderRunError::InvalidRequest)?,
+            )?;
+            let request = &inner.request;
+            let budget = crate::execution_query::repair_budget(
+                &config,
+                (&parent_loop, &parent_task),
+                (&request.project_id, &request.goal_id),
+                &run.workspace,
+                &run.allowed_paths[0],
+                &source,
+            )
+            .ok_or(ProviderRunError::InvalidRequest)?;
+            paths.revalidate()?;
+            claim_markdown_repair(events.path(), &parent_loop, request)?;
+            Some((budget, parent_loop, parent_task))
+        } else {
+            None
+        };
         if (feedback.is_some() || correction.is_some())
             && model_calls
                 .contains_run_identity(
@@ -1203,7 +1260,12 @@ impl BoundedMarkdownProviderRun {
         if snapshot_once {
             controller = controller.with_expected_snapshot_store(snapshot_root);
         }
-        configure_reported_token_budget(&mut controller, inner.reported_token_limit)?;
+        let authorization = if let Some((budget, parent_loop, parent_task)) = inherited {
+            controller.inherit_repair_budget(budget, &parent_loop, &parent_task)
+        } else {
+            configure_reported_token_budget(&mut controller, inner.reported_token_limit)?;
+            Ok(())
+        };
         let adapter = MarkdownBoundAdapter {
             inner: adapter,
             config: &run,
@@ -1228,7 +1290,9 @@ impl BoundedMarkdownProviderRun {
             objective: request.objective,
             observation: request.observation,
         };
-        let decision = if let Some(correction) = correction {
+        let decision = if let Err(error) = authorization {
+            Err(error)
+        } else if let Some(correction) = correction {
             controller.authorize_markdown_draft_correction().and_then(|()| {
                 match controller.run_markdown_draft(
                     &adapter, edit_request, &inner.prompt, &inner.route, &runtime, "step-1",
@@ -1336,6 +1400,76 @@ impl BoundedMarkdownProviderRun {
         }
         Err(original_error)
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn concurrent_repair_claims_have_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    let barrier = std::sync::Barrier::new(2);
+    let claim = |child: &str| {
+        barrier.wait();
+        claim_markdown_repair(
+            &events,
+            "parent",
+            &ProviderRunRequest {
+                project_id: "project".into(),
+                goal_id: "goal".into(),
+                loop_run_id: child.into(),
+                task_run_id: child.into(),
+                model_id: "model".into(),
+                objective: "repair".into(),
+                observation: "broken".into(),
+            },
+        )
+        .is_ok()
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| claim("first"));
+        let second = scope.spawn(|| claim("second"));
+        assert_ne!(first.join().unwrap(), second.join().unwrap());
+    });
+}
+
+fn claim_markdown_repair(
+    events: &std::path::Path,
+    parent_loop: &str,
+    request: &ProviderRunRequest,
+) -> Result<(), ProviderRunError> {
+    use crate::audit_store::AuditParent;
+    use std::io::Write;
+    // One durable slot per original loop, independent of the new run IDs.
+    // Never remove it after an ambiguous write, crash or transport failure.
+    let child = Sha256::digest(request.loop_run_id.as_bytes());
+    for (kind, id) in [
+        ("loop", request.loop_run_id.as_str()),
+        ("task", request.task_run_id.as_str()),
+        ("parent", parent_loop),
+    ] {
+        let key = Sha256::digest(id.as_bytes());
+        let path = events.with_file_name(format!("markdown-repair-{kind}-{key:x}.claim"));
+        if kind == "parent" {
+            let prior = events.with_file_name(format!("markdown-repair-loop-{key:x}.claim"));
+            if prior
+                .try_exists()
+                .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
+            {
+                return Err(ProviderRunError::DuplicateRunIdentity);
+            }
+        }
+        let parent = AuditParent::open(&path, false)
+            .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
+            .ok_or(ProviderRunError::RunHistoryUnavailable)?;
+        let mut claim = parent
+            .open_create_new()
+            .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
+        writeln!(claim, "{child:x}")
+            .and_then(|_| claim.sync_all())
+            .and_then(|_| parent.sync_directory())
+            .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
+    }
+    Ok(())
 }
 
 fn reject_reused_run_identity(
