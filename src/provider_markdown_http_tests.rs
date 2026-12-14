@@ -1357,13 +1357,7 @@ mod post_write_repair {
         fixture
     }
 
-    fn repair(
-        fixture: &Fixture,
-        parent: (&str, &str),
-        child: (&str, &str),
-        replacement: &str,
-        expected_sends: usize,
-    ) -> Result<String, Box<dyn Error>> {
+    fn repair_args(fixture: &Fixture, parent: (&str, &str), child: (&str, &str)) -> Vec<String> {
         let current = fixture.contents("README.md");
         let mut args = fixture.args();
         args[3] = child.0.into();
@@ -1378,6 +1372,18 @@ mod post_write_repair {
             "--authorize-source-sha256".into(),
             source_sha256(current.as_bytes()),
         ]);
+        args
+    }
+
+    fn repair(
+        fixture: &Fixture,
+        parent: (&str, &str),
+        child: (&str, &str),
+        replacement: &str,
+        expected_sends: usize,
+    ) -> Result<String, Box<dyn Error>> {
+        let current = fixture.contents("README.md");
+        let args = repair_args(fixture, parent, child);
         let mut transport = SyntheticTransport::new(&fixture.workspace, replacement);
         transport.action["action"]["parameters"]["expected"] = json!(current);
         let sends = transport.sends.clone();
@@ -1392,6 +1398,167 @@ mod post_write_repair {
             assert_eq!(fixture.contents("README.md"), current);
         }
         result
+    }
+
+    #[test]
+    fn repair_across_processes() {
+        use std::process::{Command, Stdio};
+        const MODE: &str = "STEERBOX_TEST_REPAIR_STAGE";
+        struct ExitBeforeSend(Rc<Cell<usize>>);
+        impl ProgressSink for ExitBeforeSend {
+            fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+                if event.subject == ProgressSubject::Model
+                    && event.status == ProgressStatus::Started
+                {
+                    assert_eq!(self.0.get(), 0);
+                    std::process::exit(41);
+                }
+                Ok(())
+            }
+        }
+        if let Ok(stage) = std::env::var(MODE) {
+            let args: Vec<String> = serde_json::from_reader(std::io::stdin()).unwrap();
+            let workspace = std::env::current_dir().unwrap().join("workspace");
+            let initial = stage == "initial";
+            let mut transport =
+                SyntheticTransport::new(&workspace, if initial { BROKEN } else { "fixed\n" });
+            if !initial {
+                transport.action["action"]["parameters"]["expected"] = json!(BROKEN);
+            }
+            let sends = transport.sends.clone();
+            let result = run_with(args.into_iter(), |prepared, _, events, calls| {
+                if stage == "interrupt" {
+                    return prepared.run_with_transport(
+                        transport,
+                        events,
+                        calls,
+                        ExitBeforeSend(sends.clone()),
+                    );
+                }
+                let outcome = execute(prepared, events, calls, transport, false)?;
+                assert_eq!(
+                    outcome
+                        .reported_token_budget()
+                        .unwrap()
+                        .known_total_tokens(),
+                    10
+                );
+                Ok(outcome)
+            });
+            assert_eq!(sends.get(), usize::from(stage != "replay"));
+            match stage.as_str() {
+                "initial" | "replay" => {
+                    assert_eq!(result.unwrap_err().to_string(), EXECUTION_FAILED)
+                }
+                "complete" => assert_eq!(
+                    result.unwrap(),
+                    "decision=CompleteLoop loop_status=Completed scope=markdown"
+                ),
+                _ => panic!("expected abrupt exit before send"),
+            }
+            // A zero-test filter must not look like a successful child.
+            std::process::exit(42);
+        }
+
+        for stage in ["complete", "interrupt"] {
+            let mut fixture = Fixture::new(false);
+            let run = |stage: &str, args: Vec<String>| {
+                let mut process = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "provider_markdown_cli::tests::http_tests::post_write_repair::repair_across_processes"])
+                    .current_dir(fixture._directory.path())
+                    .env_clear()
+                    .env(MODE, stage)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn().unwrap();
+                serde_json::to_writer(process.stdin.take().unwrap(), &args).unwrap();
+                assert_eq!(
+                    process.wait().unwrap().code(),
+                    Some(if stage == "interrupt" { 41 } else { 42 })
+                );
+            };
+            fixture.config.reported_token_limit = Some(10);
+            fixture
+                .config
+                .write_json(fixture.config.config_path())
+                .unwrap();
+            run("initial", fixture.args());
+            assert_eq!(fixture.contents("README.md"), BROKEN);
+            fixture.config.reported_token_limit = Some(20);
+            fixture
+                .config
+                .write_json(fixture.config.config_path())
+                .unwrap();
+            run(stage, repair_args(&fixture, ORIGINAL, CHILD));
+            let events = EventLog::open(fixture.config.events_path())
+                .unwrap()
+                .read_all()
+                .unwrap();
+            let child: Vec<_> = events
+                .iter()
+                .filter(|e| e.loop_run_id.as_deref() == Some(CHILD.0))
+                .collect();
+            let claim = child
+                .iter()
+                .find(|e| e.event_type == "markdown_repair_claimed")
+                .unwrap();
+            assert_eq!(claim.payload["inherited_tokens"], 5);
+            assert_eq!(claim.payload["limit"], 10);
+            assert_eq!(claim.payload["parent_loop_run_id"], ORIGINAL.0);
+            assert_eq!(claim.payload["parent_task_run_id"], ORIGINAL.1);
+            if stage == "complete" {
+                assert_eq!(fixture.contents("README.md"), "fixed\n");
+                assert!(
+                    steerbox::execution_query::verify_markdown_artifact(
+                        &fixture.config,
+                        CHILD.0,
+                        CHILD.1,
+                        &fixture.workspace,
+                        "README.md"
+                    )
+                    .unwrap()
+                    .verified
+                );
+                fs::write(fixture.workspace.join("README.md"), BROKEN).unwrap();
+            } else {
+                assert!(!child.iter().any(|e| matches!(
+                    e.event_type.as_str(),
+                    "model_call_started" | "loop_completed" | "loop_failed"
+                )));
+            }
+            assert_eq!(fixture.contents("README.md"), BROKEN);
+            let before = snapshot(fixture._directory.path());
+            run(
+                "replay",
+                repair_args(&fixture, ORIGINAL, ("retry-loop", "retry-task")),
+            );
+            let after = snapshot(fixture._directory.path());
+            // Rejected execution still projects the previous process's durable events.
+            let state = StateStore::load(fixture.config.state_path()).unwrap();
+            assert_eq!(state, StateStore::rebuild(&events).unwrap());
+            assert_eq!(
+                state.loop_run(ORIGINAL.0).unwrap().status,
+                LoopStatus::Failed
+            );
+            assert_eq!(
+                state.loop_run(CHILD.0).unwrap().status,
+                if stage == "interrupt" {
+                    LoopStatus::Running
+                } else {
+                    LoopStatus::Completed
+                }
+            );
+            assert_eq!(
+                after.keys().collect::<Vec<_>>(),
+                before.keys().collect::<Vec<_>>()
+            );
+            for (path, contents) in before {
+                if stage == "interrupt" && path == fixture.config.state_path() {
+                    continue;
+                }
+                assert!(after[&path] == contents, "{stage}: changed {path:?}");
+            }
+        }
     }
 
     #[test]
