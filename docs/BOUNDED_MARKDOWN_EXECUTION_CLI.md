@@ -12,6 +12,7 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   <loop_run_id> <task_run_id> <model_id> <objective> <observation>
   --workspace <absolute-path> --path <relative.md>...
   --authorize-markdown once [--authorize-source-sha256 <digest>]
+  [--authorize-snapshot once]
   [--authorize-feedback once | --authorize-draft-correction once] [--credential-source env]
 ```
 
@@ -110,8 +111,12 @@ store 打开或锁查询可能产生运行文件，故实际 run 不承诺零磁
 
 controller 的 expected/replacement 与 checkpoint hash 上限为 2 MiB；Markdown tool
 verifier 完整读取至多 2 MiB 并严格拒绝无效 UTF-8，不验证 16 KiB 展示前缀后报成功。
-`read_file` 的 16 KiB 展示截断和独立 snapshot 的 1 MiB 限额不变；本片不自动接入
-snapshot、restore 或 rollback。限制及 hash 域见 `BOUNDED_MARKDOWN_RUNTIME_GATES.md`。
+`read_file` 的 16 KiB 展示截断和独立 snapshot 的 1 MiB 限额不变。
+对已用 `--authorize-source-sha256` 授权的单文件，加 `--authorize-snapshot once` 可在写前
+保存一份原文。快照存放在事件日志同级的私有 `markdown-snapshots/` 目录，包含完整原文。
+捕获失败或原文已换版时，执行会在写入前停止。启用快照时，替换内容也须在 1 MiB
+恢复读取上限内。操作结束后快照保留。恢复需要独立授权和恢复入口。
+限制及 hash 域见 `BOUNDED_MARKDOWN_RUNTIME_GATES.md`。
 
 运行结束后，CLI 在写 StateStore 派生投影前重新检查目的地和 runtime/workspace 隔离；
 投影由实际事件重建，不是持久 TaskRun/Attempt、预算或授权恢复。

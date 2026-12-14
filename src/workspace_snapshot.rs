@@ -129,6 +129,25 @@ impl WorkspaceSnapshotStore {
             goal,
             relative_path,
             snapshot_id,
+            None,
+            &mut RealSnapshotIo,
+        )
+    }
+
+    pub(crate) fn capture_matching(
+        &self,
+        workspace: &Path,
+        goal: &GoalContract,
+        relative_path: &str,
+        snapshot_id: &str,
+        expected: &str,
+    ) -> Result<SnapshotMetadata, SnapshotError> {
+        self.capture_with_io(
+            workspace,
+            goal,
+            relative_path,
+            snapshot_id,
+            Some(expected),
             &mut RealSnapshotIo,
         )
     }
@@ -139,6 +158,7 @@ impl WorkspaceSnapshotStore {
         goal: &GoalContract,
         relative_path: &str,
         snapshot_id: &str,
+        expected: Option<&str>,
         io: &mut impl SnapshotIo,
     ) -> Result<SnapshotMetadata, SnapshotError> {
         supported_platform()?;
@@ -151,6 +171,9 @@ impl WorkspaceSnapshotStore {
         let root = self.checked_root(&binding, snapshot_id, true)?;
         io.root_opened();
         let contents = read_text(&target, MAX_SNAPSHOT_BYTES, false)?;
+        if expected.is_some_and(|expected| contents != expected) {
+            return Err(SnapshotError::CurrentHashMismatch);
+        }
         let metadata = SnapshotMetadata {
             schema_version: 1,
             snapshot_id: snapshot_id.into(),

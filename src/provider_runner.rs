@@ -188,6 +188,7 @@ pub struct BoundedMarkdownProviderRun {
     run: BoundedMarkdownRunConfig,
     workspace_identity: markdown_paths::MarkdownWorkspaceIdentity,
     source_digest: Option<String>,
+    snapshot_once: bool,
 }
 
 impl ForegroundProviderRun {
@@ -291,6 +292,7 @@ impl ForegroundProviderRun {
             run,
             workspace_identity,
             source_digest: source_digest.map(str::to_owned),
+            snapshot_once: false,
         })
     }
 
@@ -992,6 +994,14 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for FeedbackAdapter<'_, A> {
 }
 
 impl BoundedMarkdownProviderRun {
+    pub fn with_snapshot_once(mut self) -> Result<Self, ProviderRunError> {
+        if self.source_digest.is_none() || self.snapshot_once {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        self.snapshot_once = true;
+        Ok(self)
+    }
+
     /// Permit one more proposal for the exact source, before any write.
     pub fn with_draft_correction_once(
         mut self,
@@ -1125,9 +1135,11 @@ impl BoundedMarkdownProviderRun {
             source_digest,
             feedback,
             correction,
+            snapshot_once,
             ..
         } = self;
         let tool_calls_path = tool_call_store_path(events.path());
+        let snapshot_root = events.path().with_file_name("markdown-snapshots");
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         paths.revalidate()?;
         reject_reused_run_identity(&events, &model_calls, &inner.request)?;
@@ -1172,6 +1184,9 @@ impl BoundedMarkdownProviderRun {
         .with_command_inbox(inbox)
         .with_checkpoint_store(&run.checkpoint_path)
         .with_audit_stores(&run.trace_path, &run.side_effect_path);
+        if snapshot_once {
+            controller = controller.with_expected_snapshot_store(snapshot_root);
+        }
         configure_reported_token_budget(&mut controller, inner.reported_token_limit)?;
         let adapter = MarkdownBoundAdapter {
             inner: adapter,

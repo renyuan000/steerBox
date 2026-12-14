@@ -246,6 +246,7 @@ pub struct ReadOnlyLoopController {
     side_effect_ledger: Option<SideEffectLedger>,
     tool_call_store: Option<ToolCallRecordStore>,
     snapshot_store: Option<WorkspaceSnapshotStore>,
+    snapshot_requires_expected: bool,
     snapshot_bindings: HashMap<String, SnapshotBinding>,
     model_call_store: Option<ModelCallStore>,
     approval_store: Option<ApprovalStore>,
@@ -491,6 +492,7 @@ impl ReadOnlyLoopController {
             side_effect_ledger: None,
             tool_call_store: None,
             snapshot_store: None,
+            snapshot_requires_expected: false,
             snapshot_bindings: HashMap::new(),
             model_call_store: None,
             approval_store: None,
@@ -954,6 +956,12 @@ impl ReadOnlyLoopController {
     pub fn with_snapshot_store(mut self, root: impl Into<std::path::PathBuf>) -> Self {
         self.snapshot_store = Some(WorkspaceSnapshotStore::open(root));
         self
+    }
+
+    pub(crate) fn with_expected_snapshot_store(self, root: impl Into<std::path::PathBuf>) -> Self {
+        let mut controller = self.with_snapshot_store(root);
+        controller.snapshot_requires_expected = true;
+        controller
     }
 
     /// Restore a controller-bound snapshot through the same policy, approval,
@@ -4288,9 +4296,26 @@ impl ReadOnlyLoopController {
         let snapshot = if let Some(snapshot_store) = self.snapshot_store.clone() {
             let snapshot_id =
                 controller_snapshot_id(&self.loop_run.loop_run_id, &step_id, &action.action_id);
-            let metadata = snapshot_store
-                .capture(workspace, &self.goal, relative_path, &snapshot_id)
-                .map_err(|error| LoopControllerError::WorkspaceSnapshot(error.to_string()))?;
+            let expected = action.parameters["expected"].as_str().ok_or_else(|| {
+                LoopControllerError::WorkspaceToolExecution("missing expected content".into())
+            })?;
+            let metadata = if self.snapshot_requires_expected {
+                if replacement.len() > crate::workspace_snapshot::MAX_SNAPSHOT_BYTES {
+                    return Err(LoopControllerError::WorkspaceSnapshot(
+                        "replacement exceeds snapshot restore limit".into(),
+                    ));
+                }
+                snapshot_store.capture_matching(
+                    workspace,
+                    &self.goal,
+                    relative_path,
+                    &snapshot_id,
+                    expected,
+                )
+            } else {
+                snapshot_store.capture(workspace, &self.goal, relative_path, &snapshot_id)
+            }
+            .map_err(|error| LoopControllerError::WorkspaceSnapshot(error.to_string()))?;
             self.append_model_event(
                 "workspace_snapshot_captured",
                 &format!("{step_id}:snapshot_captured"),
@@ -4309,6 +4334,18 @@ impl ReadOnlyLoopController {
             .as_ref()
             .map(|(snapshot_id, _)| snapshot_id.clone());
         let before_hash = workspace_file_hash(workspace, relative_path)?;
+        if self.snapshot_requires_expected
+            && snapshot.is_some()
+            && action.parameters["expected"]
+                .as_str()
+                .is_some_and(|expected| {
+                    workspace_content_hash(relative_path, expected.as_bytes()) != before_hash
+                })
+        {
+            return Err(LoopControllerError::WorkspaceSnapshot(
+                "workspace changed after snapshot capture".into(),
+            ));
+        }
         let mut checkpoint_side_effect_refs = vec![format!("{step_id}:side-effect")];
         if let Some(snapshot_id) = &snapshot_id {
             checkpoint_side_effect_refs.push(format!("snapshot:{snapshot_id}"));

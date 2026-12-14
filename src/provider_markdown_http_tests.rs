@@ -871,6 +871,124 @@ fn real_http_interrupted_markdown_body_never_mutates_or_retries() {
 }
 
 #[test]
+fn real_http_markdown_snapshot_survives_post_write_verification_failure() {
+    const ORIGINAL: &str = "# Synthetic snapshot source\r\nQuoted \"text\"\r\n";
+    const REPLACEMENT: &str = "after\n[broken](missing-snapshot-test.md)\n";
+    for protocol in PROTOCOLS {
+        let mut fixture = prepare_fixture(protocol);
+        fs::write(fixture.workspace.join("README.md"), ORIGINAL).unwrap();
+        let server = LocalServer::new(response(&fixture, protocol, REPLACEMENT, false), false);
+        configure_http(&mut fixture, &server.endpoint);
+        let mut args = http_args(&fixture);
+        args.extend([
+            "--authorize-snapshot".into(),
+            "once".into(),
+            "--authorize-source-sha256".into(),
+            source_sha256(ORIGINAL.as_bytes()),
+        ]);
+
+        assert_eq!(
+            run_http_args(args, protocol).unwrap_err().to_string(),
+            EXECUTION_FAILED
+        );
+        assert_eq!(fixture.contents("README.md"), REPLACEMENT);
+        assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+        assert_state(&fixture, LoopStatus::Failed, false);
+        let events_path = fixture.config.events_path();
+        let events = EventLog::open(&events_path).unwrap().read_all().unwrap();
+        let captured = events
+            .iter()
+            .find(|event| event.event_type == "workspace_snapshot_captured")
+            .unwrap();
+        let write_started = events
+            .iter()
+            .find(|event| event.event_type == "model_action_started")
+            .unwrap();
+        assert_eq!(write_started.payload["tool_id"], "edit_markdown");
+        assert!(captured.sequence_no.unwrap() < write_started.sequence_no.unwrap());
+        assert_eq!(captured.payload["relative_path"], "README.md");
+        assert!(captured.payload.get("contents").is_none());
+        let id = captured.payload["snapshot_id"].as_str().unwrap();
+        let recovery = events
+            .iter()
+            .find(|event| event.event_type == "workspace_recovery_required")
+            .unwrap();
+        assert_eq!(recovery.payload["recovery_action"], "restore_required");
+        assert_eq!(recovery.payload["snapshot_id"], id);
+
+        let root = events_path.with_file_name("markdown-snapshots");
+        let records = fs::read_dir(root)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].file_name().to_str().unwrap(),
+            format!("{id}.json")
+        );
+        let record: Value = serde_json::from_slice(&fs::read(records[0].path()).unwrap()).unwrap();
+        assert_eq!(record["contents"], ORIGINAL);
+        assert_eq!(record["metadata"]["snapshot_id"], id);
+        assert_eq!(record["metadata"]["relative_path"], "README.md");
+        assert_request(&server.finish(), protocol);
+    }
+}
+
+#[test]
+fn real_http_markdown_snapshot_requires_source_sha256_and_capture_failure_blocks_write() {
+    for protocol in PROTOCOLS {
+        let mut fixture = prepare_fixture(protocol);
+        let root = fixture
+            .config
+            .events_path()
+            .with_file_name("markdown-snapshots");
+        let blocked_root = root.clone();
+        let server = LocalServer::scripted_with_check(
+            vec![response(&fixture, protocol, "must not be written\n", false)],
+            false,
+            move || fs::write(&blocked_root, b"synthetic capture obstacle").unwrap(),
+        );
+        configure_http(&mut fixture, &server.endpoint);
+        let mut args = http_args(&fixture);
+        args.extend(["--authorize-snapshot".into(), "once".into()]);
+        let before = snapshot(fixture._directory.path());
+        assert_eq!(
+            run_http_args(args.clone(), protocol)
+                .unwrap_err()
+                .to_string(),
+            "invalid provider-markdown arguments"
+        );
+        assert_eq!(server.request_count(), 0);
+        assert_eq!(snapshot(fixture._directory.path()), before);
+
+        args.extend([
+            "--authorize-source-sha256".into(),
+            source_sha256(fixture.contents("README.md").as_bytes()),
+        ]);
+        let workspace_before = snapshot(&fixture.workspace);
+        assert_eq!(
+            run_http_args(args, protocol).unwrap_err().to_string(),
+            EXECUTION_FAILED
+        );
+        assert_eq!(snapshot(&fixture.workspace), workspace_before);
+        assert_eq!(fs::read(root).unwrap(), b"synthetic capture obstacle");
+        assert!(!fixture.config.checkpoints_path().exists());
+        assert!(!fixture.config.side_effects_path().exists());
+        assert!(!fixture.config.tool_calls_path().exists());
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert!(events.iter().all(|event| !matches!(
+            event.event_type.as_str(),
+            "workspace_snapshot_captured" | "model_action_started"
+        )));
+        assert_state(&fixture, LoopStatus::Failed, false);
+        assert_request(&server.finish(), protocol);
+    }
+}
+
+#[test]
 fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_success() {
     use steerbox::execution_query::{
         diagnose_failed_markdown, provider_markdown_summary, verify_markdown_artifact,

@@ -62,6 +62,7 @@ struct Arguments {
     source_digest: Option<String>,
     feedback: bool,
     draft_correction: bool,
+    snapshot_once: bool,
 }
 
 fn parse(
@@ -90,6 +91,7 @@ fn parse(
     let mut source_digest = None;
     let mut feedback = false;
     let mut draft_correction = false;
+    let mut snapshot_once = false;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(invalid)?;
         match flag.as_str() {
@@ -123,6 +125,9 @@ fn parse(
             "--authorize-draft-correction" if executing && !draft_correction && value == "once" => {
                 draft_correction = true;
             }
+            "--authorize-snapshot" if executing && !snapshot_once && value == "once" => {
+                snapshot_once = true;
+            }
             "--credential-source" if executing && credentials.is_none() && value == "env" => {
                 credentials = Some(CliCredentialResolver::Environment);
             }
@@ -143,6 +148,7 @@ fn parse(
         || (executing && !authorized)
         || (source_digest.is_some() && paths.len() != 1)
         || (draft_correction && (source_digest.is_none() || feedback))
+        || (snapshot_once && source_digest.is_none())
     {
         return Err(invalid);
     }
@@ -155,6 +161,7 @@ fn parse(
         source_digest,
         feedback,
         draft_correction,
+        snapshot_once,
     })
 }
 
@@ -271,6 +278,11 @@ fn run_with(
         prepared
             .with_draft_correction_once(&config)
             .map_err(|_| SCOPE_FAILED)?
+    } else {
+        prepared
+    };
+    let prepared = if args.snapshot_once {
+        prepared.with_snapshot_once().map_err(|_| SCOPE_FAILED)?
     } else {
         prepared
     };

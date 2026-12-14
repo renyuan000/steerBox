@@ -58,6 +58,7 @@ fn capture_uses_pinned_store_after_root_path_replacement() {
             &f.goal,
             "README.md",
             "one",
+            None,
             &mut ReplaceRoot(&f),
         )
         .unwrap();
@@ -152,7 +153,7 @@ fn assert_pinned_cleanup(stage: FailureStage) {
         calls: Vec::new(),
     };
     let error = WorkspaceSnapshotStore::open(&f.root)
-        .capture_with_io(&f.workspace, &f.goal, "README.md", "one", &mut io)
+        .capture_with_io(&f.workspace, &f.goal, "README.md", "one", None, &mut io)
         .unwrap_err();
     assert_eq!(
         error,
@@ -220,6 +221,7 @@ fn cleanup_failure_preserves_the_original_persistence_error() {
             &f.goal,
             "README.md",
             "one",
+            None,
             &mut FailCleanup(&f),
         )
         .unwrap_err();
@@ -310,7 +312,7 @@ fn capture_orders_real_same_file_and_pinned_directory_barriers_before_success() 
         calls: Vec::new(),
     };
     let metadata = WorkspaceSnapshotStore::open(&f.root)
-        .capture_with_io(&f.workspace, &f.goal, "README.md", "one", &mut io)
+        .capture_with_io(&f.workspace, &f.goal, "README.md", "one", None, &mut io)
         .unwrap();
     assert_eq!(io.calls, ["write", "file-sync", "directory-sync"]);
     let record: SnapshotRecord =
