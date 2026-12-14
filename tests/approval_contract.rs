@@ -264,6 +264,120 @@ fn write_replay_snapshots(path: &std::path::Path, records: &[ApprovalRecord]) {
     std::fs::write(path, encoded).unwrap();
 }
 
+fn replay_grant(req: &ApprovalRequest, scope: ApprovalScope) -> [ApprovalRecord; 2] {
+    let mut approved = replay_snapshot(req, ApprovalStatus::Approved);
+    approved.scope = Some(scope);
+    [replay_snapshot(req, ApprovalStatus::Pending), approved]
+}
+
+#[test]
+fn metadata_field_boundaries_are_part_of_the_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ApprovalStore::open(dir.path().join("approvals.jsonl"));
+    let mut original = request("boundary");
+    original.capability = "workspace\u{1f}source".into();
+    store.submit(original.clone()).unwrap();
+    store
+        .resolve(
+            "boundary",
+            ApprovalDecision::Approve(ApprovalScope::Session),
+        )
+        .unwrap();
+    let mut changed = original.clone();
+    changed.capability = "workspace".into();
+    changed.data_class = "source\u{1f}D1".into();
+    assert!(matches!(
+        store.submit(changed.clone()),
+        Err(steerbox::approval_contract::ApprovalError::Conflict)
+    ));
+    changed.request_id = "another-request".into();
+    assert!(!store.consume(&changed).unwrap());
+    assert!(store.consume(&original).unwrap());
+}
+
+#[test]
+fn same_id_terminal_or_due_request_blocks_broader_grants() {
+    use ApprovalStatus::{Approved, Consumed, Expired, Pending, Rejected};
+
+    for scope in [ApprovalScope::Task, ApprovalScope::Session] {
+        for status in [Rejected, Consumed, Expired, Pending, Approved] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("approvals.jsonl");
+            let mut history = replay_grant(&request("a-wide"), scope).to_vec();
+            let mut original = request("z-exact");
+            if matches!(status, Expired | Pending | Approved) {
+                original.created_at -= Duration::minutes(20);
+                original.expires_at -= Duration::minutes(20);
+            }
+            history.push(replay_snapshot(&original, Pending));
+            if status == Consumed {
+                history.push(replay_snapshot(&original, Approved));
+            }
+            if status != Pending {
+                history.push(replay_snapshot(&original, status));
+            }
+            let mut expected = history.last().unwrap().clone();
+            if matches!(status, Pending | Approved) {
+                expected.status = Expired;
+            }
+            write_replay_snapshots(&path, &history);
+
+            // A retry has fresh timestamps but cannot renew the stored request.
+            let store = ApprovalStore::open(&path);
+            assert!(
+                !store.consume(&request("z-exact")).unwrap(),
+                "{scope:?} {status:?}"
+            );
+            let reopened = ApprovalStore::open(&path);
+            assert_eq!(reopened.latest("z-exact").unwrap(), expected);
+            assert!(reopened.consume(&request("other-action")).unwrap());
+        }
+    }
+}
+
+#[test]
+fn same_id_once_is_consumed_before_earlier_broader_grants() {
+    for scope in [ApprovalScope::Task, ApprovalScope::Session] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.jsonl");
+        let exact = request("z-once");
+        let mut history = replay_grant(&request("a-wide"), scope).to_vec();
+        history.extend(replay_grant(&exact, ApprovalScope::Once));
+        write_replay_snapshots(&path, &history);
+
+        assert!(ApprovalStore::open(&path).consume(&exact).unwrap());
+        let reopened = ApprovalStore::open(&path);
+        assert_eq!(
+            reopened.latest("z-once").unwrap(),
+            replay_snapshot(&exact, ApprovalStatus::Consumed)
+        );
+        assert!(!reopened.consume(&exact).unwrap());
+        assert!(reopened.consume(&request("other-action")).unwrap());
+    }
+}
+
+#[test]
+fn expired_other_grant_does_not_mask_a_valid_scoped_grant() {
+    for scope in [ApprovalScope::Task, ApprovalScope::Session] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.jsonl");
+        let mut due = request("a-due");
+        due.created_at -= Duration::minutes(20);
+        due.expires_at -= Duration::minutes(20);
+        let mut history = replay_grant(&due, scope).to_vec();
+        let mut expired = history[1].clone();
+        expired.status = ApprovalStatus::Expired;
+        history.extend(replay_grant(&request("z-live"), scope));
+        write_replay_snapshots(&path, &history);
+
+        let store = ApprovalStore::open(&path);
+        assert!(store.consume(&request("other-action")).unwrap());
+        let reopened = ApprovalStore::open(&path);
+        assert_eq!(reopened.latest("a-due").unwrap(), expired);
+        assert_eq!(reopened.latest("z-live").unwrap(), history[3]);
+    }
+}
+
 #[test]
 fn repeated_approval_cannot_return_an_expired_grant() {
     let dir = tempfile::tempdir().unwrap();

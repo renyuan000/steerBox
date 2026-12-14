@@ -10,7 +10,6 @@ use crate::audit_store::AuditParent;
 use crate::redaction::Redactor;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
@@ -107,36 +106,20 @@ impl ApprovalRequest {
         Ok(())
     }
 
-    fn intent_fingerprint(&self) -> String {
+    fn same_intent(&self, other: &Self) -> bool {
         // Timestamps are intentionally excluded: retrying the same request
         // creates a fresh envelope, but must remain idempotent.
-        let material = [
-            self.project_id.as_str(),
-            self.session_id.as_str(),
-            self.task_run_id.as_str(),
-            self.tool_id.as_str(),
-            self.capability.as_str(),
-            self.data_class.as_str(),
-            self.summary.as_str(),
-        ]
-        .join("\u{1f}");
-        let mut digest = Sha256::new();
-        digest.update(material.as_bytes());
-        format!("{:x}", digest.finalize())
+        self.session_id == other.session_id
+            && self.task_run_id == other.task_run_id
+            && self.same_action(other)
     }
 
-    fn action_fingerprint(&self) -> String {
-        let material = [
-            self.project_id.as_str(),
-            self.tool_id.as_str(),
-            self.capability.as_str(),
-            self.data_class.as_str(),
-            self.summary.as_str(),
-        ]
-        .join("\u{1f}");
-        let mut digest = Sha256::new();
-        digest.update(material.as_bytes());
-        format!("{:x}", digest.finalize())
+    fn same_action(&self, other: &Self) -> bool {
+        self.project_id == other.project_id
+            && self.tool_id == other.tool_id
+            && self.capability == other.capability
+            && self.data_class == other.data_class
+            && self.summary == other.summary
     }
 }
 
@@ -234,6 +217,12 @@ pub struct ApprovalStore {
     state: Mutex<ApprovalState>,
 }
 
+pub(crate) enum PolicyApproval {
+    Granted,
+    Denied,
+    Pending { created: bool },
+}
+
 impl ApprovalStore {
     /// Advisory snapshot only. No directory, ledger or lock file is created.
     pub fn inspect(path: impl AsRef<Path>) -> Result<Vec<ApprovalRecord>, ApprovalError> {
@@ -266,8 +255,15 @@ impl ApprovalStore {
         request.validate()?;
         let mut state = self.lock_state()?;
         self.ensure_initialized(&state)?;
+        Self::submit_locked(&mut state, request)
+    }
+
+    fn submit_locked(
+        state: &mut ApprovalStateGuard<'_>,
+        request: ApprovalRequest,
+    ) -> Result<ApprovalRecord, ApprovalError> {
         if let Some(existing) = state.records.get(&request.request_id) {
-            if existing.request.intent_fingerprint() != request.intent_fingerprint() {
+            if !existing.request.same_intent(&request) {
                 return Err(ApprovalError::Conflict);
             }
             return Ok(existing.clone());
@@ -341,6 +337,34 @@ impl ApprovalStore {
         self.consume_with_io(request, &mut FileApprovalIo)
     }
 
+    pub(crate) fn check_policy(
+        &self,
+        request: ApprovalRequest,
+    ) -> Result<PolicyApproval, ApprovalError> {
+        request.validate()?;
+        let mut state = self.lock_state()?;
+        self.ensure_initialized(&state)?;
+        if state
+            .records
+            .get(&request.request_id)
+            .is_some_and(|r| !r.request.same_intent(&request))
+        {
+            return Err(ApprovalError::Conflict);
+        }
+        if Self::consume_locked(&mut state, &request, &mut FileApprovalIo)? {
+            return Ok(PolicyApproval::Granted);
+        }
+        if let Some(record) = state.records.get(&request.request_id) {
+            return Ok(if record.status == ApprovalStatus::Pending {
+                PolicyApproval::Pending { created: false }
+            } else {
+                PolicyApproval::Denied
+            });
+        }
+        Self::submit_locked(&mut state, request)?;
+        Ok(PolicyApproval::Pending { created: true })
+    }
+
     fn consume_with_io(
         &self,
         request: &ApprovalRequest,
@@ -349,54 +373,62 @@ impl ApprovalStore {
         request.validate()?;
         let mut state = self.lock_state()?;
         self.ensure_initialized(&state)?;
-        let action_fingerprint = request.action_fingerprint();
-        let matching_id = state.records.iter().find_map(|(request_id, record)| {
-            if record.status != ApprovalStatus::Approved
-                || record.request.project_id != request.project_id
-                || record.request.action_fingerprint() != action_fingerprint
+        Self::consume_locked(&mut state, request, io)
+    }
+
+    fn consume_locked(
+        guard: &mut ApprovalStateGuard<'_>,
+        request: &ApprovalRequest,
+        io: &mut impl ApprovalIo,
+    ) -> Result<bool, ApprovalError> {
+        let ApprovalStateGuard { state, parent, .. } = guard;
+        // A specific decision takes precedence over every reusable grant.
+        if let Some(record) = state.records.get_mut(&request.request_id) {
+            if !record.request.same_intent(request)
+                || !matches!(
+                    record.status,
+                    ApprovalStatus::Pending | ApprovalStatus::Approved
+                )
             {
-                return None;
+                return Ok(false);
             }
-            match record.scope {
-                Some(ApprovalScope::Once)
-                    if record.request.request_id == request.request_id
-                        && record.request.session_id == request.session_id
-                        && record.request.task_run_id == request.task_run_id =>
-                {
-                    Some(request_id.clone())
-                }
-                Some(ApprovalScope::Task)
-                    if record.request.task_run_id == request.task_run_id
-                        && record.request.session_id == request.session_id =>
-                {
-                    Some(request_id.clone())
-                }
-                Some(ApprovalScope::Session) if record.request.session_id == request.session_id => {
-                    Some(request_id.clone())
-                }
-                _ => None,
+            if record.request.expires_at <= Utc::now() {
+                let mut expired = record.clone();
+                expired.status = ApprovalStatus::Expired;
+                append_snapshot_with_io(parent, &expired, io)?;
+                *record = expired;
+                return Ok(false);
             }
-        });
-        let Some(matching_id) = matching_id else {
-            return Ok(false);
-        };
-        let current = state.records.get(&matching_id).cloned().ok_or_else(|| {
-            ApprovalError::Initialization("approval state changed unexpectedly".into())
-        })?;
-        if current.request.expires_at <= Utc::now() {
-            let mut expired = current;
+            if record.status == ApprovalStatus::Approved {
+                if record.scope == Some(ApprovalScope::Once) {
+                    let mut consumed = record.clone();
+                    consumed.status = ApprovalStatus::Consumed;
+                    append_snapshot_with_io(parent, &consumed, io)?;
+                    *record = consumed;
+                }
+                return Ok(true);
+            }
+        }
+
+        for record in state.records.values_mut() {
+            if record.status != ApprovalStatus::Approved
+                || record.request.session_id != request.session_id
+                || !(record.scope == Some(ApprovalScope::Session)
+                    || (record.scope == Some(ApprovalScope::Task)
+                        && record.request.task_run_id == request.task_run_id))
+                || !record.request.same_action(request)
+            {
+                continue;
+            }
+            if record.request.expires_at > Utc::now() {
+                return Ok(true);
+            }
+            let mut expired = record.clone();
             expired.status = ApprovalStatus::Expired;
-            append_snapshot_with_io(&state.parent, &expired, io)?;
-            state.records.insert(matching_id, expired);
-            return Ok(false);
+            append_snapshot_with_io(parent, &expired, io)?;
+            *record = expired;
         }
-        if current.scope == Some(ApprovalScope::Once) {
-            let mut consumed = current;
-            consumed.status = ApprovalStatus::Consumed;
-            append_snapshot_with_io(&state.parent, &consumed, io)?;
-            state.records.insert(matching_id, consumed);
-        }
-        Ok(true)
+        Ok(false)
     }
 
     /// Persist each expiry under the same lock as decisions and consumption.

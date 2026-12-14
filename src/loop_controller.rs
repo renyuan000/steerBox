@@ -5774,20 +5774,17 @@ impl ReadOnlyLoopController {
             now,
             now + chrono::Duration::minutes(15),
         )?;
-        let is_new = store.latest(&request_id).is_none();
-        let record = store.submit(approval.clone())?;
-        if matches!(
-            record.status,
-            ApprovalStatus::Rejected | ApprovalStatus::Expired | ApprovalStatus::Consumed
-        ) {
-            return Err(LoopControllerError::PolicyDenied {
-                decision: PolicyDecision::RequireHumanApproval,
-                reason: "approval is rejected, expired, or already consumed".into(),
-            });
-        }
-        if store.consume(&approval)? {
-            return Ok(true);
-        }
+        use crate::approval_contract::PolicyApproval;
+        let is_new = match store.check_policy(approval)? {
+            PolicyApproval::Granted => return Ok(true),
+            PolicyApproval::Denied => {
+                return Err(LoopControllerError::PolicyDenied {
+                    decision: PolicyDecision::RequireHumanApproval,
+                    reason: "approval is rejected, expired, or already consumed".into(),
+                });
+            }
+            PolicyApproval::Pending { created } => created,
+        };
         if is_new {
             self.append_model_event(
                 "human_intervention_required",

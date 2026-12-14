@@ -206,3 +206,108 @@ fn approval_survives_reopen_but_cannot_override_hard_block() {
         "after"
     );
 }
+
+#[test]
+fn scoped_grant_does_not_leave_a_new_pending_request() {
+    for scope in [ApprovalScope::Session, ApprovalScope::Task] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("README.md"), "before").unwrap();
+        let mut first = controller(root);
+        let edit_action = action(root);
+        let id = pending_id(edit(&mut first, root, &edit_action));
+        let mut grant = first.approval_store().unwrap().latest(&id).unwrap().request;
+        grant.request_id = "prior-grant".into();
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("approvals.jsonl");
+        let store = ApprovalStore::open(&path);
+        store.submit(grant).unwrap();
+        let approved = store
+            .resolve("prior-grant", ApprovalDecision::Approve(scope))
+            .unwrap();
+        let mut next = controller(state.path());
+        edit(&mut next, root, &edit_action).unwrap();
+        assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), "after");
+        assert_eq!(
+            ApprovalStore::open(path).read_all().unwrap(),
+            vec![approved]
+        );
+    }
+}
+
+#[test]
+fn expired_pending_retry_after_reopen_is_denied() {
+    check_expired_retry(false);
+}
+
+#[test]
+fn expired_approved_retry_after_reopen_is_denied() {
+    check_expired_retry(true);
+}
+
+fn check_expired_retry(approved: bool) {
+    use chrono::{Duration, Utc};
+    use steerbox::approval_contract::ApprovalStatus;
+
+    let seed = tempfile::tempdir().unwrap();
+    fs::write(seed.path().join("README.md"), "before").unwrap();
+    let mut first = controller(seed.path());
+    // The approval fingerprint includes the action's absolute workspace path.
+    let edit_action = action(seed.path());
+    let id = pending_id(edit(&mut first, seed.path(), &edit_action));
+    let store = first.approval_store().unwrap();
+    let mut pending = store.latest(&id).unwrap();
+    let now = Utc::now();
+    pending.request.created_at = now - Duration::minutes(20);
+    pending.request.expires_at = now - Duration::minutes(5);
+    let mut history = format!("{}\n", serde_json::to_string(&pending).unwrap());
+    let mut expected = if approved {
+        let mut grant = store
+            .resolve(&id, ApprovalDecision::Approve(ApprovalScope::Once))
+            .unwrap();
+        grant.request = pending.request.clone();
+        grant.resolved_at = Some(now - Duration::minutes(15));
+        history.push_str(&format!("{}\n", serde_json::to_string(&grant).unwrap()));
+        grant
+    } else {
+        pending
+    };
+    drop(first);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let ledger = root.join("approvals.jsonl");
+    fs::write(&ledger, history).unwrap();
+    let mut reopened = controller(root);
+    assert_eq!(
+        reopened.approval_store().unwrap().latest(&id).as_ref(),
+        Some(&expected)
+    );
+    let result = edit(&mut reopened, seed.path(), &edit_action);
+    assert!(
+        matches!(result, Err(LoopControllerError::PolicyDenied { .. })),
+        "expected PolicyDenied for {:?}, got {result:?}",
+        expected.status
+    );
+    expected.status = ApprovalStatus::Expired;
+    assert_eq!(
+        ApprovalStore::open(&ledger).read_all().unwrap(),
+        vec![expected]
+    );
+    assert_eq!(
+        fs::read_to_string(seed.path().join("README.md")).unwrap(),
+        "before"
+    );
+    let events = EventLog::open(root.join("events.jsonl"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert!(!events.iter().any(|event| matches!(
+        event.event_type.as_str(),
+        "human_intervention_required" | "file_change_recorded"
+    )));
+    reopened
+        .run_observation("unrelated", "metadata observation")
+        .unwrap();
+    assert_eq!(reopened.status(), LoopStatus::Running);
+}
