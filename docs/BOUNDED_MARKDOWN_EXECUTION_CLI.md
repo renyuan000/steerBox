@@ -11,7 +11,8 @@
 steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   <loop_run_id> <task_run_id> <model_id> <objective> <observation>
   --workspace <absolute-path> --path <relative.md>...
-  --authorize-markdown once [--authorize-source-sha256 <digest>] [--credential-source env]
+  --authorize-markdown once [--authorize-source-sha256 <digest>]
+  [--authorize-feedback once] [--credential-source env]
 ```
 
 所有选项均为 flag/value 对；`--path` 可重复指定 1..256 个不同的现存普通 Markdown
@@ -83,11 +84,20 @@ store 打开或锁查询可能产生运行文件，故实际 run 不承诺零磁
 模型发送次数为零，以及模型返回时排队的取消保留模型审计、原文件和零写入检查点。
 已开始的编辑不会被异步中断。通过 `command show` 和 `execution show` 复查生效情况。
 
-本命令至多调用一次模型，接受至多一次授权范围内的 `edit_markdown`，并要求同文件
+本命令默认至多调用一次模型，接受至多一次授权范围内的 `edit_markdown`，并要求同文件
 `markdown_link_check`。请求中的 `tool_summary.action_schema` 描述完整动作结构、原文精确匹配
 和同路径验证要求。成功必须到达 `CompleteLoop`/`Completed`；`RequestHuman`、
 无动作或其它未完成结果不算成功，返回执行失败分类，不输出成功摘要。
 不能把模型自报完成当成产物验证。
+
+另加 `--authorize-feedback once` 可在编辑经本地验证后，请同一个模型总结验证结果。
+第二次请求可能额外计费，两步共用 TaskRun 的调用次数和已启用的已报告 token 预算。
+宿主只传入是否实际修改、验证状态、内容哈希是否匹配、断链数。原目标、原观察、
+路径、原文和替换内容均不进入总结请求。总结不授予工具权限，只接受无动作的完成决定。
+验证失败、取消或已报告用量达到上限会阻止总结请求。总结失败后保留已发生的修改，
+不自动重写或回滚。使用 `execution summary` 复查 `verification_status` 和
+`feedback_status`。总结状态为 `pending`、`completed`、`failed`、`skipped` 或
+`unconfirmed`，未启用反馈的旧单步记录省略该字段。
 沿用 PolicyGate、checkpoint、trace、side-effect 和模型/工具审计，不能绕过预算或授权。
 
 controller 的 expected/replacement 与 checkpoint hash 上限为 2 MiB；Markdown tool
