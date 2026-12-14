@@ -262,6 +262,96 @@ fn reasoning_effort_is_nested_and_usage_is_mapped_without_reasoning_content() {
 }
 
 #[test]
+fn responses_preserves_total_without_inventing_missing_components() {
+    for (usage, input) in [
+        (json!({"total_tokens":18}), None),
+        (json!({"input_tokens":11,"total_tokens":18}), Some(11)),
+    ] {
+        let mut body = response_body();
+        body["usage"] = usage;
+        let fixture = ReplyFixture::new(body.clone());
+        let response = responses_adapter(&fixture).complete(request()).unwrap();
+        assert_eq!(response.text, "fixture result");
+        let usage = response.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, input);
+        assert_eq!(usage.completion_tokens, None);
+        assert_eq!(usage.total_tokens, Some(18));
+        assert!(!usage.has_token_conflict());
+
+        body["status"] = json!("incomplete");
+        body["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        body["output"] = json!([]);
+        let fixture = ReplyFixture::new(body);
+        assert_eq!(
+            responses_adapter(&fixture).complete(request()).unwrap_err(),
+            ProviderAdapterError::GenerationRejected(GenerationRejectionEvidence {
+                reason: DecisionOutputRejection::OutputTruncated,
+                input_tokens: input,
+                output_tokens: None,
+                reported_total_tokens: Some(18),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            })
+        );
+    }
+}
+
+#[test]
+fn responses_rejects_wrong_types_for_reported_token_counts() {
+    for field in ["input_tokens", "output_tokens", "total_tokens"] {
+        for invalid in [json!("11"), json!(-1), json!(1.5), json!(false)] {
+            let mut body = response_body();
+            body["usage"][field] = invalid;
+            let fixture = ReplyFixture::new(body);
+            assert_eq!(
+                responses_adapter(&fixture).complete(request()).unwrap_err(),
+                ProviderAdapterError::ResponseParse,
+                "{field}"
+            );
+        }
+    }
+}
+
+#[test]
+fn responses_missing_input_excludes_cached_tokens_from_usage_samples() {
+    let mut body = response_body();
+    body["output"][0]["content"][0]["text"] =
+        json!(r#"{"decision":"complete_loop","summary":"fixture complete"}"#);
+    body["usage"] = json!({
+        "output_tokens":7, "total_tokens":18, "input_tokens_details":{"cached_tokens":4}
+    });
+    let fixture = ReplyFixture::new(body);
+    let config = config("openai-responses", "base_url", "https://relay.example.test");
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallStore::open(dir.path().join("calls.jsonl")).unwrap();
+    let result = ForegroundProviderRun::prepare(&config, run_request())
+        .unwrap()
+        .run_with_transport(
+            &fixture,
+            EventLog::open(dir.path().join("events.jsonl")).unwrap(),
+            calls.clone(),
+            steerbox::stream_reporter::StreamReporter::new(Vec::new()),
+        )
+        .unwrap();
+    assert_eq!(result.loop_status, steerbox::domain::LoopStatus::Completed);
+    let records = calls.read_all().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].input_tokens, None);
+    assert_eq!(records[0].output_tokens, Some(7));
+    assert_eq!(records[0].reported_total_tokens, Some(18));
+    let groups = steerbox::model_economics::usage_by_model(&records, &[], &[]).unwrap();
+    assert_eq!(groups.len(), 1);
+    let totals = &groups[0].1;
+    assert_eq!(totals.successful_calls, 1);
+    assert_eq!(totals.cache_measured_calls, 0);
+    assert_eq!(totals.cache_hit_calls, 0);
+    assert_eq!(totals.cache_read_tokens, 0);
+    assert_eq!(totals.input_tokens_in_cache_sample, 0);
+    assert_eq!(totals.cache_hit_rate_by_call, None);
+    assert_eq!(totals.cache_hit_rate_by_input_token, None);
+}
+
+#[test]
 fn responses_wire_rejections_preserve_known_usage_without_private_content() {
     for (status, details, output, reason) in [
         (

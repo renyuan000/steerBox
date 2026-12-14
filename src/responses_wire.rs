@@ -76,10 +76,17 @@ struct OutputBlock {
 
 #[derive(Deserialize)]
 struct Usage {
-    input_tokens: u64,
-    output_tokens: u64,
+    #[serde(default, deserialize_with = "present_count")]
+    input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "present_count")]
+    output_tokens: Option<u64>,
     total_tokens: Option<u64>,
     input_tokens_details: Option<serde_json::Value>,
+}
+
+// A relay may omit a component, but an explicit null is still malformed.
+fn present_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
 }
 
 pub(crate) fn parse(body: &str) -> Result<ProviderResponse, ProviderAdapterError> {
@@ -103,16 +110,22 @@ pub(crate) fn parse(body: &str) -> Result<ProviderResponse, ProviderAdapterError
     {
         return Err(ProviderAdapterError::ResponseParse);
     }
+    if response.usage.as_ref().is_some_and(|usage| {
+        usage.total_tokens.is_none()
+            && (usage.input_tokens.is_none() || usage.output_tokens.is_none())
+    }) {
+        return Err(ProviderAdapterError::ResponseParse);
+    }
     let usage = response.usage.map(|usage| ProviderUsage {
-        prompt_tokens: Some(usage.input_tokens),
-        completion_tokens: Some(usage.output_tokens),
+        prompt_tokens: usage.input_tokens,
+        completion_tokens: usage.output_tokens,
         total_tokens: usage.total_tokens,
         cache_read_tokens: usage
             .input_tokens_details
             .as_ref()
             .and_then(|details| details.get("cached_tokens"))
             .and_then(serde_json::Value::as_u64)
-            .filter(|count| *count <= usage.input_tokens),
+            .filter(|count| usage.input_tokens.is_some_and(|input| *count <= input)),
         cache_write_tokens: None,
     });
     let rejection = |reason| {

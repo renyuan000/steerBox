@@ -167,6 +167,94 @@ fn reported_token_budget_settles_before_followup_and_rejects_duplicate_send() {
 }
 
 #[test]
+fn responses_total_only_persists_success_and_blocks_next_send_on_unknown_usage() {
+    use steerbox::provider_adapter::OpenAiWireProtocol;
+    use steerbox::reported_token_budget::ReportedTokenBudgetError;
+
+    let directory = TestDirectory::new();
+    let (pack, route) = resolved_fixture_for_protocol(
+        "logical-model",
+        "route-model-audit",
+        vec![],
+        "openai-responses",
+    );
+    let transport = FakeTransport {
+        result: Ok(TransportResponse::body(
+            200,
+            json!({
+                "object": "response", "id": "fixture-response", "model": "wire-model",
+                "status": "completed", "error": null, "incomplete_details": null,
+                "output": [{
+                    "type": "message", "role": "assistant", "status": "completed",
+                    "content": [{
+                        "type": "output_text",
+                        "text": r#"{"decision":"continue_observation","summary":"fixture observed"}"#
+                    }]
+                }],
+                "usage": {"total_tokens": 17}
+            })
+            .to_string(),
+        )),
+        sends: Arc::new(Mutex::new(Vec::new())),
+    };
+    let sends = transport.sends.clone();
+    let adapter = ProviderModelAdapter::new(
+        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport)
+            .with_wire_protocol(OpenAiWireProtocol::Responses),
+        None,
+    );
+    let mut controller = controller_with_budget(
+        &directory,
+        vec![".".into()],
+        LoopBudget::new(6, 0, 6, 1, 0, 6, 6, 1),
+    )
+    .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+    controller.enable_reported_token_budget(100).unwrap();
+    controller
+        .run_resolved_model_step(
+            &adapter,
+            token_budget_request(&pack, "first"),
+            &pack,
+            &route,
+            "first",
+        )
+        .unwrap();
+    assert_eq!(sends.lock().unwrap().len(), 1);
+    let budget = controller.task_run().reported_token_budget().unwrap();
+    assert_eq!(budget.records().len(), 1);
+    assert_eq!(budget.records()[0].input_tokens(), None);
+    assert_eq!(budget.records()[0].output_tokens(), None);
+    assert_eq!(budget.known_total_tokens(), 0);
+    assert_eq!(
+        budget.blocked(),
+        Some(ReportedTokenBudgetError::UnknownUsage)
+    );
+
+    let before = controller.budget().clone();
+    assert!(matches!(
+        controller.run_resolved_model_step(
+            &adapter,
+            token_budget_request(&pack, "next"),
+            &pack,
+            &route,
+            "next"
+        ),
+        Err(LoopControllerError::ReportedTokenBudget(
+            ReportedTokenBudgetError::UnknownUsage
+        ))
+    ));
+    assert_eq!(controller.budget(), &before);
+    assert_eq!(sends.lock().unwrap().len(), 1);
+    let store = ModelCallStore::open(directory.model_calls()).unwrap();
+    assert!(store.read_failures().unwrap().is_empty());
+    let records = store.read_all().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].input_tokens, None);
+    assert_eq!(records[0].output_tokens, None);
+    assert_eq!(records[0].reported_total_tokens, Some(17));
+}
+
+#[test]
 fn reported_token_budget_failure_preserves_original_error_and_usage() {
     for usage in [
         (Some(4), Some(3)),
