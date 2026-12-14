@@ -1644,6 +1644,104 @@ mod post_write_repair {
     }
 
     #[test]
+    fn repair_switches_explicit_relay_and_protocol_once() {
+        for first in PROTOCOLS {
+            for second in PROTOCOLS.into_iter().filter(|p| *p != first) {
+                let mut fixture = prepare_fixture(first);
+                fixture.config.reported_token_limit = Some(10);
+                fixture.config.model_profiles[0].provider = "relay-first".into();
+                let primary = LocalServer::new(response(&fixture, first, BROKEN, false), false);
+                configure_http(&mut fixture, &primary.endpoint);
+                assert_eq!(
+                    run_http(&fixture, first).unwrap_err().to_string(),
+                    EXECUTION_FAILED
+                );
+                assert_eq!(fixture.contents("README.md"), BROKEN);
+
+                let alternate =
+                    LocalServer::new(response(&fixture, second, "fixed\n", false), false);
+                let mut profile = fixture.config.model_profiles[0].clone();
+                profile.model_id = "repair-model".into();
+                profile.provider = "relay-second".into();
+                profile.endpoint_protocol = second.into();
+                profile.endpoint = alternate.endpoint.clone();
+                fixture.config.model_profiles.push(profile);
+                fixture.config.reported_token_limit = Some(20);
+                fixture
+                    .config
+                    .write_json(fixture.config.config_path())
+                    .unwrap();
+                let mut args = repair_args(&fixture, ORIGINAL, CHILD);
+                args[5] = "repair-model".into();
+                assert_eq!(
+                    run_http_args(args, second).unwrap(),
+                    "decision=CompleteLoop loop_status=Completed scope=markdown"
+                );
+                assert_eq!(fixture.contents("README.md"), "fixed\n");
+                assert!(
+                    steerbox::execution_query::verify_markdown_artifact(
+                        &fixture.config,
+                        CHILD.0,
+                        CHILD.1,
+                        &fixture.workspace,
+                        "README.md"
+                    )
+                    .unwrap()
+                    .verified
+                );
+                let records = ModelCallStore::open(fixture.config.model_calls_path())
+                    .unwrap()
+                    .read_all()
+                    .unwrap();
+                assert_eq!(records.len(), 2);
+                for (row, task, model, provider, status) in [
+                    (
+                        &records[0],
+                        ORIGINAL.1,
+                        LOCAL_MODEL_ID,
+                        "relay-first",
+                        "failed",
+                    ),
+                    (
+                        &records[1],
+                        CHILD.1,
+                        "repair-model",
+                        "relay-second",
+                        "passed",
+                    ),
+                ] {
+                    assert_eq!(row.task_run_id, task);
+                    assert_eq!(row.model_id, model);
+                    assert_eq!(row.provider_id, provider);
+                    assert_eq!(row.verification_status, status);
+                }
+                let events = EventLog::open(fixture.config.events_path())
+                    .unwrap()
+                    .read_all()
+                    .unwrap();
+                let claim = events
+                    .iter()
+                    .find(|e| e.event_type == "markdown_repair_claimed")
+                    .unwrap();
+                assert_eq!(claim.payload["limit"], 10);
+                assert_eq!(claim.payload["inherited_tokens"], 5);
+                let requests = primary.finish();
+                assert_request(&requests, first);
+                assert!(user_payload(&requests[0].1, first)["context_package"]
+                    .get("markdown_source")
+                    .is_none());
+                let requests = alternate.finish();
+                assert_eq!(requests.len(), 1);
+                assert_wire_request(&requests[0], second);
+                assert_eq!(
+                    user_payload(&requests[0].1, second)["context_package"]["markdown_source"],
+                    json!({"path":"README.md", "content":BROKEN})
+                );
+            }
+        }
+    }
+
+    #[test]
     fn repair_completes_with_cumulative_usage() {
         let fixture = failed_run();
         assert_eq!(

@@ -30,6 +30,11 @@
 先联合验收包 1–4，启用自动切换前须满足包 5 的父链和总预算要求。完整 Phase 1 还需包 5–6 及适用的[验证计划](PHASE_1_VALIDATION_PLAN.md)。
 真实服务验收应明确供应商、模型与费用上限。未获授权时继续离线验证，保留真实服务待验收标记。
 
+包 2–3 手动切换：`cargo test --offline --locked --bin steerbox repair_switches`。
+两个回环中转端点覆盖 Chat、Responses、Messages 之间六种有向切换。父任务写后验证失败，
+子任务显式换本地模型 ID 与供应商，继承预算并复验产物。夹具使用相同上游模型名，
+未验证真实供应商、不同上游模型能力或同一写任务内的自动切换。
+
 包 3 跨进程离线回归：`cargo test --offline --locked --bin steerbox repair_across_processes`。
 使用合成传输，分别在独立进程执行首次失败、修正和换 ID 重放。首次用量 5，配置上限从 10
 提高到 20 后仍继承原上限 10。成功路径累计用量 10 并复验产物。另测发送前退出、
