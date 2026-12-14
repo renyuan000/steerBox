@@ -34,6 +34,7 @@ impl CredentialResolver for SyntheticCredential {
 struct LocalServer {
     endpoint: String,
     stop: Sender<()>,
+    count: Sender<Sender<usize>>,
     worker: Option<JoinHandle<Vec<(String, Value)>>>,
 }
 
@@ -43,11 +44,16 @@ impl LocalServer {
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let (stop, stopped) = mpsc::channel();
+        let (count, queries) = mpsc::channel::<Sender<usize>>();
         let worker = thread::spawn(move || {
             let mut requests = Vec::new();
+            let mut pending = None;
             loop {
                 if stopped.try_recv().is_ok() {
                     break;
+                }
+                if pending.is_none() {
+                    pending = queries.try_recv().ok();
                 }
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -56,6 +62,10 @@ impl LocalServer {
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n{body}").unwrap();
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        // Answer only after draining connections queued before the query.
+                        if let Some(reply) = pending.take() {
+                            reply.send(requests.len()).unwrap();
+                        }
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(error) => panic!("local fixture accept failed: {error}"),
@@ -66,8 +76,15 @@ impl LocalServer {
         Self {
             endpoint,
             stop,
+            count,
             worker: Some(worker),
         }
+    }
+
+    fn request_count(&self) -> usize {
+        let (reply, result) = mpsc::channel();
+        self.count.send(reply).unwrap();
+        result.recv_timeout(Duration::from_secs(5)).unwrap()
     }
 
     fn finish(mut self) -> Vec<(String, Value)> {
@@ -163,16 +180,15 @@ fn prepare_fixture(protocol: &str) -> Fixture {
     fixture
 }
 
-fn run_http(
-    fixture: &mut Fixture,
-    protocol: &str,
-    endpoint: &str,
-) -> Result<String, Box<dyn Error>> {
+fn configure_http(fixture: &mut Fixture, endpoint: &str) {
     fixture.config.model_profiles[0].endpoint = endpoint.into();
     fixture
         .config
         .write_json(fixture.config.config_path())
         .unwrap();
+}
+
+fn run_http(fixture: &Fixture, protocol: &str) -> Result<String, Box<dyn Error>> {
     // Only this existing private CLI test seam opts into plain loopback HTTP.
     // Production run_with_resolver continues to require HTTPS and real caller credentials.
     run_with(
@@ -203,6 +219,62 @@ fn run_http(
     )
 }
 
+fn assert_action_schema(body: &Value, protocol: &str) {
+    let developer = |messages: &Value| {
+        let mut entries = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "developer");
+        let content = entries.next().unwrap()["content"].clone();
+        assert!(entries.next().is_none());
+        content
+    };
+    let content = match protocol {
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL => developer(&body["messages"]),
+        OPENAI_RESPONSES_PROTOCOL => {
+            let content = developer(&body["input"]);
+            let blocks = content.as_array().unwrap();
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0]["type"], "input_text");
+            blocks[0]["text"].clone()
+        }
+        ANTHROPIC_MESSAGES_PROTOCOL => {
+            let (_, text) = body["system"].as_str().unwrap().rsplit_once('\n').unwrap();
+            Value::String(text.into())
+        }
+        _ => unreachable!(),
+    };
+    let developer: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
+    assert!(!developer.to_string().contains(r"before\n"));
+    let summary = &developer["tool_summary"];
+    assert_eq!(summary["decision_for_action"], "complete_loop");
+    let schema = &summary["action_schema"];
+    assert_eq!(schema["schema_version"], 1);
+    assert_eq!(schema["tool_id"], "edit_markdown");
+    assert_eq!(
+        schema["verification"]["verifier_tool_id"],
+        "markdown_link_check"
+    );
+    let described = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    for field in [
+        "/action_id",
+        "/path_scope/root",
+        "/parameters/path",
+        "/parameters/expected",
+        "/parameters/replacement",
+        "/verification/parameters/path",
+    ] {
+        assert!(
+            schema.pointer(field).is_some_and(described),
+            "{protocol}: {field}"
+        );
+    }
+    let paths = schema["path_scope"]["allowed_paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 1);
+    assert!(described(&paths[0]));
+}
+
 fn assert_request(requests: &[(String, Value)], protocol: &str) {
     assert_eq!(requests.len(), 1, "mutation must never retry");
     let (headers, body) = &requests[0];
@@ -223,6 +295,7 @@ fn assert_request(requests: &[(String, Value)], protocol: &str) {
     }
     assert_eq!(body["model"], "fixture-model");
     assert_eq!(body["stream"], false);
+    assert_action_schema(body, protocol);
     let body = body.to_string();
     assert!(!body.contains(AUTH));
     assert!(!body.contains("SYNTHETIC_MARKDOWN_CLI_NOT_CONFIGURED"));
@@ -257,15 +330,47 @@ fn assert_state(fixture: &Fixture, status: LoopStatus, completed: bool) {
     }
 }
 
+fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut entries = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            entries.extend(snapshot(&path));
+            entries.insert(path, None);
+        } else {
+            assert!(kind.is_file());
+            entries.insert(path.clone(), Some(fs::read(path).unwrap()));
+        }
+    }
+    entries
+}
+
 #[test]
 fn real_http_markdown_three_protocols_edit_verify_project_and_reject_replay() {
     for protocol in PROTOCOLS {
         let mut fixture = prepare_fixture(protocol);
         let server = LocalServer::new(response(&fixture, protocol, "after\n", false), false);
+        configure_http(&mut fixture, &server.endpoint);
+        let before = snapshot(fixture._directory.path());
+        let mut args = fixture.args();
+        let flag = args
+            .iter()
+            .position(|arg| arg == "--authorize-markdown")
+            .unwrap();
+        args.drain(flag..flag + 2);
         assert_eq!(
-            run_http(&mut fixture, protocol, &server.endpoint).unwrap(),
+            preflight(args.into_iter()).unwrap(),
+            "preflight=passed scope=markdown execution=disabled credentials=not_checked transport=not_checked history=not_checked"
+        );
+        assert_eq!(server.request_count(), 0);
+        assert_eq!(snapshot(fixture._directory.path()), before);
+        assert_eq!(
+            run_http(&fixture, protocol).unwrap(),
             "decision=CompleteLoop loop_status=Completed scope=markdown"
         );
+        assert_eq!(server.request_count(), 1);
         assert_eq!(fixture.contents("README.md"), "after\n");
         assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
         assert_state(&fixture, LoopStatus::Completed, true);
@@ -305,9 +410,7 @@ fn real_http_markdown_three_protocols_edit_verify_project_and_reject_replay() {
         }
         let history = fs::read(fixture.config.events_path()).unwrap();
         assert_eq!(
-            run_http(&mut fixture, protocol, &server.endpoint)
-                .unwrap_err()
-                .to_string(),
+            run_http(&fixture, protocol).unwrap_err().to_string(),
             EXECUTION_FAILED
         );
         assert_eq!(fs::read(fixture.config.events_path()).unwrap(), history);
@@ -329,10 +432,9 @@ fn real_http_incomplete_markdown_action_never_mutates_or_retries() {
             ),
             false,
         );
+        configure_http(&mut fixture, &server.endpoint);
         assert_eq!(
-            run_http(&mut fixture, protocol, &server.endpoint)
-                .unwrap_err()
-                .to_string(),
+            run_http(&fixture, protocol).unwrap_err().to_string(),
             EXECUTION_FAILED
         );
         assert_eq!(fixture.contents("README.md"), "before\n");
@@ -355,10 +457,9 @@ fn real_http_interrupted_markdown_body_never_mutates_or_retries() {
             response(&fixture, protocol, "must not be applied\n", false),
             true,
         );
+        configure_http(&mut fixture, &server.endpoint);
         assert_eq!(
-            run_http(&mut fixture, protocol, &server.endpoint)
-                .unwrap_err()
-                .to_string(),
+            run_http(&fixture, protocol).unwrap_err().to_string(),
             EXECUTION_FAILED
         );
         assert_eq!(fixture.contents("README.md"), "before\n");
@@ -378,10 +479,9 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
         let mut fixture = prepare_fixture(protocol);
         let replacement = "after\n[missing](missing.md)\n";
         let server = LocalServer::new(response(&fixture, protocol, replacement, false), false);
+        configure_http(&mut fixture, &server.endpoint);
         assert_eq!(
-            run_http(&mut fixture, protocol, &server.endpoint)
-                .unwrap_err()
-                .to_string(),
+            run_http(&fixture, protocol).unwrap_err().to_string(),
             EXECUTION_FAILED
         );
         assert_eq!(fixture.contents("README.md"), replacement);
