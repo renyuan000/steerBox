@@ -4213,6 +4213,29 @@ fn resolved_workspace_edit(
     ReadOnlyLoopController,
     Result<steerbox::model_adapter::ModelDecision, LoopControllerError>,
 ) {
+    resolved_workspace_edit_with_budget(
+        directory,
+        LoopBudget::new(2, max_tool_calls, 1, 1, 0, 2, 2, 1),
+        checkpoint,
+        ledger,
+        permit_edit.then_some(HumanSteeringMode::AutonomousLoop),
+        expected,
+        "# After\n",
+    )
+}
+
+fn resolved_workspace_edit_with_budget(
+    directory: &TestDirectory,
+    budget: LoopBudget,
+    checkpoint: bool,
+    ledger: bool,
+    edit_mode: Option<HumanSteeringMode>,
+    expected: &str,
+    replacement: &str,
+) -> (
+    ReadOnlyLoopController,
+    Result<ModelDecision, LoopControllerError>,
+) {
     let (pack, route) = resolved_fixture();
     fs::write(directory.path.join("README.md"), "# Before\n").unwrap();
     let mut goal = GoalContract::new(
@@ -4224,17 +4247,17 @@ fn resolved_workspace_edit(
         vec!["verified".into()],
     );
     goal.allowed_tools = vec!["markdown_link_check".into()];
-    if permit_edit {
+    if edit_mode.is_some() {
         goal.allowed_tools.push("edit_markdown".into());
     }
-    goal.human_steering_mode = HumanSteeringMode::AutonomousLoop;
+    goal.human_steering_mode = edit_mode.unwrap_or(HumanSteeringMode::AutonomousLoop);
     let calls = ModelCallStore::open(directory.model_calls()).unwrap();
     let mut controller = ReadOnlyLoopController::start(
         EventLog::open(directory.events()).unwrap(),
         goal,
         "loop-model-audit",
         "task-run-model-audit",
-        LoopBudget::new(2, max_tool_calls, 1, 1, 0, 2, 2, 1),
+        budget,
     )
     .unwrap()
     .with_model_call_store(calls);
@@ -4258,7 +4281,7 @@ fn resolved_workspace_edit(
                 "parameters": {
                     "path": "README.md",
                     "expected": expected,
-                    "replacement": "# After\n"
+                    "replacement": replacement
                 },
                 "path_scope": {
                     "root": directory.path.display().to_string(),
@@ -4380,6 +4403,129 @@ fn resolved_workspace_success_consumes_both_tool_calls() {
     );
     assert_eq!(controller.budget().tool_calls_used, 2);
     assert_workspace_audit(&directory, 2, "passed");
+}
+
+#[test]
+fn resolved_workspace_zero_failure_allowance_blocks_before_send() {
+    let directory = TestDirectory::new();
+    let (controller, result) = resolved_workspace_edit_with_budget(
+        &directory,
+        LoopBudget::new(3, 4, 3, 1, 0, 3, 3, 0),
+        true,
+        true,
+        Some(HumanSteeringMode::AutonomousLoop),
+        "# Before\n",
+        "# After\n",
+    );
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::BudgetExhausted(
+            BudgetKind::VerificationFailures
+        ))
+    ));
+    assert_eq!(controller.budget().model_calls_used, 0);
+    assert_eq!(controller.budget().tool_calls_used, 0);
+    assert_eq!(
+        fs::read_to_string(directory.path.join("README.md")).unwrap(),
+        "# Before\n"
+    );
+}
+
+#[test]
+fn resolved_workspace_broken_links_exhaust_verification_budget_before_next_send() {
+    let directory = TestDirectory::new();
+    let mut budget = LoopBudget::new(3, 4, 3, 1, 0, 3, 3, 2);
+    budget.consume_verification_failure().unwrap();
+    let (mut controller, result) = resolved_workspace_edit_with_budget(
+        &directory,
+        budget,
+        true,
+        true,
+        Some(HumanSteeringMode::AutonomousLoop),
+        "# Before\n",
+        "[one](missing-one.md) [two](missing-two.md)\n",
+    );
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::WorkspaceToolExecution(_))
+    ));
+    assert_workspace_audit(&directory, 2, "failed");
+    let before = controller.task_run().budget.clone();
+    assert_eq!(before.consecutive_verification_failures, 2);
+    assert_eq!(before.max_consecutive_verification_failures, 2);
+    assert_eq!(before.model_calls_used, 1);
+    assert_eq!(controller.budget(), &before);
+
+    let (pack, route) = resolved_fixture();
+    let transport = FakeTransport::valid();
+    let sends = transport.sends.clone();
+    let adapter = ProviderModelAdapter::new(
+        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+        None,
+    );
+    let result = controller.run_resolved_model_step(
+        &adapter,
+        token_budget_request(&pack, "after-broken-links"),
+        &pack,
+        &route,
+        "after-broken-links",
+    );
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::BudgetExhausted(
+            BudgetKind::VerificationFailures
+        ))
+    ));
+    assert!(sends.lock().unwrap().is_empty());
+    assert_eq!(controller.budget(), &before);
+    assert_eq!(controller.task_run().budget, before);
+    assert_workspace_audit(&directory, 2, "failed");
+}
+
+#[test]
+fn resolved_workspace_pass_clears_previous_verification_failures() {
+    let directory = TestDirectory::new();
+    let mut budget = LoopBudget::new(3, 4, 3, 1, 0, 3, 3, 2);
+    budget.consume_verification_failure().unwrap();
+    let (controller, result) = resolved_workspace_edit_with_budget(
+        &directory,
+        budget,
+        true,
+        true,
+        Some(HumanSteeringMode::AutonomousLoop),
+        "# Before\n",
+        "# After\n",
+    );
+    result.unwrap();
+    assert_workspace_audit(&directory, 2, "passed");
+    assert_eq!(&controller.task_run().budget, controller.budget());
+    assert_eq!(controller.budget().consecutive_verification_failures, 0);
+}
+
+#[test]
+fn resolved_workspace_approval_denial_preserves_previous_verification_failures() {
+    let directory = TestDirectory::new();
+    let mut budget = LoopBudget::new(3, 4, 3, 1, 0, 3, 3, 2);
+    budget.consume_verification_failure().unwrap();
+    let (controller, result) = resolved_workspace_edit_with_budget(
+        &directory,
+        budget,
+        true,
+        true,
+        Some(HumanSteeringMode::HumanSteerableLoop),
+        "# Before\n",
+        "# After\n",
+    );
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::PolicyDenied {
+            decision: steerbox::policy_gate::PolicyDecision::RequireHumanApproval,
+            ..
+        })
+    ));
+    assert_workspace_audit(&directory, 0, "not_run");
+    assert_eq!(&controller.task_run().budget, controller.budget());
+    assert_eq!(controller.budget().consecutive_verification_failures, 1);
 }
 
 #[test]

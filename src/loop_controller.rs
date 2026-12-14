@@ -2641,6 +2641,23 @@ impl ReadOnlyLoopController {
         }
         let step_id = step_id.into();
         let model_call_id = format!("call-{}-{step_id}", self.loop_run.loop_run_id);
+        let failures = self.budget.consecutive_verification_failures;
+        let can_edit = matches!(
+            action_runtime,
+            Some(ResolvedModelActionRuntime::WorkspaceEdit(_))
+        );
+        if (failures > 0 || can_edit)
+            && failures >= self.budget.max_consecutive_verification_failures
+        {
+            self.append_model_event(
+                "loop_budget_exhausted",
+                &format!("{step_id}:budget:verification"),
+                json!({"budget_kind": "VerificationFailures"}),
+            )?;
+            return Err(LoopControllerError::BudgetExhausted(
+                BudgetKind::VerificationFailures,
+            ));
+        }
         if let Some(budget) = self.task_run.reported_token_budget.as_ref() {
             budget.check_send(&model_call_id)?;
         }
@@ -4436,6 +4453,11 @@ impl ReadOnlyLoopController {
             }
         };
         if let Err(failure) = check_markdown_links(&verification_output.result) {
+            // Keep the original verification error and recovery evidence even
+            // when the failure allowance is exhausted.
+            if enforce_budget && self.budget.consume_verification_failure().is_ok() {
+                self.sync_task_run_budget();
+            }
             let (class, count, reason) = match failure {
                 MarkdownLinkFailure::Missing(count) => (
                     "missing_local_links",
@@ -4464,6 +4486,7 @@ impl ReadOnlyLoopController {
                     "recipe_ref": recipe_ref,
                     "phase": "verification",
                     "verification_failure": class,
+                    "consecutive_verification_failures": self.budget.consecutive_verification_failures,
                     "missing_local_links": count,
                     "verification_sequence": progress.verification_sequence,
                 }),
@@ -4491,6 +4514,10 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::WorkspaceToolExecution(reason.into()));
         }
         progress.verification_passed = true;
+        if enforce_budget && self.budget.consecutive_verification_failures != 0 {
+            self.budget.record_verification_passed();
+            self.sync_task_run_budget();
+        }
         if let Some(store) = &self.checkpoint_store {
             store.append(&CheckpointMetadata {
                 checkpoint_id: format!("{step_id}:checkpoint:after-write"),
