@@ -17,7 +17,9 @@ use steerbox::provider_runner::{
 };
 use steerbox::reported_token_budget::ReportedTokenBudgetError;
 use steerbox::runtime_config::{ConfigError, RuntimeConfig};
-use steerbox::stream_reporter::StreamReporter;
+use steerbox::stream_reporter::{
+    ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject, StreamReporter,
+};
 use steerbox::tool_call_store::ToolCallRecordStore;
 
 struct AnthropicMarkdownTransport<'a> {
@@ -514,6 +516,27 @@ fn run_with_decision(
     >,
     ModelCallStore,
 ) {
+    run_with_progress(
+        root,
+        replacement,
+        approved,
+        action_path,
+        decision,
+        StreamReporter::new(Vec::new()),
+    )
+}
+
+fn run_with_progress(
+    root: &Path,
+    replacement: &str,
+    approved: bool,
+    action_path: &str,
+    decision: &str,
+    progress: impl ProgressSink + 'static,
+) -> (
+    Result<steerbox::provider_runner::ProviderRunOutcome, ProviderRunError>,
+    ModelCallStore,
+) {
     fs::write(root.join("README.md"), "before\n").unwrap();
     let config = RuntimeConfig::from_json_str(&json!({
         "schema_version":1,"project_ref":"markdown-fixture","data_root":"/temp/steerbox/markdown-fixture",
@@ -555,7 +578,7 @@ fn run_with_decision(
             &transport,
             EventLog::open(root.join("events.jsonl")).unwrap(),
             calls.clone(),
-            StreamReporter::new(Vec::new()),
+            progress,
         );
     assert_eq!(transport.inner.calls.get(), 1);
     for failure in calls.read_failures().unwrap() {
@@ -674,11 +697,71 @@ fn anthropic_markdown_provider_runs_through_protocol_specific_adapter() {
 }
 
 #[test]
+fn markdown_verification_and_close_failure_preserve_both_errors_without_retry() {
+    struct FailLoopClose;
+    impl ProgressSink for FailLoopClose {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Loop && event.status == ProgressStatus::Failed {
+                return Err(std::io::Error::other("synthetic private close detail"));
+            }
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let replacement = "[missing](missing.md)\n";
+    let (result, calls) = run_with_progress(
+        root,
+        replacement,
+        true,
+        "README.md",
+        "complete_loop",
+        FailLoopClose,
+    );
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "bounded Markdown run failed and terminal close failed"
+    );
+    let ProviderRunError::MarkdownRunAndCloseFailed {
+        original_error,
+        close_error,
+    } = error
+    else {
+        panic!("expected both the verification and close errors");
+    };
+    assert!(matches!(
+        *original_error,
+        ProviderRunError::Controller(LoopControllerError::WorkspaceToolExecution(_))
+    ));
+    assert!(matches!(
+        *close_error,
+        LoopControllerError::ProgressReport(message) if message == "synthetic private close detail"
+    ));
+    assert_eq!(
+        fs::read_to_string(root.join("README.md")).unwrap(),
+        replacement
+    );
+    let records = calls.read_all().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].verification_status, "failed");
+    let events = fs::read_to_string(root.join("events.jsonl")).unwrap();
+    assert_eq!(events.matches("\"event_type\":\"loop_failed\"").count(), 1);
+    assert!(!events.contains("\"event_type\":\"loop_completed\""));
+}
+
+#[test]
 fn failed_markdown_link_check_does_not_claim_completion_or_automatic_rollback() {
     let directory = tempfile::tempdir().unwrap();
     let replacement = "[missing](missing.md)\n";
     let (result, calls) = run(directory.path(), replacement, true);
-    assert!(result.is_err());
+    assert!(matches!(
+        result,
+        Err(ProviderRunError::Controller(
+            LoopControllerError::WorkspaceToolExecution(_)
+        ))
+    ));
     assert_eq!(
         fs::read_to_string(directory.path().join("README.md")).unwrap(),
         replacement

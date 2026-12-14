@@ -80,7 +80,9 @@ snapshot、restore 或 rollback。限制及 hash 域见 `BOUNDED_MARKDOWN_RUNTIM
 
 运行结束后，CLI 在写 StateStore 派生投影前重新检查目的地和 runtime/workspace 隔离；
 投影由实际事件重建，不是持久 TaskRun/Attempt、预算或授权恢复。
-若执行与投影都失败，返回固定 `EXECUTION_FAILED` 分类，不保留动态执行错误正文；
+若执行与投影都失败，仍返回 `EXECUTION_FAILED` 分类。取消、执行与收尾同时失败、
+执行与投影同时失败时，错误后附安全分类 `cause`、`close_failed` 和 `projection_failed`。
+原始执行错误与收尾错误可在 runner 的 `MarkdownRunAndCloseFailed` 中分别检查。
 执行成功而投影失败返回固定 `PROJECTION_FAILED` 分类，不能输出成功摘要。
 编辑后验证、审计或投影失败不证明 workspace 未变；需检查现场，不自动重做。
 

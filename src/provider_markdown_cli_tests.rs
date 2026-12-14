@@ -427,7 +427,10 @@ fn markdown_cli_real_verification_and_projection_failures_preserve_edit_and_exec
             result
         })
         .unwrap_err();
-        assert_eq!(error.to_string(), EXECUTION_FAILED);
+        assert_eq!(
+            error.to_string(),
+            format!("{EXECUTION_FAILED}; cause=workspace_action close_failed=false projection_failed=true")
+        );
         assert_eq!(sends.get(), 1);
         assert_eq!(fixture.contents("README.md"), replacement);
         assert!(fixture.config.state_path().is_dir());
@@ -543,9 +546,36 @@ fn markdown_cli_preserves_execution_classification_when_projection_also_fails() 
         Err(ProviderRunError::TransportBuild)
     })
     .unwrap_err();
-    assert_eq!(error.to_string(), EXECUTION_FAILED);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{EXECUTION_FAILED}; cause=transport_build close_failed=false projection_failed=true"
+        )
+    );
     assert!(fixture.config.state_path().is_dir());
     assert_eq!(fixture.contents("README.md"), "before\n");
+}
+
+#[test]
+fn markdown_cli_reports_cancel_and_compound_errors_without_inner_text() {
+    assert_eq!(
+        execution_failure(&ProviderRunError::Cancelled, false),
+        format!("{EXECUTION_FAILED}; cause=cancelled close_failed=false projection_failed=false")
+    );
+    let error = ProviderRunError::MarkdownRunAndCloseFailed {
+        original_error: Box::new(ProviderRunError::Controller(
+            LoopControllerError::WorkspaceToolExecution("private original".into()),
+        )),
+        close_error: Box::new(LoopControllerError::WorkspaceSnapshot(
+            "private close".into(),
+        )),
+    };
+    assert_eq!(
+        execution_failure(&error, true),
+        format!(
+            "{EXECUTION_FAILED}; cause=workspace_action close_failed=true projection_failed=true"
+        )
+    );
 }
 
 #[test]

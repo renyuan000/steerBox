@@ -8,6 +8,7 @@ use std::{
 };
 use steerbox::domain::HumanSteeringMode;
 use steerbox::event_log::EventLog;
+use steerbox::loop_controller::LoopControllerError;
 use steerbox::model_call_store::ModelCallStore;
 use steerbox::provider_runner::{
     BoundedMarkdownProviderRun, BoundedMarkdownRunConfig, ForegroundProviderRun,
@@ -21,6 +22,36 @@ const INVALID: &str = "invalid preflight-markdown arguments";
 const CHECK_FAILED: &str = "preflight-markdown scope or runtime check failed";
 const EXECUTION_FAILED: &str = "provider-markdown execution failed; audit or workspace may have changed; no automatic rollback";
 const PROJECTION_FAILED: &str = "provider-markdown state projection failed; audit or workspace may have changed; no automatic rollback";
+
+fn execution_failure(error: &ProviderRunError, projection_failed: bool) -> String {
+    let (original, close_failed) = match error {
+        ProviderRunError::MarkdownRunAndCloseFailed { original_error, .. } => {
+            (original_error.as_ref(), true)
+        }
+        other => (other, false),
+    };
+    if !close_failed && !projection_failed && !matches!(original, ProviderRunError::Cancelled) {
+        return EXECUTION_FAILED.into();
+    }
+    let cause = match original {
+        ProviderRunError::Cancelled => "cancelled",
+        ProviderRunError::TransportBuild => "transport_build",
+        ProviderRunError::IncompleteMarkdownRun => "incomplete_decision",
+        ProviderRunError::Controller(LoopControllerError::BudgetExhausted(_)) => "budget_exhausted",
+        ProviderRunError::Controller(LoopControllerError::ReportedTokenBudget(_)) => "token_budget",
+        ProviderRunError::Controller(LoopControllerError::Paused) => "paused",
+        ProviderRunError::Controller(LoopControllerError::WorkspaceToolExecution(_)) => {
+            "workspace_action"
+        }
+        ProviderRunError::Controller(LoopControllerError::StopConditionAuditFailed { .. }) => {
+            "stop_audit"
+        }
+        _ => "execution",
+    };
+    format!(
+        "{EXECUTION_FAILED}; cause={cause} close_failed={close_failed} projection_failed={projection_failed}"
+    )
+}
 
 struct Arguments {
     config_path: String,
@@ -224,7 +255,9 @@ fn run_with(
         Ok(())
     })();
     let outcome = match (result, projection) {
-        (Err(_), _) => return Err(EXECUTION_FAILED.into()),
+        (Err(error), projection) => {
+            return Err(execution_failure(&error, projection.is_err()).into())
+        }
         (Ok(_), Err(_)) => return Err(PROJECTION_FAILED.into()),
         (Ok(outcome), Ok(())) => outcome,
     };

@@ -79,6 +79,12 @@ pub enum ProviderRunError {
     RunHistoryUnavailable,
     #[error("bounded Markdown run did not reach a completed decision")]
     IncompleteMarkdownRun,
+    /// The Markdown run failed and its single terminal close attempt also failed.
+    #[error("bounded Markdown run failed and terminal close failed")]
+    MarkdownRunAndCloseFailed {
+        original_error: Box<ProviderRunError>,
+        close_error: Box<LoopControllerError>,
+    },
     #[error(transparent)]
     ToolCallStore(#[from] ToolCallStoreError),
     #[error(transparent)]
@@ -978,29 +984,35 @@ impl BoundedMarkdownProviderRun {
             &runtime,
             "step-1",
         );
-        let decision = match decision {
-            Ok(ModelDecision::CompleteLoop) => ModelDecision::CompleteLoop,
-            Ok(_) => {
-                if controller.status() == LoopStatus::Running {
-                    controller.fail("bounded Markdown run ended without a completed decision")?;
-                }
-                return Err(ProviderRunError::IncompleteMarkdownRun);
+        let (original_error, summary) = match decision {
+            Ok(ModelDecision::CompleteLoop) => {
+                return Ok(ProviderRunOutcome {
+                    decision: ModelDecision::CompleteLoop,
+                    loop_status: controller.status(),
+                    reported_token_budget: controller.task_run().reported_token_budget.clone(),
+                });
             }
+            Ok(_) => (
+                ProviderRunError::IncompleteMarkdownRun,
+                "bounded Markdown run ended without a completed decision",
+            ),
             Err(LoopControllerError::Terminal) if controller.status() == LoopStatus::Cancelled => {
                 return Err(ProviderRunError::Cancelled);
             }
-            Err(error) => {
-                if controller.status() == LoopStatus::Running {
-                    controller.fail("bounded Markdown run failed; see model audit metadata")?;
-                }
-                return Err(error.into());
-            }
+            Err(error) => (
+                error.into(),
+                "bounded Markdown run failed; see model audit metadata",
+            ),
         };
-        Ok(ProviderRunOutcome {
-            decision,
-            loop_status: controller.status(),
-            reported_token_budget: controller.task_run().reported_token_budget.clone(),
-        })
+        if controller.status() == LoopStatus::Running {
+            if let Err(close_error) = controller.fail(summary) {
+                return Err(ProviderRunError::MarkdownRunAndCloseFailed {
+                    original_error: Box::new(original_error),
+                    close_error: Box::new(close_error),
+                });
+            }
+        }
+        Err(original_error)
     }
 }
 
