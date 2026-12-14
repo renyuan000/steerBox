@@ -565,6 +565,58 @@ fn markdown_execution_requires_scope_authorization_before_configuration_io() {
 }
 
 #[test]
+fn markdown_preflight_checks_draft_model_without_writing() {
+    const INVALID: &str = "steerbox: invalid preflight-markdown arguments";
+    const SCOPE: &str = "steerbox: preflight-markdown scope or runtime check failed";
+    let mut fixture = Fixture::new(OPENAI_COMPATIBLE_CHAT_PROTOCOL);
+    let mut alternate = fixture.config.model_profiles[0].clone();
+    alternate.model_id = "alternate-model".into();
+    fixture.config.model_profiles.push(alternate);
+    fixture.config.reported_token_limit = Some(100);
+    fixture
+        .config
+        .write_json(fixture.config.config_path())
+        .unwrap();
+
+    let mut args = fixture.args();
+    args.extend(["--check-draft-model".into(), "alternate-model".into()]);
+    let output = fixture.invoke(args.clone());
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{} draft_model=checked\n", SUCCESS.trim_end())
+    );
+
+    for model in ["fixture-model", "unknown-model"] {
+        let mut invalid = fixture.args();
+        invalid.extend(["--check-draft-model".into(), model.into()]);
+        fixture.reject(invalid, SCOPE);
+    }
+
+    let mut duplicate = args.clone();
+    duplicate.extend(["--check-draft-model".into(), "alternate-model".into()]);
+    fixture.reject(duplicate, INVALID);
+
+    fs::write(fixture.workspace.join("second.md"), "synthetic\n").unwrap();
+    let mut multiple = args.clone();
+    multiple.extend(["--path".into(), "second.md".into()]);
+    fixture.reject(multiple, INVALID);
+
+    let mut execute = args.clone();
+    execute[1] = "provider-markdown".into();
+    execute.extend(["--authorize-markdown".into(), "once".into()]);
+    fixture.reject(execute, "steerbox: invalid provider-markdown arguments");
+
+    fixture.config.reported_token_limit = None;
+    fixture
+        .config
+        .write_json(fixture.config.config_path())
+        .unwrap();
+    fixture.reject(args, SCOPE);
+}
+
+#[test]
 fn draft_correction_model_rejects_invalid_requests_before_opening_stores() {
     const INVALID: &str = "steerbox: invalid provider-markdown arguments";
     const SCOPE: &str = "steerbox: provider-markdown scope or runtime check failed";

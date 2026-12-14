@@ -97,6 +97,11 @@ store 打开或锁查询可能产生运行文件，故实际 run 不承诺零磁
 `--authorize-source-sha256 <digest>` 的基础上加 `--authorize-draft-correction once`。
 它与 `--authorize-feedback once` 互斥。首稿通过写前检查时只调用一次。
 仅当写前检查发现本地断链，才允许再次发送已授权原文，可能额外计费。默认仍使用同一模型。
+准备使用备用模型时，可先在单路径 `loop preflight-markdown` 命令后追加
+`--check-draft-model relay-backup`。成功输出包含 `draft_model=checked`。
+预检检查主备模型 ID 不同、已配置 `reported_token_limit` 及备用路由能否构建。
+预检不加载授权原文、不检查凭据或网络，也不授权执行。实际执行仍须核验原文摘要。
+
 指定 `--authorize-draft-correction once --draft-correction-model relay-backup` 时，
 须配置不同的本地模型 ID 和 `reported_token_limit`。此选项授权备用中转商接收同一原文，
 请先核对两个端点。首稿通过不调用备用模型；断链才创建直接关联首轮的 Retry Attempt。

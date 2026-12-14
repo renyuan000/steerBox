@@ -1096,26 +1096,8 @@ impl BoundedMarkdownProviderRun {
         config: &RuntimeConfig,
         model_id: &str,
     ) -> Result<Self, ProviderRunError> {
-        if self.inner.request.model_id == model_id
-            || self.inner.reported_token_limit.is_none()
-            || self.repair.is_some()
-        {
-            return Err(ProviderRunError::InvalidRequest);
-        }
+        self.validate_alternate(config, model_id)?;
         let mut prepared = self.with_draft_correction_once(config)?;
-        let profile = config
-            .model_profiles
-            .iter()
-            .find(|p| p.model_id == model_id)
-            .ok_or(ProviderRunError::InvalidRequest)?;
-        let mut request = prepared.inner.request.clone();
-        request.model_id = model_id.into();
-        let mut route = prepared.inner.route.clone();
-        route.route_decision_id = format!("{}:route:step-2", request.loop_run_id);
-        route.selected_model = model_id.into();
-        route.selected_provider = profile.provider.clone();
-        route.selected_endpoint = format!("foreground:{model_id}");
-        route.candidate_models = vec![model_id.into()];
         let source = authorized_markdown_source(
             &prepared.run,
             prepared
@@ -1123,14 +1105,62 @@ impl BoundedMarkdownProviderRun {
                 .as_deref()
                 .ok_or(ProviderRunError::InvalidRequest)?,
         )?;
-        prepared.correction = Some(ForegroundProviderRun::prepare_internal(
+        prepared.correction = Some(prepared.prepare_alternate(config, model_id, Some(&source))?);
+        Ok(prepared)
+    }
+
+    /// Validate the alternate route without loading the draft or enabling execution.
+    pub fn check_draft_model(
+        &self,
+        config: &RuntimeConfig,
+        model_id: &str,
+    ) -> Result<(), ProviderRunError> {
+        self.validate_alternate(config, model_id)?;
+        self.prepare_alternate(config, model_id, None).map(|_| ())
+    }
+
+    fn validate_alternate(
+        &self,
+        config: &RuntimeConfig,
+        model_id: &str,
+    ) -> Result<(), ProviderRunError> {
+        if self.inner.request.model_id == model_id
+            || self.inner.reported_token_limit.is_none()
+            || self.inner.reported_token_limit != config.reported_token_limit
+            || self.run.allowed_paths.len() != 1
+            || self.repair.is_some()
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    fn prepare_alternate(
+        &self,
+        config: &RuntimeConfig,
+        model_id: &str,
+        source: Option<&str>,
+    ) -> Result<ForegroundProviderRun, ProviderRunError> {
+        let profile = config
+            .model_profiles
+            .iter()
+            .find(|p| p.model_id == model_id)
+            .ok_or(ProviderRunError::InvalidRequest)?;
+        let mut request = self.inner.request.clone();
+        request.model_id = model_id.into();
+        let mut route = self.inner.route.clone();
+        route.route_decision_id = format!("{}:route:step-2", request.loop_run_id);
+        route.selected_model = model_id.into();
+        route.selected_provider = profile.provider.clone();
+        route.selected_endpoint = format!("foreground:{model_id}");
+        route.candidate_models = vec![model_id.into()];
+        ForegroundProviderRun::prepare_internal(
             config,
             request,
-            Some((&prepared.run, Some(&source))),
+            Some((&self.run, source)),
             Some(&route),
             None,
-        )?);
-        Ok(prepared)
+        )
     }
 
     fn switches_model(&self) -> bool {

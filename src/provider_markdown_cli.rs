@@ -131,8 +131,8 @@ fn parse(
             "--authorize-draft-correction" if executing && !draft_correction && value == "once" => {
                 draft_correction = true;
             }
-            "--draft-correction-model"
-                if executing
+            "--draft-correction-model" | "--check-draft-model"
+                if executing == (flag == "--draft-correction-model")
                     && draft_correction_model.is_none()
                     && !value.trim().is_empty()
                     && !value.starts_with("--") =>
@@ -167,7 +167,8 @@ fn parse(
         || (executing && !authorized)
         || (source_digest.is_some() && paths.len() != 1)
         || (draft_correction && (source_digest.is_none() || feedback))
-        || (draft_correction_model.is_some() && !draft_correction)
+        || (draft_correction_model.is_some()
+            && (paths.len() != 1 || (executing && !draft_correction)))
         || (snapshot_once && source_digest.is_none())
     {
         return Err(invalid);
@@ -231,7 +232,14 @@ pub fn preflight(args: impl Iterator<Item = String>) -> Result<String, Box<dyn E
     // Keep the runner's no-symlink and inode checks above: canonicalization alone
     // would conceal symlinks. This extra separation is CLI policy, not a permit.
     validate_separation(&args.workspace, &events_path).map_err(|_| CHECK_FAILED)?;
-    Ok("preflight=passed scope=markdown execution=disabled credentials=not_checked transport=not_checked history=not_checked".into())
+    let mut result = String::from("preflight=passed scope=markdown execution=disabled credentials=not_checked transport=not_checked history=not_checked");
+    if let Some(model_id) = args.draft_correction_model {
+        prepared
+            .check_draft_model(&config, &model_id)
+            .map_err(|_| CHECK_FAILED)?;
+        result.push_str(" draft_model=checked");
+    }
+    Ok(result)
 }
 
 fn validate_separation(workspace: &Path, events_path: &Path) -> Result<(), Box<dyn Error>> {

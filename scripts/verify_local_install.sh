@@ -123,7 +123,8 @@ jq -e --arg project "$draft_project" --arg root "$draft_runtime" '
         model_id:"relay-draft", provider:"draft-relay", endpoint_protocol:"anthropic-messages",
         endpoint:"https://draft.example.invalid/v1"
     })]
-' "$config" >"$draft_config" || fail 'could not build cross-protocol configuration'
+' "$config" >"$tmp/draft-template.json" || fail 'could not build cross-protocol configuration'
+cli init "$draft_project" --template "$tmp/draft-template.json"
 validation=$(cli config validate "$draft_config")
 [[ $validation == "valid project=$draft_project data_root=$draft_runtime model_profiles=2" ]] || fail 'invalid draft configuration'
 digest=$(sha256sum "$tmp/workspace/README.md")
@@ -132,6 +133,13 @@ draft_args=(loop provider-markdown "$draft_config" "$draft_project" goal-preview
     --workspace "$tmp/workspace" --path README.md --authorize-markdown once
     --authorize-source-sha256 "${digest%% *}" --draft-correction-model relay-draft)
 cp -a -- "$draft_runtime" "$tmp/draft-before"
+result=$(cli loop preflight-markdown "$draft_config" "$draft_project" goal-preview loop-preview task-preview \
+    relay-chat "Add a heading" "The synthetic README.md is empty." \
+    --workspace "$tmp/workspace" --path README.md --check-draft-model relay-draft)
+[[ $result == 'preflight=passed scope=markdown execution=disabled credentials=not_checked transport=not_checked history=not_checked draft_model=checked' ]] || fail 'unexpected draft preflight'
+diff -qr -- "$tmp/draft-before" "$draft_runtime" || fail 'draft preflight changed runtime'
+diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'draft preflight changed workspace'
+printf '%s\n' "$result"
 status=0
 cli "${draft_args[@]}" >"$tmp/out" 2>"$tmp/err" || status=$?
 [[ $status == 1 && ! -s $tmp/out ]] || fail 'expected rejection without draft correction authorization'
