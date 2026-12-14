@@ -107,6 +107,10 @@ steerbox approval review <config.json> <request_id> <review_run_id> --credential
 结果必须为 `request_human`，风险摘要限定为 `LOW_RISK`、`HIGH_RISK` 或 `NEEDS_CONTEXT`。
 模型调用完成后还要核验请求和响应，业务结果见 `approval_review_completed` 或
 `approval_review_failed`。评估保留人工授权状态，不执行工具。
+有效的 `HIGH_RISK` 或 `NEEDS_CONTEXT` 在完成事件和 CLI 成功输出中附带
+`approval_request_id` 与 `disposition=pending_human`。CLI 中的请求 ID 是 JSON 字符串。
+原请求保持 `Pending`，由人工另行决定。此提示仅记录于本地，不主动发送外部通知。
+审计写入或状态投影失败时，CLI 返回错误。
 
 ## 中转成本与缓存计量
 

@@ -110,7 +110,8 @@ fn run_with(
         Err(error) => Err(("execution_failed", Box::new(error) as Box<dyn Error>)),
         Ok(outcome) => assess(&config, &record, &loop_id, &model.model_id, outcome),
     };
-    let (kind, payload) = match &review {
+    let pending_human = matches!(&review, Ok("HIGH_RISK" | "NEEDS_CONTEXT"));
+    let (kind, mut payload) = match &review {
         Ok(risk) => (
             "approval_review_completed",
             serde_json::json!({"model_id":model.model_id, "risk":risk}),
@@ -120,6 +121,10 @@ fn run_with(
             serde_json::json!({"model_id":model.model_id, "reason":reason}),
         ),
     };
+    if pending_human {
+        payload["approval_request_id"] = serde_json::json!(record.request.request_id);
+        payload["disposition"] = serde_json::json!("pending_human");
+    }
     let audit = (|| -> Result<(), Box<dyn Error>> {
         let mut event = EventEnvelope::new(
             "approval_review",
@@ -151,10 +156,17 @@ fn run_with(
         }
     }
     let risk = result?;
-    Ok(format!(
+    let mut output = format!(
         "approval_model={} risk={risk} authorization=unchanged",
         model.model_id
-    ))
+    );
+    if pending_human {
+        let request_id = serde_json::json!(record.request.request_id);
+        output.push_str(&format!(
+            " approval_request_id={request_id} disposition=pending_human"
+        ));
+    }
+    Ok(output)
 }
 
 fn assess(
@@ -236,10 +248,11 @@ mod tests {
                 assert!(!body.contains(value), "leaked {value}");
             }
             assert!(body.contains("git status"));
-            let summary = if self.suffix == "a" {
-                "HIGH_RISK"
-            } else {
-                "invalid"
+            let summary = match self.suffix {
+                "a" => "HIGH_RISK",
+                "b" => "NEEDS_CONTEXT",
+                "c" => "LOW_RISK",
+                _ => "invalid",
             };
             let reply =
                 serde_json::json!({"decision":"request_human","summary":summary}).to_string();
@@ -263,7 +276,7 @@ mod tests {
         let project = root.path().file_name().unwrap().to_str().unwrap();
         let config = RuntimeConfig::from_json_str(&serde_json::json!({
             "schema_version":1,"project_ref":project,"data_root":root.path(),
-            "model_profiles":(["a","b"].map(|suffix| serde_json::json!({
+            "model_profiles":(["a","b","c","d"].map(|suffix| serde_json::json!({
                 "model_id":format!("review-{suffix}"), "provider":format!("relay-{suffix}"),
                 "endpoint":format!("https://{suffix}.example.test/infer"), "endpoint_mode":"full_url",
                 "wire_model":format!("wire-{suffix}"),"auth_ref":"env:REVIEW_FIXTURE","capabilities":["text"]
@@ -305,7 +318,12 @@ mod tests {
             .into_iter()
         };
         assert!(run_with(args("a"), true, |_, _, _| panic!("preflight executed")).is_err());
-        for suffix in ["a", "b"] {
+        for (suffix, risk, needs_human) in [
+            ("a", Some("HIGH_RISK"), true),
+            ("b", Some("NEEDS_CONTEXT"), true),
+            ("c", Some("LOW_RISK"), false),
+            ("d", None, false),
+        ] {
             approval_model::select(&config, Some(&format!("review-{suffix}"))).unwrap();
             let preflight =
                 run_with(args(suffix), true, |_, _, _| panic!("preflight executed")).unwrap();
@@ -332,11 +350,15 @@ mod tests {
                 )
             };
             let result = review();
-            if suffix == "a" {
-                assert_eq!(
-                    result.unwrap(),
-                    "approval_model=review-a risk=HIGH_RISK authorization=unchanged"
-                );
+            if let Some(risk) = risk {
+                let expected =
+                    format!("approval_model=review-{suffix} risk={risk} authorization=unchanged");
+                let handoff = if needs_human {
+                    " approval_request_id=\"local-request\" disposition=pending_human"
+                } else {
+                    ""
+                };
+                assert_eq!(result.unwrap(), format!("{expected}{handoff}"));
             } else {
                 assert_eq!(
                     result.unwrap_err().to_string(),
@@ -350,17 +372,20 @@ mod tests {
             let event = events.last().unwrap();
             assert_eq!(event.loop_run_id, Some(format!("approval-review:{suffix}")));
             assert_eq!(event.goal_id.as_deref(), Some("approval:local-request"));
-            if suffix == "a" {
+            if let Some(risk) = risk {
                 assert_eq!(event.event_type, "approval_review_completed");
-                assert_eq!(
-                    event.payload,
-                    serde_json::json!({"model_id":"review-a","risk":"HIGH_RISK"})
-                );
+                let mut expected =
+                    serde_json::json!({"model_id":format!("review-{suffix}"),"risk":risk});
+                if needs_human {
+                    expected["approval_request_id"] = serde_json::json!("local-request");
+                    expected["disposition"] = serde_json::json!("pending_human");
+                }
+                assert_eq!(event.payload, expected);
             } else {
                 assert_eq!(event.event_type, "approval_review_failed");
                 assert_eq!(
                     event.payload,
-                    serde_json::json!({"model_id":"review-b","reason":"invalid_risk"})
+                    serde_json::json!({"model_id":"review-d","reason":"invalid_risk"})
                 );
             }
             let snapshot = || {
@@ -384,9 +409,45 @@ mod tests {
             .unwrap()
             .read_all()
             .unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].model_id, "review-a");
-        assert_eq!(calls[1].model_id, "review-b");
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["review-a", "review-b", "review-c", "review-d"]
+        );
+    }
+
+    #[test]
+    fn high_risk_projection_failure_returns_no_handoff_output() {
+        let (_root, config, record) = fixture();
+        approval_model::select(&config, Some("review-a")).unwrap();
+        std::fs::create_dir(config.state_path()).unwrap();
+        let args = [
+            config.config_path().display().to_string(),
+            "local-request".into(),
+            "projection-failure".into(),
+            "--credential-source".into(),
+            "env".into(),
+        ];
+        let sent = Cell::new(0);
+        let error = run_with(args.into_iter(), false, |prepared, events, calls| {
+            prepared.run_with_transport(
+                Relay {
+                    suffix: "a",
+                    calls: &sent,
+                },
+                events,
+                calls,
+                StreamReporter::new(Vec::new()),
+            )
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("approval review projection failed"));
+        assert!(!error.contains("pending_human"));
+        assert_eq!(sent.get(), 1);
+        assert_eq!(pending(&config, "local-request").unwrap(), record);
     }
 
     #[test]
