@@ -165,6 +165,15 @@ pub enum LoopControllerError {
     CommandInboxRequired,
     #[error("progress reporting failed: {0}")]
     ProgressReport(String),
+    #[error(
+        "initial progress reporting failed; close={}",
+        .close_error.stop_audit_summary()
+    )]
+    InitialProgressAndCloseFailed {
+        original_error: Box<LoopControllerError>,
+        #[source]
+        close_error: Box<LoopControllerError>,
+    },
     #[error("model call failed and failure progress reporting failed")]
     ModelCallAndProgressFailed {
         original_error: Box<ModelAdapterError>,
@@ -536,7 +545,12 @@ impl ReadOnlyLoopController {
         ) {
             match controller.fail("initial progress reporting failed") {
                 Ok(_) | Err(LoopControllerError::ProgressReport(_)) => {}
-                Err(closure_error) => return Err(closure_error),
+                Err(close_error) => {
+                    return Err(LoopControllerError::InitialProgressAndCloseFailed {
+                        original_error: Box::new(progress_error),
+                        close_error: Box::new(close_error),
+                    });
+                }
             }
             return Err(progress_error);
         }

@@ -391,6 +391,68 @@ fn controller_reports_step_budget_stop_without_changing_loop_state() {
 }
 
 #[test]
+fn initial_progress_failure_and_close_audit_failure() {
+    struct BlockCloseAudit(PathBuf);
+
+    impl ProgressSink for BlockCloseAudit {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Loop && event.status == ProgressStatus::Started {
+                fs::rename(&self.0, self.0.with_extension("saved"))?;
+                fs::create_dir(&self.0)?;
+                return Err(std::io::Error::other("private initial progress failure"));
+            }
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private-events.jsonl");
+    let error = ReadOnlyLoopController::start_with_progress_sink(
+        EventLog::open(&path).unwrap(),
+        GoalContract::new(
+            "goal",
+            "project",
+            "inspect repository",
+            vec![".".into()],
+            Vec::new(),
+            vec!["completed".into()],
+        ),
+        "loop",
+        "task",
+        LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+        BlockCloseAudit(path.clone()),
+    )
+    .err()
+    .expect("initial progress failure must prevent controller creation");
+
+    let display = error.to_string();
+    let LoopControllerError::InitialProgressAndCloseFailed {
+        original_error,
+        close_error,
+    } = error
+    else {
+        panic!("expected both initial progress and close audit errors");
+    };
+    assert!(matches!(
+        *original_error,
+        LoopControllerError::ProgressReport(ref message) if message == "private initial progress failure"
+    ));
+    assert!(matches!(*close_error, LoopControllerError::EventLog(_)));
+    assert!(!display.contains("private initial progress failure"));
+    assert!(!display.contains("private-events.jsonl"));
+    assert!(!display.contains(&close_error.to_string()));
+
+    assert!(path.is_dir());
+    let events = EventLog::open(path.with_extension("saved"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "loop_started");
+    assert_eq!(events[0].loop_run_id.as_deref(), Some("loop"));
+}
+
+#[test]
 fn initial_progress_failure_closes_the_persisted_loop_lifecycle() {
     let directory = test_data_dir();
     fs::create_dir_all(&directory).expect("test directory creates");
