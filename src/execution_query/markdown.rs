@@ -358,6 +358,10 @@ pub fn provider_markdown_summary(
             && verified.payload["action_id"] == action
             && verified.payload["tool_id"] == EDIT
             && verified.payload["verifier_tool_id"] == VERIFY
+            && verified
+                .payload
+                .get("verification_sequence")
+                .is_none_or(|sequence| sequence.as_u64() == Some(check_seq))
             && request.payload["tool_id"] == VERIFY
             && check.payload["tool_id"] == VERIFY
             && call.verification_status == "passed"

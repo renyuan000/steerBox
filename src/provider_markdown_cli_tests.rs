@@ -169,6 +169,57 @@ fn execute(
 }
 
 #[test]
+fn markdown_summary_checks_explicit_verification_reference_and_legacy_history() {
+    use steerbox::execution_query::{provider_markdown_summary, MarkdownResultStatus};
+
+    let fixture = Fixture::new(false);
+    fixture
+        .run(SyntheticTransport::new(&fixture.workspace, "after\n"))
+        .unwrap();
+    let summary = || {
+        provider_markdown_summary(&fixture.config, "loop", "task")
+            .unwrap()
+            .unwrap()
+    };
+    let path = fixture.config.events_path();
+    let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
+    let sequence = events
+        .iter()
+        .find(|event| event.event_type == "tool_call_completed")
+        .unwrap()
+        .sequence_no
+        .unwrap();
+    let index = events
+        .iter()
+        .position(|event| event.event_type == "model_action_verified")
+        .unwrap();
+    assert_eq!(events[index].payload["verification_sequence"], sequence);
+    assert_eq!(summary().status, MarkdownResultStatus::Success);
+    for reference in [Some(json!(sequence + 1)), Some(Value::Null), None] {
+        let payload = events[index].payload.as_object_mut().unwrap();
+        if let Some(value) = &reference {
+            payload.insert("verification_sequence".into(), value.clone());
+        } else {
+            payload.remove("verification_sequence");
+        }
+        let mut history = Vec::new();
+        for event in &events {
+            serde_json::to_writer(&mut history, event).unwrap();
+            history.push(b'\n');
+        }
+        fs::write(&path, history).unwrap();
+        let report = summary();
+        if reference.is_some() {
+            assert_eq!(report.status, MarkdownResultStatus::Partial);
+            assert_eq!(report.verification_sequence, None);
+        } else {
+            assert_eq!(report.status, MarkdownResultStatus::Success);
+            assert_eq!(report.verification_sequence, Some(sequence));
+        }
+    }
+}
+
+#[test]
 fn markdown_cli_both_protocols_edit_once_verify_and_project_correlated_state() {
     for anthropic in [false, true] {
         let fixture = Fixture::new(anthropic);

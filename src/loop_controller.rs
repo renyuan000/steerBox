@@ -4426,7 +4426,13 @@ impl ReadOnlyLoopController {
         self.append_model_event(
             "model_action_verified",
             &format!("{step_id}:action_verified"),
-            json!({"action_id": action.action_id, "tool_id": action.tool_id, "recipe_ref": recipe_ref, "verifier_tool_id": action.verification.verifier_tool_id}),
+            json!({
+                "action_id": action.action_id,
+                "tool_id": action.tool_id,
+                "recipe_ref": recipe_ref,
+                "verifier_tool_id": action.verification.verifier_tool_id,
+                "verification_sequence": progress.verification_sequence,
+            }),
         )?;
         Ok(ToolCallOutput {
             summary: format!(
