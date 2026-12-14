@@ -2846,6 +2846,7 @@ impl ReadOnlyLoopController {
             "model_call_started",
             &format!("{step_id}:model_started"),
             json!({
+                "model_call_id": model_call_id,
                 "model_id": request.model_id,
                 "route_decision_id": route.route_decision_id,
                 "resolved_prompt_pack_id": pack.metadata().prompt_pack_id,
@@ -2957,7 +2958,11 @@ impl ReadOnlyLoopController {
                 self.append_model_event(
                     "model_call_failed",
                     &format!("{step_id}:model_failed"),
-                    json!({"error": redact_audit_text(&error.to_string()), "route_decision_id": route.route_decision_id}),
+                    json!({
+                        "error": redact_audit_text(&error.to_string()),
+                        "route_decision_id": route.route_decision_id,
+                        "model_call_id": model_call_id,
+                    }),
                 )?;
                 self.append_quality_assessment(
                     &step_id,

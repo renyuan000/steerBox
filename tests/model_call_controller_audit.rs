@@ -5502,11 +5502,13 @@ fn assert_resolved_routed_two_hops(last_succeeds: bool) {
         }
 
         let call_id = format!("call-loop-model-audit-{}", steps[i]);
+        assert_eq!(started[i].payload["model_call_id"], call_id);
         let event = if i < failures.len() {
             assert_eq!(attempt.status, AttemptStatus::Failed);
             let record = &failures[i];
             assert_eq!(record.failure_class, "transport");
             assert_eq!(record.model_call_id, call_id);
+            assert_eq!(failed[i].payload["model_call_id"], record.model_call_id);
             assert_eq!(record.model_id, models[i]);
             assert_eq!(record.route_decision_id, routes[i]);
             assert_eq!(&record.resolved_prompt_pack_id, pack_id);

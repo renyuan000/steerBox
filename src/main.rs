@@ -34,6 +34,7 @@ use steerbox::user_command_inbox::{
 use steerbox::workspace_edit::{edit_markdown, verify_written_markdown, WorkspaceEditError};
 
 mod approval_cli;
+mod model_coverage_cli;
 mod model_usage_cli;
 mod profile_cli;
 mod provider_cli;
@@ -320,6 +321,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{}", serde_json::to_string_pretty(&page)?);
         }
         (Some("model-call"), Some("usage")) => model_usage_cli::run(args)?,
+        (Some("model-call"), Some("coverage")) => model_coverage_cli::run(args)?,
         (Some("model-call"), Some("page")) => {
             let path = args.next().ok_or("missing config path")?;
             let offset = args
@@ -1078,6 +1080,7 @@ fn print_usage() {
     eprintln!("  steerbox agent watch <config.json> <heartbeat_timeout_ms> <interval_ms>");
     eprintln!("  steerbox execution page <config.json> <loop_run_id> <offset> <limit>");
     eprintln!("  steerbox model-call page <config.json> <offset> <limit>");
+    eprintln!("  steerbox model-call coverage <config.json>");
     eprintln!(
         "  steerbox model-call usage <config.json> [--by-task] [--prices <call-prices.jsonl>]"
     );

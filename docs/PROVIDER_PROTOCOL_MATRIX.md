@@ -114,6 +114,17 @@ steerbox approval review <config.json> <request_id> <review_run_id> --credential
 
 ## 中转成本与缓存计量
 
+先在停止写入后运行 `steerbox model-call coverage <config.json>` 核对事件、成功和失败调用日志。
+只读查询不创建缺失文件，只输出计数。新事件使用显式调用 ID，旧事件按 Loop ID 和完整步骤 ID 关联。
+
+- `resolved_started_calls` 为可识别的启动数，等于 `matched_success_calls`、
+  `matched_failure_calls` 和 `started_without_record` 之和。启动不能证明已发包或计费。
+- `record_without_start` 和 `terminal_without_start` 分别统计缺少启动的记录与模型终态。
+  `started_without_model_terminal` 表示缺少模型完成或失败事件，可能已有费用记录，例如动作验证失败。
+- `audit_write_failures` 是事件明确报告的写入失败数；`unclassified_legacy_events` 包含无法归类的
+  历史或非 resolved 模型事件。各类缺口可能重叠，不要相加。重复调用 ID 或关联身份冲突会拒绝输出。
+  空历史或缺口为零不能证明账单完整。
+
 在已停止写入的项目上运行 `steerbox model-call usage <config.json>` 查看调用与缓存统计。
 需要估价时追加 `--prices <call-prices.jsonl>`，每个有历史报价的调用写一行，例如
 
