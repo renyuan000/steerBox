@@ -30,31 +30,65 @@ impl RuntimeConfig {
             .into_iter()
             .find(|p| p.model_id == id)
             .ok_or("model not found in template")?;
-        let parent = existing(path).map_err(|_| "cannot open configuration")?;
-        let load = |text: &str| {
-            let config = Self::from_json_str(text).map_err(|_| "invalid project configuration")?;
-            if config.config_path() != path {
-                return Err("expected the initialized project config.json");
+        Self::update_project(path, |config| {
+            if let Some(existing) = config.model_profiles.iter().find(|p| p.model_id == id) {
+                return if existing == &profile {
+                    Ok(false)
+                } else {
+                    Err("model profile conflict")
+                };
             }
-            Ok(config)
-        };
+            config.model_profiles.push(profile);
+            Ok(true)
+        })
+    }
+
+    pub fn project_token_limit(path: &Path) -> Result<Option<u64>, &'static str> {
+        let text = existing(path)
+            .and_then(|p| read(&p))
+            .map_err(|_| "cannot read configuration")?;
+        Ok(Self::load_project(path, &text)?.reported_token_limit)
+    }
+
+    pub fn set_project_token_limit(
+        path: &Path,
+        expected: Option<u64>,
+        limit: u64,
+    ) -> Result<bool, &'static str> {
+        Self::update_project(path, |config| {
+            if config.reported_token_limit != expected {
+                return Err("reported token limit changed; check the current limit");
+            }
+            config.reported_token_limit = Some(limit);
+            Ok(expected != Some(limit))
+        })
+    }
+
+    fn load_project(path: &Path, text: &str) -> Result<Self, &'static str> {
+        let config = Self::from_json_str(text).map_err(|_| "invalid project configuration")?;
+        if config.config_path() != path {
+            return Err("expected the initialized project config.json");
+        }
+        Ok(config)
+    }
+
+    fn update_project(
+        path: &Path,
+        update: impl FnOnce(&mut Self) -> Result<bool, &'static str>,
+    ) -> Result<bool, &'static str> {
+        let parent = existing(path).map_err(|_| "cannot open configuration")?;
         let original = read(&parent).map_err(|_| "cannot read configuration")?;
-        load(&original)?;
+        Self::load_project(path, &original)?;
         let lock = parent
             .sibling("config.json.lock".as_ref())
             .and_then(|p| p.open_lock())
             .map_err(|_| "configuration lock unavailable")?;
         lock.try_lock().map_err(|_| "configuration busy")?;
         let current = read(&parent).map_err(|_| "cannot read configuration")?;
-        let mut config = load(&current)?;
-        if let Some(existing) = config.model_profiles.iter().find(|p| p.model_id == id) {
-            return if existing == &profile {
-                Ok(false)
-            } else {
-                Err("model profile conflict")
-            };
+        let mut config = Self::load_project(path, &current)?;
+        if !update(&mut config)? {
+            return Ok(false);
         }
-        config.model_profiles.push(profile);
         config
             .validate()
             .map_err(|_| "invalid merged configuration")?;

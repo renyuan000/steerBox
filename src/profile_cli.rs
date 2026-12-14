@@ -9,6 +9,42 @@ pub(super) fn profiles(args: impl Iterator<Item = String>) -> Result<(), Box<dyn
     write_profiles(args, io::stdout().lock())
 }
 
+pub(super) fn token_limit(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let invalid = "expected config token-limit <config.json> [--expect <unset|N> --set <N>]";
+    let path = args.next().ok_or(invalid)?;
+    let parse = |value: &str| {
+        if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid);
+        }
+        value.parse::<u64>().map_err(|_| invalid)
+    };
+    let limit = match args.next().as_deref() {
+        None => RuntimeConfig::project_token_limit(path.as_ref())?,
+        Some("--expect") => {
+            let expected = match args.next().as_deref() {
+                Some("unset") => None,
+                Some(value) => Some(parse(value)?),
+                None => return Err(invalid.into()),
+            };
+            if args.next().as_deref() != Some("--set") {
+                return Err(invalid.into());
+            }
+            let limit = parse(&args.next().ok_or(invalid)?)?;
+            if args.next().is_some() {
+                return Err(invalid.into());
+            }
+            RuntimeConfig::set_project_token_limit(path.as_ref(), expected, limit)?;
+            Some(limit)
+        }
+        _ => return Err(invalid.into()),
+    };
+    println!(
+        "reported_token_limit={}",
+        limit.map_or_else(|| "unset".into(), |n| n.to_string())
+    );
+    Ok(())
+}
+
 // Match the bounded action ID alphabet. Only model names also support
 // slash-separated namespaces, as documented in PROVIDER_PROTOCOL_MATRIX.
 pub(super) fn safe_id(value: &str, model: bool) -> bool {

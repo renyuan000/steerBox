@@ -80,6 +80,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             init_project(project_ref.to_owned(), template)?;
         }
         (Some("config"), Some("profiles")) => profile_cli::profiles(args)?,
+        (Some("config"), Some("token-limit")) => profile_cli::token_limit(args)?,
         (Some("config"), Some("import-profile")) => {
             let invalid = "expected config import-profile <config.json> --template <template.json> --model <id>";
             let path = args.next().ok_or(invalid)?;
@@ -1099,6 +1100,7 @@ fn print_usage() {
     eprintln!("  steerbox setup <project_ref> [--template <config.json>] (alias for init)");
     eprintln!("  steerbox runtime init <project_ref>");
     eprintln!("  steerbox config validate <config.json>");
+    eprintln!("  steerbox config token-limit <config.json> [--expect <unset|N> --set <N>]");
     eprintln!("  steerbox config profiles <config.json>");
     eprintln!("  steerbox tool list");
     eprintln!("  steerbox tool search <query>");

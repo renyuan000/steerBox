@@ -44,6 +44,18 @@ config=/temp/steerbox/my-first-project/config.json
 导入时不解析凭据或联网。命令使用同目录下的 `config.json.lock` 协调多个导入进程，
 请避免同时用编辑器改写配置。若报告发布后目录同步失败，先检查现有配置。
 
+通过 `config token-limit` 查询或调整新任务的模型用量上限。首次设置时用
+`--expect unset`，之后用查询到的旧数值。写入时会在配置锁内检查旧值，若有变化则拒绝覆盖。
+
+```bash
+"$HOME/.local/bin/steerbox" config token-limit "$config"
+"$HOME/.local/bin/steerbox" config token-limit "$config" --expect unset --set 4096
+```
+
+`0` 表示阻止受此预算控制的模型发送。`unset` 表示尚未配置上限。
+已报告的输入和输出 Token 在调用后结算，达到上限后阻止下一次调用。
+单次调用可能超过剩余额度，实际费用仍需按供应商账单核对。写前跨模型修正共享同一任务预算。
+
 新项目可用 `setup` 或 `init` 的 `--template` 选项。模板通过校验后，初始化会沿用
 `model_profiles` 和可选的 `reported_token_limit`，按新项目名生成 `project_ref` 与
 `data_root`。如果目标已有 `config.json`，初始化会拒绝覆盖，演练随即停止。

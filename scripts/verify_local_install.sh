@@ -83,6 +83,12 @@ result=$(cli loop preflight-markdown "$import_config" "$import_project" goal-imp
 diff -qr -- "$tmp/import-before" "$import_runtime" || fail 'import preflight changed the project'
 diff -qr -- "$tmp/import-workspace-before" "$tmp/workspace" || fail 'import checks changed the workspace'
 printf 'profile=imported repeat_profile=unchanged model=relay-chat preflight=passed content=unchanged\n'
+result=$(cli config token-limit "$import_config")
+[[ $result == 'reported_token_limit=unset' ]] || fail 'expected unset token limit after first import'
+diff -qr -- "$tmp/import-before" "$import_runtime" || fail 'token limit query changed the project'
+result=$(cli config token-limit "$import_config" --expect unset --set 4096)
+[[ $result == 'reported_token_limit=4096' ]] || fail 'failed to set imported project token limit'
+printf '%s\n' "$result"
 
 cli init "$project" --template "$template"
 validation=$(cli config validate "$config")
@@ -155,6 +161,22 @@ jq -e --arg project "$draft_project" --arg root "$draft_runtime" '
         endpoint:"https://draft.example.invalid/v1"
     })]
 ' "$config" >"$tmp/draft-template.json" || fail 'could not build cross-protocol configuration'
+
+# A different template limit makes accidental budget replacement observable.
+jq '.reported_token_limit = 8192' "$tmp/draft-template.json" >"$tmp/import-draft-template.json"
+result=$(cli config import-profile "$import_config" --template "$tmp/import-draft-template.json" --model relay-draft)
+[[ " $result " == *" profile=imported "* ]] || fail 'draft profile import did not report imported'
+cp -a -- "$import_runtime" "$tmp/import-draft-before"
+result=$(cli loop preflight-markdown "$import_config" "$import_project" goal-import loop-import task-import \
+    relay-chat "Add a heading" "The synthetic README.md is empty." \
+    --workspace "$tmp/workspace" --path README.md --check-draft-model relay-draft)
+[[ $result == 'preflight=passed scope=markdown execution=disabled credentials=not_checked transport=not_checked history=not_checked draft_model=checked' ]] || fail 'unexpected imported draft preflight'
+result=$(cli config token-limit "$import_config")
+[[ $result == 'reported_token_limit=4096' ]] || fail 'draft import did not preserve the project token limit'
+diff -qr -- "$tmp/import-draft-before" "$import_runtime" || fail 'imported draft checks changed the project'
+diff -qr -- "$tmp/import-workspace-before" "$tmp/workspace" || fail 'imported draft checks changed the workspace'
+printf 'profile=imported model=relay-draft draft_model=checked reported_token_limit=4096\n'
+
 cli init "$draft_project" --template "$tmp/draft-template.json"
 validation=$(cli config validate "$draft_config")
 [[ $validation == "valid project=$draft_project data_root=$draft_runtime model_profiles=2" ]] || fail 'invalid draft configuration'

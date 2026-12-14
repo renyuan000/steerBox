@@ -26,6 +26,117 @@ fn run(command: &[&str], args: &[&str]) -> Output {
 
 const RELAY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/relay-profile.json");
 
+mod token_limit {
+    use super::*;
+
+    fn invoke(config: &RuntimeConfig, args: &[&str], expected: Option<&str>, read_only: bool) {
+        let path = config.config_path();
+        let before = fs::read(&path).unwrap();
+        // Make even an immediate rewrite of identical bytes observable.
+        if read_only {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+        let output = run(&["config", "token-limit", path.to_str().unwrap()], args);
+        if let Some(value) = expected {
+            assert!(output.status.success(), "{args:?}");
+            assert!(output.stderr.is_empty());
+            assert_eq!(
+                output.stdout,
+                format!("reported_token_limit={value}\n").as_bytes()
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            assert!(output.stdout.is_empty());
+        }
+        if read_only {
+            assert!(fs::read(&path).unwrap() == before, "{args:?}");
+            assert_eq!(
+                fs::metadata(&path).unwrap().modified().unwrap(),
+                std::time::UNIX_EPOCH,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_is_read_only_and_updates_preserve_other_config_fields() {
+        let (_dir, mut config) = project();
+        let (source_dir, mut source) = project();
+        source.model_profiles = RuntimeConfig::load(RELAY).unwrap().model_profiles;
+        source.reported_token_limit = None;
+        let template = source_dir.path().join("template.json");
+        source.write_json(&template).unwrap();
+        let args = [
+            config.project_ref.as_str(),
+            "--template",
+            template.to_str().unwrap(),
+        ];
+        assert!(run(&["init"], &args).status.success());
+        config.model_profiles = source.model_profiles;
+        let lock = config.data_root.join("config.json.lock");
+        assert!(!lock.exists());
+        invoke(&config, &[], Some("unset"), true);
+        assert!(!lock.exists());
+
+        let max = "18446744073709551615";
+        for (old, new, value) in [("unset", "0", 0), ("0", max, u64::MAX), (max, "42", 42)] {
+            let args = ["--expect", old, "--set", new];
+            invoke(&config, &args, Some(new), false);
+            config.reported_token_limit = Some(value);
+            assert!(RuntimeConfig::load(config.config_path()).unwrap() == config);
+            invoke(&config, &[], Some(new), true);
+            invoke(&config, &["--expect", new, "--set", new], Some(new), true);
+        }
+    }
+
+    #[test]
+    fn rejects_stale_expectations_invalid_numbers_and_malformed_arguments() {
+        let (_dir, config) = project();
+        assert!(run(&["init"], &[&config.project_ref]).status.success());
+        invoke(&config, &["--expect", "0", "--set", "7"], None, true);
+        invoke(
+            &config,
+            &["--expect", "unset", "--set", "0"],
+            Some("0"),
+            false,
+        );
+        for stale in ["unset", "1"] {
+            invoke(&config, &["--expect", stale, "--set", "7"], None, true);
+        }
+        for invalid in [
+            "",
+            "-0",
+            "-1",
+            "+0",
+            " 0",
+            "0 ",
+            "0x0",
+            "1.5",
+            "18446744073709551616",
+        ] {
+            invoke(&config, &["--expect", invalid, "--set", "7"], None, true);
+            invoke(&config, &["--expect", "0", "--set", invalid], None, true);
+        }
+        for args in [
+            &["--expect"][..],
+            &["--expect", "0"],
+            &["--set", "7"],
+            &["--expect", "0", "--set"],
+            &["--expect", "0", "--set", "unset"],
+            &["--expect", "0", "--set", "7", "extra"],
+            &["--expect", "0", "--expect", "0", "--set", "7"],
+            &["--expect", "0", "--set", "7", "--set", "8"],
+        ] {
+            invoke(&config, args, None, true);
+        }
+    }
+}
+
 mod import_profile {
     use super::*;
     use std::path::Path;

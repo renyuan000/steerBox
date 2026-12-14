@@ -36,6 +36,22 @@ fn relay() -> Value {
 }
 
 #[test]
+fn invalid_token_limit_is_rejected_before_loading_configuration() {
+    let args = [
+        "missing-config",
+        "--expect",
+        "unset",
+        "--set",
+        "private-invalid-value",
+    ];
+    let error = profile_cli::token_limit(args.into_iter().map(str::to_owned)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "expected config token-limit <config.json> [--expect <unset|N> --set <N>]"
+    );
+}
+
+#[test]
 fn shared_safe_id_only_allows_namespaces_for_models() {
     use profile_cli::safe_id;
     assert!(safe_id("relay-a/vendor/model.v2:stable", true));
