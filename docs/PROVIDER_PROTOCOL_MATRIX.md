@@ -117,6 +117,11 @@ steerbox approval review <config.json> <request_id> <review_run_id> --credential
 先在停止写入后运行 `steerbox model-call coverage <config.json>` 核对事件、成功和失败调用日志。
 只读查询不创建缺失文件，只输出计数。新事件使用显式调用 ID，旧事件按 Loop ID 和完整步骤 ID 关联。
 
+用 `steerbox model-call coverage <config.json> --by-task` 定位缺口。返回按 `task_run_id`
+升序排列的数组，每行的 `coverage` 包含与汇总相同的九项计数。无法归属的历史事件归入
+首行 `task_run_id: null`，空历史返回空数组。跨任务重复调用 ID 仍拒绝输出。
+与 `usage --by-task` 按任务 ID 核对时保留只有启动事件的任务；没有用量行不代表费用为零。
+
 - `resolved_started_calls` 为可识别的启动数，等于 `matched_success_calls`、
   `matched_failure_calls` 和 `started_without_record` 之和。启动不能证明已发包或计费。
 - `record_without_start` 和 `terminal_without_start` 分别统计缺少启动的记录与模型终态。

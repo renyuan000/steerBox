@@ -25,11 +25,15 @@ impl Fixture {
     }
 
     fn event(&self, kind: &str, id: &str, payload: Value) {
-        let mut event = EventEnvelope::new("loop_run", id, kind, "loop", "loop", payload).unwrap();
+        self.task_event(Some("run"), "loop", kind, id, payload);
+    }
+
+    fn task_event(&self, task: Option<&str>, run: &str, kind: &str, id: &str, payload: Value) {
+        let mut event = EventEnvelope::new("loop_run", id, kind, run, run, payload).unwrap();
         event.project_id = Some("project".into());
         event.goal_id = Some("goal".into());
-        event.task_run_id = Some("run".into());
-        event.loop_run_id = Some("loop".into());
+        event.task_run_id = task.map(String::from);
+        event.loop_run_id = Some(run.into());
         event.attempt_id = Some("attempt".into());
         let path = self.config.events_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -61,10 +65,15 @@ impl Fixture {
     }
 
     fn invoke(&self) -> Output {
+        self.invoke_with(&[])
+    }
+
+    fn invoke_with(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_steerbox"))
             .env_clear()
             .args(["model-call", "coverage"])
             .arg(self.config.config_path())
+            .args(args)
             .output()
             .unwrap()
     }
@@ -116,6 +125,95 @@ fn counts() -> Value {
         "started_without_record":0, "record_without_start":0, "started_without_model_terminal":0,
         "terminal_without_start":0, "audit_write_failures":0, "unclassified_legacy_events":0
     })
+}
+
+#[test]
+fn coverage_by_task_sorts_legacy_missing_and_matched_calls() {
+    let fixture = Fixture::new();
+    fixture.start("saved", Some("call-loop-saved"));
+    fixture.event(
+        "model_call_completed",
+        "saved:model_completed",
+        json!({"model_call_id":"call-loop-saved", "model_id":"model",
+            "route_decision_id":"route-saved", "resolved_prompt_pack_id":"pack-saved"}),
+    );
+    fixture.records(&[record("saved", "call-loop-saved", false)], &[]);
+    fixture.task_event(
+        Some("alpha"),
+        "loop-alpha",
+        "model_call_started",
+        "lost:model_started",
+        json!({"model_id":"model", "route_decision_id":"route-lost",
+            "resolved_prompt_pack_id":"pack-lost"}),
+    );
+    fixture.task_event(
+        None,
+        "loop-legacy",
+        "model_call_started",
+        "old:model_started",
+        json!({"step_id":"old", "model_id":"model", "route_decision_id":"route-old"}),
+    );
+
+    let mut legacy = counts();
+    legacy["unclassified_legacy_events"] = json!(1);
+    let mut missing = counts();
+    missing["resolved_started_calls"] = json!(1);
+    missing["started_without_record"] = json!(1);
+    missing["started_without_model_terminal"] = json!(1);
+    let mut matched = counts();
+    matched["resolved_started_calls"] = json!(1);
+    matched["matched_success_calls"] = json!(1);
+    let output = fixture.invoke_with(&["--by-task"]);
+    assert!(output.status.success(), "{output:?}");
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let total = fixture.invoke();
+    assert!(total.status.success());
+    let global: Value = serde_json::from_slice(&total.stdout).unwrap();
+    for key in counts().as_object().unwrap().keys() {
+        let sum: u64 = rows
+            .iter()
+            .map(|row| row["coverage"][key].as_u64().unwrap())
+            .sum();
+        assert_eq!(global[key], sum, "{key}");
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!([
+            {"task_run_id":null, "coverage":legacy},
+            {"task_run_id":"alpha", "coverage":missing},
+            {"task_run_id":"run", "coverage":matched}
+        ])
+    );
+}
+
+#[test]
+fn coverage_by_task_rejects_duplicate_call_ids_across_tasks() {
+    let fixture = Fixture::new();
+    let success = record("saved", "shared", false);
+    let mut failure = record("lost", "distinct", true);
+    failure["task_run_id"] = json!("other-run");
+    fixture.records(
+        std::slice::from_ref(&success),
+        std::slice::from_ref(&failure),
+    );
+    let output = fixture.invoke_with(&["--by-task"]);
+    assert!(output.status.success(), "{output:?}");
+
+    failure["model_call_id"] = json!("shared");
+    fixture.records(&[success], &[failure]);
+    let output = fixture.invoke_with(&["--by-task"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn coverage_by_task_rejects_extra_arguments() {
+    let fixture = Fixture::new();
+    for extra in ["extra", "--by-task", "--unknown"] {
+        let output = fixture.invoke_with(&["--by-task", extra]);
+        assert!(!output.status.success(), "{extra}");
+        assert!(output.stdout.is_empty(), "{extra}");
+    }
 }
 
 #[test]

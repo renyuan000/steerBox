@@ -23,6 +23,12 @@ struct Coverage {
     unclassified_legacy_events: usize,
 }
 
+#[derive(Serialize)]
+struct TaskCoverage<'a> {
+    task_run_id: Option<&'a str>,
+    coverage: Coverage,
+}
+
 #[derive(Default)]
 struct Evidence<'a> {
     start: Option<&'a EventEnvelope>,
@@ -56,12 +62,15 @@ fn event_key(event: &EventEnvelope) -> Result<Option<String>, &'static str> {
         .map(|(step, run)| format!("call-{run}-{step}")))
 }
 
-fn reconcile(
-    events: &[EventEnvelope],
-    successes: &[ModelCallRecord],
-    failures: &[ModelCallFailureRecord],
-) -> Result<Coverage, &'static str> {
-    let mut report = Coverage::default();
+fn reconcile<'a>(
+    events: &'a [EventEnvelope],
+    successes: &'a [ModelCallRecord],
+    failures: &'a [ModelCallFailureRecord],
+    by_task: bool,
+) -> Result<BTreeMap<Option<&'a str>, Coverage>, &'static str> {
+    // Group only counters. Call identities must remain unique across tasks.
+    let group = |id: Option<&'a str>| id.filter(|s| by_task && !s.trim().is_empty());
+    let mut reports = BTreeMap::<_, Coverage>::new();
     let mut evidence = BTreeMap::<String, Evidence>::new();
     for event in events {
         let kind = event.event_type.as_str();
@@ -71,6 +80,9 @@ fn reconcile(
         ) {
             continue;
         }
+        let report = reports
+            .entry(group(event.task_run_id.as_deref()))
+            .or_default();
         let Some(key) = event_key(event)? else {
             report.unclassified_legacy_events += 1;
             continue;
@@ -145,10 +157,13 @@ fn reconcile(
             report.audit_write_failures += usize::from(event.payload["audit_failure"] == true);
         }
     }
-    report.started_without_model_terminal = evidence
-        .values()
-        .filter(|row| row.terminal.is_none())
-        .count();
+    for row in evidence.values().filter(|row| row.terminal.is_none()) {
+        let start = row.start.ok_or(CONFLICT)?;
+        reports
+            .entry(group(start.task_run_id.as_deref()))
+            .or_default()
+            .started_without_model_terminal += 1;
+    }
     let mut seen = std::collections::BTreeSet::new();
     let ok = successes.iter().map(|r| {
         (
@@ -207,6 +222,7 @@ fn reconcile(
         }) {
             return Err(CONFLICT);
         }
+        let report = reports.entry(group(Some(task))).or_default();
         if start.is_none() {
             report.record_without_start += 1;
         } else if success {
@@ -215,22 +231,27 @@ fn reconcile(
             report.matched_failure_calls += 1;
         }
     }
-    report.started_without_record =
-        report.resolved_started_calls - report.matched_success_calls - report.matched_failure_calls;
-    Ok(report)
+    for report in reports.values_mut() {
+        report.started_without_record = report.resolved_started_calls
+            - report.matched_success_calls
+            - report.matched_failure_calls;
+    }
+    Ok(reports)
 }
 
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let path = args.next().ok_or("missing config path")?;
-    if args.next().is_some() {
-        return Err("unexpected model-call coverage argument".into());
-    }
+    let by_task = match args.next().as_deref() {
+        None => false,
+        Some("--by-task") if args.next().is_none() => true,
+        _ => return Err("unexpected model-call coverage argument".into()),
+    };
     let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
-    println!("{}", report_json(&config)?);
+    println!("{}", report_json(&config, by_task)?);
     Ok(())
 }
 
-pub(super) fn report_json(config: &RuntimeConfig) -> Result<String, Box<dyn Error>> {
+pub(super) fn report_json(config: &RuntimeConfig, by_task: bool) -> Result<String, Box<dyn Error>> {
     let [ok, failed, ..] = ModelCallStore::storage_paths_for(config.model_calls_path());
     let events = read_jsonl(config.events_path()).map_err(|_| "invalid event history")?;
     let calls: Vec<ModelCallRecord> = read_jsonl(ok).map_err(|_| "invalid model call history")?;
@@ -240,6 +261,18 @@ pub(super) fn report_json(config: &RuntimeConfig) -> Result<String, Box<dyn Erro
     {
         return Err("invalid model call history".into());
     }
-    let report = reconcile(&events, &calls, &failures)?;
-    Ok(serde_json::to_string_pretty(&report)?)
+    let mut reports = reconcile(&events, &calls, &failures, by_task)?;
+    if !by_task {
+        return Ok(serde_json::to_string_pretty(
+            &reports.remove(&None).unwrap_or_default(),
+        )?);
+    }
+    let rows: Vec<_> = reports
+        .into_iter()
+        .map(|(task_run_id, coverage)| TaskCoverage {
+            task_run_id,
+            coverage,
+        })
+        .collect();
+    Ok(serde_json::to_string_pretty(&rows)?)
 }

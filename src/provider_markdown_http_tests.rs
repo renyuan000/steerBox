@@ -1405,7 +1405,8 @@ mod post_write_repair {
         use std::process::{Command, Stdio};
         const MODE: &str = "STEERBOX_TEST_REPAIR_STAGE";
         fn coverage(config: &RuntimeConfig) -> Value {
-            serde_json::from_str(&crate::model_coverage_cli::report_json(config).unwrap()).unwrap()
+            serde_json::from_str(&crate::model_coverage_cli::report_json(config, false).unwrap())
+                .unwrap()
         }
         struct ExitAfterResponse;
         impl ProviderTransport for ExitAfterResponse {
@@ -1582,6 +1583,14 @@ mod post_write_repair {
                 assert_eq!(coverage["resolved_started_calls"], 2);
                 assert_eq!(coverage["started_without_record"], 1);
                 assert_eq!(coverage["started_without_model_terminal"], 2);
+                let tasks: Value = serde_json::from_str(
+                    &crate::model_coverage_cli::report_json(&fixture.config, true).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(tasks[0]["task_run_id"], CHILD.1);
+                assert_eq!(tasks[0]["coverage"]["started_without_record"], 1);
+                assert_eq!(tasks[1]["task_run_id"], ORIGINAL.1);
+                assert_eq!(tasks[1]["coverage"]["started_without_record"], 0);
                 assert!(!child.iter().any(|e| matches!(
                     e.event_type.as_str(),
                     "model_call_completed"
