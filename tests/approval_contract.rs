@@ -296,6 +296,23 @@ fn metadata_field_boundaries_are_part_of_the_approval() {
 }
 
 #[test]
+fn pending_request_cannot_silently_use_a_later_grant() {
+    for scope in [ApprovalScope::Task, ApprovalScope::Session] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.jsonl");
+        let exact = request("pending");
+        let mut history = vec![replay_snapshot(&exact, ApprovalStatus::Pending)];
+        history.extend(replay_grant(&request("wide"), scope));
+        write_replay_snapshots(&path, &history);
+        let before = std::fs::read(&path).unwrap();
+        let store = ApprovalStore::open(&path);
+        assert!(!store.consume(&exact).unwrap());
+        assert!(store.consume(&request("new")).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
 fn same_id_terminal_or_due_request_blocks_broader_grants() {
     use ApprovalStatus::{Approved, Consumed, Expired, Pending, Rejected};
 

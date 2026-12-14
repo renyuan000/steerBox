@@ -399,15 +399,16 @@ impl ApprovalStore {
                 *record = expired;
                 return Ok(false);
             }
-            if record.status == ApprovalStatus::Approved {
-                if record.scope == Some(ApprovalScope::Once) {
-                    let mut consumed = record.clone();
-                    consumed.status = ApprovalStatus::Consumed;
-                    append_snapshot_with_io(parent, &consumed, io)?;
-                    *record = consumed;
-                }
-                return Ok(true);
+            if record.status == ApprovalStatus::Pending {
+                return Ok(false);
             }
+            if record.scope == Some(ApprovalScope::Once) {
+                let mut consumed = record.clone();
+                consumed.status = ApprovalStatus::Consumed;
+                append_snapshot_with_io(parent, &consumed, io)?;
+                *record = consumed;
+            }
+            return Ok(true);
         }
 
         for record in state.records.values_mut() {
