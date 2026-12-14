@@ -16,6 +16,49 @@ cargo install --locked --path . --root "$HOME/.local"
 项目数据目录所在的文件系统须支持硬链接。初始化先写完配置，再发布 `config.json`。
 初始化只创建本地运行数据，不配置模型凭据。远程 Git 安装需先确认目标提交已推送且可访问。
 
+### 首次配置与离线 Markdown 预检
+
+不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回
+`[]`，运行模型之前需要添加 profile。`config profiles` 只显示本地模型元数据，包括
+模型 ID、上游模型名、协议、供应商、能力和是否配置了凭据引用。它省略 endpoint 和引用值，
+也不解析凭据或探测服务。
+
+[合成 Chat 中转配置](./examples/relay-profile.json) 可直接用 `config validate` 检查。
+其中的 `relay.example.invalid`、模型名和 `env:` 引用均为演练占位值。配置已有项目时，
+将示例的单个 profile 合并进原配置的 `model_profiles`，保留原来的 `project_ref`、
+`data_root` 和其他 profile。实际中转地址和上游模型名按授权服务的要求设置。
+
+新项目可用 `setup` 或 `init` 的 `--template` 选项。模板通过校验后，初始化会沿用
+`model_profiles` 和可选的 `reported_token_limit`，按新项目名生成 `project_ref` 与
+`data_root`。如果目标已有 `config.json`，初始化会拒绝覆盖，演练随即停止。
+
+在仓库根目录运行以下 Bash 命令。演练使用随机项目名、独立工作区和新配置文件。示例 README
+是合成的空文件，可公开。需要时可用 `STEERBOX_BIN` 指定已构建的本地二进制绝对路径。
+
+```bash
+(
+  set -eu
+  steerbox_bin="${STEERBOX_BIN:-$HOME/.local/bin/steerbox}"
+  "$steerbox_bin" config validate examples/relay-profile.json
+  workspace="$(mktemp -d /tmp/steerbox-relay-preview-XXXXXXXX)"
+  project="${workspace##*/}"
+  "$steerbox_bin" setup "$project" --template examples/relay-profile.json
+  config="/temp/steerbox/$project/config.json"
+  touch "$workspace/README.md"
+  "$steerbox_bin" config validate "$config"
+  "$steerbox_bin" config profiles "$config"
+  "$steerbox_bin" loop preflight-markdown "$config" "$project" goal-preview \
+    loop-preview task-preview relay-chat "Add a heading to the demo README" \
+    "The synthetic README.md is empty." --workspace "$workspace" --path README.md
+)
+```
+
+预检通过时会标记 `credentials=not_checked transport=not_checked history=not_checked`。
+当前 CLI 不会把授权文件的正文自动装入模型请求。文件内容的上下文仅来自调用者提供的
+`observation`，请求还包含目标和授权路径等元数据。示例的 observation 只描述合成文件。
+请勿将实际文件正文或秘密填入命令行、shell 历史或模型输入。实际执行所需的
+`auth_ref` 和授权参数见[受限 Markdown 执行合同](./docs/BOUNDED_MARKDOWN_EXECUTION_CLI.md)。
+
 ## English
 
 Practice Harness Engineering through four professional agent directions in a safe, steered environment: software development, continuous operations, security assessment and vulnerability research, and security operations.

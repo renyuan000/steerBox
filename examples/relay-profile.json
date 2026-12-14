@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "project_ref": "relay-fixture",
+  "data_root": "/temp/steerbox/relay-fixture",
+  "model_profiles": [
+    {
+      "model_id": "relay-chat",
+      "wire_model": "synthetic-chat-model",
+      "provider": "synthetic-relay",
+      "endpoint": "https://relay.example.invalid/v1",
+      "endpoint_protocol": "openai-compatible-chat",
+      "endpoint_mode": "base_url",
+      "auth_ref": "env:STEERBOX_EXAMPLE_RELAY_KEY",
+      "capabilities": ["text"]
+    }
+  ]
+}

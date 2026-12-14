@@ -32,6 +32,8 @@ use steerbox::user_command_inbox::{
 use steerbox::workspace_edit::{edit_markdown, verify_written_markdown, WorkspaceEditError};
 
 mod approval_cli;
+mod model_usage_cli;
+mod profile_cli;
 mod provider_cli;
 mod provider_markdown_cli;
 mod provider_readonly_cli;
@@ -55,14 +57,22 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("recovery"), Some("compare-markdown")) => {
             recovery_inspect_cli::compare_markdown(args)?
         }
-        (Some("runtime"), Some("init")) => init_project(args.next().ok_or("missing project_ref")?)?,
+        (Some("runtime"), Some("init")) => {
+            init_project(args.next().ok_or("missing project_ref")?, None)?
+        }
         (Some("init" | "setup"), project) => {
             let project_ref = project.ok_or("missing project_ref")?;
+            let template = match args.next().as_deref() {
+                None => None,
+                Some("--template") => Some(args.next().ok_or("missing template path")?),
+                _ => return Err("unexpected init argument".into()),
+            };
             if args.next().is_some() || project_ref.starts_with('-') {
                 return Err("unexpected init argument".into());
             }
-            init_project(project_ref.to_owned())?;
+            init_project(project_ref.to_owned(), template)?;
         }
+        (Some("config"), Some("profiles")) => profile_cli::profiles(args)?,
         (Some("config"), Some("validate")) => {
             let path = args.next().ok_or("missing config path")?;
             let config = RuntimeConfig::load(path)?;
@@ -281,6 +291,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| format!("execution not found: {loop_run_id}"))?;
             println!("{}", serde_json::to_string_pretty(&page)?);
         }
+        (Some("model-call"), Some("usage")) => model_usage_cli::run(args)?,
         (Some("model-call"), Some("page")) => {
             let path = args.next().ok_or("missing config path")?;
             let offset = args
@@ -947,11 +958,16 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn init_project(project_ref: String) -> Result<(), Box<dyn Error>> {
+fn init_project(project_ref: String, template: Option<String>) -> Result<(), Box<dyn Error>> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let config = RuntimeConfig::default_for_project(project_ref)?;
+    let mut config = RuntimeConfig::default_for_project(project_ref)?;
+    if let Some(template) = template {
+        let source = RuntimeConfig::load(template).map_err(|_| "invalid configuration template")?;
+        config.model_profiles = source.model_profiles;
+        config.reported_token_limit = source.reported_token_limit;
+    }
     let path = config.config_path();
     let encoded = serde_json::to_vec_pretty(&config)?;
     std::fs::create_dir_all(&config.data_root)?;
@@ -1013,10 +1029,11 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  steerbox recovery inspect <events.jsonl> [--state <state.json>] [--tools <tools.jsonl>] [--side-effects <side-effects.jsonl>]");
     eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative-path>");
-    eprintln!("  steerbox init <project_ref>");
-    eprintln!("  steerbox setup <project_ref> (alias for init)");
+    eprintln!("  steerbox init <project_ref> [--template <config.json>]");
+    eprintln!("  steerbox setup <project_ref> [--template <config.json>] (alias for init)");
     eprintln!("  steerbox runtime init <project_ref>");
     eprintln!("  steerbox config validate <config.json>");
+    eprintln!("  steerbox config profiles <config.json>");
     eprintln!("  steerbox tool list");
     eprintln!("  steerbox tool search <query>");
     eprintln!("  steerbox approval model <config.json> [--set <model_id> | --clear]");
@@ -1031,6 +1048,7 @@ fn print_usage() {
     eprintln!("  steerbox agent watch <config.json> <heartbeat_timeout_ms> <interval_ms>");
     eprintln!("  steerbox execution page <config.json> <loop_run_id> <offset> <limit>");
     eprintln!("  steerbox model-call page <config.json> <offset> <limit>");
+    eprintln!("  steerbox model-call usage <config.json> [--prices <call-prices.jsonl>]");
     eprintln!("  steerbox tool-call page <config.json> <offset> <limit>");
     eprintln!("  steerbox command submit <config.json> <command-json>");
     eprintln!("  steerbox command cancel <config.json> <loop_run_id> <command_id> <actor_ref>");

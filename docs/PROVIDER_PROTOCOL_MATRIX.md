@@ -110,6 +110,17 @@ steerbox approval review <config.json> <request_id> <review_run_id> --credential
 
 ## 中转成本与缓存计量
 
+在已停止写入的项目上运行 `steerbox model-call usage <config.json>` 查看调用与缓存统计。
+需要估价时追加 `--prices <call-prices.jsonl>`，每个有历史报价的调用写一行，例如
+
+```json
+{"model_call_id":"call-loop-preview-step-1","price":{"identity":{"provider_id":"synthetic-relay","endpoint_id":"foreground:relay-chat","model_id":"relay-chat"},"input_usd_per_million":2,"output_usd_per_million":3,"cache_read_usd_per_million":1}}
+```
+
+命令只读成功和失败日志，不加写锁，两个文件之间没有原子快照。每组返回 `identity`、
+`usage` 和 `unpriced_calls`。缺少报价或用量的调用保留在总数中。成功调用数不能用作
+成功任务数，估价也不能代替中转商结算账单。重复调用 ID、重复报价 ID 或匹配时身份冲突均拒绝输出。
+
 - `model_economics::usage_by_model` 按 `(provider_id, endpoint_id, model_id)` 汇总成功和失败调用，
   拒绝重复的 `model_call_id`。Chat 支持 `prompt_tokens_details.cached_tokens` 和中转字段
   `prompt_cache_hit_tokens`，两者冲突时读缓存量未知。Responses 读取 `input_tokens_details.cached_tokens`。

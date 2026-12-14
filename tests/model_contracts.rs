@@ -127,6 +127,225 @@ fn cache_report_excludes_unknowns_and_counts_priced_failures_once() {
 }
 
 #[test]
+fn cache_measurement_and_pricing_have_independent_coverage() {
+    use steerbox::model_economics::{
+        usage_by_model, usage_with_call_prices, ModelIdentity, ModelPrice,
+    };
+    let calls = [
+        ("unknown-read", None, Some(0)),
+        ("unknown-write", Some(5), None),
+        ("miss", Some(0), Some(0)),
+        ("conflict", Some(20), Some(1)),
+        ("overflow", Some(1), Some(u64::MAX)),
+    ]
+    .map(|(id, read, write)| ModelCallRecord {
+        model_call_id: id.into(),
+        input_tokens: Some(20),
+        output_tokens: Some(0),
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+        ..model_call_record()
+    });
+    let price = || ModelPrice {
+        identity: ModelIdentity {
+            provider_id: calls[0].provider_id.clone(),
+            endpoint_id: calls[0].endpoint_id.clone(),
+            model_id: calls[0].model_id.clone(),
+        },
+        input_usd_per_million: 2.0,
+        output_usd_per_million: 3.0,
+        cache_read_usd_per_million: Some(1.0),
+        cache_write_usd_per_million: Some(4.0),
+    };
+    let historical = calls
+        .iter()
+        .map(|call| (call.model_call_id.clone(), price()))
+        .collect();
+    for report in [
+        usage_by_model(&calls, &[], &[price()]).unwrap(),
+        usage_with_call_prices(&calls, &[], &historical).unwrap(),
+    ] {
+        let stats = &report[0].1;
+        assert_eq!(stats.successful_calls, 5);
+        assert_eq!(stats.cache_measured_calls, 2);
+        assert_eq!(stats.cache_hit_rate_by_call, Some(0.5));
+        assert_eq!(stats.cache_hit_rate_by_input_token, Some(0.125));
+        assert_eq!(stats.priced_calls, 1);
+        assert_eq!(stats.estimated_usd, Some(0.00004));
+    }
+}
+
+#[test]
+fn usage_cli_combines_failure_and_success_without_repricing_unmatched_calls() {
+    use std::{fs, process::Command};
+    use steerbox::audit_store::append_jsonl;
+    use steerbox::runtime_config::RuntimeConfig;
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("usage-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let config =
+        RuntimeConfig::default_for_project(root.path().file_name().unwrap().to_str().unwrap())
+            .unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let prices = root.path().join("rates.jsonl");
+    let invoke = |priced: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+        cmd.env_clear()
+            .args(["model-call", "usage"])
+            .arg(config.config_path());
+        if priced {
+            cmd.arg("--prices").arg(&prices);
+        }
+        cmd.output().unwrap()
+    };
+    let empty = invoke(false);
+    assert!(empty.status.success());
+    assert_eq!(empty.stdout, b"[]\n");
+    assert!(!config.model_calls_path().parent().unwrap().exists());
+    let mut call = model_call_record();
+    call.endpoint_id = "foreground:fixture-small".into();
+    call.cache_read_tokens = Some(10);
+    let mut failure = model_call_failure_record();
+    failure.endpoint_id = call.endpoint_id.clone();
+    failure.model_id = call.model_id.clone();
+    let log = config.model_calls_path();
+    append_jsonl(&log, &call).unwrap();
+    append_jsonl(log.with_extension("failures.jsonl"), &failure).unwrap();
+    let rate = serde_json::json!({"model_call_id":"call-1","price":{
+        "identity":{"provider_id":"fixture","endpoint_id":"foreground:fixture-small","model_id":"fixture-small"},
+        "input_usd_per_million":2.0,"output_usd_per_million":3.0,"cache_read_usd_per_million":1.0
+    }});
+    append_jsonl(&prices, &rate).unwrap();
+    let result = invoke(true);
+    assert!(result.status.success(), "{result:?}");
+    let groups: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(groups[0]["unpriced_calls"], 1);
+    let usage = &groups[0]["usage"];
+    assert_eq!(usage["failed_calls"], 1);
+    assert_eq!(usage["successful_calls"], 1);
+    assert_eq!(usage["cache_hit_rate_by_input_token"], 0.5);
+    assert_eq!(usage["estimated_usd"], 0.00012);
+    assert_eq!(fs::read_dir(log.parent().unwrap()).unwrap().count(), 2);
+    append_jsonl(&prices, &rate).unwrap();
+    assert!(!invoke(true).status.success());
+    call.model_call_id = "call-2".into();
+    call.endpoint_id = "https://private.invalid/path".into();
+    append_jsonl(&log, &call).unwrap();
+    let rejected = invoke(false);
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("private.invalid"));
+}
+
+fn usage_cli_with_record(
+    model_id: &str,
+    unmatched_rate: Option<f64>,
+    private_label: Option<&str>,
+) -> std::process::Output {
+    use serde_json::json;
+    use steerbox::audit_store::append_jsonl;
+    use steerbox::runtime_config::RuntimeConfig;
+
+    std::fs::create_dir_all("/temp/steerbox").unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("usage-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let config = RuntimeConfig::from_json_str(
+        &json!({
+            "schema_version": 1,
+            "project_ref": root.path().file_name().unwrap().to_str().unwrap(),
+            "data_root": root.path(),
+            "model_profiles": [{
+                "model_id": "other-model",
+                "provider": "openai-compatible",
+                "endpoint": "https://fixture.invalid/v1",
+                "auth_ref": private_label,
+                "capabilities": ["text"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let call = ModelCallRecord {
+        model_id: model_id.into(),
+        endpoint_id: format!("foreground:{model_id}"),
+        ..model_call_record()
+    };
+    append_jsonl(config.model_calls_path(), &call).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_steerbox"));
+    cmd.env_clear()
+        .args(["model-call", "usage"])
+        .arg(config.config_path());
+    if let Some(rate) = unmatched_rate {
+        let prices = root.path().join("rates.jsonl");
+        let row = json!({
+            "model_call_id": "other-call",
+            "price": {
+                "identity": {
+                    "provider_id": call.provider_id,
+                    "endpoint_id": call.endpoint_id,
+                    "model_id": call.model_id
+                },
+                "input_usd_per_million": rate,
+                "output_usd_per_million": 3.0
+            }
+        });
+        append_jsonl(&prices, &row).unwrap();
+        cmd.arg("--prices").arg(prices);
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn usage_cli_rejects_negative_rate_even_for_unmatched_call() {
+    let output = usage_cli_with_record("fixture-small", Some(-1.0), None);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn usage_cli_accepts_valid_unmatched_rate_without_pricing_same_model() {
+    let output = usage_cli_with_record("fixture-small", Some(2.0), None);
+    assert!(output.status.success(), "{output:?}");
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["unpriced_calls"], 1);
+    assert_eq!(rows[0]["usage"]["priced_calls"], 0);
+    assert_eq!(
+        rows[0]["usage"].get("estimated_usd"),
+        Some(&serde_json::Value::Null)
+    );
+}
+
+#[test]
+fn usage_cli_accepts_foreground_endpoint_for_128_byte_model_id() {
+    let model = "a".repeat(128);
+    let output = usage_cli_with_record(&model, None, None);
+    assert!(output.status.success(), "{output:?}");
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["identity"]["model_id"], model);
+    assert_eq!(
+        rows[0]["identity"]["endpoint_id"],
+        format!("foreground:{model}")
+    );
+}
+
+#[test]
+fn usage_cli_rejects_model_label_matching_another_profiles_private_reference() {
+    let label = "synthetic_label";
+    assert!(usage_cli_with_record(label, None, None).status.success());
+    let rejected = usage_cli_with_record(label, None, Some(label));
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains(label));
+}
+
+#[test]
 fn historical_rates_are_bound_to_each_call_and_its_relay() {
     use steerbox::model_economics::{usage_with_call_prices, ModelIdentity, ModelPrice};
     let mut first = model_call_record();

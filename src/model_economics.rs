@@ -32,18 +32,35 @@ impl ModelPrice {
     ) -> Option<f64> {
         fn bucket(count: Option<u64>, rate: Option<f64>) -> Option<(u64, f64)> {
             match (count, rate) {
+                // With neither a count nor a separate rate, ordinary input pricing applies.
                 (Some(0), _) | (None, None) => Some((0, 0.0)),
-                (Some(count), Some(rate)) => Some((count, count as f64 * (rate / 1_000_000.0))),
+                (Some(count), Some(rate)) => Some((count, rate)),
                 _ => None,
             }
         }
-        let (read, read_cost) = bucket(cache_read, self.cache_read_usd_per_million)?;
-        let (write, write_cost) = bucket(cache_write, self.cache_write_usd_per_million)?;
+        let (read, read_rate) = bucket(cache_read, self.cache_read_usd_per_million)?;
+        let (write, write_rate) = bucket(cache_write, self.cache_write_usd_per_million)?;
         let uncached = input.checked_sub(read)?.checked_sub(write)?;
-        let cost = uncached as f64 * (self.input_usd_per_million / 1_000_000.0)
-            + output as f64 * (self.output_usd_per_million / 1_000_000.0)
-            + read_cost
-            + write_cost;
+        let charges = [
+            (uncached, self.input_usd_per_million),
+            (output, self.output_usd_per_million),
+            (read, read_rate),
+            (write, write_rate),
+        ];
+        // Scale once so rounding a per-token price cannot push an exact quote over budget.
+        let subtotal: f64 = charges.iter().map(|&(n, rate)| n as f64 * rate).sum();
+        let cost = if subtotal.is_finite() {
+            subtotal / 1_000_000.0
+        } else {
+            // An intermediate product can overflow even when the USD total fits.
+            charges
+                .iter()
+                .map(|&(n, rate)| n as f64 * (rate / 1_000_000.0))
+                .sum()
+        };
+        if cost == 0.0 && subtotal > 0.0 {
+            return None;
+        }
         cost.is_finite().then_some(cost)
     }
 }
@@ -158,11 +175,13 @@ pub fn usage_with_call_prices(
     failures: &[ModelCallFailureRecord],
     prices: &BTreeMap<String, ModelPrice>,
 ) -> Result<Vec<(ModelIdentity, UsageTotals)>, &'static str> {
+    for price in prices.values() {
+        validate_price(price)?;
+    }
     aggregate_usage(calls, failures, |id, identity| {
         let Some(price) = prices.get(id) else {
             return Ok(None);
         };
-        validate_price(price)?;
         if &price.identity != identity {
             return Err("call price does not match recorded model identity");
         }
@@ -222,7 +241,7 @@ fn aggregate_usage<'a>(
             group.failed_calls += 1;
         }
         if let (Some(input), Some(read)) = (input, read) {
-            if read <= input && write.unwrap_or_default() <= input - read {
+            if read <= input && write.is_none_or(|written| written <= input - read) {
                 group.cache_measured_calls += 1;
                 group.cache_hit_calls += u64::from(read > 0);
                 group.cache_read_tokens += u128::from(read);
@@ -331,6 +350,18 @@ mod tests {
         assert_eq!(result.selected_provider, "b");
         assert!((result.cost_estimate.unwrap() - 0.3).abs() < 1e-12);
         assert_eq!(profiles[1].estimated_cost, 0.0);
+        let mut bounded = request.clone();
+        bounded.budget_limit = Some(1.9);
+        prices[0].input_usd_per_million = 19.0;
+        let exact = quote(&bounded, &prices[..1]).unwrap();
+        assert_eq!(exact.cost_estimate, Some(1.9));
+        bounded.budget_limit = Some(f64::from_bits(1.9_f64.to_bits() - 1));
+        assert!(quote(&bounded, &prices[..1]).is_err());
+        bounded.budget_limit = Some(0.0);
+        assert!(quote(&bounded, &prices[..1]).is_err());
+        let empty = route_with_cold_cache_quote(&registry, &profiles, &bounded, &prices, 0, 0);
+        assert_eq!(empty.unwrap().cost_estimate, Some(0.0));
+        prices[0].input_usd_per_million = 9.0;
         prices[1].identity.endpoint_id = "mismatch".into();
         let result = quote(&request, &prices).unwrap();
         assert_eq!(result.selected_provider, "a");
@@ -369,6 +400,44 @@ mod tests {
         assert_eq!(price.estimate_usd(10, 20, Some(1), Some(0)), None);
         let cost = price.estimate_usd(10, 20, Some(0), Some(0)).unwrap();
         assert!((cost - 0.0005).abs() < 1e-12);
+    }
+
+    #[test]
+    fn missing_counts_require_missing_rates_and_zero_counts_are_known() {
+        let mut price = ModelPrice {
+            identity: identity(),
+            input_usd_per_million: 2.0,
+            output_usd_per_million: 3.0,
+            cache_read_usd_per_million: None,
+            cache_write_usd_per_million: None,
+        };
+        assert_eq!(price.estimate_usd(1_000_000, 0, None, None), Some(2.0));
+        assert_eq!(price.estimate_usd(1, 0, None, Some(1)), None);
+        price.cache_write_usd_per_million = Some(0.0);
+        assert_eq!(price.estimate_usd(1, 0, None, None), None);
+        assert_eq!(price.estimate_usd(1, 0, None, Some(1)), Some(0.0));
+        price.cache_read_usd_per_million = Some(0.0);
+        assert_eq!(price.estimate_usd(1, 0, None, Some(0)), None);
+        assert_eq!(price.estimate_usd(0, 0, Some(0), Some(0)), Some(0.0));
+    }
+
+    #[test]
+    fn scaling_preserves_representable_charges_and_never_quotes_underflow_as_free() {
+        let mut price = ModelPrice {
+            identity: identity(),
+            input_usd_per_million: f64::from_bits(1),
+            output_usd_per_million: 0.0,
+            cache_read_usd_per_million: None,
+            cache_write_usd_per_million: None,
+        };
+        assert_eq!(price.estimate_usd(1, 0, None, None), None);
+        assert_eq!(
+            price.estimate_usd(1_000_000, 0, None, None),
+            Some(f64::from_bits(1))
+        );
+        price.input_usd_per_million = 1e308;
+        assert!(price.estimate_usd(10, 0, None, None).unwrap().is_finite());
+        assert_eq!(price.estimate_usd(u64::MAX, 0, None, None), None);
     }
 
     #[test]

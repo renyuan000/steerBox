@@ -29,14 +29,20 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
 
 ## 配置、凭据与运行前检查
 
-- 默认 credential resolver 拒绝解析；仅显式 `--credential-source env` 才在既有 HTTPS
-  transport 边界解析 profile 的 opaque `env:NAME` 引用。默认拒绝凭据解析不是禁用
-  网络开关：未配置 `auth_ref` 的 OpenAI-compatible profile 按既有匿名 HTTPS 请求
-  合同执行，不会调用 resolver；`--authorize-markdown once` 的本次启动授权涵盖模型
-  请求。Anthropic 必须提供凭据引用。当前双协议默认凭据拒绝进程测试的 fixture 均
-  配置 `env:` 引用，故在凭据解析处拒绝而不发送请求，不能推广为任意默认配置均不
-  联网。真实值不得写入配置、参数、objective/observation、进度或审计；本片不新增
-  凭据存储或扫描。
+- Markdown 预检和执行都要求所选 profile 配置 `auth_ref`，包括 OpenAI-compatible
+  Chat。缺少引用会在准备请求时被拒绝。预检只检查本地绑定。执行默认拒绝解析凭据，
+  显式传入 `--credential-source env` 才会在 HTTPS transport 边界解析 `env:NAME`。
+  真实凭据应通过获准的环境注入方式提供，勿写入配置、命令行、shell 历史、模型输入或审计。
+- 不带模板初始化时，`model_profiles` 为空。新项目可用 `setup <project_ref> --template examples/relay-profile.json`
+  导入合成模型配置，项目身份和数据目录由新项目名决定。已有配置不会被覆盖。
+  `config profiles` 仅显示本地模型元数据和凭据引用是否配置，省略 endpoint 和引用值，
+  不验证凭据可用性。见[合成配置](../examples/relay-profile.json)及
+  [首次配置和预检命令](../README.md#首次配置与离线-markdown-预检)。已有项目只合并单个
+  profile，保留原配置的项目身份、路径及其他 profile。
+- 当前模型请求包含 `objective`、调用者提供的 `observation` 和工作区、授权路径等元数据，
+  不会自动读入目标文件原文。`--path` 用于限定操作范围。编辑时模型返回的 `expected`
+  仍须精确匹配实际原文。演练只使用可公开的合成 README 内容。勿将实际文件正文或秘密
+  粘贴到参数、shell 历史或 `observation`。
 - 复用 `prepare_markdown`、`validate_runtime_paths` 和双协议 runner，支持既有
   OpenAI-compatible/Anthropic 分派，不降低 HTTPS、重定向或重试限制。
 - workspace 必须绝对；授权目标沿用 scope、普通文件、single-link 和 no-symlink
