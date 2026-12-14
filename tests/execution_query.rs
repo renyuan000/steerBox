@@ -342,6 +342,22 @@ mod markdown {
             "endpoint_id":"endpoint", "model_id":"model"
         });
         rows[index].payload["correction_route"] = route.clone();
+        let mut legacy = rows.clone();
+        legacy[index].payload["switched_model"] = json!(false);
+        assert_eq!(
+            correction_status(&legacy, |_| {}, &[]),
+            MarkdownResultStatus::Success
+        );
+        legacy[index].payload["alternate_authorized"] = json!(true);
+        assert_ne!(
+            correction_status(&legacy, |_| {}, &[]),
+            MarkdownResultStatus::Success
+        );
+        legacy[index].payload["alternate_authorized"] = json!(false);
+        assert_ne!(
+            correction_status(&legacy, |_| {}, &[]),
+            MarkdownResultStatus::Success
+        );
         assert_eq!(
             correction_status(&rows, |_| {}, &[]),
             MarkdownResultStatus::Success

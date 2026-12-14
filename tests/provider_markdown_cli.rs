@@ -565,6 +565,56 @@ fn markdown_execution_requires_scope_authorization_before_configuration_io() {
 }
 
 #[test]
+fn draft_correction_model_rejects_invalid_requests_before_opening_stores() {
+    const INVALID: &str = "steerbox: invalid provider-markdown arguments";
+    const SCOPE: &str = "steerbox: provider-markdown scope or runtime check failed";
+    let mut fixture = Fixture::new(OPENAI_COMPATIBLE_CHAT_PROTOCOL);
+    let mut alternate = fixture.config.model_profiles[0].clone();
+    alternate.model_id = "alternate-model".into();
+    fixture.config.model_profiles.push(alternate);
+    fixture.config.reported_token_limit = Some(100);
+    fixture
+        .config
+        .write_json(fixture.config.config_path())
+        .unwrap();
+
+    let mut args = fixture.args();
+    args[1] = "provider-markdown".into();
+    args.extend([
+        "--authorize-markdown".into(),
+        "once".into(),
+        "--authorize-source-sha256".into(),
+        // SHA-256 of the fixture's "# Synthetic fixture\n".
+        "8b18b138903d33c477eaba8b7f2c2a2ac82d76707b52e562983a6367b6ec3b0a".into(),
+        "--draft-correction-model".into(),
+        "alternate-model".into(),
+    ]);
+    fixture.reject(args.clone(), INVALID);
+
+    args.extend(["--authorize-draft-correction".into(), "once".into()]);
+    let mut duplicate = args.clone();
+    duplicate.extend(["--draft-correction-model".into(), "alternate-model".into()]);
+    fixture.reject(duplicate, INVALID);
+
+    for model in ["fixture-model", "unknown-model"] {
+        let mut invalid = args.clone();
+        let index = invalid
+            .iter()
+            .position(|arg| arg == "alternate-model")
+            .unwrap();
+        invalid[index] = model.into();
+        fixture.reject(invalid, SCOPE);
+    }
+
+    fixture.config.reported_token_limit = None;
+    fixture
+        .config
+        .write_json(fixture.config.config_path())
+        .unwrap();
+    fixture.reject(args, SCOPE);
+}
+
+#[test]
 fn markdown_execution_rejects_bad_runtime_before_opening_stores() {
     let fixture = Fixture::new(OPENAI_COMPATIBLE_CHAT_PROTOCOL);
     let mut args = fixture.args();

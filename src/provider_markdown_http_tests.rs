@@ -680,25 +680,31 @@ fn draft_correction_with_budget_stops_on_incomplete_usage() {
 
 #[test]
 fn cross_protocol_draft_correction_writes_once_and_preserves_attempts() {
-    check_cross_protocol_drafts(10, true);
+    check_cross_protocol_drafts(BROKEN_DRAFT, 10, true);
 }
 
 #[test]
 fn cross_protocol_draft_correction_exhausted_budget_skips_alternate() {
-    check_cross_protocol_drafts(5, false);
+    check_cross_protocol_drafts(BROKEN_DRAFT, 5, false);
 }
 
-fn check_cross_protocol_drafts(limit: u64, corrected: bool) {
+#[test]
+fn cross_protocol_draft_correction_valid_first_draft_skips_alternate() {
+    check_cross_protocol_drafts(VALID_DRAFT, 10, false);
+}
+
+fn check_cross_protocol_drafts(first_draft: &str, limit: u64, corrected: bool) {
     use steerbox::execution_query::{
         provider_markdown_summary, verify_markdown_artifact, MarkdownResultStatus,
     };
 
     const ALTERNATE: &str = "draft-alternate";
+    let accepted_first = first_draft == VALID_DRAFT;
     for first in PROTOCOLS {
         for second in PROTOCOLS.into_iter().filter(|p| *p != first) {
             let mut fixture = prepare_fixture(first);
             let source = fixture.contents("README.md");
-            let primary = LocalServer::new(response(&fixture, first, BROKEN_DRAFT, false), false);
+            let primary = LocalServer::new(response(&fixture, first, first_draft, false), false);
             let path = fixture.workspace.join("README.md");
             let expected = source.clone();
             let alternate = LocalServer::scripted_with_check(
@@ -741,7 +747,7 @@ fn check_cross_protocol_drafts(limit: u64, corrected: bool) {
                         .reported_token_budget()
                         .unwrap()
                         .known_total_tokens(),
-                    10
+                    if accepted_first { 5 } else { 10 }
                 );
                 Ok(outcome)
             });
@@ -759,18 +765,31 @@ fn check_cross_protocol_drafts(limit: u64, corrected: bool) {
                 .iter()
                 .find(|e| e.event_type == "markdown_draft_correction_authorized")
                 .unwrap();
+            assert_eq!(authorization.payload["alternate_authorized"], true);
+            assert!(authorization.payload.get("switched_model").is_none());
+            assert_eq!(
+                count("markdown_draft_attempt_switched"),
+                usize::from(corrected)
+            );
             assert_eq!(
                 authorization.payload["correction_route"],
                 json!({"route_decision_id":"loop:route:step-2","provider_id":"relay-second",
                     "endpoint_id":format!("foreground:{ALTERNATE}"),"model_id":ALTERNATE})
             );
-            assert_eq!(count("markdown_draft_rejected"), 1);
+            assert_eq!(
+                count("markdown_draft_rejected"),
+                usize::from(!accepted_first)
+            );
             for kind in [
                 "model_action_started",
                 "file_change_recorded",
                 "model_action_verified",
             ] {
-                assert_eq!(count(kind), usize::from(corrected), "{kind}");
+                assert_eq!(
+                    count(kind),
+                    usize::from(accepted_first || corrected),
+                    "{kind}"
+                );
             }
             let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
             let calls = store.read_all().unwrap();
@@ -778,6 +797,27 @@ fn check_cross_protocol_drafts(limit: u64, corrected: bool) {
             assert!(store.read_failures().unwrap().is_empty());
             assert_eq!(calls[0].model_id, LOCAL_MODEL_ID);
             assert_eq!(calls[0].provider_id, "relay-first");
+            if accepted_first {
+                result.unwrap();
+                assert_eq!(count("markdown_draft_attempt_switched"), 0);
+                assert_eq!(count("model_call_started"), 1);
+                assert_eq!(calls[0].route_decision_id, "loop:route:step-1");
+                assert_eq!(fixture.contents("README.md"), VALID_DRAFT);
+                let summary = provider_markdown_summary(&fixture.config, "loop", "task")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(summary.status, MarkdownResultStatus::Success);
+                let artifact = verify_markdown_artifact(
+                    &fixture.config,
+                    "loop",
+                    "task",
+                    &fixture.workspace,
+                    "README.md",
+                )
+                .unwrap();
+                assert!(artifact.verified);
+                continue;
+            }
             assert_eq!(calls[0].tool_call_count, 0);
             if !corrected {
                 assert!(result.is_err());

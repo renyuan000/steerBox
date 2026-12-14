@@ -101,6 +101,8 @@ store 打开或锁查询可能产生运行文件，故实际 run 不承诺零磁
 须配置不同的本地模型 ID 和 `reported_token_limit`。此选项授权备用中转商接收同一原文，
 请先核对两个端点。首稿通过不调用备用模型；断链才创建直接关联首轮的 Retry Attempt。
 两次传输共享 120 秒期限。网络错误、认证失败或写入后的失败不会触发该切换。
+授权事件的 `alternate_authorized=true`（旧记录为 `switched_model=true`）仅表示允许切换。
+用 `markdown_draft_attempt_switched` 核对子 Attempt，再用调用记录核对用量；授权和切换事件均不是计费凭据。
 两次请求共用 TaskRun 和已配置的已报告 token 预算。修正提示包含断链数量和事件序号。
 设置 `reported_token_limit` 后，首稿缺少输入或输出用量时不发送第二次请求。
 可解析的部分用量保留已知值；Responses 若提供了用量对象却缺少其中一个计数，

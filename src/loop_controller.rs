@@ -2583,7 +2583,7 @@ impl ReadOnlyLoopController {
             },
         });
         if switched {
-            payload["switched_model"] = json!(true);
+            payload["alternate_authorized"] = json!(true);
         }
         self.append_model_event(
             "markdown_draft_correction_authorized",

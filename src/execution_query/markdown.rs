@@ -866,13 +866,18 @@ fn markdown_history(
             "step-1:draft_correction_authorized",
         )?;
         let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
-        let switched = match authorization.payload.get("switched_model") {
-            None => false,
-            Some(flag) => flag.as_bool()?,
+        // Older runs named the permission "switched_model" before a switch took place.
+        let alternate_authorized = match (
+            authorization.payload.get("alternate_authorized"),
+            authorization.payload.get("switched_model"),
+        ) {
+            (None, None) => false,
+            (Some(flag), None) | (None, Some(flag)) => flag.as_bool()?,
+            (Some(_), Some(_)) => return None,
         };
-        let used_alternate = switched && step == "step-2";
+        let used_alternate = alternate_authorized && step == "step-2";
         if count("markdown_draft_attempt_switched") != usize::from(used_alternate)
-            || (switched && authorization.payload.get("correction_route").is_none())
+            || (alternate_authorized && authorization.payload.get("correction_route").is_none())
         {
             return None;
         }
@@ -881,8 +886,8 @@ fn markdown_history(
                 || ["provider_id", "endpoint_id", "model_id"]
                     .iter()
                     .any(|key| route[*key].as_str().is_none_or(|v| v.trim().is_empty()))
-                || (switched && !used_alternate && route["model_id"] == edited.model_id)
-                || ((!switched || used_alternate)
+                || (alternate_authorized && !used_alternate && route["model_id"] == edited.model_id)
+                || ((!alternate_authorized || used_alternate)
                     && (route["provider_id"] != edited.provider_id
                         || route["endpoint_id"] != edited.endpoint_id
                         || route["model_id"] != edited.model_id))
@@ -936,7 +941,7 @@ fn markdown_history(
                 let (failed, failed_seq) = event("step_failed", "step-1:action_failed")?;
                 let (_, first, proposal) =
                     bound_calls.iter().find(|(step, _, _)| *step == "step-1")?;
-                if switched {
+                if used_alternate {
                     let (switch, seq) = event(
                         "markdown_draft_attempt_switched",
                         "step-2:draft_attempt_switched",
@@ -988,7 +993,7 @@ fn markdown_history(
                     && proposal.tool_call_count == 0
                     && proposal.verification_status == "not_run"
                     && proposal.error_class.as_deref() == Some("markdown_draft_rejected")
-                    && (switched
+                    && (used_alternate
                         || (proposal.provider_id == edited.provider_id
                             && proposal.endpoint_id == edited.endpoint_id
                             && proposal.model_id == edited.model_id))
