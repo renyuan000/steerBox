@@ -4,6 +4,10 @@
 
 ### 2026-12-14 当前入口
 
+代码基线 `91028d2` 通过 1,734 项离线测试、严格 Clippy 和格式检查。
+`bash scripts/verify_local_install.sh --committed` 从该提交的本地归档构建并通过
+安装验收，含失败原因查询。远程获取和发布构建仍待验证。
+
 包 1–4 真实中转抽验（`7f74a3c`）。用户授权最多三次，实际使用两次。
 通过 Chat Completions 调用 `deepseek-v4.1-flash-1017`，仅允许修改隔离 Git
 工作区的合成 README.md，绑定原文 SHA-256，两个任务分别运行，无自动重试或切换。

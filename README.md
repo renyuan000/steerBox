@@ -21,6 +21,10 @@ cargo install --locked --path . --root "$HOME/.local"
 发送前取消和零调用对账，以及默认禁用凭据解析时的失败分类、任务用量与工作区不变性。
 脚本退出时清理临时安装和测试项目，不替换日常使用的程序，也不验证真实凭据或供应商连通性。
 
+运行 `bash scripts/verify_local_install.sh --committed` 可检查当前 HEAD 能否独立安装。
+脚本使用 Git 和 tar 提取本地提交，校验归档提交 ID，从同一快照读取源码和示例模板。
+输出的 `install_source=committed sha=...` 标明验收版本。该模式仍使用离线调试构建。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回

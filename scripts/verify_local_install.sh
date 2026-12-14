@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --committed ) ]]; then
+    printf 'usage: %s [--committed]\n' "${0##*/}" >&2
+    exit 2
+fi
 command -v jq >/dev/null || { printf 'jq required\n' >&2; exit 1; }
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -31,6 +35,21 @@ fail() {
 
 # Share only cached dependencies, not the user's Cargo config or credentials.
 mkdir "$tmp/home" "$tmp/cargo" "$tmp/workspace"
+if [[ $# -eq 1 ]]; then
+    # Pin both the install source and the example template to one local commit.
+    snapshot_git() {
+        env -i PATH="$PATH" HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1 \
+            GIT_ALLOW_PROTOCOL=file GIT_NO_REPLACE_OBJECTS=1 git -C "$repo" "$@"
+    }
+    sha=$(snapshot_git rev-parse --verify 'HEAD^{commit}')
+    snapshot_git archive --format=tar --output="$tmp/source.tar" "$sha"
+    archived_sha=$(snapshot_git get-tar-commit-id <"$tmp/source.tar")
+    [[ $archived_sha == "$sha" ]] || fail 'committed snapshot SHA mismatch'
+    mkdir "$tmp/source"
+    tar -xf "$tmp/source.tar" -C "$tmp/source"
+    repo="$tmp/source"
+    printf 'install_source=committed sha=%s\n' "$sha"
+fi
 cache=${CARGO_HOME:-$HOME/.cargo}
 ln -s -- "$(cd "$cache/registry" && pwd -P)" "$tmp/cargo/registry"
 cd "$tmp"
