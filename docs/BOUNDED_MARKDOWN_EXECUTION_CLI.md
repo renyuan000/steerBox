@@ -159,6 +159,13 @@ steerbox execution summary <config.json> <loop_run_id> <task_run_id>
 单次写入的成功证据要求按顺序记录一对检查点，写前的 `expected_after_hash` 必须与写后观察值一致。
 旧记录缺少预期哈希、两者冲突或检查点重复时，原本成功的运行只报告 `partial`。查询不会改写旧日志。
 
+汇总中的 `refs.event_sequences` 列出本次执行的事件序号，可回查运行开始、步骤、
+策略、文件变更和验证事件。`model_rows` 和 `failure_rows` 按 TaskRun 分别索引模型调用
+及失败日志。`tool_rows`、`trace_rows`、`checkpoint_rows` 和 `side_effect_rows`
+分别索引工具、跟踪、检查点与副作用日志。每份 JSONL 从第一条非空记录开始编号为 1，
+先编号再筛选，空行不计入。引用用于定位当前日志中的记录，文件重排后需要重新查询。
+失败和证据不足的执行也能有引用，判断结果仍需检查 `status`。
+
 ## 复验当前产物
 
 ```sh

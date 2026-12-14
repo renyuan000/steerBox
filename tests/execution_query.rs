@@ -660,6 +660,118 @@ mod markdown {
     }
 
     #[test]
+    fn markdown_refs_preserve_scoped_sequences_and_unfiltered_record_positions() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&root);
+        let mut events = history();
+        for (index, row) in events.iter_mut().enumerate() {
+            row.sequence_no = Some(20 + 2 * index as u64);
+        }
+        events[9].payload["verification_sequence"] = json!(34);
+        let mut other = events[0].clone();
+        other.loop_run_id = Some("private-other-loop".into());
+        other.task_run_id = Some("private-other-task".into());
+        other.sequence_no = Some(1);
+        append_jsonl(c.events_path(), &other).unwrap();
+        let mut foreign = events[3].clone();
+        foreign.sequence_no = Some(27);
+        foreign.task_run_id = Some("private-other-task".into());
+        events.insert(4, foreign);
+        seed(&c, &events);
+
+        // Prefix lengths differ per store. The blank lines are not records.
+        for (path, prefix) in [
+            (c.tool_calls_path(), 1),
+            (c.traces_path(), 2),
+            (c.checkpoints_path(), 3),
+            (c.side_effects_path(), 4),
+        ] {
+            let original = std::fs::read_to_string(&path).unwrap();
+            let mut rows = original.lines();
+            let first = rows.next().unwrap();
+            let mut other: serde_json::Value = serde_json::from_str(first).unwrap();
+            other["loop_run_id"] = json!("private-other-loop");
+            let mut data = format!("{other}\n").repeat(prefix);
+            data.push_str(&format!("\n{first}\n \t\n{other}\n"));
+            for row in rows {
+                data.push_str(row);
+                data.push('\n');
+            }
+            std::fs::write(path, data).unwrap();
+        }
+        let result = provider_markdown_summary(&c, "loop", "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, MarkdownResultStatus::Success);
+        assert_eq!(result.verification_sequence, Some(34));
+        let refs: &steerbox::execution_query::MarkdownEvidenceRefs = &result.refs;
+        assert_eq!(
+            refs.event_sequences,
+            [20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40]
+        );
+        assert_eq!(refs.tool_rows, [2, 4, 5, 6]);
+        assert_eq!(refs.trace_rows, [3, 5, 6]);
+        assert_eq!(refs.checkpoint_rows, [4, 6]);
+        assert_eq!(refs.side_effect_rows, [5, 7, 8]);
+        assert!(refs.model_rows.is_empty());
+        assert!(refs.failure_rows.is_empty());
+        let encoded = serde_json::to_string(&result).unwrap();
+        assert!(!encoded.contains("private"));
+        assert!(!encoded.contains("README.md"));
+    }
+
+    #[test]
+    fn markdown_refs_failed_run_filters_both_model_logs_by_task_run_id() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(&root);
+        let mut events = history();
+        events[10].event_type = "loop_failed".into();
+        for row in events[..5].iter().chain(&events[10..]) {
+            append_jsonl(c.events_path(), row).unwrap();
+        }
+        let failure = json!({
+            "schema_version":1,"task_id":"task","task_run_id":"task",
+            "agent_role":"observer","model_id":"private-model","provider_id":"provider",
+            "endpoint_id":"private-endpoint","model_call_id":"private-failure",
+            "route_decision_id":"private-route","resolved_prompt_pack_id":"private-pack",
+            "started_at":"time","ended_at":"time","failure_stage":"transport","failure_class":"timeout"
+        });
+        for (path, mut row, prefix) in [
+            (
+                c.model_calls_path(),
+                call(1, "software_developer", 2, "passed"),
+                2,
+            ),
+            (
+                c.model_calls_path().with_extension("failures.jsonl"),
+                failure,
+                1,
+            ),
+        ] {
+            let mut other = row.clone();
+            other["task_run_id"] = json!("private-other-task");
+            row["task_id"] = json!("private-task-definition");
+            let mut data = format!("{other}\n").repeat(prefix);
+            data.push_str(&format!(" \n{row}\n{other}\n\n"));
+            row["model_call_id"] = json!("private-last-call");
+            data.push_str(&format!("{row}\n"));
+            std::fs::write(path, data).unwrap();
+        }
+        let result = provider_markdown_summary(&c, "loop", "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, MarkdownResultStatus::Failed);
+        assert_eq!(result.refs.event_sequences, [1, 2, 3, 4, 5, 11]);
+        assert_eq!(result.refs.model_rows, [3, 5]);
+        assert_eq!(result.refs.failure_rows, [2, 4]);
+        assert!(result.refs.tool_rows.is_empty());
+        assert!(result.refs.trace_rows.is_empty());
+        assert!(result.refs.checkpoint_rows.is_empty());
+        assert!(result.refs.side_effect_rows.is_empty());
+        assert!(!serde_json::to_string(&result).unwrap().contains("private"));
+    }
+
+    #[test]
     fn reads_only_scoped_metadata_and_does_not_create_or_change_files() {
         let root = tempfile::tempdir().unwrap();
         let c = config(&root);

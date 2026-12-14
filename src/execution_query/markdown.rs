@@ -52,6 +52,27 @@ pub struct MarkdownEvidenceCounts {
     pub effects: usize,
 }
 
+/// Positions in the current append-only logs. Row numbers count nonblank
+/// records from one before filtering. Presence does not certify success.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MarkdownEvidenceRefs {
+    pub event_sequences: Vec<u64>,
+    pub model_rows: Vec<usize>,
+    pub failure_rows: Vec<usize>,
+    pub tool_rows: Vec<usize>,
+    pub trace_rows: Vec<usize>,
+    pub checkpoint_rows: Vec<usize>,
+    pub side_effect_rows: Vec<usize>,
+}
+
+fn matching_rows<T>(records: &[T], matches: impl Fn(&T) -> bool) -> Vec<usize> {
+    records
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| matches(row).then_some(i + 1))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProviderMarkdownSummary {
     pub status: MarkdownResultStatus,
@@ -62,6 +83,7 @@ pub struct ProviderMarkdownSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feedback_status: Option<MarkdownFeedbackStatus>,
     pub evidence: MarkdownEvidenceCounts,
+    pub refs: MarkdownEvidenceRefs,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -312,25 +334,46 @@ fn markdown_history(
 
     let mut tools: Vec<ToolCallRecord> =
         read_jsonl(config.tool_calls_path()).map_err(|_| UnreadableEvidence)?;
-    tools.retain(|t| {
+    let matching_tool = |t: &ToolCallRecord| {
         t.loop_run_id == loop_run_id
             && t.task_run_id == task_run_id
             && t.goal_id == goal
             && t.project_id == project
-    });
+    };
+    let tool_rows = matching_rows(&tools, matching_tool);
+    tools.retain(matching_tool);
     let mut traces = TraceStore::open(config.traces_path())
         .read_all()
         .map_err(|_| UnreadableEvidence)?;
-    traces.retain(|t| {
+    let matching_trace = |t: &crate::audit_store::TraceRecord| {
         t.loop_run_id.as_deref() == Some(loop_run_id) && t.goal_id.as_deref() == Some(goal)
-    });
+    };
+    let trace_rows = matching_rows(&traces, matching_trace);
+    traces.retain(matching_trace);
     let mut checkpoints: Vec<CheckpointWithIntent> =
         read_jsonl(config.checkpoints_path()).map_err(|_| UnreadableEvidence)?;
-    checkpoints.retain(|c| c.checkpoint.loop_run_id == loop_run_id && c.checkpoint.goal_id == goal);
+    let matching_checkpoint = |c: &CheckpointWithIntent| {
+        c.checkpoint.loop_run_id == loop_run_id && c.checkpoint.goal_id == goal
+    };
+    let checkpoint_rows = matching_rows(&checkpoints, matching_checkpoint);
+    checkpoints.retain(matching_checkpoint);
     let mut effects = SideEffectLedger::open(config.side_effects_path())
         .read_all()
         .map_err(|_| UnreadableEvidence)?;
-    effects.retain(|e| e.loop_run_id == loop_run_id && e.goal_id == goal);
+    let matching_effect = |e: &crate::audit_store::SideEffectRecord| {
+        e.loop_run_id == loop_run_id && e.goal_id == goal
+    };
+    let side_effect_rows = matching_rows(&effects, matching_effect);
+    effects.retain(matching_effect);
+    let refs = MarkdownEvidenceRefs {
+        event_sequences: events.iter().filter_map(|e| e.sequence_no).collect(),
+        model_rows: matching_rows(&calls, |c| c.task_run_id == task_run_id),
+        failure_rows: matching_rows(&failures, |f| f.task_run_id == task_run_id),
+        tool_rows,
+        trace_rows,
+        checkpoint_rows,
+        side_effect_rows,
+    };
     let policies: Vec<_> = events
         .iter()
         .filter(|e| e.event_type == "policy_decision")
@@ -719,6 +762,7 @@ fn markdown_history(
         }
     });
     let summary = ProviderMarkdownSummary {
+        refs,
         status,
         feedback_status,
         loop_status: execution.status,
@@ -764,6 +808,7 @@ mod artifact_tests {
     fn history() -> MarkdownHistory {
         MarkdownHistory {
             summary: ProviderMarkdownSummary {
+                refs: MarkdownEvidenceRefs::default(),
                 status: MarkdownResultStatus::Success,
                 loop_status: LoopStatus::Completed,
                 plan_stage: None,
