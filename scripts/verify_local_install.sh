@@ -6,7 +6,11 @@ command -v jq >/dev/null || { printf 'jq required\n' >&2; exit 1; }
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 tmp=$(mktemp -d /tmp/steerbox-install-XXXXXXXX)
 runtime=
+draft_runtime=
 cleanup() {
+    if [[ -n $draft_runtime ]]; then
+        rm -rf -- "$draft_runtime"
+    fi
     if [[ -n $runtime ]]; then
         rm -rf -- "$runtime"
     fi
@@ -107,6 +111,56 @@ cli model-call coverage "$config" --by-task | jq -e '. == []' >/dev/null || fail
 cli model-call usage "$config" --by-task | jq -e '. == []' >/dev/null || fail 'unexpected usage'
 diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'cancelled execution changed workspace'
 printf 'cancel_before_send=applied recorded_calls=0 workspace=unchanged\n'
+
+# Keep cross-protocol correction evidence separate from the single-model checks.
+draft_runtime=$(mktemp -d /temp/steerbox/install-draft-XXXXXXXX)
+draft_project=${draft_runtime##*/}
+draft_config="$draft_runtime/config.json"
+jq -e --arg project "$draft_project" --arg root "$draft_runtime" '
+    select(.model_profiles[0].endpoint_protocol == "openai-compatible-chat")
+    | .project_ref = $project | .data_root = $root | .reported_token_limit = 4096
+    | .model_profiles += [(.model_profiles[0] + {
+        model_id:"relay-draft", provider:"draft-relay", endpoint_protocol:"anthropic-messages",
+        endpoint:"https://draft.example.invalid/v1"
+    })]
+' "$config" >"$draft_config" || fail 'could not build cross-protocol configuration'
+validation=$(cli config validate "$draft_config")
+[[ $validation == "valid project=$draft_project data_root=$draft_runtime model_profiles=2" ]] || fail 'invalid draft configuration'
+digest=$(sha256sum "$tmp/workspace/README.md")
+draft_args=(loop provider-markdown "$draft_config" "$draft_project" goal-preview loop-preview task-preview
+    relay-chat "Add a heading" "The synthetic README.md is empty."
+    --workspace "$tmp/workspace" --path README.md --authorize-markdown once
+    --authorize-source-sha256 "${digest%% *}" --draft-correction-model relay-draft)
+cp -a -- "$draft_runtime" "$tmp/draft-before"
+status=0
+cli "${draft_args[@]}" >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 && ! -s $tmp/out ]] || fail 'expected rejection without draft correction authorization'
+grep -Fxq 'steerbox: invalid provider-markdown arguments' "$tmp/err" || fail 'wrong draft argument error'
+diff -qr -- "$tmp/draft-before" "$draft_runtime" || fail 'invalid draft arguments changed runtime'
+diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'invalid draft arguments changed workspace'
+printf 'draft_correction_unauthorized=rejected exit=1 content=unchanged\n'
+
+cancel=$(jq -c --arg project "$draft_project" '.project_id = $project | .requested_at = (now | todateiso8601)' <<<"$cancel")
+cli command submit "$draft_config" "$cancel" | check_command pending
+status=0
+cli "${draft_args[@]}" --authorize-draft-correction once >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 ]] || fail 'unexpected exit status for cancelled draft correction'
+grep -Fq 'cause=cancelled close_failed=false projection_failed=false' "$tmp/err" || fail 'wrong draft cancellation cause'
+cli command show "$draft_config" cancel-preview | check_command applied
+cli execution show "$draft_config" loop-preview | jq -e '
+    .execution.loop_run_id == "loop-preview" and .execution.task_run_id == "task-preview"
+    and .execution.status == "cancelled"
+    and ([.events[].event_type] | index("loop_cancelled") != null and index("user_command_applied") != null
+        and all(. != "model_call_started" and . != "model_action_started" and . != "file_change_recorded"
+            and . != "markdown_draft_attempt_switched" and . != "loop_completed"))
+' >/dev/null || fail 'unexpected draft cancellation lifecycle'
+cli model-call coverage "$draft_config" | jq -e '
+    type == "object" and length == 9 and all(.[]; . == 0)
+' >/dev/null || fail 'unexpected draft call evidence'
+cli model-call coverage "$draft_config" --by-task | jq -e '. == []' >/dev/null || fail 'unexpected draft task coverage'
+cli model-call usage "$draft_config" --by-task | jq -e '. == []' >/dev/null || fail 'unexpected draft usage'
+diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'cancelled draft correction changed workspace'
+printf 'cross_protocol_draft_cancel_before_send=applied recorded_calls=0 workspace=unchanged\n'
 
 # A disabled resolver fails inside the model attempt, unlike pre-send cancellation.
 status=0
