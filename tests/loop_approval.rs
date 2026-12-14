@@ -240,6 +240,143 @@ fn expired_pending_retry_after_reopen_is_denied() {
     check_expired_retry(false);
 }
 
+mod pending_notice {
+    use super::*;
+    use steerbox::domain::EventEnvelope;
+
+    struct Fixture {
+        workspace: tempfile::TempDir,
+        state: tempfile::TempDir,
+        notice: EventEnvelope,
+        id: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let workspace = tempfile::tempdir().unwrap();
+            let seed = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let root = workspace.path();
+            fs::write(root.join("README.md"), "before").unwrap();
+            let mut first = controller(seed.path());
+            let id = pending_id(edit(&mut first, root, &action(root)));
+            drop(first);
+
+            // Model a restart with the original approval but no notification.
+            fs::copy(
+                seed.path().join("approvals.jsonl"),
+                state.path().join("approvals.jsonl"),
+            )
+            .unwrap();
+            let notice = EventLog::open(seed.path().join("events.jsonl"))
+                .unwrap()
+                .read_all()
+                .unwrap()
+                .into_iter()
+                .find(|event| event.event_type == "human_intervention_required")
+                .unwrap();
+            assert_eq!(notice.event_id, format!("{id}:pending"));
+            Self {
+                workspace,
+                state,
+                notice,
+                id,
+            }
+        }
+
+        fn ledger(&self) -> Vec<u8> {
+            fs::read(self.state.path().join("approvals.jsonl")).unwrap()
+        }
+
+        fn retry(&self) -> Result<steerbox::tool_executor::ToolCallOutput, LoopControllerError> {
+            let root = self.workspace.path();
+            let mut reopened = controller(self.state.path());
+            let result = edit(&mut reopened, root, &action(root));
+            assert_eq!(
+                fs::read_to_string(root.join("README.md")).unwrap(),
+                "before"
+            );
+            assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+            result
+        }
+
+        fn notices(&self) -> Vec<EventEnvelope> {
+            let events = EventLog::open(self.state.path().join("events.jsonl"))
+                .unwrap()
+                .read_all()
+                .unwrap();
+            assert!(!events
+                .iter()
+                .any(|e| e.event_type == "file_change_recorded"));
+            events
+                .into_iter()
+                .filter(|e| {
+                    e.event_type == "human_intervention_required"
+                        || e.event_id == self.notice.event_id
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn missing_notice_is_reissued_once_across_restarts_without_extending_deadline() {
+        let fixture = Fixture::new();
+        let original = fixture.ledger();
+        for _ in 0..2 {
+            assert_eq!(pending_id(fixture.retry()), fixture.id);
+            assert_eq!(fixture.ledger(), original);
+            let notices = fixture.notices();
+            assert_eq!(notices.len(), 1);
+            let notice = &notices[0];
+            assert_eq!(notice.event_id, fixture.notice.event_id);
+            assert_eq!(notice.event_type, fixture.notice.event_type);
+            assert_eq!(notice.project_id, fixture.notice.project_id);
+            assert_eq!(notice.goal_id, fixture.notice.goal_id);
+            assert_eq!(notice.loop_run_id, fixture.notice.loop_run_id);
+            assert_eq!(notice.task_run_id, fixture.notice.task_run_id);
+            assert_eq!(notice.payload["approval_request_id"], fixture.id);
+            assert_eq!(notice.payload["tool_id"], "edit_markdown");
+            assert_eq!(notice.payload["status"], "pending_human");
+        }
+    }
+
+    #[test]
+    fn conflicting_task_for_same_notice_id_fails_closed_after_restart() {
+        let fixture = Fixture::new();
+        let original = fixture.ledger();
+        let mut conflict = fixture.notice.clone();
+        conflict.task_run_id = Some("other-task".into());
+        EventLog::open(fixture.state.path().join("events.jsonl"))
+            .unwrap()
+            .append(conflict)
+            .unwrap();
+        assert!(matches!(
+            fixture.retry(),
+            Err(LoopControllerError::EventLog(_))
+        ));
+        assert_eq!(fixture.ledger(), original);
+        let notices = fixture.notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].event_id, fixture.notice.event_id);
+        assert_eq!(notices[0].task_run_id.as_deref(), Some("other-task"));
+    }
+
+    #[test]
+    fn rejected_request_does_not_reissue_missing_notice_after_restart() {
+        let fixture = Fixture::new();
+        ApprovalStore::open(fixture.state.path().join("approvals.jsonl"))
+            .resolve(&fixture.id, ApprovalDecision::Reject)
+            .unwrap();
+        let rejected = fixture.ledger();
+        assert!(matches!(
+            fixture.retry(),
+            Err(LoopControllerError::PolicyDenied { .. })
+        ));
+        assert_eq!(fixture.ledger(), rejected);
+        assert!(fixture.notices().is_empty());
+    }
+}
+
 #[test]
 fn expired_approved_retry_after_reopen_is_denied() {
     check_expired_retry(true);

@@ -220,7 +220,7 @@ pub struct ApprovalStore {
 pub(crate) enum PolicyApproval {
     Granted,
     Denied,
-    Pending { created: bool },
+    Pending,
 }
 
 impl ApprovalStore {
@@ -337,10 +337,11 @@ impl ApprovalStore {
         self.consume_with_io(request, &mut FileApprovalIo)
     }
 
-    pub(crate) fn check_policy(
+    pub(crate) fn check_policy<E: From<ApprovalError>>(
         &self,
         request: ApprovalRequest,
-    ) -> Result<PolicyApproval, ApprovalError> {
+        notify_pending: impl FnOnce() -> Result<(), E>,
+    ) -> Result<PolicyApproval, E> {
         request.validate()?;
         let mut state = self.lock_state()?;
         self.ensure_initialized(&state)?;
@@ -349,20 +350,21 @@ impl ApprovalStore {
             .get(&request.request_id)
             .is_some_and(|r| !r.request.same_intent(&request))
         {
-            return Err(ApprovalError::Conflict);
+            return Err(ApprovalError::Conflict.into());
         }
         if Self::consume_locked(&mut state, &request, &mut FileApprovalIo)? {
             return Ok(PolicyApproval::Granted);
         }
         if let Some(record) = state.records.get(&request.request_id) {
-            return Ok(if record.status == ApprovalStatus::Pending {
-                PolicyApproval::Pending { created: false }
-            } else {
-                PolicyApproval::Denied
-            });
+            if record.status != ApprovalStatus::Pending {
+                return Ok(PolicyApproval::Denied);
+            }
+        } else {
+            Self::submit_locked(&mut state, request)?;
         }
-        Self::submit_locked(&mut state, request)?;
-        Ok(PolicyApproval::Pending { created: true })
+        // Serialize notification repair with decisions and other pending checks.
+        notify_pending()?;
+        Ok(PolicyApproval::Pending)
     }
 
     fn consume_with_io(

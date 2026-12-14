@@ -5215,19 +5215,7 @@ impl ReadOnlyLoopController {
         event_id: &str,
         payload: serde_json::Value,
     ) -> Result<u64, LoopControllerError> {
-        let mut event = EventEnvelope::new(
-            "loop_run",
-            event_id,
-            event_type,
-            &self.loop_run.loop_run_id,
-            &self.loop_run.loop_run_id,
-            redact_audit_payload(payload),
-        )?;
-        event.project_id = Some(self.goal.project_id.clone());
-        event.goal_id = Some(self.goal.goal_id.clone());
-        event.task_run_id = Some(self.loop_run.task_run_id.clone());
-        event.attempt_id = self.task_run.current_attempt_id.clone();
-        event.loop_run_id = Some(self.loop_run.loop_run_id.clone());
+        let event = self.model_event(event_type, event_id, payload)?;
         let route_decision_id = (event_type == "model_route_decided")
             .then(|| {
                 event.payload["route_decision_id"]
@@ -5744,6 +5732,28 @@ impl ReadOnlyLoopController {
         }
     }
 
+    fn model_event(
+        &self,
+        event_type: &str,
+        event_id: &str,
+        payload: serde_json::Value,
+    ) -> Result<EventEnvelope, LoopControllerError> {
+        let mut event = EventEnvelope::new(
+            "loop_run",
+            event_id,
+            event_type,
+            &self.loop_run.loop_run_id,
+            &self.loop_run.loop_run_id,
+            redact_audit_payload(payload),
+        )?;
+        event.project_id = Some(self.goal.project_id.clone());
+        event.goal_id = Some(self.goal.goal_id.clone());
+        event.task_run_id = Some(self.loop_run.task_run_id.clone());
+        event.attempt_id = self.task_run.current_attempt_id.clone();
+        event.loop_run_id = Some(self.loop_run.loop_run_id.clone());
+        Ok(event)
+    }
+
     fn policy_approval_allows(
         &mut self,
         request: &PolicyRequest,
@@ -5775,29 +5785,32 @@ impl ReadOnlyLoopController {
             now + chrono::Duration::minutes(15),
         )?;
         use crate::approval_contract::PolicyApproval;
-        let is_new = match store.check_policy(approval)? {
-            PolicyApproval::Granted => return Ok(true),
-            PolicyApproval::Denied => {
-                return Err(LoopControllerError::PolicyDenied {
-                    decision: PolicyDecision::RequireHumanApproval,
-                    reason: "approval is rejected, expired, or already consumed".into(),
-                });
-            }
-            PolicyApproval::Pending { created } => created,
-        };
-        if is_new {
-            self.append_model_event(
-                "human_intervention_required",
-                &format!("{request_id}:pending"),
-                json!({
-                    "approval_request_id": request_id,
-                    "status": "pending_human",
-                    "tool_id": request.tool_id,
-                    "reason": "policy requires approval",
-                }),
-            )?;
+        let notification = self.model_event(
+            "human_intervention_required",
+            &format!("{request_id}:pending"),
+            json!({
+                "approval_request_id": request_id,
+                "status": "pending_human",
+                "tool_id": request.tool_id,
+                "reason": "policy requires approval",
+            }),
+        )?;
+        let result = store.check_policy(approval, || {
+            self.event_log
+                .ensure_notification(notification)
+                .map_err(LoopControllerError::from)
+        });
+        if matches!(result, Err(LoopControllerError::EventLog(_))) {
+            self.block_reported_token_budget_for_audit();
         }
-        Err(LoopControllerError::ApprovalRequired { request_id })
+        match result? {
+            PolicyApproval::Granted => Ok(true),
+            PolicyApproval::Denied => Err(LoopControllerError::PolicyDenied {
+                decision: PolicyDecision::RequireHumanApproval,
+                reason: "approval is rejected, expired, or already consumed".into(),
+            }),
+            PolicyApproval::Pending => Err(LoopControllerError::ApprovalRequired { request_id }),
+        }
     }
 
     fn prepare_step_action(&mut self) -> Result<(), LoopControllerError> {

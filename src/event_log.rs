@@ -22,6 +22,7 @@ pub enum EventLogError {
 pub struct EventLog {
     path: PathBuf,
     next_sequence: u64,
+    uncertain_append: bool,
 }
 
 impl EventLog {
@@ -35,6 +36,14 @@ impl EventLog {
     }
 
     fn open_with_access(path: &Path, require_append: bool) -> Result<Self, EventLogError> {
+        Self::scan(path, require_append, |_| {})
+    }
+
+    fn scan(
+        path: &Path,
+        require_append: bool,
+        mut visit: impl FnMut(&EventEnvelope),
+    ) -> Result<Self, EventLogError> {
         let path = path.to_path_buf();
         let parent = AuditParent::open(&path, true)?
             .ok_or_else(|| event_io_error("parent open", io::ErrorKind::NotFound.into()))?;
@@ -85,6 +94,7 @@ impl EventLog {
                         source,
                     }
                 })?;
+                visit(&event);
                 if let Some(sequence) = event.sequence_no {
                     last_sequence = last_sequence.max(sequence);
                 }
@@ -96,10 +106,65 @@ impl EventLog {
         Ok(Self {
             path,
             next_sequence,
+            uncertain_append: false,
         })
     }
 
+    /// Called under the approval ledger lock. Recover the sequence even if a
+    /// previous notification reached disk but its append was not acknowledged.
+    pub(crate) fn ensure_notification(
+        &mut self,
+        event: EventEnvelope,
+    ) -> Result<(), EventLogError> {
+        let mut found = false;
+        let mut conflict = false;
+        let log = Self::scan(&self.path, true, |row| {
+            if row.event_id == event.event_id {
+                conflict |= found
+                    || matches!(row.sequence_no, None | Some(0))
+                    || row.correlation_id != event.correlation_id
+                    || row.aggregate_type != event.aggregate_type
+                    || row.aggregate_id != event.aggregate_id
+                    || row.event_type != event.event_type
+                    || row.project_id != event.project_id
+                    || row.goal_id != event.goal_id
+                    || row.loop_run_id != event.loop_run_id
+                    || row.task_run_id != event.task_run_id
+                    || row.payload != event.payload;
+                found = true;
+            }
+        })?;
+        if conflict || log.next_sequence < self.next_sequence {
+            return Err(event_io_error(
+                "approval history conflict",
+                io::ErrorKind::InvalidData.into(),
+            )
+            .into());
+        }
+        if found {
+            let parent = AuditParent::open(&self.path, false)?
+                .ok_or_else(|| event_io_error("history open", io::ErrorKind::NotFound.into()))?;
+            parent.open_append()?.sync_data()?;
+            parent.sync_directory()?;
+        }
+        self.next_sequence = log.next_sequence;
+        self.uncertain_append = false;
+        if !found {
+            self.append(event)?;
+        }
+        Ok(())
+    }
+
     pub fn append(&mut self, event: EventEnvelope) -> Result<u64, EventLogError> {
+        if self.uncertain_append {
+            let reopened = Self::open_for_append(&self.path)?;
+            if reopened.next_sequence < self.next_sequence {
+                return Err(
+                    event_io_error("history regressed", io::ErrorKind::InvalidData.into()).into(),
+                );
+            }
+            self.next_sequence = reopened.next_sequence;
+        }
         let parent = AuditParent::open(&self.path, true)?
             .ok_or_else(|| event_io_error("parent open", io::ErrorKind::NotFound.into()))?;
         let mut file = parent.open_append()?;
@@ -117,6 +182,7 @@ impl EventLog {
         let mut encoded = serde_json::to_vec(&event)
             .map_err(|source| EventLogError::InvalidEvent { line: 0, source })?;
         encoded.push(b'\n');
+        self.uncertain_append = true;
         file.write_all(&encoded)
             .map_err(|error| event_io_error("append write", error))?;
         file.sync_data()
@@ -125,6 +191,7 @@ impl EventLog {
         self.next_sequence = sequence
             .checked_add(1)
             .ok_or(EventLogError::SequenceOverflow)?;
+        self.uncertain_append = false;
         Ok(sequence)
     }
 
@@ -430,6 +497,7 @@ mod tests {
         let mut log = EventLog {
             path: PathBuf::new(),
             next_sequence: 7,
+            uncertain_append: false,
         };
         let mut probe = AppendProbe::default();
         let calls = probe.calls.clone();
@@ -461,6 +529,7 @@ mod tests {
             let mut log = EventLog {
                 path: PathBuf::new(),
                 next_sequence: 7,
+                uncertain_append: false,
             };
             let mut probe = AppendProbe {
                 write_limit: write_failure.then_some(1),
@@ -493,6 +562,7 @@ mod tests {
         let mut log = EventLog {
             path: PathBuf::new(),
             next_sequence: 7,
+            uncertain_append: false,
         };
         let mut probe = AppendProbe::default();
         let calls = probe.calls.clone();
@@ -517,6 +587,63 @@ mod tests {
         );
         assert!(error.to_string().contains("append directory sync"));
         assert!(!format!("{error:?}").contains("synthetic private"));
+    }
+
+    #[test]
+    fn ordinary_append_after_failed_sync_checks_tail_and_recovers_sequence() {
+        for truncate in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("events.jsonl");
+            let mut log = EventLog::open(&path).unwrap();
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let fail = || Err(io::ErrorKind::Interrupted.into());
+            assert!(log.append_with_file(event(), &mut file, fail).is_err());
+            let mut policy = event();
+            policy.event_id = "policy".into();
+            if truncate {
+                let bytes = fs::read(&path).unwrap();
+                let tail = &bytes[..bytes.len() - 1];
+                fs::write(&path, tail).unwrap();
+                assert!(matches!(
+                    log.append(policy),
+                    Err(EventLogError::UnterminatedRecord { .. })
+                ));
+                assert_eq!(fs::read(&path).unwrap(), tail);
+            } else {
+                assert_eq!(log.append(policy).unwrap(), 2);
+                log.ensure_notification(event()).unwrap();
+                assert_eq!(log.read_all().unwrap().len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn pending_notice_after_uncertain_append_recovers_sequence_without_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut log = EventLog::open(&path).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        assert!(log
+            .append_with_file(
+                event(),
+                &mut file,
+                || Err(io::ErrorKind::Interrupted.into())
+            )
+            .is_err());
+        assert_eq!(log.next_sequence, 1);
+        log.ensure_notification(event()).unwrap();
+        assert_eq!(log.next_sequence, 2);
+        assert_eq!(log.read_all().unwrap().len(), 1);
+        let mut other = event();
+        other.event_id = "next".into();
+        assert_eq!(log.append(other).unwrap(), 2);
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(matches!(
+            log.ensure_notification(event()),
+            Err(EventLogError::UnterminatedRecord { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), &bytes[..bytes.len() - 1]);
     }
 
     #[test]
