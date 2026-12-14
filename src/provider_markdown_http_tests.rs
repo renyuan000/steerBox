@@ -1451,4 +1451,144 @@ mod post_write_repair {
             .unwrap();
         assert!(repair(&fixture, ORIGINAL, CHILD, "fixed\n", 0).is_err());
     }
+
+    #[test]
+    fn repair_rejects_wrong_parent_and_reused_child_identity_before_send() {
+        let fixture = failed_run();
+        for (parent, child) in [
+            (("other-loop", ORIGINAL.1), CHILD),
+            ((ORIGINAL.0, "other-task"), CHILD),
+            (ORIGINAL, (ORIGINAL.0, CHILD.1)),
+            (ORIGINAL, (CHILD.0, ORIGINAL.1)),
+            (ORIGINAL, ORIGINAL),
+        ] {
+            assert!(
+                repair(&fixture, parent, child, "fixed\n", 0).is_err(),
+                "parent={parent:?} child={child:?}"
+            );
+        }
+        repair(&fixture, ORIGINAL, CHILD, "fixed\n", 1).unwrap();
+    }
+
+    #[test]
+    fn repair_rejects_wrong_owner_and_stale_authorization_before_send() {
+        let fixture = failed_run();
+        for (project, goal, source) in [
+            ("other-project", "goal", BROKEN),
+            ("project", "other-goal", BROKEN),
+            ("project", "goal", "before\n"),
+        ] {
+            let mut args = fixture.args();
+            args[1] = project.into();
+            args[2] = goal.into();
+            args[3] = CHILD.0.into();
+            args[4] = CHILD.1.into();
+            args.extend([
+                "--repair-loop".into(),
+                ORIGINAL.0.into(),
+                "--repair-task".into(),
+                ORIGINAL.1.into(),
+                "--authorize-repair".into(),
+                "once".into(),
+                "--authorize-source-sha256".into(),
+                source_sha256(source.as_bytes()),
+            ]);
+            let mut transport = SyntheticTransport::new(&fixture.workspace, "fixed\n");
+            transport.action["action"]["parameters"]["expected"] = json!(BROKEN);
+            let sends = transport.sends.clone();
+            let result = run_with(args.into_iter(), |prepared, _, events, calls| {
+                execute(prepared, events, calls, transport, false)
+            });
+            assert!(result.is_err());
+            assert_eq!(sends.get(), 0);
+            assert_eq!(fixture.contents("README.md"), BROKEN);
+        }
+        repair(&fixture, ORIGINAL, CHILD, "fixed\n", 1).unwrap();
+    }
+
+    #[test]
+    fn repair_rejects_drift_even_with_fresh_source_digest_before_send() {
+        let fixture = failed_run();
+        let path = fixture.workspace.join("README.md");
+        fs::write(&path, "manual edit\n[broken](missing.md)\n").unwrap();
+        assert!(repair(&fixture, ORIGINAL, CHILD, "fixed\n", 0).is_err());
+        fs::write(path, BROKEN).unwrap();
+        repair(&fixture, ORIGINAL, CHILD, "fixed\n", 1).unwrap();
+    }
+
+    #[test]
+    fn repair_audit_and_close_failure_preserve_claim_and_both_errors() {
+        struct BlockLog(PathBuf);
+        impl ProgressSink for BlockLog {
+            fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+                if event.subject == ProgressSubject::Loop && event.status == ProgressStatus::Started
+                {
+                    fs::rename(&self.0, self.0.with_extension("saved"))?;
+                    fs::create_dir(&self.0)?;
+                }
+                Ok(())
+            }
+        }
+
+        let fixture = failed_run();
+        let path = fixture.config.events_path();
+        let mut args = fixture.args();
+        args[3] = CHILD.0.into();
+        args[4] = CHILD.1.into();
+        args.extend([
+            "--repair-loop".into(),
+            ORIGINAL.0.into(),
+            "--repair-task".into(),
+            ORIGINAL.1.into(),
+            "--authorize-repair".into(),
+            "once".into(),
+            "--authorize-source-sha256".into(),
+            source_sha256(BROKEN.as_bytes()),
+        ]);
+        let transport = SyntheticTransport::new(&fixture.workspace, "fixed\n");
+        let sends = transport.sends.clone();
+        let result = run_with(args.into_iter(), |prepared, _, events, calls| {
+            let error = prepared
+                .run_with_transport(transport, events, calls, BlockLog(path.clone()))
+                .unwrap_err();
+            assert!(
+                matches!(&error, ProviderRunError::MarkdownRunAndCloseFailed {
+                original_error, close_error
+            } if matches!(**original_error, ProviderRunError::Controller(LoopControllerError::EventLog(_)))
+                && matches!(**close_error, LoopControllerError::EventLog(_)))
+            );
+            fs::remove_dir(&path).unwrap();
+            fs::rename(path.with_extension("saved"), &path).unwrap();
+            Err(error)
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("close_failed=true"));
+        assert_eq!(sends.get(), 0);
+        assert_eq!(fixture.contents("README.md"), BROKEN);
+        let history = EventLog::open(&path).unwrap().read_all().unwrap();
+        let child_events: Vec<_> = history
+            .iter()
+            .filter(|event| event.loop_run_id.as_deref() == Some(CHILD.0))
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert_eq!(child_events, ["loop_started"]);
+        assert!(repair(&fixture, ORIGINAL, ("again", "again-task"), "fixed\n", 0).is_err());
+    }
+
+    #[test]
+    fn repair_rejects_identical_workspace_copy_before_send() {
+        let mut fixture = failed_run();
+        let original = fixture.workspace.clone();
+        let copy = fixture._directory.path().join("workspace-copy");
+        fs::create_dir(&copy).unwrap();
+        fs::copy(original.join("README.md"), copy.join("README.md")).unwrap();
+        fixture.workspace = copy;
+        assert_eq!(fixture.contents("README.md"), BROKEN);
+        assert!(repair(&fixture, ORIGINAL, CHILD, "fixed\n", 0).is_err());
+        fixture.workspace = original;
+        assert_eq!(fixture.contents("README.md"), BROKEN);
+        repair(&fixture, ORIGINAL, CHILD, "fixed\n", 1).unwrap();
+    }
 }

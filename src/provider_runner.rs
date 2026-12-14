@@ -1432,6 +1432,66 @@ fn concurrent_repair_claims_have_one_winner() {
     });
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn repair_claim_survives_process_exit_without_audit() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "STEERBOX_TEST_REPAIR_CHILD";
+    if let Ok(id) = std::env::var(CHILD) {
+        let root = std::env::current_dir().unwrap();
+        let mut gate = [0];
+        std::io::stdin().read_exact(&mut gate).unwrap();
+        assert_eq!(gate, [1]);
+        let request = ProviderRunRequest {
+            project_id: "project".into(),
+            goal_id: "goal".into(),
+            loop_run_id: id.clone(),
+            task_run_id: id,
+            model_id: "model".into(),
+            objective: "repair".into(),
+            observation: "broken".into(),
+        };
+        let result = claim_markdown_repair(&root.join("events.jsonl"), "original", &request);
+        // Simulate losing the executor between durable claim and loop startup.
+        std::process::exit(if result.is_ok() { 41 } else { 42 });
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let spawn = |id: &str| {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "provider_runner::repair_claim_survives_process_exit_without_audit",
+            ])
+            .current_dir(dir.path())
+            .env_clear()
+            .env(CHILD, id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut contenders = [spawn("first"), spawn("second")];
+    for child in &mut contenders {
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+    }
+    let mut codes = contenders.map(|mut child| child.wait().unwrap().code().unwrap());
+    codes.sort();
+    assert_eq!(codes, [41, 42]);
+    assert!(!dir.path().join("events.jsonl").exists());
+    let mut replay = spawn("third");
+    replay.stdin.take().unwrap().write_all(&[1]).unwrap();
+    assert_eq!(replay.wait().unwrap().code(), Some(42));
+    let parent = Sha256::digest(b"original");
+    let marker = dir
+        .path()
+        .join(format!("markdown-repair-parent-{parent:x}.claim"));
+    let winner = fs::read_to_string(marker).unwrap();
+    assert!(["first", "second"]
+        .iter()
+        .any(|id| winner == format!("{:x}\n", Sha256::digest(id.as_bytes()))));
+}
+
 fn claim_markdown_repair(
     events: &std::path::Path,
     parent_loop: &str,
