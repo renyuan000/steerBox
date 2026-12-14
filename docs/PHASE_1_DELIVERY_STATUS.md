@@ -4,6 +4,25 @@
 
 ### 2026-12-14 当前入口
 
+包 1–4 真实中转抽验（`7f74a3c`）。用户授权最多三次，实际使用两次。
+通过 Chat Completions 调用 `deepseek-v4.1-flash-1017`，仅允许修改隔离 Git
+工作区的合成 README.md，绑定原文 SHA-256，两个任务分别运行，无自动重试或切换。
+
+| TaskRun | 结果 | 可核查证据 |
+|---|---|---|
+| `task-live-j5LeHSCO` | 约 30 秒后超时 | `provider_invocation / timeout`，`loop_failed`，文件哈希未变，用量未知 |
+| `task-heading-j5LeHSCO` | 标题从 Demo 改为 Demo Ready | 输入 617、输出 426 Token，`model_action_verified`、`loop_completed`，逐字节比对通过 |
+
+第二次使用更短的任务描述。无法据此判定第一次超时的根因。
+对 `loop-heading-j5LeHSCO` 执行 `execution verify-markdown`，原验证序号 108，
+产物与检查点一致，缺失本地链接数为 0。两项任务在 `model-call usage` 的
+`--by-task --reconcile` 报告中均有一笔未定价调用。超时是否收费及实际金额待查账单。
+此次使用本地构建，远程安装、真实取消、跨供应商和双调用修正仍待验收。
+
+同一基线离线全量通过 1,721 项（单测试线程）。安装脚本覆盖空项目导入首模型、
+设置 4,096 Token 上限、导入备用模型后保持原上限及双模型预检。
+审批可用 `approval status` 查询并用 `approval expire-due` 显式清理过期授权。
+
 包 3 故障回归：`cargo test --offline --locked --lib --bin steerbox repair`。
 独立进程竞争同一父运行的领取文件，获胜进程在启动审计前退出，第三进程仍不能重领。
 另用合成传输模拟领取审计和失败收尾同时不可写：保留两个错误，零发送、文件不变，
