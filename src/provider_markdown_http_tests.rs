@@ -595,6 +595,90 @@ const BROKEN_DRAFT: &str = "[a](private-broken-a.md)\n[b](private-broken-b.md)\n
 const VALID_DRAFT: &str = "[ok](OTHER.md)\n";
 
 #[test]
+fn draft_correction_with_budget_stops_on_incomplete_usage() {
+    for protocol in PROTOCOLS {
+        let fields = if protocol == OPENAI_COMPATIBLE_CHAT_PROTOCOL {
+            ["prompt_tokens", "completion_tokens"]
+        } else {
+            ["input_tokens", "output_tokens"]
+        };
+        for omitted in [None, Some(fields[0]), Some(fields[1])] {
+            let mut fixture = prepare_fixture(protocol);
+            fixture.config.reported_token_limit = Some(100);
+            let original = fixture.contents("README.md");
+            let mut first: Value = serde_json::from_str(&response(
+                &fixture,
+                protocol,
+                "[broken](absent.md)\n",
+                false,
+            ))
+            .unwrap();
+            if let Some(field) = omitted {
+                assert!(first["usage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field)
+                    .is_some());
+            } else {
+                assert!(first.as_object_mut().unwrap().remove("usage").is_some());
+            }
+            let server = LocalServer::scripted(
+                vec![
+                    first.to_string(),
+                    response(&fixture, protocol, "unexpected second edit\n", false),
+                ],
+                false,
+            );
+            configure_http(&mut fixture, &server.endpoint);
+            let mut args = http_args(&fixture);
+            args.extend([
+                "--authorize-source-sha256".into(),
+                source_sha256(original.as_bytes()),
+                "--authorize-draft-correction".into(),
+                "once".into(),
+            ]);
+            let result = run_http_args(args, protocol);
+            assert_eq!(server.finish().len(), 1, "{protocol}: {omitted:?}");
+            assert!(result.is_err());
+            assert_eq!(fixture.contents("README.md"), original);
+            let events = EventLog::open(fixture.config.events_path())
+                .unwrap()
+                .read_all()
+                .unwrap();
+            let rejected = events
+                .iter()
+                .any(|event| event.event_type == "markdown_draft_rejected");
+            assert!(!events.iter().any(|event| matches!(
+                event.event_type.as_str(),
+                "model_action_started" | "file_change_recorded" | "loop_completed"
+            )));
+            let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+            let calls = store.read_all().unwrap();
+            let failures = store.read_failures().unwrap();
+            if protocol == OPENAI_RESPONSES_PROTOCOL && omitted.is_some() {
+                // A present Responses usage object requires both counters.
+                assert!(!rejected);
+                assert!(calls.is_empty());
+                assert_eq!(failures.len(), 1);
+                assert!(events.iter().any(|e| e.event_type == "model_call_failed"));
+                continue;
+            }
+            assert!(rejected, "{protocol}: {omitted:?}");
+            assert!(failures.is_empty());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0].input_tokens,
+                (omitted == Some(fields[1])).then_some(3)
+            );
+            assert_eq!(
+                calls[0].output_tokens,
+                (omitted == Some(fields[0])).then_some(2)
+            );
+        }
+    }
+}
+
+#[test]
 fn real_http_draft_correction_writes_only_corrected_draft() {
     check_drafts(&[BROKEN_DRAFT, VALID_DRAFT], Some(VALID_DRAFT));
 }
