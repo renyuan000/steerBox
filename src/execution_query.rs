@@ -6,9 +6,9 @@ use thiserror::Error;
 
 mod markdown;
 pub use markdown::{
-    provider_markdown_summary, verify_markdown_artifact, MarkdownArtifactReport,
-    MarkdownArtifactStatus, MarkdownEvidenceCounts, MarkdownEvidenceRefs, MarkdownFeedbackStatus,
-    MarkdownResultStatus, MarkdownSummaryError, MarkdownVerificationStatus,
+    diagnose_failed_markdown, provider_markdown_summary, verify_markdown_artifact,
+    MarkdownArtifactReport, MarkdownArtifactStatus, MarkdownEvidenceCounts, MarkdownEvidenceRefs,
+    MarkdownFeedbackStatus, MarkdownResultStatus, MarkdownSummaryError, MarkdownVerificationStatus,
     ProviderMarkdownSummary,
 };
 

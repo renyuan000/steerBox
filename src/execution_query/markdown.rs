@@ -124,6 +124,7 @@ pub struct MarkdownArtifactReport {
 struct MarkdownHistory {
     summary: ProviderMarkdownSummary,
     target: Option<(String, String)>,
+    failed_target: Option<(String, String)>,
 }
 
 /// Check the caller-selected workspace, not the identity of the original root.
@@ -137,11 +138,24 @@ pub fn verify_markdown_artifact(
 ) -> Result<MarkdownArtifactReport, MarkdownSummaryError> {
     let history = markdown_history(config, loop_run_id, task_run_id)?
         .ok_or(MarkdownSummaryError::InvalidIdentity)?;
-    Ok(history.verify(workspace, relative))
+    Ok(history.inspect(workspace, relative, false))
+}
+
+/// Inspect the current bytes and links of an audited failed write.
+pub fn diagnose_failed_markdown(
+    config: &RuntimeConfig,
+    loop_run_id: &str,
+    task_run_id: &str,
+    workspace: &Path,
+    relative: &str,
+) -> Result<MarkdownArtifactReport, MarkdownSummaryError> {
+    let history = markdown_history(config, loop_run_id, task_run_id)?
+        .ok_or(MarkdownSummaryError::InvalidIdentity)?;
+    Ok(history.inspect(workspace, relative, true))
 }
 
 impl MarkdownHistory {
-    fn verify(&self, workspace: &Path, relative: &str) -> MarkdownArtifactReport {
+    fn inspect(&self, workspace: &Path, relative: &str, failed: bool) -> MarkdownArtifactReport {
         use MarkdownArtifactStatus as Status;
         let mut report = MarkdownArtifactReport {
             verified: false,
@@ -151,14 +165,14 @@ impl MarkdownHistory {
             content_hash_matches: None,
             missing_local_links: None,
         };
-        let Some((recorded, expected)) = &self.target else {
+        let target = match (failed, self.summary.status) {
+            (true, MarkdownResultStatus::Failed) => &self.failed_target,
+            (false, MarkdownResultStatus::Success) => &self.target,
+            _ => return report,
+        };
+        let Some((recorded, expected)) = target else {
             return report;
         };
-        if self.summary.status != MarkdownResultStatus::Success
-            || self.summary.verification_sequence.is_none()
-        {
-            return report;
-        }
         if recorded != relative
             || !workspace.is_absolute()
             || workspace.parent().is_none()
@@ -187,7 +201,7 @@ impl MarkdownHistory {
         };
         let links = check_markdown_link_targets(workspace, &path, content);
         report.missing_local_links = Some(links.missing_links.len());
-        report.verified = links.passed;
+        report.verified = links.passed && !failed;
         report.artifact_status = if links.passed {
             Status::MatchesCheckpoint
         } else {
@@ -936,7 +950,75 @@ fn markdown_history(
         }
         Some((path.clone(), intent.expected_after_hash.clone()?))
     });
-    Ok(Some(MarkdownHistory { summary, target }))
+    let failed_target = (summary.status == MarkdownResultStatus::Failed
+        && plan.is_none()
+        && verification_sequence.is_some())
+    .then(|| {
+        let [intent, observed] = checkpoints.as_slice() else {
+            return None;
+        };
+        let step = intent.checkpoint.step_id.as_deref()?;
+        let [path] = intent.checkpoint.files.as_slice() else {
+            return None;
+        };
+        let expected = intent.expected_after_hash.as_ref()?;
+        let before = intent
+            .checkpoint
+            .diff_boundary
+            .strip_suffix(";after=pending")?;
+        let (observed_before, observed_after) =
+            observed.checkpoint.diff_boundary.split_once(";after=")?;
+        let (change, changed) = event(
+            "file_change_recorded",
+            &format!("{step}:file_change_recorded"),
+        )?;
+        let (failure, failed) = event(
+            "model_action_failed",
+            &format!("{step}:verification_failed"),
+        )?;
+        let (recovery, required) = event(
+            "workspace_recovery_required",
+            &format!("{step}:workspace_recovery_required"),
+        )?;
+        let (write, started) = event("model_action_started", &format!("{step}:action_started"))?;
+        let sequence = verification_sequence?;
+        let side_effect = format!("{step}:side-effect");
+        (intent.checkpoint.checkpoint_id == format!("{step}:checkpoint:before-write")
+            && observed.checkpoint.checkpoint_id
+                == format!("{step}:checkpoint:verification-failed")
+            && observed.checkpoint.step_id == intent.checkpoint.step_id
+            && observed.checkpoint.files == intent.checkpoint.files
+            && observed.checkpoint.side_effect_refs == intent.checkpoint.side_effect_refs
+            && intent.checkpoint.side_effect_refs.contains(&side_effect)
+            && observed.checkpoint.recoverability
+                == "verification_failed_local_workspace_restore_or_escalate"
+            && observed_before == before
+            && observed_after == expected
+            && started < changed
+            && changed < sequence
+            && sequence < failed
+            && failed < required
+            && failure.payload["verification_sequence"].as_u64() == Some(sequence)
+            && change.payload["action_id"] == write.payload["action_id"]
+            && change.payload["tool_id"] == EDIT
+            && change.payload["path"] == *path
+            && recovery.payload["relative_path"] == *path
+            && recovery.payload["recovery_action"] == "restore_required"
+            && recovery.payload["side_effect_status"] == "uncertain"
+            && recovery.payload["side_effect_refs"]
+                == serde_json::json!(intent.checkpoint.side_effect_refs)
+            && tool_evidence(
+                EDIT,
+                Some((step, &format!("{loop_run_id}:tool:{started}:{step}:{EDIT}"))),
+            ))
+        .then(|| (path.clone(), expected.clone()))
+    })
+    .flatten();
+    Ok(Some(MarkdownHistory {
+        summary,
+        target,
+        failed_target,
+    }))
 }
 
 #[cfg(all(test, unix))]
@@ -967,6 +1049,7 @@ mod artifact_tests {
                 },
             },
             target: Some((FILE.into(), workspace_content_hash(FILE, BODY.as_bytes()))),
+            failed_target: None,
         }
     }
 
@@ -976,7 +1059,7 @@ mod artifact_tests {
         let file = root.path().join(FILE);
         fs::write(&file, BODY).unwrap();
         let history = history();
-        let verify = || history.verify(root.path(), FILE);
+        let verify = || history.inspect(root.path(), FILE, false);
         let missing = verify();
         assert!(!missing.verified);
         assert_eq!(missing.artifact_status, MarkdownArtifactStatus::LinksFailed);
@@ -1010,14 +1093,14 @@ mod artifact_tests {
             MarkdownResultStatus::Cancelled,
         ] {
             history.summary.status = status;
-            let report = history.verify(root.path(), FILE);
+            let report = history.inspect(root.path(), FILE, false);
             assert!(!report.verified);
             assert_eq!(report.content_hash_matches, None);
         }
         history.summary.status = MarkdownResultStatus::Success;
-        assert!(!history.verify(root.path(), "other.md").verified);
+        assert!(!history.inspect(root.path(), "other.md", false).verified);
         history.target = None;
-        assert!(!history.verify(root.path(), FILE).verified);
+        assert!(!history.inspect(root.path(), FILE, false).verified);
     }
 
     #[test]
@@ -1026,7 +1109,7 @@ mod artifact_tests {
         let alias = root.path().join("private-target.md");
         fs::write(&alias, BODY).unwrap();
         symlink(alias, root.path().join(FILE)).unwrap();
-        let report = history().verify(root.path(), FILE);
+        let report = history().inspect(root.path(), FILE, false);
         assert!(!report.verified);
         assert_eq!(report.artifact_status, MarkdownArtifactStatus::Unavailable);
         assert_eq!(report.content_hash_matches, None);

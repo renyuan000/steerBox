@@ -872,6 +872,11 @@ fn real_http_interrupted_markdown_body_never_mutates_or_retries() {
 
 #[test]
 fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_success() {
+    use steerbox::execution_query::{
+        diagnose_failed_markdown, provider_markdown_summary, verify_markdown_artifact,
+        MarkdownArtifactStatus, MarkdownResultStatus,
+    };
+
     for protocol in PROTOCOLS {
         let mut fixture = prepare_fixture(protocol);
         let replacement = "after\n[a](private-broken-a.md)\n[b](private-broken-b.md)\n";
@@ -913,19 +918,79 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
         assert_eq!(check.event_type, "tool_call_completed");
         assert_eq!(check.payload["tool_id"], "markdown_link_check");
         assert!(sequence < failure.sequence_no.unwrap());
-        let summary =
-            steerbox::execution_query::provider_markdown_summary(&fixture.config, "loop", "task")
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            summary.status,
-            steerbox::execution_query::MarkdownResultStatus::Failed
-        );
+        let summary = provider_markdown_summary(&fixture.config, "loop", "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.status, MarkdownResultStatus::Failed);
         assert_eq!(summary.verification_sequence, Some(sequence));
-        let history = snapshot(fixture.config.events_path().parent().unwrap());
+        let events_path = fixture.config.events_path();
+        let history_root = events_path.parent().unwrap();
+        let history = snapshot(history_root);
         for bytes in history.values().flatten() {
             assert!(!String::from_utf8_lossy(bytes).contains("private-broken-"));
         }
+
+        let check_artifact = |expected, missing_links| {
+            let workspace_before = snapshot(&fixture.workspace);
+            let diagnostic = diagnose_failed_markdown(
+                &fixture.config,
+                "loop",
+                "task",
+                &fixture.workspace,
+                "README.md",
+            )
+            .unwrap();
+            assert_eq!(diagnostic.artifact_status, expected, "{protocol}");
+            assert_eq!(
+                diagnostic.history_status,
+                MarkdownResultStatus::Failed,
+                "{protocol}"
+            );
+            assert_eq!(
+                diagnostic.verification_sequence,
+                Some(sequence),
+                "{protocol}"
+            );
+            assert!(!diagnostic.verified, "{protocol}: {diagnostic:?}");
+            if let Some(count) = missing_links {
+                assert_eq!(diagnostic.missing_local_links, Some(count), "{protocol}");
+            }
+
+            let verification = verify_markdown_artifact(
+                &fixture.config,
+                "loop",
+                "task",
+                &fixture.workspace,
+                "README.md",
+            )
+            .unwrap();
+            assert_eq!(
+                verification.artifact_status,
+                MarkdownArtifactStatus::InsufficientEvidence,
+                "{protocol}"
+            );
+            assert_eq!(
+                verification.history_status,
+                MarkdownResultStatus::Failed,
+                "{protocol}"
+            );
+            assert_eq!(
+                verification.verification_sequence,
+                Some(sequence),
+                "{protocol}"
+            );
+            assert!(!verification.verified, "{protocol}: {verification:?}");
+            assert_eq!(snapshot(&fixture.workspace), workspace_before, "{protocol}");
+            assert_eq!(snapshot(history_root), history, "{protocol}");
+        };
+
+        check_artifact(MarkdownArtifactStatus::LinksFailed, Some(2));
+        fs::write(fixture.workspace.join("private-broken-a.md"), "a\n").unwrap();
+        fs::write(fixture.workspace.join("private-broken-b.md"), "b\n").unwrap();
+        check_artifact(MarkdownArtifactStatus::MatchesCheckpoint, Some(0));
+        fs::write(fixture.workspace.join("README.md"), replacement.trim_end()).unwrap();
+        check_artifact(MarkdownArtifactStatus::ContentChanged, None);
+
         assert!(fixture.config.checkpoints_path().is_file());
         assert!(fixture.config.side_effects_path().is_file());
         assert_state(&fixture, LoopStatus::Failed, false);

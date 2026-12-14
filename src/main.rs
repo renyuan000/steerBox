@@ -14,7 +14,7 @@ use steerbox::domain::{
 };
 use steerbox::event_log::EventLog;
 use steerbox::execution_query::{
-    provider_markdown_summary, verify_markdown_artifact, ExecutionQuery,
+    diagnose_failed_markdown, provider_markdown_summary, verify_markdown_artifact, ExecutionQuery,
 };
 use steerbox::http_transport::{
     CredentialError, CredentialResolver, EnvironmentCredentialResolver, ResolvedCredential,
@@ -228,13 +228,18 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 .ok_or("Markdown execution not found")?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
-        (Some("execution"), Some("verify-markdown")) => {
+        (Some("execution"), Some(mode @ ("verify-markdown" | "diagnose-markdown"))) => {
             let args: Vec<_> = args.take(6).collect();
             let [path, loop_id, task_id, workspace, relative] = args.as_slice() else {
-                return Err("invalid execution verify-markdown arguments".into());
+                return Err("invalid Markdown artifact query arguments".into());
             };
             let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
-            let report = verify_markdown_artifact(
+            let query = if mode == "diagnose-markdown" {
+                diagnose_failed_markdown
+            } else {
+                verify_markdown_artifact
+            };
+            let report = query(
                 &config,
                 loop_id,
                 task_id,
@@ -243,7 +248,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             )
             .map_err(|_| "Markdown artifact verification unavailable")?;
             println!("{}", serde_json::to_string_pretty(&report)?);
-            if !report.verified {
+            if !report.verified
+                && (mode == "verify-markdown" || report.missing_local_links.is_none())
+            {
                 return Err(Box::new(recovery_inspect_cli::FindingsReported));
             }
         }
@@ -1066,6 +1073,7 @@ fn print_usage() {
     eprintln!("  steerbox execution show <config.json> <loop_run_id>");
     eprintln!("  steerbox execution summary <config.json> <loop_run_id> <task_run_id>");
     eprintln!("  steerbox execution verify-markdown <config.json> <loop_run_id> <task_run_id> <absolute-workspace> <relative-path>");
+    eprintln!("  steerbox execution diagnose-markdown <same arguments as verify-markdown>");
     eprintln!("  steerbox agent status <config.json> <heartbeat_timeout_ms>");
     eprintln!("  steerbox agent watch <config.json> <heartbeat_timeout_ms> <interval_ms>");
     eprintln!("  steerbox execution page <config.json> <loop_run_id> <offset> <limit>");

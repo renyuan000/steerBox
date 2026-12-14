@@ -192,6 +192,19 @@ steerbox execution verify-markdown <config.json> <loop_run_id> <task_run_id> <ab
 `verification_sequence` 指向原验证事件。检查点未绑定原工作区根目录身份，
 复验仅证明本次读取的内容和检查时的链接状态，不能授权恢复或再次写入。
 
+### 诊断写后失败
+
+```sh
+steerbox execution diagnose-markdown <config.json> <loop_run_id> <task_run_id> <absolute-workspace> <relative-path>
+```
+
+此命令核对写前意图、失败检查点、已完成的写入和恢复事件，然后检查指定工作区的当前文件。
+内容仍匹配检查点时，退出码 `0` 表示已完成链接检查。
+查看 `artifact_status` 和 `missing_local_links` 判断当前链接是否通过。
+内容漂移、路径不符、文件不可用或证据不足时返回 `2`。
+参数、配置或读取历史失败时返回 `1`。输出保留 `history_status=failed` 和
+`verified=false`。命令只读，恢复授权和实际恢复需要另行处理。
+
 ## 验证与未交付边界
 
 本片验收须使用合成配置、注入式响应及临时授权 workspace，核对参数/授权先拒绝、
