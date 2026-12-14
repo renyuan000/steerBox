@@ -2568,11 +2568,20 @@ impl ReadOnlyLoopController {
 
     pub(crate) fn authorize_markdown_draft_correction(
         &mut self,
+        route: &RouteDecision,
     ) -> Result<(), LoopControllerError> {
         self.append_model_event(
             "markdown_draft_correction_authorized",
             "step-1:draft_correction_authorized",
-            json!({"correction_step": "step-2"}),
+            json!({
+                "correction_step": "step-2",
+                "correction_route": {
+                    "route_decision_id": route.route_decision_id,
+                    "provider_id": route.selected_provider,
+                    "endpoint_id": route.selected_endpoint,
+                    "model_id": route.selected_model,
+                },
+            }),
         )?;
         Ok(())
     }

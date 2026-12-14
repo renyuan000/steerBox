@@ -866,6 +866,16 @@ fn markdown_history(
             "step-1:draft_correction_authorized",
         )?;
         let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+        // Legacy authorizations have no route. Both formats still require the same model.
+        if let Some(route) = authorization.payload.get("correction_route") {
+            if route["route_decision_id"] != feedback_route
+                || route["provider_id"] != edited.provider_id
+                || route["endpoint_id"] != edited.endpoint_id
+                || route["model_id"] != edited.model_id
+            {
+                return None;
+            }
+        }
         if plan.is_some()
             || !consistent_calls()
             || completed.payload["provider_id"] != edited.provider_id

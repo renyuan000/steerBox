@@ -331,6 +331,38 @@ mod markdown {
     }
 
     #[test]
+    fn draft_correction_checks_authorized_route_when_present() {
+        let mut rows = correction_history();
+        let index = rows
+            .iter()
+            .position(|e| e.event_type == "markdown_draft_correction_authorized")
+            .unwrap();
+        let route = json!({
+            "route_decision_id":"loop:route:step-2", "provider_id":"provider",
+            "endpoint_id":"endpoint", "model_id":"model"
+        });
+        rows[index].payload["correction_route"] = route.clone();
+        assert_eq!(
+            correction_status(&rows, |_| {}, &[]),
+            MarkdownResultStatus::Success
+        );
+        for key in route.as_object().unwrap().keys() {
+            let mut changed = rows.clone();
+            changed[index].payload["correction_route"][key] = json!("other");
+            assert_ne!(
+                correction_status(&changed, |_| {}, &[]),
+                MarkdownResultStatus::Success,
+                "{key}"
+            );
+        }
+        rows[index].payload["correction_route"] = json!(null);
+        assert_ne!(
+            correction_status(&rows, |_| {}, &[]),
+            MarkdownResultStatus::Success
+        );
+    }
+
+    #[test]
     fn draft_correction_rejects_cross_task_success_identity_collisions() {
         let rows = correction_history();
         let mut other = call(2, "software_developer", 2, "passed");

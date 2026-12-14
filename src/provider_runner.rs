@@ -1295,7 +1295,7 @@ impl BoundedMarkdownProviderRun {
         let decision = if let Err(error) = authorization {
             Err(error)
         } else if let Some(correction) = correction {
-            controller.authorize_markdown_draft_correction().and_then(|()| {
+            controller.authorize_markdown_draft_correction(&correction.route).and_then(|()| {
                 match controller.run_markdown_draft(
                     &adapter, edit_request, &inner.prompt, &inner.route, &runtime, "step-1",
                 ) {

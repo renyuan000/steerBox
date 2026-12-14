@@ -661,6 +661,19 @@ fn check_drafts(drafts: &[&str], accepted: Option<&str>) {
             assert_eq!(wire.matches(SOURCE.trim()).count(), 1);
             assert!(!headers.contains("private-broken-") && !wire.contains("private-broken-"));
         }
+        let authorization = events
+            .iter()
+            .find(|e| e.event_type == "markdown_draft_correction_authorized")
+            .unwrap();
+        assert_eq!(
+            authorization.payload["correction_route"],
+            json!({
+                "route_decision_id": "loop:route:step-2",
+                "provider_id": fixture.config.model_profiles[0].provider,
+                "endpoint_id": format!("foreground:{LOCAL_MODEL_ID}"),
+                "model_id": LOCAL_MODEL_ID
+            })
+        );
         let rejected: Vec<_> = events
             .iter()
             .filter(|event| event.event_type == "markdown_draft_rejected")
