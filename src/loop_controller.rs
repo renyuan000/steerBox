@@ -5120,7 +5120,7 @@ impl ReadOnlyLoopController {
             return Err(ModelActionFailure {
                 error: error.into(),
                 attempted_tool_calls: 1,
-                verification_started: true,
+                verification_started: false,
             });
         }
         let verification_output = match self.execute_read_only_tool(

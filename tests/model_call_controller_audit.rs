@@ -2978,6 +2978,15 @@ fn resolved_model_loop_runs_only_after_verified_action_and_stops_on_completion()
 
 #[test]
 fn hash_verifier_mismatch_stops_before_second_send_and_records_failed_quality() {
+    check_rejected_hash_verification(&format!("sha256:{}", "0".repeat(64)), true);
+}
+
+#[test]
+fn malformed_hash_stops_before_verifier_execution_without_a_failed_check() {
+    check_rejected_hash_verification("not-a-hash", false);
+}
+
+fn check_rejected_hash_verification(expected_hash: &str, verifier_ran: bool) {
     let directory = TestDirectory::new();
     let workspace = tempfile::tempdir().unwrap();
     fs::write(workspace.path().join("sample.txt"), "fixture contents").unwrap();
@@ -2990,7 +2999,7 @@ fn hash_verifier_mismatch_stops_before_second_send_and_records_failed_quality() 
             "path_scope": {"root":workspace.path(), "allowed_paths":["sample.txt"]},
             "verification": {
                 "verifier_tool_id": "file_write_verification",
-                "parameters": {"path":"sample.txt", "expected_sha256":format!("sha256:{}", "0".repeat(64))}
+                "parameters": {"path":"sample.txt", "expected_sha256":expected_hash}
             }
         }
     });
@@ -3022,21 +3031,24 @@ fn hash_verifier_mismatch_stops_before_second_send_and_records_failed_quality() 
         3,
     );
     assert_eq!(sends.lock().unwrap().len(), 1);
-    assert!(matches!(
-        result,
-        Err(LoopControllerError::ReadOnlyVerificationFailed)
-    ));
+    let (tools, status, error, signal) = if verifier_ran {
+        assert!(matches!(
+            result,
+            Err(LoopControllerError::ReadOnlyVerificationFailed)
+        ));
+        (2, "failed", "verification_failed", "verification_failed")
+    } else {
+        assert!(matches!(result, Err(LoopControllerError::ToolExecution(_))));
+        (1, "not_run", "tool_execution", "tool_result_failed")
+    };
     let records = ModelCallStore::open(directory.model_calls())
         .unwrap()
         .read_all()
         .unwrap();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].tool_call_count, 2);
-    assert_eq!(records[0].verification_status, "failed");
-    assert_eq!(
-        records[0].error_class.as_deref(),
-        Some("verification_failed")
-    );
+    assert_eq!(records[0].tool_call_count, tools);
+    assert_eq!(records[0].verification_status, status);
+    assert_eq!(records[0].error_class.as_deref(), Some(error));
     let events = EventLog::open(directory.events())
         .unwrap()
         .read_all()
@@ -3044,7 +3056,7 @@ fn hash_verifier_mismatch_stops_before_second_send_and_records_failed_quality() 
     assert!(events
         .iter()
         .any(|event| event.event_type == "model_quality_assessed"
-            && event.payload["signal"] == "verification_failed"));
+            && event.payload["signal"] == signal));
     assert!(!events
         .iter()
         .any(|event| event.event_type == "model_action_verified"));
