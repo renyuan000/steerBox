@@ -46,7 +46,8 @@ cargo test --offline --locked --jobs 2 --test recovery_input --test controller_s
 
 ## 2026-12-15 命令收件箱扫描（D294）
 
-复测：
+这里的收件箱是 steerBox 接收人工控制命令的本地日志。测试在临时目录生成模拟暂停命令，
+每行记录一次状态，同一条命令从待处理到已执行可占两行。测试不读取真实消息，也不调用模型。
 
 ```sh
 STEERBOX_INBOX_PERF=1 cargo test --offline --locked --jobs 2 --release --test user_command_inbox pending_for_loop_scan -- --nocapture
@@ -61,9 +62,19 @@ STEERBOX_INBOX_PERF=1 cargo test --offline --locked --jobs 2 --release --test us
 | 1,000 | 0.928 ms | 0.619 ms |
 | 10,000 | 9.869 ms | 6.334 ms |
 
-仅测 `pending_for_loop`，非 CI 时间门禁。全历史仍需解析，扫描时仍持锁；没有测量
-并发写入等待、内存峰值、所有命令都待处理的排序开销或恢复事件匹配。默认测试只用 100 行，
-另测同 ID 后一行改变目标时旧记录不复活、坏尾行仍返回原始物理行号。
+上表保留优化前后测量。新增全待办场景后，同一轮复测如下。两组均逐条核对返回内容和顺序。
+全待办组使用不同 ID，全部属于目标 Loop，Pending 和 Classified 各半。
+
+| 历史行数 | 混合历史，取回 3 条 | 全待办，取回全部 |
+|---:|---:|---:|
+| 100 | 0.067 ms | 0.106 ms |
+| 1,000 | 0.727 ms | 1.100 ms |
+| 10,000 | 6.527 ms | 11.095 ms |
+
+仅测 `pending_for_loop`，非 CI 时间门禁。计时包含加锁、全历史解析、筛选和解锁后排序，
+不含生成数据、执行命令或断言。两组差值不能单独归因于排序。并发写入等待、内存峰值
+和恢复事件匹配尚未测量。默认测试只用 100 行，另测同 ID 后一行改变目标时旧记录不复活、
+坏尾行仍返回原始物理行号。
 
 ## 中转计量与历史报价验收
 

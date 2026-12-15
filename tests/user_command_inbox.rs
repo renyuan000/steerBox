@@ -169,14 +169,36 @@ fn pending_for_loop_scan() {
         }
     }
 
+    fn measure(case: &str, rows: usize, history: &[u8], expected: &[UserCommandEntry]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.jsonl");
+        fs::write(&path, history).unwrap();
+        let inbox = UserCommandInbox::open(&path);
+        assert_eq!(inbox.read_all().unwrap().len(), rows);
+        let scan = || inbox.pending_for_loop("project-1", "loop-1").unwrap();
+        assert_eq!(scan(), expected);
+        let mut samples = [std::time::Duration::ZERO; 7];
+        for sample in &mut samples {
+            let start = Instant::now();
+            let actual = scan();
+            *sample = start.elapsed();
+            assert_eq!(actual, expected);
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "pending_for_loop case={case} rows={rows} pending={} samples={} median={:?}",
+            expected.len(),
+            samples.len(),
+            samples[samples.len() / 2]
+        );
+    }
+
     let sizes: &[usize] = if std::env::var("STEERBOX_INBOX_PERF").as_deref() == Ok("1") {
         &[100, 1_000, 10_000]
     } else {
         &[100]
     };
     for &rows in sizes {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("commands.jsonl");
         // Build JSONL once: submit/update_status would rescan every preceding row.
         let mut history = Vec::new();
         let mut append = |entry: &UserCommandEntry| {
@@ -207,27 +229,21 @@ fn pending_for_loop_scan() {
         append(&applied);
         append(&classified);
         append(&last);
-        fs::write(&path, history).unwrap();
+        measure("mixed", rows, &history, &[first, classified, last]);
 
-        let inbox = UserCommandInbox::open(&path);
-        assert_eq!(inbox.read_all().unwrap().len(), rows);
-        let expected = vec![first, classified, last];
-        let scan = || inbox.pending_for_loop("project-1", "loop-1").unwrap();
-        assert_eq!(scan(), expected);
-        let mut samples = [std::time::Duration::ZERO; 7];
-        for sample in &mut samples {
-            let start = Instant::now();
-            let actual = scan();
-            *sample = start.elapsed();
-            assert_eq!(actual, expected);
+        // Reverse numeric IDs so sorting by command ID cannot pass as log order.
+        history.clear();
+        let mut expected = Vec::with_capacity(rows);
+        for i in (0..rows).rev() {
+            let mut entry = pending(&format!("target-{i}"), "loop-1");
+            if i % 2 == 0 {
+                entry.status = CommandStatus::Classified;
+            }
+            history.extend(serde_json::to_vec(&entry).unwrap());
+            history.push(b'\n');
+            expected.push(entry);
         }
-        samples.sort_unstable();
-        eprintln!(
-            "pending_for_loop rows={rows} pending={} samples={} median={:?}",
-            expected.len(),
-            samples.len(),
-            samples[samples.len() / 2]
-        );
+        measure("all_open", rows, &history, &expected);
     }
 }
 
