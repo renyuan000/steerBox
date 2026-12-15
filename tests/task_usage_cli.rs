@@ -216,6 +216,113 @@ fn task_rates_weight_measured_samples_across_models() {
 }
 
 #[test]
+fn cache_writes_include_failed_calls_and_explicit_zero_without_changing_reads_or_prices() {
+    let fixture = Fixture::new("write-only");
+    let [ok, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+    let mut mixed = call("mixed", "run-a", "backup", false);
+    mixed["cache_read_tokens"] = json!(250_000);
+    mixed["cache_write_tokens"] = json!(250_000);
+    let mut zero = call("zero", "run-a", "backup", false);
+    zero["input_tokens"] = json!(500_000);
+    zero["cache_write_tokens"] = json!(0);
+    let mut write_only = call("write-only", "run-a", "primary", true);
+    write_only["input_tokens"] = json!(500_000);
+    write_only["cache_write_tokens"] = json!(250_000);
+    fs::write(ok, jsonl(&[mixed, zero])).unwrap();
+    fs::write(failed, jsonl(&[write_only])).unwrap();
+
+    let mut mixed_price = price("mixed", "backup", 2);
+    mixed_price["price"]["cache_read_usd_per_million"] = json!(1);
+    mixed_price["price"]["cache_write_usd_per_million"] = json!(5);
+    let mut write_price = price("write-only", "primary", 2);
+    write_price["price"]["cache_write_usd_per_million"] = json!(6);
+    let prices = [mixed_price, price("zero", "backup", 2), write_price];
+
+    let mut backup = usage(2, 0, 2, Some(3.5));
+    backup["cache_measured_calls"] = json!(1);
+    backup["cache_hit_calls"] = json!(1);
+    backup["cache_read_tokens"] = json!(250_000);
+    backup["input_tokens_in_cache_sample"] = json!(1_000_000);
+    backup["cache_hit_rate_by_call"] = json!(1.0);
+    backup["cache_hit_rate_by_input_token"] = json!(0.25);
+    backup["cache_writes"] = json!({
+        "measured_calls":2, "write_calls":1, "write_tokens":250_000, "input_tokens":1_500_000
+    });
+    let mut primary = usage(0, 1, 1, Some(2.0));
+    primary["cache_writes"] = json!({
+        "measured_calls":1, "write_calls":1, "write_tokens":250_000, "input_tokens":500_000
+    });
+    let mut total = backup.clone();
+    total["failed_calls"] = json!(1);
+    total["priced_calls"] = json!(3);
+    total["estimated_usd"] = json!(5.5);
+    total["cache_writes"] = json!({
+        "measured_calls":3, "write_calls":2, "write_tokens":500_000, "input_tokens":2_000_000
+    });
+    let models = vec![
+        model_row("backup", backup, 0),
+        model_row("primary", primary, 0),
+    ];
+    assert_eq!(fixture.report(false, &prices), models);
+    let tasks = fixture.report(true, &prices);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["models"], json!(models));
+    assert_eq!(tasks[0]["usage"], total);
+    assert_eq!(tasks[0]["complete_estimate_usd"], 5.5);
+}
+
+#[test]
+fn cache_writes_keep_a_zero_only_sample_separate_from_an_unmeasured_task() {
+    let fixture = Fixture::new("a-fail");
+    let [_, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+    let mut zero = call("a-fail", "run-a", "primary", true);
+    zero["cache_write_tokens"] = json!(0);
+    fs::write(failed, jsonl(&[zero])).unwrap();
+    let tasks = fixture.report(true, &[]);
+    let sample = json!({
+        "measured_calls":1, "write_calls":0, "write_tokens":0, "input_tokens":1_000_000
+    });
+    assert_eq!(tasks[0]["usage"]["cache_writes"], sample);
+    assert_eq!(tasks[0]["models"][1]["usage"]["cache_writes"], sample);
+    assert!(tasks[1]["usage"].get("cache_writes").is_none());
+}
+
+#[test]
+fn cache_writes_omit_missing_and_conflicting_samples_but_keep_read_only_hits() {
+    let fixture = Fixture::new("conflict");
+    let [ok, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+    let mut read_only = call("read-only", "run-a", "backup", false);
+    read_only["cache_read_tokens"] = json!(500_000);
+    let mut missing = call("no-input", "run-a", "backup", false);
+    missing.as_object_mut().unwrap().remove("input_tokens");
+    missing["cache_write_tokens"] = json!(10);
+    let mut excess = call("excess", "run-a", "backup", false);
+    excess["cache_read_tokens"] = json!(500_000);
+    excess["cache_write_tokens"] = json!(500_001);
+    let mut conflict = call("conflict", "run-a", "backup", true);
+    conflict["reported_total_tokens"] = json!(1_000_001);
+    conflict["cache_write_tokens"] = json!(100);
+    fs::write(ok, jsonl(&[read_only, missing, excess])).unwrap();
+    fs::write(failed, jsonl(&[conflict])).unwrap();
+
+    let mut expected = usage(3, 1, 0, None);
+    expected["token_conflict_calls"] = json!(1);
+    expected["cache_measured_calls"] = json!(1);
+    expected["cache_hit_calls"] = json!(1);
+    expected["cache_read_tokens"] = json!(500_000);
+    expected["input_tokens_in_cache_sample"] = json!(1_000_000);
+    expected["cache_hit_rate_by_call"] = json!(1.0);
+    expected["cache_hit_rate_by_input_token"] = json!(0.5);
+    let tasks = fixture.report(true, &[]);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["usage"], expected);
+    assert_eq!(
+        tasks[0]["models"],
+        json!([model_row("backup", expected, 4)])
+    );
+}
+
+#[test]
 fn unsafe_task_id_rejects_the_whole_report_without_echoing_it() {
     let fixture = Fixture::new("a-fail");
     let [ok, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());

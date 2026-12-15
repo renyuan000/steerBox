@@ -264,6 +264,23 @@ fn messages_adds_aggregate_cache_counts_once() {
 }
 
 #[test]
+fn messages_counts_cache_creation_once_without_assuming_a_read_miss() {
+    for read in [None, Some(Value::Null)] {
+        let mut counters = json!({
+            "input_tokens":3,"output_tokens":2,"cache_creation_input_tokens":5
+        });
+        if let Some(read) = read {
+            counters["cache_read_input_tokens"] = read;
+        }
+        let usage = messages(counters);
+        assert_eq!(usage.prompt_tokens, Some(8));
+        assert_eq!(usage.total_tokens, Some(10));
+        assert_eq!(usage.cache_write_tokens, Some(5));
+        assert_eq!(usage.cache_read_tokens, None);
+    }
+}
+
+#[test]
 fn rejected_openai_replies_keep_inclusive_input_and_cache_reads() {
     use steerbox::provider_adapter::ProviderAdapterError;
 

@@ -144,6 +144,15 @@ pub fn route_with_cold_cache_quote(
     Ok(ModelRouter::new(registry, quoted)?.route(request)?)
 }
 
+/// Only calls with reported cache writes and a consistent inclusive input count.
+#[derive(Default, Serialize)]
+pub struct CacheWriteTotals {
+    pub measured_calls: u64,
+    pub write_calls: u64,
+    pub write_tokens: u128,
+    pub input_tokens: u128,
+}
+
 #[derive(Default, Serialize)]
 pub struct UsageTotals {
     pub successful_calls: u64,
@@ -156,6 +165,8 @@ pub struct UsageTotals {
     pub input_tokens_in_cache_sample: u128,
     pub cache_hit_rate_by_call: Option<f64>,
     pub cache_hit_rate_by_input_token: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_writes: Option<CacheWriteTotals>,
     pub priced_calls: u64,
     pub estimated_usd: Option<f64>,
 }
@@ -216,6 +227,13 @@ pub fn usage_by_task(
         total.cache_hit_calls += row.cache_hit_calls;
         total.cache_read_tokens += row.cache_read_tokens;
         total.input_tokens_in_cache_sample += row.input_tokens_in_cache_sample;
+        if let Some(sample) = &row.cache_writes {
+            let writes = total.cache_writes.get_or_insert_default();
+            writes.measured_calls += sample.measured_calls;
+            writes.write_calls += sample.write_calls;
+            writes.write_tokens += sample.write_tokens;
+            writes.input_tokens += sample.input_tokens;
+        }
         if let Some(cost) = row.estimated_usd {
             total.add_cost(cost, row.priced_calls)?;
         }
@@ -314,12 +332,25 @@ fn aggregate_usage<'a, K: Ord>(
             group.token_conflict_calls += 1;
             continue;
         }
-        if let (Some(input), Some(read)) = (input, read) {
-            if read <= input && write.is_none_or(|written| written <= input - read) {
+        if let Some(input) = input {
+            // Check the known components together without inferring a missing measurement.
+            let known =
+                u128::from(read.unwrap_or_default()) + u128::from(write.unwrap_or_default());
+            if known > u128::from(input) {
+                continue;
+            }
+            if let Some(read) = read {
                 group.cache_measured_calls += 1;
                 group.cache_hit_calls += u64::from(read > 0);
                 group.cache_read_tokens += u128::from(read);
                 group.input_tokens_in_cache_sample += u128::from(input);
+            }
+            if let Some(write) = write {
+                let writes = group.cache_writes.get_or_insert_default();
+                writes.measured_calls += 1;
+                writes.write_calls += u64::from(write > 0);
+                writes.write_tokens += u128::from(write);
+                writes.input_tokens += u128::from(input);
             }
         }
         if let (Some(price), Some(input), Some(output)) = (price, input, output) {
