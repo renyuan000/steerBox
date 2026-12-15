@@ -110,17 +110,28 @@ mod markdown {
                 }
             }
         }
+        let failed = events
+            .iter()
+            .any(|e| e.event_id == "step-1:verification_failed");
         for (phase, after, recovery) in [
             (
                 "before-write",
                 "pending".to_owned(),
                 "local_workspace_restore_or_escalate",
             ),
-            (
-                "after-write",
-                observed,
-                "verified_local_workspace_restore_or_escalate",
-            ),
+            if failed {
+                (
+                    "verification-failed",
+                    observed,
+                    "verification_failed_local_workspace_restore_or_escalate",
+                )
+            } else {
+                (
+                    "after-write",
+                    observed,
+                    "verified_local_workspace_restore_or_escalate",
+                )
+            },
         ] {
             append_jsonl(config.checkpoints_path(), &json!({
                 "checkpoint_id":format!("{edit}:checkpoint:{phase}"),"loop_run_id":"loop","goal_id":"goal",
@@ -152,6 +163,30 @@ mod markdown {
             "resolved_prompt_pack_id":format!("pack-{step}"),
             "model_call_id":format!("call-loop-step-{step}"),"decision":"complete_loop"
         })
+    }
+
+    fn verification_terminal(step: u8, sequence: u64) -> EventEnvelope {
+        let suffix = format!("step-{step}");
+        let mut row = event(
+            sequence,
+            &format!("{suffix}:model_verification_failed"),
+            "model_call_verification_failed",
+            "loop_run",
+            "loop",
+            json!({
+                "model_call_id":format!("call-loop-{suffix}"),
+                "provider_id":"provider",
+                "endpoint_id":"endpoint",
+                "model_id":"model",
+                "route_decision_id":format!("loop:route:{suffix}"),
+                "resolved_prompt_pack_id":format!("pack-{step}"),
+                "verification_failure_sequence":sequence - 1
+            }),
+        );
+        row.loop_run_id = Some("loop".into());
+        row.task_run_id = Some("task".into());
+        row.goal_id = Some("goal".into());
+        row
     }
 
     fn feedback_history() -> Vec<EventEnvelope> {
@@ -232,6 +267,192 @@ mod markdown {
                 row
             })
             .collect()
+    }
+
+    #[cfg(unix)]
+    fn parent_remaining(
+        change: impl FnOnce(&mut Vec<EventEnvelope>, &mut serde_json::Value),
+    ) -> Option<u64> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+        use steerbox::execution_query::diagnose_failed_markdown;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut c = config(&root);
+        c.reported_token_limit = Some(100);
+        let workspace = root.path().canonicalize().unwrap();
+        let meta = workspace.metadata().unwrap();
+        let mut hash = Sha256::new();
+        hash.update(b"steerbox:workspace:v1\0");
+        hash.update(meta.dev().to_be_bytes());
+        hash.update(meta.ino().to_be_bytes());
+        hash.update(workspace.as_os_str().as_bytes());
+        let body = b"[missing](missing.md)";
+        std::fs::write(workspace.join("README.md"), body).unwrap();
+        let mut content = Sha256::new();
+        content.update(b"README.md\0");
+        content.update(body);
+        let expected = format!("sha256:{:x}", content.finalize());
+
+        let mut rows = feedback_history();
+        rows.truncate(9);
+        rows[1].event_type = "step_started".into();
+        rows[1].event_id = "step-1:started".into();
+        rows[1].aggregate_type = "loop_step".into();
+        rows[1].aggregate_id = "step-1".into();
+        rows[1].step_id = Some("step-1".into());
+        rows[1].payload = json!({"phase":"model_decision","step_no":1});
+        rows[2].payload["reported_token_limit"] = json!(100);
+        rows[4].payload["workspace_root_hash"] = json!(format!("sha256:{:x}", hash.finalize()));
+        rows[5].payload["path"] = json!("README.md");
+        let mut terminal = verification_terminal(1, 13).payload;
+        terminal["verification_failure_sequence"] = json!(10);
+        for (kind, id, payload) in [
+            (
+                "model_action_failed",
+                "step-1:verification_failed",
+                json!({
+                    "phase":"verification", "verification_failure":"missing_local_links",
+                    "missing_local_links":1, "verification_sequence":9,
+                    "action_id":"edit", "tool_id":"edit_markdown"
+                }),
+            ),
+            (
+                "workspace_recovery_required",
+                "step-1:workspace_recovery_required",
+                json!({
+                    "relative_path":"README.md", "recovery_action":"restore_required",
+                    "side_effect_status":"uncertain", "side_effect_refs":["step-1:side-effect"]
+                }),
+            ),
+            (
+                "model_action_failed",
+                "step-1:action_failed",
+                json!({
+                    "action_id":"edit", "verification_status":"failed"
+                }),
+            ),
+            (
+                "model_call_verification_failed",
+                "step-1:model_verification_failed",
+                terminal,
+            ),
+            ("step_failed", "step-1:step_action_failed", json!({})),
+            ("loop_failed", "loop:failed", json!({"status":"failed"})),
+        ] {
+            let mut row = rows[0].clone();
+            row.event_type = kind.into();
+            row.event_id = id.into();
+            row.payload = payload;
+            if kind == "step_failed" {
+                row.aggregate_type = "loop_step".into();
+                row.aggregate_id = "step-1".into();
+                row.step_id = Some("step-1".into());
+            }
+            rows.push(row);
+        }
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.sequence_no = Some(i as u64 + 1);
+            row.attempt_id = Some("attempt".into());
+            row.correlation_id = "loop".into();
+        }
+        let mut ledger = call(1, "software_developer", 2, "failed");
+        ledger["error_class"] = json!("verification_failed");
+        ledger["input_tokens"] = json!(12);
+        ledger["output_tokens"] = json!(3);
+        change(&mut rows, &mut ledger);
+        seed_artifact(&c, &rows, Some(expected.clone()), "README.md", expected);
+        append_jsonl(c.model_calls_path(), &ledger).unwrap();
+        let report = diagnose_failed_markdown(&c, "loop", "task", &workspace, "README.md").unwrap();
+        assert!(!report.verified);
+        assert_eq!(report.missing_local_links, Some(1));
+        report.remaining_reported_tokens
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_parent_accepts_bound_verification_terminal_and_legacy_history() {
+        assert_eq!(parent_remaining(|_, _| {}), Some(85));
+        assert_eq!(
+            parent_remaining(|rows, _| {
+                rows.remove(12);
+            }),
+            Some(85)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_parent_rejects_conflicting_terminal_and_ledger_identity() {
+        for key in [
+            "model_call_id",
+            "provider_id",
+            "endpoint_id",
+            "model_id",
+            "route_decision_id",
+            "resolved_prompt_pack_id",
+            "extra",
+        ] {
+            assert_eq!(
+                parent_remaining(|rows, _| rows[12].payload[key] = json!("other")),
+                None,
+                "{key}"
+            );
+        }
+        for (key, value) in [
+            ("tool_call_count", json!(1)),
+            ("error_class", json!("other")),
+            ("verification_status", json!("not_run")),
+        ] {
+            assert_eq!(
+                parent_remaining(|_, ledger| ledger[key] = value),
+                None,
+                "{key}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_parent_requires_unique_ordered_terminal_for_explicit_broken_links() {
+        for case in 0..18 {
+            let remaining = parent_remaining(|rows, _| match case {
+                0 => rows[12].payload["verification_failure_sequence"] = json!(9),
+                1 => rows[12].payload["verification_failure_sequence"] = json!(12),
+                2 => rows[9].payload["missing_local_links"] = json!(0),
+                3 => rows[9].payload["verification_failure"] = json!("invalid_link_evidence"),
+                4 => rows[12].task_run_id = Some("foreign".into()),
+                5 => rows[12].attempt_id = Some("foreign".into()),
+                6 => rows[12].event_id = "step-2:model_verification_failed".into(),
+                7 => rows[12].event_type = "other".into(),
+                8 => rows[12].sequence_no = Some(12),
+                9 => rows.swap(11, 12),
+                10 => rows.swap(12, 13),
+                11 => {
+                    rows.remove(11);
+                }
+                12 => {
+                    rows.remove(13);
+                }
+                13 => {
+                    let mut duplicate = rows[12].clone();
+                    duplicate.sequence_no = Some(16);
+                    duplicate.loop_run_id = Some("foreign".into());
+                    rows.push(duplicate);
+                }
+                14 => rows[12].correlation_id = "foreign".into(),
+                15 => rows[1].attempt_id = Some("foreign".into()),
+                16 => rows[12].step_id = Some("step-2".into()),
+                17 => {
+                    let mut other = rows[0].clone();
+                    other.loop_run_id = Some("another-loop".into());
+                    other.sequence_no = rows[12].sequence_no;
+                    rows.push(other);
+                }
+                _ => unreachable!(),
+            });
+            assert_eq!(remaining, None, "case {case}");
+        }
     }
 
     fn correction_history() -> Vec<EventEnvelope> {
@@ -775,6 +996,46 @@ mod markdown {
             }
         }
         assert!(accepted.is_empty(), "accepted conflicts: {accepted:?}");
+    }
+
+    #[test]
+    fn success_paths_reject_a_mixed_verification_failure_terminal() {
+        let mut ordinary = feedback_history();
+        ordinary.drain(11..14);
+        ordinary.remove(1);
+        assert_eq!(query(&ordinary, &[]).status, MarkdownResultStatus::Success);
+        let mut terminal = verification_terminal(1, 16);
+        terminal.payload["model_id"] = json!("conflicting-model");
+        ordinary.push(terminal);
+        assert_ne!(query(&ordinary, &[]).status, MarkdownResultStatus::Success);
+
+        let mut feedback = feedback_history();
+        let observer = call(2, "observer", 0, "not_run");
+        assert_eq!(
+            query(&feedback, &[&observer]).status,
+            MarkdownResultStatus::Success
+        );
+        let mut terminal = verification_terminal(1, 16);
+        terminal.payload["route_decision_id"] = json!("conflicting-route");
+        feedback.push(terminal);
+        assert_ne!(
+            query(&feedback, &[&observer]).status,
+            MarkdownResultStatus::Success
+        );
+
+        let mut correction = correction_history();
+        assert_eq!(
+            correction_status(&correction, |_| {}, &[]),
+            MarkdownResultStatus::Success
+        );
+        let next = correction.last().unwrap().sequence_no.unwrap() + 1;
+        let mut terminal = verification_terminal(2, next);
+        terminal.payload["resolved_prompt_pack_id"] = json!("conflicting-pack");
+        correction.push(terminal);
+        assert_ne!(
+            correction_status(&correction, |_| {}, &[]),
+            MarkdownResultStatus::Success
+        );
     }
 
     #[test]

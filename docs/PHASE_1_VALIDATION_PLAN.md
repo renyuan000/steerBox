@@ -1,5 +1,19 @@
 # Phase 1 Validation Plan
 
+## 写后断链与调用对账
+
+```sh
+cargo test --offline --locked --jobs 2 --bin steerbox post_write_repair
+cargo test --offline --locked --jobs 2 --test model_coverage_cli --test execution_query --test recovery_input --test provider_markdown_runner
+```
+
+- 新历史：首次编辑断链后保留原文件修改与失败状态，模型终态回链到断链事件，断链事件再回链到验证工具完成事件。
+  跨进程修正收到响应后退出，缺模型终态数从 0 到 1；相同场景的旧格式合成历史从 1 到 2。两者均缺一笔调用记录。
+- 合成账单：同一调用只有一笔小计；旧历史缺终态时完整金额为空，完整证据不重复计费。调用对账完整不等于任务成功。
+- 恢复：引用错误事件、冒充完成、跨运行冲突或步骤关闭晚于运行关闭均拒绝。合法父链仍需审计对账，不授权自动恢复。
+- 全量离线验收时，`recovery_inspect_cli` 的只读探针会降权执行。若工作区上级目录不允许该用户穿过，
+  使用该用户可遍历的独立 `CARGO_TARGET_DIR` 构建测试，保留原目录权限和全部断言。
+
 ## 单文件追加（D88）
 
 ```sh

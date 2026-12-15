@@ -376,10 +376,21 @@ fn markdown_history(
                 | "step-2:model_completed"
         )
     };
-    let feedback_events = history
+    // Count collisions across the entire log, but index only this run's
+    // sequences. Each evidence lookup can then reuse the same uniqueness check.
+    let mut sequence_counts: std::collections::HashMap<_, usize> = events
         .iter()
-        .filter(|e| e.loop_run_id.as_deref() == Some(loop_run_id) && feedback_event(e))
-        .count();
+        .filter_map(|e| e.sequence_no.map(|seq| (seq, 0)))
+        .collect();
+    let mut feedback_events = 0;
+    for e in &history {
+        if let Some(count) = e.sequence_no.and_then(|seq| sequence_counts.get_mut(&seq)) {
+            *count += 1;
+        }
+        if e.loop_run_id.as_deref() == Some(loop_run_id) && feedback_event(e) {
+            feedback_events += 1;
+        }
+    }
     let [_, failure_path, _, _] = ModelCallStore::storage_paths_for(config.model_calls_path());
     let failures: Vec<ModelCallFailureRecord> =
         read_jsonl(failure_path).map_err(|_| UnreadableEvidence)?;
@@ -663,13 +674,7 @@ fn markdown_history(
             .filter(|e| e.event_type == kind && e.local_event_id() == id);
         let row = matches.next()?;
         let sequence = row.sequence_no?;
-        (matches.next().is_none()
-            && sequence > 0
-            && history
-                .iter()
-                .filter(|e| e.sequence_no == Some(sequence))
-                .count()
-                == 1)
+        (matches.next().is_none() && sequence > 0 && sequence_counts.get(&sequence) == Some(&1))
             .then_some((row, sequence))
     };
     let native_verification = bound_call.and_then(|(step, model_start, call)| {
@@ -914,19 +919,33 @@ fn markdown_history(
     let draft_terminal_id = "step-1:model_draft_rejected";
     let proposal_id = format!("call-{loop_run_id}-step-1");
     let proposal_route = format!("{loop_run_id}:route:step-1");
-    let draft_terminals = history
-        .iter()
-        .filter(|e| {
-            (e.event_type == draft_terminal || e.local_event_id() == draft_terminal_id)
-                && (e.loop_run_id.as_deref() == Some(loop_run_id)
-                    || e.aggregate_id == loop_run_id
-                    || e.correlation_id == loop_run_id
-                    || e.payload["model_call_id"] == proposal_id
-                    || e.payload["route_decision_id"] == proposal_route
-                    || e.payload["model_call_id"] == feedback_call_id
-                    || e.payload["route_decision_id"] == feedback_route)
-        })
-        .count();
+    let verification_terminal_kind = "model_call_verification_failed";
+    let mut verification_terminals = 0;
+    let mut draft_terminals = 0;
+    for e in &history {
+        let draft = e.event_type == draft_terminal || e.local_event_id() == draft_terminal_id;
+        let verification = e.event_type == verification_terminal_kind
+            || e.local_event_id().ends_with(":model_verification_failed");
+        if !draft && !verification {
+            continue;
+        }
+        let related = e.loop_run_id.as_deref() == Some(loop_run_id)
+            || e.aggregate_id == loop_run_id
+            || e.correlation_id == loop_run_id
+            || e.payload["model_call_id"] == proposal_id
+            || e.payload["route_decision_id"] == proposal_route
+            || e.payload["model_call_id"] == feedback_call_id
+            || e.payload["route_decision_id"] == feedback_route;
+        draft_terminals += usize::from(draft && related);
+        let same_task = || {
+            task_row(
+                e.task_run_id.as_deref().unwrap_or_default(),
+                e.payload["model_call_id"].as_str().unwrap_or_default(),
+                e.payload["route_decision_id"].as_str().unwrap_or_default(),
+            )
+        };
+        verification_terminals += usize::from(verification && (related || same_task()));
+    }
     let correction_complete = || {
         let (step, edited_start, edited) = bound_call?;
         let (completed, edit_end) = edit_complete()?;
@@ -1153,6 +1172,7 @@ fn markdown_history(
     {
         MarkdownResultStatus::Failed
     } else if execution.status == LoopStatus::Completed
+        && verification_terminals == 0
         && complete_evidence
         && verified
         && routes == 1
@@ -1369,6 +1389,73 @@ fn markdown_history(
             })
         {
             return None;
+        }
+        if verification_terminals != 0 {
+            let (failure, failed) = event("model_action_failed", "step-1:verification_failed")?;
+            let (recovery, required) = event(
+                "workspace_recovery_required",
+                "step-1:workspace_recovery_required",
+            )?;
+            let (generic, rejected) = event("model_action_failed", "step-1:action_failed")?;
+            let (terminal, recorded) = event(
+                verification_terminal_kind,
+                &format!("{step}:model_verification_failed"),
+            )?;
+            let (end, ended) = event("step_failed", "step-1:step_action_failed")?;
+            let model_events = [start, started, action, failure, recovery, generic, terminal];
+            if verification_terminals != 1
+                || call.tool_call_count != 2
+                || !events
+                    .windows(2)
+                    .all(|w| w[0].sequence_no < w[1].sequence_no)
+                || !(start.sequence_no? < sequence
+                    && failed < required
+                    && required < rejected
+                    && rejected < recorded
+                    && recorded < ended)
+                || model_events
+                    .iter()
+                    .any(|e| e.aggregate_type != "loop_run" || e.aggregate_id != loop_run_id)
+                || end.aggregate_type != "loop_step"
+                || end.aggregate_id != step
+                || end.step_id.as_deref() != Some(step)
+                || events.iter().any(|e| {
+                    e.event_type == "step_started"
+                        && (e.attempt_id != started.attempt_id || e.sequence_no >= Some(sequence))
+                })
+                || model_events.into_iter().chain([end]).any(|e| {
+                    e.correlation_id != loop_run_id
+                        || e.attempt_id.as_deref() != Some(attempt)
+                        || e.step_id.as_deref().is_some_and(|id| id != step)
+                })
+                || events
+                    .iter()
+                    .filter(|e| e.event_type == "model_action_failed")
+                    .count()
+                    != 2
+                || events
+                    .iter()
+                    .filter(|e| e.event_type == "step_failed")
+                    .count()
+                    != 1
+                || failure.payload["phase"] != "verification"
+                || failure.payload["verification_failure"] != "missing_local_links"
+                || failure.payload["missing_local_links"].as_u64()? == 0
+                || generic.payload["action_id"] != action.payload["action_id"]
+                || generic.payload["verification_status"] != "failed"
+                || terminal.payload
+                    != serde_json::json!({
+                        "model_call_id": call.model_call_id,
+                        "provider_id": call.provider_id,
+                        "endpoint_id": call.endpoint_id,
+                        "model_id": call.model_id,
+                        "route_decision_id": call.route_decision_id,
+                        "resolved_prompt_pack_id": call.resolved_prompt_pack_id,
+                        "verification_failure_sequence": failed,
+                    })
+            {
+                return None;
+            }
         }
         let limit = started.payload["reported_token_limit"]
             .as_u64()?

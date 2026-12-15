@@ -902,6 +902,14 @@ mod markdown_append {
         if !matches!(expected, HumanRequired) {
             assert!(interventions.next().is_none());
         }
+        let failed_calls: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "model_call_verification_failed")
+            .collect();
+        assert_eq!(
+            failed_calls.len(),
+            usize::from(matches!(expected, BrokenLink(_)))
+        );
         let retained = match expected {
             Verified(content) | BrokenLink(content) => {
                 let records = calls.read_all().unwrap();
@@ -916,6 +924,29 @@ mod markdown_append {
                 } else {
                     assert!(result.is_err());
                     assert_eq!(records[0].verification_status, "failed");
+                    assert_eq!(records[0].tool_call_count, 2);
+                    let terminal = failed_calls[0];
+                    let failure = events
+                        .iter()
+                        .find(|e| {
+                            e.event_type == "model_action_failed"
+                                && e.payload["verification_failure"] == "missing_local_links"
+                        })
+                        .unwrap();
+                    assert_eq!(terminal.payload["model_call_id"], records[0].model_call_id);
+                    assert_eq!(
+                        terminal.payload["verification_failure_sequence"],
+                        failure.sequence_no.unwrap()
+                    );
+                    let snapshot = ExecutionQuery::from_event_log(&log)
+                        .unwrap()
+                        .surface_snapshot("loop")
+                        .unwrap();
+                    assert!(snapshot
+                        .events
+                        .iter()
+                        .any(|e| e.event_id == terminal.event_id
+                            && e.surface == ExecutionEventSurface::Current));
                 }
                 content
             }

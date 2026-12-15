@@ -1915,6 +1915,151 @@ mod post_write_repair {
     const BROKEN: &str = "[broken](missing.md)\n";
     const ORIGINAL: (&str, &str) = ("loop", "task");
     const CHILD: (&str, &str) = ("repair-loop", "repair-task");
+    const VERIFICATION_TERMINAL: &str = "model_call_verification_failed";
+    const TERMINAL_ID: &str = "step-1:model_verification_failed";
+
+    fn assert_verification_terminal(fixture: &Fixture, (run, task): (&str, &str)) {
+        let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+        let records = store.read_all().unwrap();
+        let mut calls = records.iter().filter(|row| row.task_run_id == task);
+        let call = calls.next().unwrap();
+        assert!(calls.next().is_none());
+        assert!(store.read_failures().unwrap().is_empty());
+        assert_eq!(call.model_call_id, format!("call-{run}-step-1"));
+        assert_eq!(call.error_class.as_deref(), Some("verification_failed"));
+        assert_eq!(call.verification_status, "failed");
+        assert_eq!(call.tool_call_count, 2);
+
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let chain: Vec<_> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.loop_run_id.as_deref() == Some(run))
+            .filter(|(_, e)| {
+                e.event_type.starts_with("model_call_")
+                    || matches!(
+                        e.event_type.as_str(),
+                        "file_change_recorded"
+                            | "tool_call_completed"
+                            | "model_action_failed"
+                            | "step_failed"
+                    )
+            })
+            .map(|(index, event)| {
+                assert_eq!(event.sequence_no, Some(index as u64 + 1));
+                event
+            })
+            .collect();
+        let expected = [
+            ("model_call_started", "step-1:model_started", None),
+            ("file_change_recorded", "step-1:file_change_recorded", None),
+            (
+                "tool_call_completed",
+                "step-1:verification:tool_completed",
+                None,
+            ),
+            ("model_action_failed", "step-1:verification_failed", None),
+            ("model_action_failed", "step-1:action_failed", None),
+            (VERIFICATION_TERMINAL, TERMINAL_ID, None),
+            ("step_failed", "step-1:step_action_failed", Some("step-1")),
+        ];
+        assert_eq!(chain.len(), expected.len());
+        for (event, (kind, local, step_id)) in chain.iter().zip(expected) {
+            assert_eq!(event.event_type, kind);
+            assert_eq!(event.local_event_id(), local);
+            assert_eq!(event.project_id.as_deref(), Some("project"));
+            assert_eq!(event.goal_id.as_deref(), Some("goal"));
+            assert_eq!(event.task_run_id.as_deref(), Some(task));
+            if let Some(id) = step_id {
+                assert_eq!(event.aggregate_type, "loop_step");
+                assert_eq!(event.aggregate_id, id);
+            } else {
+                assert_eq!(event.aggregate_type, "loop_run");
+                assert_eq!(event.aggregate_id, run);
+            }
+            assert_eq!(event.correlation_id, run);
+            assert_eq!(event.step_id.as_deref(), step_id);
+            assert_eq!(event.attempt_id, chain[0].attempt_id);
+        }
+        let [start, write, check, failure, generic, terminal, _] = chain.as_slice() else {
+            panic!("unexpected verification failure chain");
+        };
+        assert!(start.attempt_id.as_deref().is_some_and(|id| !id.is_empty()));
+        assert_eq!(start.payload["model_call_id"], call.model_call_id);
+        assert_eq!(start.payload["model_id"], call.model_id);
+        assert_eq!(start.payload["route_decision_id"], call.route_decision_id);
+        assert_eq!(
+            start.payload["resolved_prompt_pack_id"],
+            call.resolved_prompt_pack_id
+        );
+        assert_eq!(write.payload["path"], "README.md");
+        assert_eq!(write.payload["tool_id"], "edit_markdown");
+        assert_eq!(write.payload["action_id"], failure.payload["action_id"]);
+        assert_eq!(check.payload["tool_id"], "markdown_link_check");
+        assert_eq!(failure.payload["phase"], "verification");
+        assert_eq!(
+            failure.payload["verification_failure"],
+            "missing_local_links"
+        );
+        assert!(matches!(
+            failure.payload["missing_local_links"].as_u64(),
+            Some(1..)
+        ));
+        assert_eq!(
+            failure.payload["verification_sequence"].as_u64(),
+            check.sequence_no
+        );
+        assert_eq!(generic.payload["action_id"], failure.payload["action_id"]);
+        assert_eq!(generic.payload["verification_status"], "failed");
+        assert_eq!(
+            terminal.payload,
+            json!({
+                "model_call_id": call.model_call_id,
+                "provider_id": call.provider_id,
+                "endpoint_id": call.endpoint_id,
+                "model_id": call.model_id,
+                "route_decision_id": call.route_decision_id,
+                "resolved_prompt_pack_id": call.resolved_prompt_pack_id,
+                "verification_failure_sequence": failure.sequence_no.unwrap(),
+            })
+        );
+    }
+
+    // Build a separate pre-terminal journal; never rewrite the actual run's history.
+    fn legacy_history(source: &Fixture) -> Fixture {
+        let mut legacy = Fixture::new(false);
+        legacy.config.reported_token_limit = source.config.reported_token_limit;
+        let mut log = EventLog::open(legacy.config.events_path()).unwrap();
+        let mut omitted = 0;
+        for event in EventLog::open(source.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap()
+        {
+            if event.loop_run_id.as_deref() == Some(ORIGINAL.0)
+                && event.event_type == VERIFICATION_TERMINAL
+            {
+                assert_eq!(event.local_event_id(), TERMINAL_ID);
+                omitted += 1;
+            } else {
+                log.append(event).unwrap();
+            }
+        }
+        assert_eq!(omitted, 1);
+        let calls = ModelCallStore::open(source.config.model_calls_path()).unwrap();
+        let records = calls.read_all().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].task_run_id, ORIGINAL.1);
+        assert!(calls.read_failures().unwrap().is_empty());
+        ModelCallStore::open(legacy.config.model_calls_path())
+            .unwrap()
+            .append(&records[0])
+            .unwrap();
+        legacy
+    }
 
     fn failed_run() -> Fixture {
         let mut fixture = Fixture::new(false);
@@ -1931,6 +2076,7 @@ mod post_write_repair {
         );
         assert_eq!(sends.get(), 1);
         assert_eq!(fixture.contents("README.md"), BROKEN);
+        assert_verification_terminal(&fixture, ORIGINAL);
         fixture
     }
 
@@ -2007,6 +2153,7 @@ mod post_write_repair {
         let input = child.capture_recovery_input(&paths).unwrap();
         let assessment = input.assess(&paths);
         assert!(!assessment.resume_authorized);
+        assert!(!assessment.complete_recovery_coverage);
         assert_eq!(assessment.verdict, expected);
     }
 
@@ -2023,24 +2170,130 @@ mod post_write_repair {
         let event = matches.next().unwrap();
         assert!(matches.next().is_none());
         change(event);
+        write_test_events(fixture, events);
+    }
+
+    fn write_test_events(fixture: &Fixture, events: Vec<EventEnvelope>) {
         let mut bytes = Vec::new();
         for event in events {
             serde_json::to_writer(&mut bytes, &event).unwrap();
             bytes.push(b'\n');
         }
-        fs::write(path, bytes).unwrap();
+        fs::write(fixture.config.events_path(), bytes).unwrap();
+    }
+
+    #[test]
+    fn repair_recovery_with_verified_failure_evidence_still_requires_reconciliation() {
+        let fixture = failed_run();
+        let child = recovery_child(&fixture, CHILD);
+        assert_repair_recovery(
+            &fixture,
+            child,
+            RecoveryVerdict::AuditReconciliationRequired,
+        );
+    }
+
+    #[test]
+    fn repair_recovery_rejects_terminal_pointing_to_link_check_instead_of_failure() {
+        let fixture = failed_run();
+        let check = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.local_event_id() == "step-1:verification:tool_completed")
+            .unwrap();
+        change_parent_event(&fixture, TERMINAL_ID, |event| {
+            event.payload["verification_failure_sequence"] = json!(check.sequence_no.unwrap());
+        });
+        let child = recovery_child(&fixture, CHILD);
+        assert_repair_recovery(&fixture, child, RecoveryVerdict::InconsistentState);
+    }
+
+    fn as_completion(fixture: &Fixture, event: &mut EventEnvelope) {
+        let calls = ModelCallStore::open(fixture.config.model_calls_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let call = &calls[0];
+        assert_eq!(event.payload["model_call_id"], call.model_call_id);
+        event.event_type = "model_call_completed".into();
+        event.event_id = "step-1:model_completed".into();
+        let payload = event.payload.as_object_mut().unwrap();
+        payload.remove("verification_failure_sequence").unwrap();
+        payload.insert("input_context_hash".into(), json!(call.input_context_hash));
+        payload.insert(
+            "output_artifact_ref".into(),
+            json!(call.output_artifact_ref),
+        );
+        payload.insert("decision".into(), json!("complete_loop"));
+        payload.insert("summary".into(), json!("verified"));
+    }
+
+    #[test]
+    fn repair_recovery_rejects_completion_replacing_verification_failure() {
+        let fixture = failed_run();
+        change_parent_event(&fixture, TERMINAL_ID, |event| {
+            as_completion(&fixture, event);
+        });
+        let child = recovery_child(&fixture, CHILD);
+        assert_repair_recovery(&fixture, child, RecoveryVerdict::InconsistentState);
+    }
+
+    #[test]
+    fn repair_recovery_rejects_loop_failure_before_step_failure() {
+        let fixture = failed_run();
+        let mut events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let position = |kind: &str| events.iter().position(|e| e.event_type == kind).unwrap();
+        let step = position("step_failed");
+        let end = position("loop_failed");
+        assert!(step < end);
+        events.swap(step, end);
+        for i in [step, end] {
+            events[i].sequence_no = Some(i as u64 + 1);
+        }
+        write_test_events(&fixture, events);
+        let child = recovery_child(&fixture, CHILD);
+        assert_repair_recovery(&fixture, child, RecoveryVerdict::InconsistentState);
+    }
+
+    #[test]
+    fn repair_recovery_rejects_foreign_loop_terminal_for_parent_call() {
+        let fixture = failed_run();
+        let mut log = EventLog::open(fixture.config.events_path()).unwrap();
+        let mut conflict = log
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.local_event_id() == TERMINAL_ID)
+            .unwrap();
+        as_completion(&fixture, &mut conflict);
+        conflict.loop_run_id = Some("other-loop".into());
+        conflict.aggregate_id = "other-loop".into();
+        conflict.correlation_id = "other-loop".into();
+        conflict.task_run_id = Some("other-task".into());
+        conflict.attempt_id = Some("other-loop:attempt:1".into());
+        log.append(conflict).unwrap();
+        let child = recovery_child(&fixture, CHILD);
+        assert_repair_recovery(&fixture, child, RecoveryVerdict::InconsistentState);
     }
 
     #[test]
     fn repair_recovery_without_parent_model_terminal_remains_pending() {
-        let fixture = failed_run();
+        let fixture = legacy_history(&failed_run());
         let events = EventLog::open(fixture.config.events_path())
             .unwrap()
             .read_all()
             .unwrap();
         assert!(!events.iter().any(|e| matches!(
             e.event_type.as_str(),
-            "model_call_completed" | "model_call_failed" | "model_call_draft_rejected"
+            "model_call_completed"
+                | "model_call_failed"
+                | "model_call_draft_rejected"
+                | VERIFICATION_TERMINAL
         )));
         let child = recovery_child(&fixture, CHILD);
         assert_repair_recovery(&fixture, child, RecoveryVerdict::PendingAudit);
@@ -2097,6 +2350,9 @@ mod post_write_repair {
         let child = recovery_child(&fixture, CHILD);
         let route = "foreign:route:step-1";
         change_parent_event(&fixture, "step-1:model_started", |event| {
+            event.payload["route_decision_id"] = json!(route);
+        });
+        change_parent_event(&fixture, TERMINAL_ID, |event| {
             event.payload["route_decision_id"] = json!(route);
         });
         change_parent_call(&fixture, |call| call.route_decision_id = route.into());
@@ -2261,6 +2517,7 @@ mod post_write_repair {
             .unwrap();
         assert_eq!(task["coverage"]["resolved_started_calls"], 1);
         assert_eq!(task["coverage"]["started_without_record"], 1);
+        assert_eq!(task["coverage"]["started_without_model_terminal"], 1);
         assert_eq!(task["coverage"]["record_without_start"], 0);
         assert_eq!(snapshot(&fixture.workspace), workspace);
 
@@ -2406,11 +2663,17 @@ mod post_write_repair {
                 .unwrap();
             run("initial", fixture.args());
             assert_eq!(fixture.contents("README.md"), BROKEN);
-            // The failed verification already has a usage record but no model terminal.
+            assert_verification_terminal(&fixture, ORIGINAL);
             let baseline = coverage(&fixture.config);
             assert_eq!(baseline["resolved_started_calls"], 1);
             assert_eq!(baseline["started_without_record"], 0);
-            assert_eq!(baseline["started_without_model_terminal"], 1);
+            assert_eq!(baseline["started_without_model_terminal"], 0);
+            if stage == "response" {
+                let old = coverage(&legacy_history(&fixture).config);
+                assert_eq!(old["resolved_started_calls"], 1);
+                assert_eq!(old["started_without_record"], 0);
+                assert_eq!(old["started_without_model_terminal"], 1);
+            }
             fixture.config.reported_token_limit = Some(20);
             let server = (stage == "response").then(|| {
                 LocalServer::new(
@@ -2444,6 +2707,7 @@ mod post_write_repair {
             assert_eq!(claim.payload["parent_task_run_id"], ORIGINAL.1);
             if stage == "complete" {
                 assert_eq!(fixture.contents("README.md"), "fixed\n");
+                assert!(!child.iter().any(|e| e.event_type == VERIFICATION_TERMINAL));
                 assert!(
                     steerbox::execution_query::verify_markdown_artifact(
                         &fixture.config,
@@ -2464,22 +2728,30 @@ mod post_write_repair {
                     .collect();
                 assert_eq!(started.len(), 1);
                 assert_eq!(started[0].payload["reported_token_limit"], 10);
-                let coverage = coverage(&fixture.config);
-                assert_eq!(coverage["resolved_started_calls"], 2);
-                assert_eq!(coverage["started_without_record"], 1);
-                assert_eq!(coverage["started_without_model_terminal"], 2);
+                let aggregate = coverage(&fixture.config);
+                assert_eq!(aggregate["resolved_started_calls"], 2);
+                assert_eq!(aggregate["started_without_record"], 1);
+                assert_eq!(aggregate["started_without_model_terminal"], 1);
+                let old = coverage(&legacy_history(&fixture).config);
+                assert_eq!(old["resolved_started_calls"], 2);
+                assert_eq!(old["started_without_record"], 1);
+                assert_eq!(old["started_without_model_terminal"], 2);
                 let tasks: Value = serde_json::from_str(
                     &crate::model_coverage_cli::report_json(&fixture.config, true).unwrap(),
                 )
                 .unwrap();
                 assert_eq!(tasks[0]["task_run_id"], CHILD.1);
                 assert_eq!(tasks[0]["coverage"]["started_without_record"], 1);
+                assert_eq!(tasks[0]["coverage"]["started_without_model_terminal"], 1);
                 assert_eq!(tasks[1]["task_run_id"], ORIGINAL.1);
                 assert_eq!(tasks[1]["coverage"]["started_without_record"], 0);
+                assert_eq!(tasks[1]["coverage"]["started_without_model_terminal"], 0);
                 assert!(!child.iter().any(|e| matches!(
                     e.event_type.as_str(),
                     "model_call_completed"
                         | "model_call_failed"
+                        | "model_call_draft_rejected"
+                        | VERIFICATION_TERMINAL
                         | "model_action_started"
                         | "loop_completed"
                         | "loop_failed"
@@ -2542,6 +2814,7 @@ mod post_write_repair {
                     EXECUTION_FAILED
                 );
                 assert_eq!(fixture.contents("README.md"), BROKEN);
+                assert_verification_terminal(&fixture, ORIGINAL);
 
                 let alternate =
                     LocalServer::new(response(&fixture, second, "fixed\n", false), false);
@@ -2664,6 +2937,7 @@ mod post_write_repair {
             EXECUTION_FAILED
         );
         assert_eq!(fixture.contents("README.md"), broken_again);
+        assert_verification_terminal(&fixture, CHILD);
         let next = ("next-loop", "next-task");
         assert!(repair(&fixture, CHILD, next, "fixed\n", 0).is_err());
 

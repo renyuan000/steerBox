@@ -201,6 +201,14 @@ Token 猜测费用。供应商未确认是否收费时，**不要填零**，应�
 工具执行次数为零。判断任务交付还需单独验证最终产物。旧历史缺少该调用终态时，
 仍计入 `started_without_model_terminal`，不能仅凭断链事件补齐完整估价。
 
+写入后，若验证工具明确报告断链，模型响应仍是一次有用量的调用，但开发任务失败。
+`model_call_verification_failed` 记录调用身份及 `verification_failure_sequence`，后者引用
+同一步骤的 `model_action_failed`（`phase=verification`、`verification_failure=missing_local_links`、
+断链数为正整数），不是验证工具完成事件的序号。调用记录须为 `verification_status=failed`、
+`error_class=verification_failed`、两次工具调用。`matched_success_calls` 表示对上了模型响应账本，
+不表示产物合格；修正时原调用的用量和费用不能抹掉。工具出错或验证结果无效不生成此终态。
+旧历史无此事件时保留缺口，不修改旧账本，不凭费用完整性授予重试或恢复权限。
+
 可用以下命令复验六种跨协议修正组合。请求由测试进程在本机回环发送，
 同版本安装程序只读核对产物与账本。两次调用使用合成报价，预期合计 0.000017 美元。
 

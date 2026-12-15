@@ -125,6 +125,7 @@ pub(super) fn scan(
                                         failed_verification: record.verification_status == "failed"
                                             && record.error_class.as_deref()
                                                 == Some("verification_failed"),
+                                        two_tools: record.tool_call_count == 2,
                                         provider: record.provider_id,
                                         endpoint: record.endpoint_id,
                                         task: record.task_run_id,
@@ -151,6 +152,7 @@ pub(super) fn scan(
                                     Usage {
                                         terminal: "model_call_failed",
                                         failed_verification: false,
+                                        two_tools: false,
                                         provider: record.provider_id,
                                         endpoint: record.endpoint_id,
                                         task: record.task_run_id,
@@ -589,6 +591,7 @@ fn match_tool_events(
 struct Usage {
     terminal: &'static str,
     failed_verification: bool,
+    two_tools: bool,
     provider: String,
     endpoint: String,
     task: String,
@@ -607,6 +610,142 @@ fn same_call_context(a: &EventEnvelope, b: &EventEnvelope) -> bool {
         && a.project_id == b.project_id
 }
 
+const VERIFICATION_FAILED: &str = "model_call_verification_failed";
+
+// Check the persisted order, not just the two sequence pointers supplied by
+// the failure and terminal. A repair can reuse the parent's local step ID.
+fn verified_link_failure(
+    history: &[EventEnvelope],
+    start: &EventEnvelope,
+    end: &EventEnvelope,
+    step: &str,
+) -> Option<()> {
+    let run = start
+        .loop_run_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())?;
+    let mut chain = history.iter().filter_map(|event| {
+        if !belongs_to_loop(event, run) {
+            return None;
+        }
+        let suffix = event.local_event_id().strip_prefix(step)?;
+        matches!(
+            suffix,
+            ":model_started"
+                | ":action_started"
+                | ":file_change_recorded"
+                | ":verification:tool_completed"
+                | ":verification_failed"
+                | ":workspace_recovery_required"
+                | ":action_failed"
+                | ":model_verification_failed"
+                | ":step_action_failed"
+        )
+        .then_some((event, suffix))
+    });
+    let mut next = |kind: &str, suffix: &str| {
+        let (event, actual) = chain.next()?;
+        (actual == suffix
+            && event.event_type == kind
+            && same_call_context(start, event)
+            && event.aggregate_type == "loop_run"
+            && event.aggregate_id == run
+            && event.correlation_id == run
+            && event.step_id.as_deref().is_none_or(|id| id == step))
+        .then_some(event)
+    };
+    let begun = next("model_call_started", ":model_started")?;
+    let action = next("model_action_started", ":action_started")?;
+    let change = next("file_change_recorded", ":file_change_recorded")?;
+    let tool = next("tool_call_completed", ":verification:tool_completed")?;
+    let failure = next("model_action_failed", ":verification_failed")?;
+    let recovery = next(
+        "workspace_recovery_required",
+        ":workspace_recovery_required",
+    )?;
+    let generic = next("model_action_failed", ":action_failed")?;
+    let terminal = next(VERIFICATION_FAILED, ":model_verification_failed")?;
+    // A crash between the terminal and step_failed must not fake step closure.
+    let step_end = if let Some((last, suffix)) = chain.next() {
+        if suffix != ":step_action_failed"
+            || last.event_type != "step_failed"
+            || !same_call_context(start, last)
+            || last.step_id.as_deref() != Some(step)
+            || last.aggregate_type != "loop_step"
+            || last.aggregate_id != step
+            || last.correlation_id != run
+            || chain.next().is_some()
+        {
+            return None;
+        }
+        last.sequence_no
+    } else {
+        None
+    };
+    if history.iter().any(|e| {
+        matches!(
+            e.event_type.as_str(),
+            "loop_failed" | "loop_completed" | "loop_cancelled"
+        ) && belongs_to_loop(e, run)
+            && (step_end.is_none() || e.sequence_no <= step_end)
+    }) {
+        return None;
+    }
+    let action_id = action.payload["action_id"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?;
+    let path = change.payload["path"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?;
+    let mut refs = vec![format!("{step}:side-effect")];
+    if !recovery.payload["snapshot_id"].is_null() {
+        let snapshot = recovery.payload["snapshot_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())?;
+        refs.push(format!("snapshot:{snapshot}"));
+    }
+    (begun.sequence_no == start.sequence_no
+        && terminal.sequence_no == end.sequence_no
+        && start
+            .attempt_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        && [action, change, failure].iter().all(|e| {
+            e.payload["tool_id"] == "edit_markdown" && e.payload["action_id"] == action_id
+        })
+        && tool.payload["tool_id"] == "markdown_link_check"
+        && failure.payload["phase"] == "verification"
+        && failure.payload["verification_failure"] == "missing_local_links"
+        && failure.payload["missing_local_links"].as_u64()? > 0
+        && failure.payload["verification_sequence"].as_u64()? == tool.sequence_no?
+        && recovery.payload["relative_path"] == path
+        && recovery.payload["side_effect_refs"] == serde_json::json!(refs)
+        && recovery.payload["recovery_action"] == "restore_required"
+        && recovery.payload["side_effect_status"] == "uncertain"
+        && generic.payload["action_id"] == action_id
+        && generic.payload["verification_status"] == "failed"
+        && end.payload["verification_failure_sequence"].as_u64()? == failure.sequence_no?
+        && end.payload.as_object()?.len() == 7
+        && [
+            "model_call_id",
+            "model_id",
+            "route_decision_id",
+            "resolved_prompt_pack_id",
+        ]
+        .iter()
+        .all(|key| end.payload[*key] == start.payload[*key])
+        && ["provider_id", "endpoint_id"].iter().all(|key| {
+            end.payload[*key]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+                && start
+                    .payload
+                    .get(*key)
+                    .is_none_or(|v| *v == end.payload[*key])
+        }))
+    .then_some(())
+}
+
 fn terminal_matches(
     start: &EventEnvelope,
     end: &EventEnvelope,
@@ -621,7 +760,25 @@ fn terminal_matches(
         return false;
     };
     let suffix = match end.event_type.as_str() {
-        "model_call_completed" => ":model_completed",
+        VERIFICATION_FAILED => {
+            if verified_link_failure(history, start, end, step).is_none() {
+                return false;
+            }
+            ":model_verification_failed"
+        }
+        "model_call_completed" => {
+            if row.is_some_and(|r| r.failed_verification)
+                && history.iter().any(|e| {
+                    e.event_type == "model_action_failed"
+                        && e.local_event_id().strip_suffix(":verification_failed") == Some(step)
+                        && same_call_context(start, e)
+                        && e.payload["verification_failure"] == "missing_local_links"
+                })
+            {
+                return false;
+            }
+            ":model_completed"
+        }
         "model_call_failed" if end.payload["audit_failure"] == true => ":audit_failed",
         "model_call_failed" => ":model_failed",
         "model_call_draft_rejected" => {
@@ -797,17 +954,27 @@ fn reconcile_budget(
         None
     };
     let mut terminals = HashMap::new();
+    let mut foreign_terminals = HashSet::new();
     for end in history.iter().filter(|e| {
         matches!(
             e.event_type.as_str(),
-            "model_call_completed" | "model_call_failed" | "model_call_draft_rejected"
+            "model_call_completed"
+                | "model_call_failed"
+                | "model_call_draft_rejected"
+                | VERIFICATION_FAILED
         )
     }) {
         let parent_end = parent.filter(|p| belongs_to_loop(end, p.0));
         if !belongs_to_loop(end, run) && parent_end.is_none() {
+            if let Some(id) = end.payload["model_call_id"].as_str() {
+                foreign_terminals.insert(id);
+            }
             continue;
         }
         let Some(raw) = end.payload.get("model_call_id") else {
+            if end.event_type == VERIFICATION_FAILED {
+                return false;
+            }
             continue;
         };
         let Some(id) = raw.as_str().filter(|s| !s.trim().is_empty()) else {
@@ -874,6 +1041,7 @@ fn reconcile_budget(
             continue;
         };
         if !starts.insert(id)
+            || foreign_terminals.contains(id)
             || event.task_run_id.as_deref() != Some(owner)
             || (local && payload["reported_token_limit"].as_u64() != budget.map(|b| b.limit()))
         {
@@ -912,7 +1080,10 @@ fn reconcile_budget(
                 *pending = true;
             } else if calls
                 .get(id)
-                .is_some_and(|row| row.terminal != end.event_type)
+                .is_some_and(|row| match end.event_type.as_str() {
+                    VERIFICATION_FAILED => !row.failed_verification || !row.two_tools,
+                    _ => row.terminal != end.event_type,
+                })
             {
                 return false;
             }

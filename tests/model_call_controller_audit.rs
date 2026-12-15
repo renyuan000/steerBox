@@ -4790,6 +4790,10 @@ fn resolved_action_verification_failure_is_recorded_before_step_failure() {
         .expect("verification quality event exists");
     assert_eq!(quality.payload["status"], json!("needs_upgrade"));
     assert_eq!(quality.payload["signal"], json!("verification_failed"));
+    // A read-only verifier I/O error is not a conclusive post-write link failure.
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "model_call_verification_failed"));
     assert!(!events
         .iter()
         .any(|event| event.event_type == "model_call_completed"));

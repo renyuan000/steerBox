@@ -11,6 +11,7 @@ use steerbox::runtime_config::RuntimeConfig;
 
 const CONFLICT: &str = "duplicate or conflicting model call evidence";
 const DRAFT_REJECTED: &str = "model_call_draft_rejected";
+const VERIFICATION_FAILED: &str = "model_call_verification_failed";
 const CALL_IDS: [&str; 6] = [
     "model_call_id",
     "provider_id",
@@ -63,6 +64,7 @@ fn step(event: &EventEnvelope) -> Option<&str> {
         "model_call_started" => ":model_started",
         "model_call_completed" => ":model_completed",
         DRAFT_REJECTED => ":model_draft_rejected",
+        VERIFICATION_FAILED => ":model_verification_failed",
         "model_call_failed" if event.payload["audit_failure"] == true => ":audit_failed",
         "model_call_failed" => ":model_failed",
         _ => return None,
@@ -101,6 +103,114 @@ fn draft_envelope(event: &EventEnvelope, run: &str, draft_step: &str) -> bool {
         && event.step_id.as_deref().is_none_or(|id| id == draft_step)
 }
 
+fn verification_step(event: &EventEnvelope) -> Option<&str> {
+    let local = event.local_event_id();
+    match event.event_type.as_str() {
+        "model_action_started" => local.strip_suffix(":action_started"),
+        "file_change_recorded" => local.strip_suffix(":file_change_recorded"),
+        "workspace_recovery_required" => local.strip_suffix(":workspace_recovery_required"),
+        "tool_call_completed" => local.strip_suffix(":verification:tool_completed"),
+        "model_action_failed" => local
+            .strip_suffix(":verification_failed")
+            .or_else(|| local.strip_suffix(":action_failed")),
+        "step_failed" => local.strip_suffix(":step_action_failed"),
+        _ => step(event),
+    }
+}
+
+fn check_verification_chain(
+    chain: &[&EventEnvelope],
+    terminal: &EventEnvelope,
+    sequence_counts: &BTreeMap<u64, usize>,
+) -> Result<(), &'static str> {
+    let run = terminal.loop_run_id.as_deref().ok_or(CONFLICT)?;
+    let step_id = step(terminal).ok_or(CONFLICT)?;
+    let [start, write, change, tool, failure, recovery, action, end, tail @ ..] = chain else {
+        return Err(CONFLICT);
+    };
+    // The call terminal may have been flushed just before a crash at step close.
+    if start.event_type != "model_call_started"
+        || write.event_type != "model_action_started"
+        || change.event_type != "file_change_recorded"
+        || tool.event_type != "tool_call_completed"
+        || failure.event_type != "model_action_failed"
+        || !failure.local_event_id().ends_with(":verification_failed")
+        || recovery.event_type != "workspace_recovery_required"
+        || action.event_type != "model_action_failed"
+        || !action.local_event_id().ends_with(":action_failed")
+        || end.event_type != VERIFICATION_FAILED
+        || !(tail.is_empty() || (tail.len() == 1 && tail[0].event_type == "step_failed"))
+        || start.payload["model_call_id"] != terminal.payload["model_call_id"]
+        || terminal.payload.as_object().ok_or(CONFLICT)?.len() != CALL_IDS.len() + 1
+        || [
+            &terminal.project_id,
+            &terminal.goal_id,
+            &terminal.attempt_id,
+        ]
+        .iter()
+        .any(|id| id.as_deref().is_none_or(|s| s.trim().is_empty()))
+    {
+        return Err(CONFLICT);
+    }
+    let action_id = change.payload["action_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(CONFLICT)?;
+    let path = change.payload["path"]
+        .as_str()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or(CONFLICT)?;
+    if [write, change, failure]
+        .iter()
+        .any(|e| e.payload["tool_id"] != "edit_markdown" || e.payload["action_id"] != action_id)
+        || tool.payload["tool_id"] != "markdown_link_check"
+        || failure.payload["phase"] != "verification"
+        || failure.payload["verification_failure"] != "missing_local_links"
+        || !matches!(failure.payload["missing_local_links"].as_u64(), Some(1..))
+        || failure.payload["verification_sequence"].as_u64() != tool.sequence_no
+        || terminal.payload["verification_failure_sequence"].as_u64() != failure.sequence_no
+        || action.payload["action_id"] != action_id
+        || action.payload["verification_status"] != "failed"
+        || recovery.payload["relative_path"] != path
+        || recovery.payload["recovery_action"] != "restore_required"
+        || recovery.payload["side_effect_status"] != "uncertain"
+    {
+        return Err(CONFLICT);
+    }
+    let mut refs = vec![format!("{step_id}:side-effect")];
+    if !recovery.payload["snapshot_id"].is_null() {
+        let snapshot = recovery.payload["snapshot_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or(CONFLICT)?;
+        refs.push(format!("snapshot:{snapshot}"));
+    }
+    if recovery.payload["side_effect_refs"] != serde_json::json!(refs) {
+        return Err(CONFLICT);
+    }
+    let mut previous = 0;
+    for event in chain {
+        let sequence = event.sequence_no.ok_or(CONFLICT)?;
+        let (aggregate, id) = if event.event_type == "step_failed" {
+            ("loop_step", step_id)
+        } else {
+            ("loop_run", run)
+        };
+        if sequence <= previous
+            || sequence_counts.get(&sequence) != Some(&1)
+            || !same_context(event, terminal)
+            || event.aggregate_type != aggregate
+            || event.aggregate_id != id
+            || event.correlation_id != run
+            || event.step_id.as_deref().is_some_and(|id| id != step_id)
+        {
+            return Err(CONFLICT);
+        }
+        previous = sequence;
+    }
+    Ok(())
+}
+
 pub(super) fn reconcile<'a>(
     events: &'a [EventEnvelope],
     successes: &'a [ModelCallRecord],
@@ -111,6 +221,7 @@ pub(super) fn reconcile<'a>(
     let group = |id: Option<&'a str>| id.filter(|s| by_task && !s.trim().is_empty());
     let mut reports = BTreeMap::<_, Coverage>::new();
     let mut evidence = BTreeMap::<String, Evidence>::new();
+    let mut chains = BTreeMap::<_, Vec<_>>::new();
     let mut draft_steps = BTreeMap::new();
     let mut sequence_counts = BTreeMap::<u64, usize>::new();
     let mut rejections = BTreeMap::new();
@@ -132,9 +243,17 @@ pub(super) fn reconcile<'a>(
             }
             continue;
         }
+        // Keep log order, including conflicting evidence appended after a terminal.
+        if let (Some(run), Some(id)) = (event.loop_run_id.as_deref(), verification_step(event)) {
+            chains.entry((run, id)).or_default().push(event);
+        }
         if !matches!(
             kind,
-            "model_call_started" | "model_call_failed" | "model_call_completed" | DRAFT_REJECTED
+            "model_call_started"
+                | "model_call_failed"
+                | "model_call_completed"
+                | DRAFT_REJECTED
+                | VERIFICATION_FAILED
         ) {
             continue;
         }
@@ -143,6 +262,10 @@ pub(super) fn reconcile<'a>(
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty())
         };
+        let markdown = matches!(kind, DRAFT_REJECTED | VERIFICATION_FAILED);
+        if kind == VERIFICATION_FAILED && CALL_IDS.iter().any(|field| !valid(field)) {
+            return Err(CONFLICT);
+        }
         if kind == DRAFT_REJECTED {
             let draft_step = step(event)
                 .filter(|s| !s.trim().is_empty())
@@ -245,7 +368,7 @@ pub(super) fn reconcile<'a>(
                     return Err(CONFLICT);
                 }
                 for field in CALL_IDS {
-                    if kind != DRAFT_REJECTED && matches!(field, "provider_id" | "endpoint_id") {
+                    if !markdown && matches!(field, "provider_id" | "endpoint_id") {
                         continue;
                     }
                     if event.payload.get(field).is_some()
@@ -255,6 +378,8 @@ pub(super) fn reconcile<'a>(
                         return Err(CONFLICT);
                     }
                 }
+            } else if markdown {
+                return Err(CONFLICT);
             } else {
                 report.terminal_without_start += 1;
             }
@@ -326,8 +451,27 @@ pub(super) fn reconcile<'a>(
                     || record.verification_status != "not_run"
                     || record.tool_call_count != 0
             }),
+            VERIFICATION_FAILED => success.is_none_or(|record| {
+                record.error_class.as_deref() != Some("verification_failed")
+                    || record.verification_status != "failed"
+                    || record.tool_call_count != 2
+            }),
             "model_call_completed" => success.is_none_or(|record| {
                 record.error_class.as_deref() == Some("markdown_draft_rejected")
+                    || (record.error_class.as_deref() == Some("verification_failed")
+                        && event
+                            .loop_run_id
+                            .as_deref()
+                            .zip(step(event))
+                            .and_then(|key| chains.get(&key))
+                            .is_some_and(|chain| {
+                                chain.iter().any(|e| {
+                                    e.event_type == "model_action_failed"
+                                        && e.payload["verification_failure"]
+                                            == "missing_local_links"
+                                        && same_context(e, event)
+                                })
+                            }))
             }),
             _ => event.payload["audit_failure"] != true && success.is_some(),
         }) {
@@ -352,6 +496,18 @@ pub(super) fn reconcile<'a>(
         {
             return Err(CONFLICT);
         }
+    }
+    for (id, row) in evidence {
+        let Some(end) = row.terminal.filter(|e| e.event_type == VERIFICATION_FAILED) else {
+            continue;
+        };
+        let run = end.loop_run_id.as_deref().ok_or(CONFLICT)?;
+        let step_id = step(end).filter(|s| !s.trim().is_empty()).ok_or(CONFLICT)?;
+        if !seen.contains(id.as_str()) || step(row.start.ok_or(CONFLICT)?) != Some(step_id) {
+            return Err(CONFLICT);
+        }
+        let chain = chains.get(&(run, step_id)).ok_or(CONFLICT)?;
+        check_verification_chain(chain, end, &sequence_counts)?;
     }
     for report in reports.values_mut() {
         report.started_without_record = report.resolved_started_calls

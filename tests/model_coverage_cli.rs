@@ -287,12 +287,17 @@ fn explicit_call_id_matches_success_and_counts_orphan_records() {
     fixture.check(expected);
 }
 
-fn draft_payload() -> Value {
+fn call_identity() -> Value {
     json!({
         "model_call_id":"opaque", "provider_id":"provider", "endpoint_id":"endpoint",
-        "model_id":"model", "route_decision_id":"route-edit", "resolved_prompt_pack_id":"pack-edit",
-        "draft_rejection_sequence":2
+        "model_id":"model", "route_decision_id":"route-edit", "resolved_prompt_pack_id":"pack-edit"
     })
+}
+
+fn draft_payload() -> Value {
+    let mut payload = call_identity();
+    payload["draft_rejection_sequence"] = json!(2);
+    payload
 }
 
 fn draft_terminal(fixture: &Fixture, payload: Value) {
@@ -495,6 +500,10 @@ fn completed_terminal_cannot_close_a_draft_rejection_record() {
 fn change_draft_history(change: impl FnOnce(&mut Vec<EventEnvelope>)) -> Fixture {
     let fixture = draft_fixture();
     draft_terminal(&fixture, draft_payload());
+    change_history(fixture, change)
+}
+
+fn change_history(fixture: Fixture, change: impl FnOnce(&mut Vec<EventEnvelope>)) -> Fixture {
     let path = fixture.config.events_path();
     let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
     change(&mut events);
@@ -584,6 +593,117 @@ fn draft_terminal_requires_rejection_without_tool_execution_or_verification() {
         row[field] = value;
         fixture.records(&[row], &[]);
         fixture.rejected();
+    }
+}
+
+fn verification_record() -> Value {
+    let mut row = record("edit", "opaque", false);
+    row["error_class"] = json!("verification_failed");
+    row["verification_status"] = json!("failed");
+    row["tool_call_count"] = json!(2);
+    row
+}
+
+const WRITE: usize = 1;
+const CHANGE: usize = 2;
+const VERIFY: usize = 3;
+const FAILURE: usize = 4;
+const RECOVERY: usize = 5;
+const ACTION_FAILED: usize = 6;
+const TERMINAL: usize = 7;
+const STEP_FAILED: usize = 8;
+
+fn verification_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.start("edit", Some("opaque"));
+    fixture.records(&[verification_record()], &[]);
+    fixture.event(
+        "model_action_started",
+        "edit:action_started",
+        json!({"action_id":"write", "tool_id":"edit_markdown"}),
+    );
+    fixture.event(
+        "file_change_recorded",
+        "edit:file_change_recorded",
+        json!({"action_id":"write", "tool_id":"edit_markdown", "path":"README.md"}),
+    );
+    fixture.event(
+        "tool_call_completed",
+        "edit:verification:tool_completed",
+        json!({"tool_id":"markdown_link_check", "output_redacted":true}),
+    );
+    fixture.event(
+        "model_action_failed",
+        "edit:verification_failed",
+        json!({"action_id":"write", "tool_id":"edit_markdown",
+            "phase":"verification", "verification_sequence":4,
+            "verification_failure":"missing_local_links", "missing_local_links":1}),
+    );
+    fixture.event(
+        "workspace_recovery_required",
+        "edit:workspace_recovery_required",
+        json!({"relative_path":"README.md", "recovery_action":"restore_required",
+            "side_effect_status":"uncertain", "side_effect_refs":["edit:side-effect"],
+            "snapshot_id":null}),
+    );
+    fixture.event(
+        "model_action_failed",
+        "edit:action_failed",
+        json!({"action_id":"write", "verification_status":"failed"}),
+    );
+    fixture
+}
+
+fn verification_terminal(fixture: &Fixture) {
+    let mut payload = call_identity();
+    payload["verification_failure_sequence"] = json!(5);
+    fixture.event(
+        "model_call_verification_failed",
+        "edit:model_verification_failed",
+        payload,
+    );
+}
+
+fn verification_history(change: impl FnOnce(&mut Vec<EventEnvelope>)) -> Fixture {
+    let fixture = verification_fixture();
+    verification_terminal(&fixture);
+    fixture.event("step_failed", "edit:step_action_failed", json!({}));
+    change_history(fixture, |events| {
+        let step = events.last_mut().unwrap();
+        step.aggregate_type = "loop_step".into();
+        step.aggregate_id = "edit".into();
+        step.step_id = Some("edit".into());
+        change(events);
+    })
+}
+
+#[test]
+fn verification_failure_only_closes_the_success_record_with_an_explicit_terminal() {
+    let fixture = verification_fixture();
+    let mut expected = counts();
+    expected["resolved_started_calls"] = json!(1);
+    expected["matched_success_calls"] = json!(1);
+    expected["started_without_model_terminal"] = json!(1);
+    fixture.check(expected.clone());
+
+    verification_terminal(&fixture);
+    expected["started_without_model_terminal"] = json!(0);
+    fixture.check(expected.clone());
+    let scoped = verification_history(|events| {
+        events[RECOVERY].payload["snapshot_id"] = json!("saved");
+        events[RECOVERY].payload["side_effect_refs"] =
+            json!(["edit:side-effect", "snapshot:saved"]);
+        for event in events {
+            event.event_id = format!("@loop:loop:{}", event.event_id);
+        }
+    });
+    for history in [&fixture, &scoped] {
+        let output = history.invoke_with(&["--by-task"]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!([{"task_run_id":"run", "coverage":expected}])
+        );
     }
 }
 
@@ -719,6 +839,244 @@ fn conflicting_record_identity_rejects_output_even_with_matching_call_id() {
     ] {
         let mut row = record("example", id, false);
         row[field] = json!("different");
+        fixture.records(&[row], &[]);
+        fixture.rejected();
+    }
+}
+
+#[test]
+fn verification_terminal_requires_all_identity_fields_and_exact_failure_sequence() {
+    for field in [
+        "model_call_id",
+        "provider_id",
+        "endpoint_id",
+        "model_id",
+        "route_decision_id",
+        "resolved_prompt_pack_id",
+        "verification_failure_sequence",
+    ] {
+        verification_history(|events| {
+            events[TERMINAL]
+                .payload
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        })
+        .rejected();
+    }
+    for (field, value) in [
+        ("model_call_id", json!("other")),
+        ("provider_id", json!("other")),
+        ("endpoint_id", json!("other")),
+        ("model_id", json!("other")),
+        ("route_decision_id", json!("other")),
+        ("resolved_prompt_pack_id", json!("other")),
+    ] {
+        verification_history(|events| events[TERMINAL].payload[field] = value).rejected();
+    }
+    for sequence in [
+        json!(0),
+        json!(2),
+        json!(4),
+        json!(6),
+        json!(8),
+        json!("5"),
+        json!(5.5),
+    ] {
+        verification_history(|events| {
+            events[TERMINAL].payload["verification_failure_sequence"] = sequence;
+        })
+        .rejected();
+    }
+    verification_history(|events| events[TERMINAL].payload["extra"] = json!(true)).rejected();
+}
+
+#[test]
+fn verification_terminal_requires_a_real_missing_link_failure_in_the_same_context() {
+    for (field, value) in [
+        ("phase", json!("write")),
+        ("verification_failure", json!("invalid_link_evidence")),
+        ("missing_local_links", Value::Null),
+        ("missing_local_links", json!(0)),
+        ("missing_local_links", json!(-1)),
+        ("missing_local_links", json!(1.5)),
+        ("missing_local_links", json!("1")),
+    ] {
+        verification_history(|events| events[FAILURE].payload[field] = value).rejected();
+    }
+    for (index, field, value) in [
+        (FAILURE, "event_type", "other"),
+        (FAILURE, "event_id", "other:verification_failed"),
+        (FAILURE, "project_id", "other"),
+        (FAILURE, "goal_id", "other"),
+        (FAILURE, "task_run_id", "other"),
+        (FAILURE, "loop_run_id", "other"),
+        (FAILURE, "attempt_id", "other"),
+        (FAILURE, "step_id", "other"),
+        (CHANGE, "task_run_id", "other"),
+        (VERIFY, "attempt_id", "other"),
+        (RECOVERY, "step_id", "other"),
+        (ACTION_FAILED, "correlation_id", "other"),
+        (TERMINAL, "event_id", "edit:model_completed"),
+        (TERMINAL, "aggregate_type", "loop_step"),
+    ] {
+        verification_history(|events| {
+            let mut forged = serde_json::to_value(&events[index]).unwrap();
+            forged[field] = json!(value);
+            events[index] = serde_json::from_value(forged).unwrap();
+        })
+        .rejected();
+    }
+}
+
+#[test]
+fn verification_requires_the_same_write_verifier_and_recovery_target() {
+    for (index, field, value) in [
+        (WRITE, "action_id", json!("other")),
+        (CHANGE, "action_id", json!("other")),
+        (CHANGE, "tool_id", json!("other")),
+        (CHANGE, "path", json!("other.md")),
+        (VERIFY, "tool_id", json!("other")),
+        (FAILURE, "tool_id", json!("other")),
+        (FAILURE, "action_id", json!("other")),
+        (FAILURE, "verification_sequence", json!(5)),
+        (FAILURE, "verification_sequence", Value::Null),
+        (RECOVERY, "relative_path", json!("other.md")),
+        (RECOVERY, "recovery_action", json!("other")),
+        (RECOVERY, "side_effect_status", json!("confirmed")),
+        (RECOVERY, "side_effect_refs", json!(["other:side-effect"])),
+        (RECOVERY, "snapshot_id", json!("unbound")),
+        (ACTION_FAILED, "action_id", json!("other")),
+        (ACTION_FAILED, "verification_status", json!("passed")),
+    ] {
+        verification_history(|events| events[index].payload[field] = value).rejected();
+    }
+    for invalid in [Value::Null, json!(""), json!(" "), json!(42)] {
+        verification_history(|events| {
+            for index in [WRITE, CHANGE, FAILURE, ACTION_FAILED] {
+                events[index].payload["action_id"] = invalid.clone();
+            }
+        })
+        .rejected();
+    }
+    verification_history(|events| {
+        events[CHANGE].payload["path"] = json!("");
+        events[RECOVERY].payload["relative_path"] = json!("");
+    })
+    .rejected();
+}
+
+#[test]
+fn verification_chain_rejects_duplicates_reordering_and_non_unique_sequences() {
+    for index in 0..TERMINAL {
+        verification_history(|events| {
+            events.remove(index);
+        })
+        .rejected();
+    }
+    for index in 0..=STEP_FAILED {
+        verification_history(|events| {
+            let mut duplicate = events[index].clone();
+            duplicate.sequence_no = Some(10);
+            events.push(duplicate);
+        })
+        .rejected();
+        verification_history(|events| {
+            let mut extra = events[index].clone();
+            extra.event_type = "observation".into();
+            extra.event_id = "later".into();
+            events.push(extra);
+        })
+        .rejected();
+    }
+    for index in 0..STEP_FAILED {
+        verification_history(|events| events.swap(index, index + 1)).rejected();
+    }
+    verification_history(|events| events[TERMINAL].sequence_no = Some(10)).rejected();
+    verification_history(|events| events[FAILURE].sequence_no = None).rejected();
+}
+
+#[test]
+fn existing_completed_and_draft_terminals_keep_their_legacy_rules() {
+    let fixture = Fixture::new();
+    fixture.start("edit", Some("opaque"));
+    fixture.records(&[verification_record()], &[]);
+    fixture.event(
+        "model_call_completed",
+        "edit:model_completed",
+        call_identity(),
+    );
+    let mut expected = counts();
+    expected["resolved_started_calls"] = json!(1);
+    expected["matched_success_calls"] = json!(1);
+    fixture.check(expected.clone());
+
+    let draft = draft_fixture();
+    draft_terminal(&draft, draft_payload());
+    draft.event("model_action_failed", "edit:action_failed", json!({}));
+    draft.check(expected);
+}
+
+#[test]
+fn completed_cannot_override_recorded_link_failure() {
+    let fixture = verification_fixture();
+    fixture.event(
+        "model_call_completed",
+        "edit:model_completed",
+        call_identity(),
+    );
+    fixture.rejected();
+}
+
+#[test]
+fn failed_verification_counts_one_bill_but_incomplete_history_only_has_a_subtotal() {
+    let fixture = verification_fixture();
+    let bills = fixture.dir.path().join("synthetic-bills.jsonl");
+    let bill = json!({
+        "schema_version":1, "bill_line_id":"bill-1", "model_call_id":"opaque",
+        "task_run_id":"run", "amount_usd_nanos":100,
+        "identity":{"provider_id":"provider", "endpoint_id":"endpoint", "model_id":"model"}
+    });
+    fs::write(&bills, format!("{bill}\n")).unwrap();
+    let query = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["model-call", "usage"])
+            .arg(fixture.config.config_path())
+            .args(["--by-task", "--reconcile", "--bills"])
+            .arg(&bills)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0]["coverage"]["matched_success_calls"], 1);
+        assert_eq!(report[0]["billing"]["billed_calls"], 1);
+        assert_eq!(report[0]["billing"]["subtotal_usd_nanos"], 100);
+        report[0]["billing"]["complete_usd_nanos"].clone()
+    };
+    assert_eq!(query(), Value::Null);
+    verification_terminal(&fixture);
+    assert_eq!(query(), 100);
+}
+
+#[test]
+fn verification_terminal_requires_matching_success_ledger() {
+    let fixture = verification_fixture();
+    verification_terminal(&fixture);
+    fixture.records(&[], &[]);
+    fixture.rejected();
+    fixture.records(&[], &[record("edit", "opaque", true)]);
+    fixture.rejected();
+    for (field, value) in [
+        ("error_class", Value::Null),
+        ("error_class", json!("markdown_draft_rejected")),
+        ("verification_status", json!("passed")),
+        ("tool_call_count", json!(1)),
+        ("task_run_id", json!("other")),
+    ] {
+        let mut row = verification_record();
+        row[field] = value;
         fixture.records(&[row], &[]);
         fixture.rejected();
     }

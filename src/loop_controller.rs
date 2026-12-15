@@ -364,6 +364,7 @@ struct ModelActionFailure {
 #[derive(Default)]
 struct WorkspaceActionProgress {
     verification_sequence: Option<u64>,
+    missing_links_failure_sequence: Option<u64>,
     changed: bool,
     tool_calls: u32,
     verification_started: bool,
@@ -3230,6 +3231,7 @@ impl ReadOnlyLoopController {
         let mut action_failure = None;
         let mut action_execution = None;
         let mut verified_edit = None;
+        let mut missing_links_failure_sequence = None;
         let mut tool_call_count = 0;
         let mut verification_status = "not_run".to_owned();
         let mut error_class = None;
@@ -3268,6 +3270,7 @@ impl ReadOnlyLoopController {
                         &mut progress,
                     );
                     workspace_verification_passed = progress.verification_passed;
+                    missing_links_failure_sequence = progress.missing_links_failure_sequence;
                     if progress.verification_passed {
                         verified_edit = progress
                             .verification_sequence
@@ -3457,6 +3460,21 @@ impl ReadOnlyLoopController {
                         "verification_status": record.verification_status,
                     }),
                 )?;
+                if let Some(sequence) = missing_links_failure_sequence {
+                    self.append_model_event(
+                        "model_call_verification_failed",
+                        &format!("{step_id}:model_verification_failed"),
+                        json!({
+                            "model_call_id": model_call_id,
+                            "provider_id": record.provider_id,
+                            "endpoint_id": record.endpoint_id,
+                            "model_id": record.model_id,
+                            "route_decision_id": record.route_decision_id,
+                            "resolved_prompt_pack_id": record.resolved_prompt_pack_id,
+                            "verification_failure_sequence": sequence,
+                        }),
+                    )?;
+                }
                 json!({"summary": redact_audit_text(&error.to_string())})
             };
             let step_failure_id = if draft_rejected {
@@ -4932,7 +4950,7 @@ impl ReadOnlyLoopController {
                 "verification_failed",
                 reason,
             )?;
-            self.append_model_event(
+            let failure_sequence = self.append_model_event(
                 "model_action_failed",
                 &format!("{step_id}:verification_failed"),
                 json!({
@@ -4966,6 +4984,11 @@ impl ReadOnlyLoopController {
                 &checkpoint_side_effect_refs,
                 crate::audit_store::RecoveryAction::RestoreRequired,
             )?;
+            // Only a conclusive link failure with recorded recovery evidence
+            // can close this call. Invalid verifier output stays unresolved.
+            if count.is_some() {
+                progress.missing_links_failure_sequence = Some(failure_sequence);
+            }
             return Err(LoopControllerError::WorkspaceToolExecution(reason.into()));
         }
         progress.verification_passed = true;
@@ -5338,6 +5361,7 @@ impl ReadOnlyLoopController {
                 | "model_call_failed"
                 | "model_call_completed"
                 | "model_call_draft_rejected"
+                | "model_call_verification_failed"
                 | "model_quality_assessed"
                 | "model_effect_upgraded"
                 | "model_adaptation_stopped"
