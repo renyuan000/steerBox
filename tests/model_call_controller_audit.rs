@@ -5116,6 +5116,68 @@ fn resolved_workspace_zero_failure_allowance_blocks_before_send() {
 }
 
 #[test]
+fn resolved_workspace_interrupted_after_verification_terminal_keeps_step_pending() {
+    use steerbox::recovery_input::{RecoveryInputPaths, RecoverySource, RecoveryVerdict};
+
+    let directory = TestDirectory::new();
+    let (mut controller, result) = resolved_workspace_edit_with_budget(
+        &directory,
+        LoopBudget::new(3, 4, 3, 1, 0, 3, 3, 2),
+        true,
+        true,
+        Some(HumanSteeringMode::AutonomousLoop),
+        "# Before\n",
+        "[broken](missing.md)\n",
+    );
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::WorkspaceToolExecution(_))
+    ));
+    let paths = RecoveryInputPaths::events_only(directory.events())
+        .with_source(RecoverySource::ModelCalls, directory.model_calls());
+    let mut assess = || {
+        let result = controller
+            .capture_recovery_input(&paths)
+            .unwrap()
+            .assess(&paths);
+        assert!(!result.resume_authorized);
+        assert!(!result.complete_recovery_coverage);
+        result.verdict
+    };
+    assert_eq!(assess(), RecoveryVerdict::AuditReconciliationRequired);
+
+    // Keep the exact persisted prefix up to and including the model terminal.
+    let history = fs::read_to_string(directory.events()).unwrap();
+    let mut rows = history.split_inclusive('\n');
+    let step = rows.next_back().unwrap();
+    let terminal = rows.next_back().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(step).unwrap()["event_type"],
+        "step_failed"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(terminal).unwrap()["event_type"],
+        "model_call_verification_failed"
+    );
+    fs::write(directory.events(), history.strip_suffix(step).unwrap()).unwrap();
+    assert_eq!(assess(), RecoveryVerdict::PendingAudit);
+    assert_workspace_audit(&directory, 2, "failed");
+
+    // A missing step terminal must not hide conflicting usage evidence.
+    let mut record = ModelCallStore::open(directory.model_calls())
+        .unwrap()
+        .read_all()
+        .unwrap()
+        .pop()
+        .unwrap();
+    record.tool_call_count = 1;
+    let mut bytes = serde_json::to_vec(&record).unwrap();
+    bytes.push(b'\n');
+    fs::write(directory.model_calls(), bytes).unwrap();
+    assert_eq!(assess(), RecoveryVerdict::InconsistentState);
+}
+
+#[test]
 fn resolved_workspace_broken_links_exhaust_verification_budget_before_next_send() {
     let directory = TestDirectory::new();
     let mut budget = LoopBudget::new(3, 4, 3, 1, 0, 3, 3, 2);

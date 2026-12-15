@@ -619,6 +619,7 @@ fn verified_link_failure(
     start: &EventEnvelope,
     end: &EventEnvelope,
     step: &str,
+    pending: &mut bool,
 ) -> Option<()> {
     let run = start
         .loop_run_id
@@ -680,6 +681,7 @@ fn verified_link_failure(
         }
         last.sequence_no
     } else {
+        *pending = true;
         None
     };
     if history.iter().any(|e| {
@@ -751,6 +753,7 @@ fn terminal_matches(
     end: &EventEnvelope,
     history: &[EventEnvelope],
     row: Option<&Usage>,
+    pending: &mut bool,
 ) -> bool {
     let Some(step) = start
         .local_event_id()
@@ -761,7 +764,7 @@ fn terminal_matches(
     };
     let suffix = match end.event_type.as_str() {
         VERIFICATION_FAILED => {
-            if verified_link_failure(history, start, end, step).is_none() {
+            if verified_link_failure(history, start, end, step, pending).is_none() {
                 return false;
             }
             ":model_verification_failed"
@@ -1063,7 +1066,7 @@ fn reconcile_budget(
         }
         if let Some(end) = terminals.remove(id) {
             if end.sequence_no <= event.sequence_no
-                || !terminal_matches(event, end, history, calls.get(id))
+                || !terminal_matches(event, end, history, calls.get(id), pending)
                 || end.payload["route_decision_id"] != payload["route_decision_id"]
                 || end
                     .payload

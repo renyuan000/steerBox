@@ -121,6 +121,12 @@ edit can lack a normal model terminal: retain `PendingAudit` with events and
 model rows alone, not permission to resend. This check does not read live
 workspace files, revalidate a repair reservation or authorize a repair.
 
+For the original edit, a valid `model_call_verification_failed` closes the
+model call, not the step. If the log stops there before `step_failed`, report
+`PendingAudit` even when usage is accounted for. A conflicting model record
+or a loop terminal without the matching step failure is `InconsistentState`.
+Neither verdict permits replay.
+
 Read caps: recovery record 2 MiB, events 16 MiB, each other source 4 MiB. Filling
 a cap is rejected without an extra EOF probe. These are input limits, not a claim
 of constant peak RAM. Same-FD before/after metadata checks detect observed changes;
