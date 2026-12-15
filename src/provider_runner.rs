@@ -1750,8 +1750,17 @@ fn reject_reused_run_identity(
     if event_match || call_match {
         return Err(ProviderRunError::DuplicateRunIdentity);
     }
-    check_repair_identity(events.path(), "loop", &request.loop_run_id)?;
-    check_repair_identity(events.path(), "task", &request.task_run_id)
+    check_repair_reservations(events.path(), &request.loop_run_id, &request.task_run_id)
+}
+
+/// Check existing repair markers only. This does not reserve an identity.
+pub fn check_repair_reservations(
+    events: &std::path::Path,
+    loop_id: &str,
+    task_id: &str,
+) -> Result<(), ProviderRunError> {
+    check_repair_identity(events, "loop", loop_id)?;
+    check_repair_identity(events, "task", task_id)
 }
 
 fn configure_reported_token_budget(

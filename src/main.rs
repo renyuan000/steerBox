@@ -23,6 +23,7 @@ use steerbox::loop_controller::ReadOnlyLoopController;
 use steerbox::model_adapter::{LocalFixtureModelAdapter, ModelDecision};
 use steerbox::model_call_store::ModelCallStore;
 use steerbox::policy_gate::{PolicyDecision, PolicyGate, PolicyRequest};
+use steerbox::provider_runner::check_repair_reservations;
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::StreamReporter;
@@ -498,6 +499,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             let objective = args.next().ok_or("missing objective")?;
             let observation = args.next().ok_or("missing observation")?;
             let config = RuntimeConfig::load(config_path)?;
+            check_repair_reservations(&config.events_path(), &loop_run_id, &task_run_id)?;
             let log = EventLog::open(config.events_path())?;
             let event_project_id = project_id.clone();
             let goal = GoalContract::new(
@@ -597,6 +599,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 .next()
                 .unwrap_or_else(|| "local fixture response".into());
             let config = RuntimeConfig::load(config_path)?;
+            check_repair_reservations(&config.events_path(), &loop_run_id, &task_run_id)?;
             let log = EventLog::open(config.events_path())?;
             let trace_goal_id = goal_id.clone();
             let trace_loop_run_id = loop_run_id.clone();
@@ -710,6 +713,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 }
             };
             let config = RuntimeConfig::load(config_path)?;
+            check_repair_reservations(&config.events_path(), &loop_run_id, &task_run_id)?;
             let mut log = EventLog::open(config.events_path())?;
             let mut goal = GoalContract::new(
                 goal_id.clone(),
