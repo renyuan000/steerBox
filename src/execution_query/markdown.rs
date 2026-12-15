@@ -689,6 +689,21 @@ fn markdown_history(
         )?;
         let (verified, verified_seq) =
             event("model_action_verified", &format!("{step}:action_verified"))?;
+        if let Some(path) = change.payload.get("path") {
+            let [_, observed] = checkpoints.as_slice() else {
+                return None;
+            };
+            if path.as_str()? != observed.checkpoint.files.first()? {
+                return None;
+            }
+        }
+        if correction
+            && [write, change, request, check, verified]
+                .iter()
+                .any(|row| row.attempt_id != model_start.attempt_id)
+        {
+            return None;
+        }
         let action = write.payload["action_id"]
             .as_str()
             .filter(|id| !id.trim().is_empty())?;
@@ -930,6 +945,25 @@ fn markdown_history(
             (Some(_), Some(_)) => return None,
         };
         let used_alternate = alternate_authorized && step == "step-2";
+        // Legacy histories can omit step boundaries. Bind any that exist to
+        // the original attempt or, after a switch, the editing attempt.
+        let initial = start.attempt_id.as_deref();
+        if initial.is_some_and(|id| id.trim().is_empty())
+            || authorization.attempt_id != start.attempt_id
+            || (!used_alternate && edited_start.attempt_id != start.attempt_id)
+            || completed.attempt_id != edited_start.attempt_id
+            || events.iter().any(|e| match e.event_type.as_str() {
+                "loop_completed" | "step_completed" => e.attempt_id != edited_start.attempt_id,
+                "step_started" => match e.step_id.as_deref() {
+                    Some("step-1") => e.attempt_id != start.attempt_id,
+                    Some("step-2") if step == "step-2" => e.attempt_id != edited_start.attempt_id,
+                    _ => true,
+                },
+                _ => false,
+            })
+        {
+            return None;
+        }
         if count("markdown_draft_attempt_switched") != usize::from(used_alternate)
             || (alternate_authorized && authorization.payload.get("correction_route").is_none())
         {
@@ -997,16 +1031,19 @@ fn markdown_history(
                 let (_, first, proposal) =
                     bound_calls.iter().find(|(step, _, _)| *step == "step-1")?;
                 // Older histories only linked step_failed to the rejected draft.
+                if [*first, draft, failed]
+                    .iter()
+                    .any(|e| e.attempt_id != start.attempt_id)
+                {
+                    return None;
+                }
                 if draft_terminals != 0 {
                     let (terminal, seq) = event(draft_terminal, draft_terminal_id)?;
                     let (_, started) = event("model_call_started", "step-1:model_started")?;
                     let payload = &terminal.payload;
-                    let attempt = first
-                        .attempt_id
-                        .as_deref()
-                        .filter(|id| !id.trim().is_empty())?;
                     let model_events = [authorization, first, draft, terminal];
                     if draft_terminals != 1
+                        || terminal.attempt_id.as_deref() != Some(initial?)
                         || !(started < rejected && rejected < seq && seq < failed_seq)
                         || model_events.iter().any(|e| {
                             e.aggregate_type != "loop_run" || e.aggregate_id != loop_run_id
@@ -1014,8 +1051,7 @@ fn markdown_history(
                         || failed.aggregate_type != "loop_step"
                         || failed.aggregate_id != "step-1"
                         || model_events.into_iter().chain([failed]).any(|e| {
-                            e.attempt_id.as_deref() != Some(attempt)
-                                || e.correlation_id != loop_run_id
+                            e.correlation_id != loop_run_id
                                 || e.step_id.as_deref().is_some_and(|id| id != "step-1")
                         })
                         || first.payload["model_call_id"] != proposal.model_call_id
@@ -1031,32 +1067,32 @@ fn markdown_history(
                         return None;
                     }
                 }
+                // Both routes spend the same TaskRun budget. Null or omitted
+                // limits are valid only for an unbudgeted same-model retry.
+                let limit = &first.payload["reported_token_limit"];
+                if limit != &edited_start.payload["reported_token_limit"]
+                    || ((!limit.is_null() || used_alternate)
+                        && proposal
+                            .input_tokens?
+                            .checked_add(proposal.output_tokens?)?
+                            >= limit.as_u64()?)
+                {
+                    return None;
+                }
                 if used_alternate {
                     let (switch, seq) = event(
                         "markdown_draft_attempt_switched",
                         "step-2:draft_attempt_switched",
                     )?;
-                    let parent = first.attempt_id.as_deref()?;
+                    let parent = initial?;
                     let child = edited_start.attempt_id.as_deref()?;
-                    let limit = first.payload["reported_token_limit"].as_u64()?;
-                    if parent.is_empty()
-                        || child.is_empty()
+                    if child.trim().is_empty()
                         || parent == child
                         || proposal.model_id == edited.model_id
                         || !(failed_seq < seq && seq < edited_start.sequence_no?)
                         || switch.payload["parent_attempt_id"] != parent
                         || switch.payload["route_decision_id"] != feedback_route
-                        || [authorization, draft, failed]
-                            .iter()
-                            .any(|e| e.attempt_id.as_deref() != Some(parent))
-                        || [switch, completed]
-                            .iter()
-                            .any(|e| e.attempt_id.as_deref() != Some(child))
-                        || edited_start.payload["reported_token_limit"].as_u64()? != limit
-                        || proposal
-                            .input_tokens?
-                            .checked_add(proposal.output_tokens?)?
-                            >= limit
+                        || switch.attempt_id.as_deref() != Some(child)
                     {
                         return None;
                     }
@@ -1166,24 +1202,13 @@ fn markdown_history(
         evidence,
     };
     let target = native_verification.and_then(|sequence| {
-        let (step, _, _) = bound_call?;
         let [intent, observed] = checkpoints.as_slice() else {
             return None;
         };
         let [path] = observed.checkpoint.files.as_slice() else {
             return None;
         };
-        let (change, _) = event(
-            "file_change_recorded",
-            &format!("{step}:file_change_recorded"),
-        )?;
-        // Both checkpoints name the target. Reject conflicting event metadata.
-        if verification_sequence != Some(sequence)
-            || change
-                .payload
-                .get("path")
-                .is_some_and(|value| value != path)
-        {
+        if verification_sequence != Some(sequence) {
             return None;
         }
         Some((path.clone(), intent.expected_after_hash.clone()?))

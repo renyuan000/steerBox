@@ -349,8 +349,12 @@ mod markdown {
         terminal.event_id = "step-1:model_draft_rejected".into();
         terminal.payload["draft_rejection_sequence"] = json!(5);
         rows.insert(5, terminal);
+        for row in &mut rows {
+            if row.event_type != "policy_decision" {
+                row.attempt_id = Some("parent".into());
+            }
+        }
         for row in &mut rows[1..=6] {
-            row.attempt_id = Some("parent".into());
             row.correlation_id = "loop".into();
             if matches!(row.event_type.as_str(), "step_started" | "step_failed") {
                 row.aggregate_type = "loop_step".into();
@@ -364,6 +368,114 @@ mod markdown {
             }
         }
         rows
+    }
+
+    #[test]
+    fn correction_evidence_legacy_attempt_is_absent_or_consistent() {
+        let mut rows = correction_history();
+        let status = |events: &[EventEnvelope]| correction_status(events, |_| {}, &[]);
+        assert_eq!(status(&rows), MarkdownResultStatus::Success);
+        for i in [1, 3, 4, 5] {
+            let mut mixed = rows.clone();
+            mixed[i].attempt_id = Some("foreign".into());
+            assert_eq!(status(&mixed), MarkdownResultStatus::Partial);
+        }
+        for row in &mut rows {
+            if row.event_type != "policy_decision" {
+                row.attempt_id = Some("parent".into());
+            }
+        }
+        assert_eq!(status(&rows), MarkdownResultStatus::Success);
+        for i in [1, 3, 4, 5] {
+            let mut mixed = rows.clone();
+            mixed[i].attempt_id = None;
+            assert_eq!(status(&mixed), MarkdownResultStatus::Partial);
+        }
+        for row in &mut rows {
+            if row.event_type != "policy_decision" {
+                row.attempt_id = Some("  ".into());
+            }
+        }
+        assert_eq!(status(&rows), MarkdownResultStatus::Partial);
+    }
+
+    #[test]
+    fn correction_evidence_checks_shared_budget_without_switching_models() {
+        let mut rows = correction_with_terminal();
+        let status = |events: &[EventEnvelope], input: Option<u64>, output: Option<u64>| {
+            correction_status(
+                events,
+                |calls| {
+                    calls[0]["input_tokens"] = json!(input);
+                    calls[0]["output_tokens"] = json!(output);
+                },
+                &[],
+            )
+        };
+        for i in [3, 7] {
+            assert_eq!(rows[i].event_type, "model_call_started");
+            rows[i].payload["reported_token_limit"] = json!(10);
+        }
+        assert_eq!(
+            status(&rows, Some(6), Some(3)),
+            MarkdownResultStatus::Success
+        );
+        for (input, output) in [
+            (Some(7), Some(3)),
+            (Some(8), Some(3)),
+            (Some(u64::MAX), Some(1)),
+            (None, Some(3)),
+            (Some(6), None),
+        ] {
+            assert_eq!(status(&rows, input, output), MarkdownResultStatus::Partial);
+        }
+        for i in [3, 7] {
+            for wrong in [json!(11), json!(null), json!("10")] {
+                let mut changed = rows.clone();
+                changed[i].payload["reported_token_limit"] = wrong;
+                assert_eq!(
+                    status(&changed, Some(6), Some(3)),
+                    MarkdownResultStatus::Partial
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn correction_evidence_binds_second_call_and_edit_to_attempt() {
+        let rows = correction_with_terminal();
+        assert_eq!(
+            correction_status(&rows, |_| {}, &[]),
+            MarkdownResultStatus::Success
+        );
+        for i in [0, 2, 7, 9, 10, 12, 13, 14, 15, 16] {
+            for id in [None, Some("foreign".to_owned())] {
+                let mut changed = rows.clone();
+                changed[i].attempt_id = id;
+                assert_eq!(
+                    correction_status(&changed, |_| {}, &[]),
+                    MarkdownResultStatus::Partial,
+                    "{}",
+                    rows[i].event_type
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn correction_evidence_rejects_conflicting_change_path() {
+        let mut rows = correction_with_terminal();
+        assert_eq!(rows[10].event_type, "file_change_recorded");
+        rows[10].payload["path"] = json!("/private-path/README.md");
+        assert_eq!(
+            correction_status(&rows, |_| {}, &[]),
+            MarkdownResultStatus::Success
+        );
+        rows[10].payload["path"] = json!("other.md");
+        assert_eq!(
+            correction_status(&rows, |_| {}, &[]),
+            MarkdownResultStatus::Partial
+        );
     }
 
     #[test]
