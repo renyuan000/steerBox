@@ -10,7 +10,6 @@ use steerbox::provider_runner::{
     ForegroundProviderRun, ProviderRunError, ProviderRunRequest,
 };
 use steerbox::runtime_config::RuntimeConfig;
-use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::StreamReporter;
 
 const INVALID: &str = "invalid provider-readonly arguments";
@@ -139,19 +138,8 @@ fn run_with(
     let _writer = events.try_run_writer()?;
     let calls = ModelCallStore::open(config.model_calls_path())?;
     let result = execute(prepared, args.credentials, events, calls);
-    let projection = (|| -> Result<(), Box<dyn Error>> {
-        paths.revalidate()?;
-        let events = EventLog::open(config.events_path())?.read_all()?;
-        let state = StateStore::rebuild(&events)?;
-        paths.revalidate()?;
-        state.persist(config.state_path())?;
-        Ok(())
-    })();
-    let outcome = match (result, projection) {
-        (Err(original), _) => return Err(original.into()),
-        (Ok(_), Err(projection)) => return Err(projection),
-        (Ok(outcome), Ok(())) => outcome,
-    };
+    let outcome =
+        crate::provider_cli::finish_with_projection(&config, result, || paths.revalidate())?;
     Ok(format!(
         "decision={:?} stop_reason={:?} iterations={} loop_status={:?}",
         outcome.outcome.decision,
@@ -164,6 +152,7 @@ fn run_with(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::provider_cli::ExecutionAndProjectionFailed;
     use serde_json::{json, Value};
     use std::{cell::RefCell, collections::VecDeque, fs, time::Duration};
     use steerbox::anthropic_adapter::{
@@ -173,6 +162,7 @@ mod tests {
     use steerbox::execution_query::ExecutionQuery;
     use steerbox::http_transport::CredentialResolver;
     use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
+    use steerbox::state_store::StateStore;
 
     struct Fixture {
         _directory: tempfile::TempDir,
@@ -514,15 +504,63 @@ mod tests {
             Err(ProviderRunError::TransportBuild)
         })
         .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            ProviderRunError::TransportBuild.to_string()
-        );
+        let both = error
+            .downcast_ref::<ExecutionAndProjectionFailed>()
+            .unwrap();
+        assert!(matches!(
+            both.source().unwrap().downcast_ref::<ProviderRunError>(),
+            Some(ProviderRunError::TransportBuild)
+        ));
+        let (stage, diagnostic) = both.projection();
+        assert_eq!(stage, "history path recheck");
+        assert!(matches!(
+            diagnostic.downcast_ref::<ProviderRunError>(),
+            Some(ProviderRunError::InvalidRequest)
+        ));
+        let expected = "provider execution failed: TransportBuild; state projection failed at history path recheck";
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(format!("{error:?}"), expected);
         assert!(fixture.config.state_path().is_dir());
         assert!(fs::read_dir(fixture.config.state_path())
             .unwrap()
             .next()
             .is_none());
+    }
+
+    #[test]
+    fn failed_second_path_recheck_preserves_execution_without_persisting() {
+        use std::cell::Cell;
+        use steerbox::event_log::EventLogError;
+        use steerbox::loop_controller::LoopControllerError;
+
+        let fixture = Fixture::new("fixture");
+        let checks = Cell::new(0);
+        let execution = ProviderRunError::Controller(LoopControllerError::EventLog(
+            EventLogError::SequenceOverflow,
+        ));
+        let error = crate::provider_cli::finish_with_projection(
+            &fixture.config,
+            Err::<(), _>(execution),
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(())
+                } else {
+                    Err(ProviderRunError::InvalidRequest)
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(checks.get(), 2);
+        assert!(!fixture.config.state_path().exists());
+        let both = error
+            .downcast_ref::<ExecutionAndProjectionFailed>()
+            .unwrap();
+        assert_eq!(both.projection().0, "state path recheck");
+        assert_eq!(
+            error.to_string(),
+            "provider execution failed: EventLog; state projection failed at state path recheck"
+        );
     }
 
     #[test]

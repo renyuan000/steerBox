@@ -169,7 +169,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>>
     )
 }
 
-struct ExecutionAndProjectionFailed {
+pub(super) struct ExecutionAndProjectionFailed {
     original: ProviderRunError,
     projection: Box<dyn Error>,
     stage: &'static str,
@@ -180,7 +180,7 @@ impl ExecutionAndProjectionFailed {
         &self.original
     }
 
-    fn projection(&self) -> (&'static str, &(dyn Error + 'static)) {
+    pub(super) fn projection(&self) -> (&'static str, &(dyn Error + 'static)) {
         (self.stage, self.projection.as_ref())
     }
 
@@ -196,6 +196,7 @@ impl ExecutionAndProjectionFailed {
                 return f.write_str(": RecoveryDeadlineExceeded")
             }
             ProviderRunError::Cancelled => return f.write_str(": Cancelled"),
+            ProviderRunError::TransportBuild => return f.write_str(": TransportBuild"),
             _ => return Ok(()),
         };
         while let LoopControllerError::StopConditionAuditFailed { original_error, .. } = cause {
@@ -211,6 +212,7 @@ impl ExecutionAndProjectionFailed {
             }
             LoopControllerError::Paused => return f.write_str(": Paused"),
             LoopControllerError::Terminal => return f.write_str(": Terminal"),
+            LoopControllerError::EventLog(_) => return f.write_str(": EventLog"),
             LoopControllerError::BudgetExhausted(kind) => {
                 return write!(f, ": BudgetExhausted: {kind:?}")
             }
@@ -270,31 +272,42 @@ fn run_with(
     let _writer = events.try_run_writer()?;
     let calls = ModelCallStore::open(config.model_calls_path())?;
     let result = execute(prepared, args.credentials, events, calls);
-    let mut stage = "history read";
-    let projection = (|| -> Result<(), Box<dyn Error>> {
-        let events = EventLog::open(config.events_path())?.read_all()?;
-        stage = "state rebuild";
-        let state = StateStore::rebuild(&events)?;
-        stage = "state persist";
-        state.persist(config.state_path())?;
-        Ok(())
-    })();
-    let outcome = match (result, projection) {
-        (Err(original), Err(projection)) => {
-            return Err(Box::new(ExecutionAndProjectionFailed {
-                original,
-                projection,
-                stage,
-            }))
-        }
-        (Err(original), Ok(())) => return Err(original.into()),
-        (Ok(_), Err(projection)) => return Err(projection),
-        (Ok(outcome), Ok(())) => outcome,
-    };
+    let outcome = finish_with_projection(&config, result, || Ok(()))?;
     Ok(format!(
         "decision={:?} loop_status={:?}",
         outcome.decision, outcome.loop_status
     ))
+}
+
+// The caller retains its run writer until both execution and projection finish.
+pub(super) fn finish_with_projection<T>(
+    config: &RuntimeConfig,
+    result: Result<T, ProviderRunError>,
+    revalidate: impl Fn() -> Result<(), ProviderRunError>,
+) -> Result<T, Box<dyn Error>> {
+    let mut stage = "history path recheck";
+    let projection = (|| -> Result<(), Box<dyn Error>> {
+        revalidate()?;
+        stage = "history read";
+        let events = EventLog::open(config.events_path())?.read_all()?;
+        stage = "state rebuild";
+        let state = StateStore::rebuild(&events)?;
+        stage = "state path recheck";
+        revalidate()?;
+        stage = "state persist";
+        state.persist(config.state_path())?;
+        Ok(())
+    })();
+    match (result, projection) {
+        (Err(original), Err(projection)) => Err(Box::new(ExecutionAndProjectionFailed {
+            original,
+            projection,
+            stage,
+        })),
+        (Err(original), Ok(())) => Err(original.into()),
+        (Ok(_), Err(projection)) => Err(projection),
+        (Ok(outcome), Ok(())) => Ok(outcome),
+    }
 }
 
 #[cfg(test)]
