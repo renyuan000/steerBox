@@ -1502,6 +1502,65 @@ fn real_http_markdown_three_protocols_edit_verify_project_and_reject_replay() {
 }
 
 #[test]
+fn real_http_cancel_during_first_request_preserves_usage_and_prevents_edit() {
+    use steerbox::user_command_inbox::CommandStatus;
+
+    for protocol in PROTOCOLS {
+        let mut fixture = prepare_fixture(protocol);
+        let commands = fixture.config.commands_path();
+        let server = LocalServer::scripted_with_check(
+            vec![response(&fixture, protocol, "after\n", false)],
+            false,
+            move || {
+                // The server has read the full request but has sent no response yet.
+                let cancel = UserCommand::new(
+                    "cancel",
+                    "actor",
+                    "project",
+                    "goal",
+                    "task",
+                    "loop",
+                    CommandKind::Cancel,
+                    "cancel",
+                    json!({}),
+                )
+                .unwrap();
+                let entry = UserCommandInbox::open(commands.clone())
+                    .submit(cancel)
+                    .unwrap();
+                assert_eq!(entry.status, CommandStatus::Pending);
+            },
+        );
+        configure_http(&mut fixture, &server.endpoint);
+        let before = snapshot(&fixture.workspace);
+        let error = run_http(&fixture, protocol).unwrap_err();
+        assert!(error
+            .to_string()
+            .ends_with("cause=cancelled close_failed=false projection_failed=false"));
+        assert_request(&server.finish(), protocol);
+        assert_eq!(snapshot(&fixture.workspace), before);
+        assert!(!fixture.config.checkpoints_path().exists());
+        assert!(!fixture.config.side_effects_path().exists());
+        let inbox = UserCommandInbox::open(fixture.config.commands_path());
+        assert_eq!(
+            inbox.latest("cancel").unwrap().status,
+            CommandStatus::Applied
+        );
+        let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+        let calls = store.read_all().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(store.read_failures().unwrap().is_empty());
+        assert_eq!(
+            (calls[0].input_tokens, calls[0].output_tokens),
+            (Some(3), Some(2))
+        );
+        assert_eq!(calls[0].tool_call_count, 0);
+        assert_eq!(calls[0].verification_status, "not_run");
+        assert_state(&fixture, LoopStatus::Cancelled, false);
+    }
+}
+
+#[test]
 fn real_http_incomplete_markdown_action_never_mutates_or_retries() {
     for protocol in PROTOCOLS {
         let mut fixture = prepare_fixture(protocol);
