@@ -489,6 +489,125 @@ mod strict_budget_recovery {
         check_both(String::clear, RecoveryVerdict::PendingAudit);
     }
 
+    fn assess_events(
+        edit: impl FnOnce(&mut Vec<steerbox::domain::EventEnvelope>),
+    ) -> RecoveryVerdict {
+        let (directory, mut controller) = mixed_budget_run();
+        let [success, failure, _, _] = ModelCallStore::storage_paths_for(directory.model_calls());
+        let paths = RecoveryInputPaths::events_only(directory.events())
+            .with_source(RecoverySource::ModelCalls, success)
+            .with_source(RecoverySource::ModelFailures, failure);
+        let mut events = EventLog::open(directory.events())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        edit(&mut events);
+        let mut history = Vec::new();
+        for (index, event) in events.iter_mut().enumerate() {
+            event.sequence_no = Some(index as u64 + 1);
+            serde_json::to_writer(&mut history, event).unwrap();
+            history.push(b'\n');
+        }
+        fs::write(directory.events(), history).unwrap();
+        let result = controller
+            .capture_recovery_input(&paths)
+            .unwrap()
+            .assess(&paths);
+        assert!(!result.resume_authorized);
+        assert!(!result.complete_recovery_coverage);
+        result.verdict
+    }
+
+    #[test]
+    fn missing_model_terminal_requires_audit() {
+        for kind in ["model_call_completed", "model_call_failed"] {
+            assert_eq!(
+                assess_events(|events| events.retain(|e| e.event_type != kind)),
+                RecoveryVerdict::PendingAudit
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_identity_must_agree_with_step_and_journal() {
+        for field in [
+            "model_id",
+            "provider_id",
+            "endpoint_id",
+            "resolved_prompt_pack_id",
+            "event_id",
+        ] {
+            let verdict = assess_events(|events| {
+                let end = events
+                    .iter_mut()
+                    .find(|e| e.event_type == "model_call_completed")
+                    .unwrap();
+                if field == "event_id" {
+                    end.event_id = "other:model_completed".into();
+                } else {
+                    end.payload[field] = json!("other");
+                }
+            });
+            assert_eq!(verdict, RecoveryVerdict::InconsistentState, "{field}");
+        }
+    }
+
+    #[test]
+    fn model_terminal_must_match_journal_kind() {
+        for (from, to) in [
+            ("model_call_completed", "model_call_failed"),
+            ("model_call_failed", "model_call_completed"),
+            ("model_call_completed", "model_call_draft_rejected"),
+        ] {
+            let verdict = assess_events(|events| {
+                events
+                    .iter_mut()
+                    .find(|e| e.event_type == from)
+                    .unwrap()
+                    .event_type = to.into();
+            });
+            assert_eq!(verdict, RecoveryVerdict::InconsistentState);
+        }
+    }
+
+    #[test]
+    fn model_terminal_must_be_unique_and_follow_start() {
+        for duplicate in [true, false] {
+            let verdict = assess_events(|events| {
+                let end = events
+                    .iter()
+                    .position(|e| e.event_type == "model_call_completed")
+                    .unwrap();
+                if duplicate {
+                    let mut extra = events[end].clone();
+                    extra.event_id.push_str(":duplicate");
+                    events.insert(end, extra);
+                } else {
+                    let start = events
+                        .iter()
+                        .position(|e| e.event_type == "model_call_started")
+                        .unwrap();
+                    events.swap(start, end);
+                }
+            });
+            assert_eq!(verdict, RecoveryVerdict::InconsistentState);
+        }
+    }
+
+    #[test]
+    fn audit_failure_after_success_is_pending_not_provider_failure() {
+        let verdict = assess_events(|events| {
+            let end = events
+                .iter_mut()
+                .find(|e| e.event_type == "model_call_completed")
+                .unwrap();
+            end.event_type = "model_call_failed".into();
+            end.event_id = "success:audit_failed".into();
+            end.payload["audit_failure"] = json!(true);
+        });
+        assert_eq!(verdict, RecoveryVerdict::PendingAudit);
+    }
+
     fn assess_limits(starts: [u64; 2], limit: u64) -> RecoveryVerdict {
         use std::os::unix::fs::PermissionsExt;
         use steerbox::recovery_input::RecoveryInput;

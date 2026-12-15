@@ -104,10 +104,22 @@ pub(super) fn scan(
                             record
                                 .validate()
                                 .map_err(|_| RecoveryInputError::InvalidRecord)?;
+                            let terminal = if record.error_class.as_deref()
+                                == Some("markdown_draft_rejected")
+                            {
+                                consistent &= record.verification_status == "not_run"
+                                    && record.tool_call_count == 0;
+                                "model_call_draft_rejected"
+                            } else {
+                                "model_call_completed"
+                            };
                             consistent &= calls
                                 .insert(
                                     record.model_call_id,
                                     Usage {
+                                        terminal,
+                                        provider: record.provider_id,
+                                        endpoint: record.endpoint_id,
                                         task: record.task_run_id,
                                         model: record.model_id,
                                         route: record.route_decision_id,
@@ -130,6 +142,9 @@ pub(super) fn scan(
                                 .insert(
                                     record.model_call_id,
                                     Usage {
+                                        terminal: "model_call_failed",
+                                        provider: record.provider_id,
+                                        endpoint: record.endpoint_id,
                                         task: record.task_run_id,
                                         model: record.model_id,
                                         route: record.route_decision_id,
@@ -210,12 +225,90 @@ pub(super) fn scan(
 }
 
 struct Usage {
+    terminal: &'static str,
+    provider: String,
+    endpoint: String,
     task: String,
     model: String,
     route: String,
     pack: String,
     input: Option<u64>,
     output: Option<u64>,
+}
+
+fn same_call_context(a: &EventEnvelope, b: &EventEnvelope) -> bool {
+    a.loop_run_id == b.loop_run_id
+        && a.task_run_id == b.task_run_id
+        && a.attempt_id == b.attempt_id
+        && a.goal_id == b.goal_id
+        && a.project_id == b.project_id
+}
+
+fn terminal_matches(
+    start: &EventEnvelope,
+    end: &EventEnvelope,
+    history: &[EventEnvelope],
+    row: Option<&Usage>,
+) -> bool {
+    let Some(step) = start
+        .event_id
+        .strip_suffix(":model_started")
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return false;
+    };
+    let suffix = match end.event_type.as_str() {
+        "model_call_completed" => ":model_completed",
+        "model_call_failed" if end.payload["audit_failure"] == true => ":audit_failed",
+        "model_call_failed" => ":model_failed",
+        "model_call_draft_rejected" => {
+            let Some(seq) = end.payload["draft_rejection_sequence"].as_u64() else {
+                return false;
+            };
+            // scan has already verified contiguous one-based sequence numbers.
+            if Some(seq) <= start.sequence_no || Some(seq) >= end.sequence_no {
+                return false;
+            }
+            let rejection = &history[seq as usize - 1];
+            if rejection.event_type != "markdown_draft_rejected"
+                || rejection.event_id.strip_suffix(":draft_rejected") != Some(step)
+                || !same_call_context(rejection, end)
+                || !matches!(rejection.payload["missing_local_links"].as_u64(), Some(1..))
+            {
+                return false;
+            }
+            ":model_draft_rejected"
+        }
+        _ => return false,
+    };
+    if end.event_id.strip_suffix(suffix) != Some(step)
+        || !same_call_context(start, end)
+        || [start, end]
+            .iter()
+            .any(|e| e.step_id.as_deref().is_some_and(|id| id != step))
+    {
+        return false;
+    }
+    let Some(row) = row else {
+        return true;
+    };
+    for (key, value) in [
+        ("model_id", &row.model),
+        ("provider_id", &row.provider),
+        ("endpoint_id", &row.endpoint),
+        ("resolved_prompt_pack_id", &row.pack),
+    ] {
+        if end
+            .payload
+            .get(key)
+            .map_or(end.event_type != "model_call_failed", |v| {
+                v.as_str() != Some(value.as_str())
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn reconcile_budget(
@@ -258,6 +351,28 @@ fn reconcile_budget(
     } else {
         None
     };
+    let mut terminals = HashMap::new();
+    for end in history.iter().filter(|e| {
+        matches!(
+            e.event_type.as_str(),
+            "model_call_completed" | "model_call_failed" | "model_call_draft_rejected"
+        )
+    }) {
+        let parent_end = parent.filter(|p| belongs_to_loop(end, p.0));
+        if !belongs_to_loop(end, run) && parent_end.is_none() {
+            continue;
+        }
+        let Some(raw) = end.payload.get("model_call_id") else {
+            continue;
+        };
+        let Some(id) = raw.as_str().filter(|s| !s.trim().is_empty()) else {
+            return false;
+        };
+        if parent_end.is_some_and(|p| end.sequence_no >= p.3) || terminals.insert(id, end).is_some()
+        {
+            return false;
+        }
+    }
     let mut starts = HashSet::new();
     let mut unrelated = HashSet::new();
     let mut settlements = budget.into_iter().flat_map(|b| b.records());
@@ -333,6 +448,32 @@ fn reconcile_budget(
                     .checked_add(usage.output_tokens()?)
             });
         }
+        if let Some(end) = terminals.remove(id) {
+            if end.sequence_no <= event.sequence_no
+                || !terminal_matches(event, end, history, calls.get(id))
+                || end.payload["route_decision_id"] != payload["route_decision_id"]
+                || end
+                    .payload
+                    .get("audit_failure")
+                    .is_some_and(|v| !v.is_boolean())
+            {
+                return false;
+            }
+            if end.payload["audit_failure"] == true {
+                if end.event_type != "model_call_failed" || !end.event_id.ends_with(":audit_failed")
+                {
+                    return false;
+                }
+                *pending = true;
+            } else if calls
+                .get(id)
+                .is_some_and(|row| row.terminal != end.event_type)
+            {
+                return false;
+            }
+        } else {
+            *pending = true;
+        }
         let Some(row) = calls.get(id) else {
             parent_missing |= !local;
             *pending = true;
@@ -362,7 +503,8 @@ fn reconcile_budget(
     if parent.is_some_and(|p| !parent_seen || (!parent_missing && inherited != p.2)) {
         return false;
     }
-    starts.is_disjoint(&unrelated)
+    terminals.is_empty()
+        && starts.is_disjoint(&unrelated)
         && settlements.next().is_none()
         && calls.iter().all(|(id, row)| {
             (row.task != task && parent.is_none_or(|p| row.task != p.1))
