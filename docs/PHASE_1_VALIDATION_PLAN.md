@@ -79,6 +79,11 @@ STEERBOX_INBOX_PERF=1 cargo test --offline --locked --jobs 2 --release --test us
 和恢复事件匹配尚未测量。默认测试只用 100 行，另测同 ID 后一行改变目标时旧记录不复活、
 坏尾行仍返回原始物理行号。
 
+另有单命令入口回归（`68467de`）。`submit`、`update_status` 和 `latest` 在锁内读到
+文件末尾，只保留目标命令最后一条匹配。测试
+`single_command_operations_reject_malformed_tail_without_appending` 验证损坏尾行时
+拒绝操作且不追加记录。上表不包含这三个入口的耗时。
+
 ## 中转计量与历史报价验收
 
 2026-12-13 最终组合工作树使用 `CARGO_TARGET_DIR=/tmp/steerbox-r02-target cargo test --locked --offline --jobs 2 --quiet`，
