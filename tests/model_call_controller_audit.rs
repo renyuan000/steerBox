@@ -4082,6 +4082,8 @@ fn anthropic_parse_failure_preserves_partial_usage_and_filters_finish_before_aud
 
 #[test]
 fn parsed_wire_failure_audit_write_error_cannot_trigger_a_second_call() {
+    use steerbox::reported_token_budget::ReportedTokenBudgetError;
+
     let directory = TestDirectory::new();
     let (pack, route) = resolved_fixture_for(
         "logical-model",
@@ -4090,9 +4092,16 @@ fn parsed_wire_failure_audit_write_error_cannot_trigger_a_second_call() {
     );
     let store = ModelCallStore::open(directory.model_calls()).unwrap();
     fs::create_dir(directory.model_calls().with_extension("failures.jsonl")).unwrap();
-    let transport = FakeTransport::with_decision_content("fixture-private-body-not-json".into());
+    // Known usage leaves the audit failure as the only token-budget blocker.
+    let transport = token_usage_transport(Some(4), Some(3), false);
     let sends = Arc::clone(&transport.sends);
-    let mut controller = controller(&directory).with_model_call_store(store);
+    let mut controller = controller_with_budget(
+        &directory,
+        vec![".".into()],
+        LoopBudget::new(2, 0, 2, 2, 0, 2, 2, 2),
+    )
+    .with_model_call_store(store);
+    controller.enable_reported_token_budget(100).unwrap();
     let result = controller.run_resolved_routed_model_step(
         &route,
         "step-audit-failure",
@@ -4116,10 +4125,30 @@ fn parsed_wire_failure_audit_write_error_cannot_trigger_a_second_call() {
             })
         },
     );
+    let Err(LoopControllerError::StopConditionAuditFailed {
+        original_error,
+        audit_error,
+    }) = result
+    else {
+        panic!("expected decision rejection and audit error, got {result:?}");
+    };
     assert!(matches!(
-        result,
-        Err(LoopControllerError::ModelCallStore(_))
+        *original_error,
+        LoopControllerError::ModelAdapter(ModelAdapterError::DecisionOutputRejected {
+            reason: DecisionOutputRejection::JsonSyntaxInvalid
+        })
     ));
+    assert!(matches!(
+        *audit_error,
+        LoopControllerError::ModelCallStore(_)
+    ));
+    let budget = controller.task_run().reported_token_budget().unwrap();
+    assert_eq!(budget.known_total_tokens(), 7);
+    assert_eq!(budget.records().len(), 1);
+    assert_eq!(
+        budget.check_send("after-audit-failure"),
+        Err(ReportedTokenBudgetError::AuditFailure)
+    );
     assert_eq!(sends.lock().unwrap().len(), 1);
     assert_eq!(controller.task_run().attempts.len(), 1);
     assert_eq!(controller.budget().model_calls_used, 1);
@@ -4140,16 +4169,25 @@ fn parsed_wire_failure_audit_write_error_cannot_trigger_a_second_call() {
 
 #[test]
 fn provider_failure_audit_write_failure_is_fail_closed() {
+    use steerbox::provider_adapter::ProviderErrorClass;
+    use steerbox::reported_token_budget::ReportedTokenBudgetError;
+
     let directory = TestDirectory::new();
     let (pack, route) = resolved_fixture();
     let model_call_path = directory.model_calls();
     fs::create_dir(model_call_path.with_extension("failures.jsonl"))
         .expect("failure log directory fixture creates");
-    let mut controller = controller(&directory).with_model_call_store(
-        ModelCallStore::open(&model_call_path).expect("model call store opens"),
-    );
+    let mut controller = controller_with_budget(
+        &directory,
+        vec![".".into()],
+        LoopBudget::new(2, 0, 2, 1, 0, 2, 2, 2),
+    )
+    .with_model_call_store(ModelCallStore::open(&model_call_path).expect("model call store opens"));
+    controller.enable_reported_token_budget(100).unwrap();
+    let transport = FakeTransport::failing();
+    let sends = Arc::clone(&transport.sends);
     let adapter = ProviderModelAdapter::new(
-        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, FakeTransport::failing()),
+        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
         None,
     );
 
@@ -4169,7 +4207,39 @@ fn provider_failure_audit_write_failure_is_fail_closed() {
             "step-audit-provider-failure-store-error",
         )
         .expect_err("failure audit write error must fail closed");
-    assert!(matches!(error, LoopControllerError::ModelCallStore(_)));
+    let LoopControllerError::StopConditionAuditFailed {
+        original_error,
+        audit_error,
+    } = error
+    else {
+        panic!("expected transport and audit errors, got {error:?}");
+    };
+    assert!(matches!(
+        *original_error,
+        LoopControllerError::ModelAdapter(ModelAdapterError::Provider {
+            class: ProviderErrorClass::Transport
+        })
+    ));
+    assert!(matches!(
+        *audit_error,
+        LoopControllerError::ModelCallStore(_)
+    ));
+    // The earlier unknown-usage block must survive the subsequent audit failure.
+    assert!(matches!(
+        controller.run_resolved_model_step(
+            &adapter,
+            token_budget_request(&pack, "after-provider-audit-failure"),
+            &pack,
+            &route,
+            "after-provider-audit-failure",
+        ),
+        Err(LoopControllerError::ReportedTokenBudget(
+            ReportedTokenBudgetError::UnknownUsage
+        ))
+    ));
+    assert_eq!(sends.lock().unwrap().len(), 1);
+    assert_eq!(controller.budget().model_calls_used, 1);
+    assert_eq!(controller.budget().steps_used, 1);
 
     let events = EventLog::open(directory.events())
         .expect("event log reopens")
@@ -5295,7 +5365,20 @@ fn goal_model_allowlist_failed_close_audit_prevents_resend_after_log_repair() {
                 primary_transport.clone(),
             ))
         });
-    assert!(matches!(result, Err(LoopControllerError::EventLog(_))));
+    let Err(LoopControllerError::StopConditionAuditFailed {
+        original_error,
+        audit_error,
+    }) = result
+    else {
+        panic!("expected transport and close audit errors, got {result:?}");
+    };
+    assert!(matches!(
+        *original_error,
+        LoopControllerError::ModelAdapter(ModelAdapterError::Provider {
+            class: steerbox::provider_adapter::ProviderErrorClass::Transport
+        })
+    ));
+    assert!(matches!(*audit_error, LoopControllerError::EventLog(_)));
     assert_eq!(resolved_models, vec!["logical-model"]);
     assert_eq!(primary_sends.lock().unwrap().len(), 1);
     assert_eq!(controller.status(), steerbox::domain::LoopStatus::Failed);
@@ -6600,6 +6683,7 @@ mod routed_stage_audit {
         AttemptBudget,
         StepBudget,
         FallbackSelected,
+        NonRetryableClose,
     }
 
     #[derive(Clone)]
@@ -6649,6 +6733,64 @@ mod routed_stage_audit {
         assert_stage_failure(Branch::FallbackSelected);
     }
 
+    #[test]
+    fn upgrade_close_preserves_provider_and_failure_store_diagnostics() {
+        let directory = TestDirectory::new();
+        let store = ModelCallStore::open(directory.model_calls()).unwrap();
+        fs::create_dir(directory.model_calls().with_extension("failures.jsonl")).unwrap();
+        let mut controller =
+            upgrade_controller(&directory, LoopBudget::new(2, 0, 2, 2, 0, 2, 2, 2))
+                .with_model_call_store(store)
+                .with_progress_sink(BlockStageAudit {
+                    events: directory.events(),
+                    saved_events: directory.path.join("upgrade-before-close.jsonl"),
+                });
+        let transport = FakeTransport::failing();
+        let sends = transport.sends.clone();
+        let error = controller
+            .run_resolved_upgrade_model_step(
+                primary_upgrade_candidate(&effect_upgrade_config(true), transport),
+                "step-upgrade",
+                |_| panic!("failed response cannot be evaluated"),
+                |_, _| panic!("failed audit cannot upgrade"),
+            )
+            .unwrap_err();
+        let LoopControllerError::StopConditionAuditFailed {
+            original_error,
+            audit_error,
+        } = error
+        else {
+            panic!("missing upgrade close context: {error:?}");
+        };
+        assert!(matches!(*audit_error, LoopControllerError::EventLog(_)));
+        let LoopControllerError::StopConditionAuditFailed {
+            original_error,
+            audit_error,
+        } = *original_error
+        else {
+            panic!("missing failure store context");
+        };
+        assert!(matches!(
+            *audit_error,
+            LoopControllerError::ModelCallStore(_)
+        ));
+        assert!(matches!(
+            *original_error,
+            LoopControllerError::ModelAdapter(ModelAdapterError::Provider {
+                class: ProviderErrorClass::Transport
+            })
+        ));
+        assert_eq!(controller.status(), LoopStatus::Failed);
+        assert_eq!(controller.task_run().status, TaskRunStatus::Failed);
+        assert_eq!(controller.task_run().attempts.len(), 1);
+        assert_eq!(sends.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn non_retryable_decision_rejection_preserves_original_and_close_audit_errors() {
+        assert_stage_failure(Branch::NonRetryableClose);
+    }
+
     fn assert_stage_failure(branch: Branch) {
         let directory = TestDirectory::new();
         let blocker = BlockStageAudit {
@@ -6663,7 +6805,11 @@ mod routed_stage_audit {
         let (primary_pack, route) = resolved_fixture_for("logical-model", "route-primary", chain);
         let (backup_pack, backup_route) =
             resolved_fixture_for("backup-model", "route-backup", vec![]);
-        let primary = FakeTransport::failing();
+        let primary = if branch == Branch::NonRetryableClose {
+            FakeTransport::with_decision_content("fixture-private-body-not-json".into())
+        } else {
+            FakeTransport::failing()
+        };
         let backup = FakeTransport::valid();
         let steps = if branch == Branch::StepBudget { 1 } else { 2 };
         let attempts = if branch == Branch::AttemptBudget {
@@ -6727,6 +6873,11 @@ mod routed_stage_audit {
                 ) | (
                     Branch::StepBudget,
                     LoopControllerError::BudgetExhausted(BudgetKind::Steps)
+                ) | (
+                    Branch::NonRetryableClose,
+                    LoopControllerError::ModelAdapter(ModelAdapterError::DecisionOutputRejected {
+                        reason: DecisionOutputRejection::JsonSyntaxInvalid
+                    })
                 )
             ),
             "{branch:?}: unexpected original error {original_error:?}"
@@ -6785,7 +6936,12 @@ mod routed_stage_audit {
         let failures = store.read_failures().unwrap();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].model_id, "logical-model");
-        assert_eq!(failures[0].failure_class, "transport");
+        if branch == Branch::NonRetryableClose {
+            assert_eq!(failures[0].failure_stage, "provider_response");
+            assert_eq!(failures[0].failure_class, "response_unmappable");
+        } else {
+            assert_eq!(failures[0].failure_class, "transport");
+        }
         let events = EventLog::open(directory.events())
             .unwrap()
             .read_all()

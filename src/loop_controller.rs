@@ -206,6 +206,10 @@ impl LoopControllerError {
                 BudgetKind::VerificationFailures => "loop budget exhausted: VerificationFailures",
             },
             Self::ModelAdapter(ModelAdapterError::Provider { .. }) => "model provider failed",
+            Self::ModelAdapter(ModelAdapterError::DecisionOutputRejected { .. }) => {
+                "model decision rejected"
+            }
+            Self::ModelCallStore(_) => "model call store failed",
             Self::TaskRun(AttemptLineageError::AttemptBudgetExhausted) => {
                 "attempt budget exhausted"
             }
@@ -1746,10 +1750,15 @@ impl ReadOnlyLoopController {
             evaluate,
             resolve_upgrade,
         );
-        if result.is_err() {
+        if let Err(error) = result {
             // State closure precedes the loop_failed append, so an audit or
             // progress failure cannot leave another invocation able to send.
-            self.close_failed_routed_run()?;
+            let close = self.close_failed_routed_run();
+            if matches!(error, LoopControllerError::StopConditionAuditFailed { .. }) {
+                return Err(Self::with_stop_audit_error(error, close));
+            }
+            close?;
+            return Err(error);
         }
         result
     }
@@ -2066,8 +2075,10 @@ impl ReadOnlyLoopController {
                 return result;
             };
             if !is_retryable_model_error(&error) {
-                self.close_failed_routed_run()?;
-                return Err(error);
+                return Err(Self::with_stop_audit_error(
+                    error,
+                    self.close_failed_routed_run(),
+                ));
             }
             let Some(next_candidate) = next_fallback_model(route, &attempted_models) else {
                 let context = retryable_adaptation_context(
@@ -2097,8 +2108,10 @@ impl ReadOnlyLoopController {
                     .iter()
                     .any(|allowed| allowed == next_candidate)
             {
-                self.close_failed_routed_run()?;
-                return Err(error);
+                return Err(Self::with_stop_audit_error(
+                    error,
+                    self.close_failed_routed_run(),
+                ));
             }
             let adaptation = plan_adaptation(
                 route,
@@ -2135,8 +2148,10 @@ impl ReadOnlyLoopController {
             if !self.goal.allowed_models.is_empty()
                 && !self.goal.allowed_models.contains(&fallback_model)
             {
-                self.close_failed_routed_run()?;
-                return Err(error);
+                return Err(Self::with_stop_audit_error(
+                    error,
+                    self.close_failed_routed_run(),
+                ));
             }
             let fallback_index = attempted_models.len();
             let fallback_step_id = format!("{step_id}:fallback:{fallback_index}");
@@ -2810,6 +2825,7 @@ impl ReadOnlyLoopController {
             Err(LoopControllerError::EventLog(_)
                 | LoopControllerError::EventEnvelope(_)
                 | LoopControllerError::ModelCallStore(_)
+                | LoopControllerError::StopConditionAuditFailed { .. }
                 | LoopControllerError::ModelContract(_)
                 | LoopControllerError::ToolCallStore(_)
                 | LoopControllerError::AuditStore(_)
@@ -3085,44 +3101,48 @@ impl ReadOnlyLoopController {
                     estimated_cost: None,
                 };
                 if let Err(store_error) = store.append_failure(&failure_record) {
-                    self.append_model_event(
-                        "model_call_failed",
-                        &format!("{step_id}:audit_failed"),
-                        json!({
-                            "error": redact_audit_text(&store_error.to_string()),
-                            "route_decision_id": route.route_decision_id,
-                            "model_call_id": model_call_id,
-                            "audit_failure": true,
-                        }),
-                    )?;
-                    append_step_event(
-                        &mut self.event_log,
-                        &self.goal,
-                        &self.loop_run,
-                        &step,
-                        "step_failed",
-                        &format!("{step_id}:step_audit_failed"),
-                        json!({
-                            "summary": redact_audit_text(&store_error.to_string()),
-                            "audit_failure": true,
-                        }),
-                        self.task_run.current_attempt_id.clone(),
-                    )?;
-                    self.report_progress(
-                        ProgressSubject::Model,
-                        model_progress_id.clone(),
-                        ProgressStatus::Failed,
-                        Some("model audit failed"),
-                        None,
-                    )?;
-                    self.report_progress(
-                        ProgressSubject::Step,
-                        step.step_id.clone(),
-                        ProgressStatus::Failed,
-                        Some("step failed"),
-                        None,
-                    )?;
-                    return Err(LoopControllerError::ModelCallStore(store_error));
+                    // A second audit failure must not erase either original cause.
+                    let report = (|| {
+                        self.append_model_event(
+                            "model_call_failed",
+                            &format!("{step_id}:audit_failed"),
+                            json!({
+                                "error": redact_audit_text(&store_error.to_string()),
+                                "route_decision_id": route.route_decision_id,
+                                "model_call_id": model_call_id,
+                                "audit_failure": true,
+                            }),
+                        )?;
+                        append_step_event(
+                            &mut self.event_log,
+                            &self.goal,
+                            &self.loop_run,
+                            &step,
+                            "step_failed",
+                            &format!("{step_id}:step_audit_failed"),
+                            json!({
+                                "summary": redact_audit_text(&store_error.to_string()),
+                                "audit_failure": true,
+                            }),
+                            self.task_run.current_attempt_id.clone(),
+                        )?;
+                        self.report_progress(
+                            ProgressSubject::Model,
+                            model_progress_id.clone(),
+                            ProgressStatus::Failed,
+                            Some("model audit failed"),
+                            None,
+                        )?;
+                        self.report_progress(
+                            ProgressSubject::Step,
+                            step.step_id.clone(),
+                            ProgressStatus::Failed,
+                            Some("step failed"),
+                            None,
+                        )
+                    })();
+                    let failed = Self::with_stop_audit_error(error.into(), Err(store_error.into()));
+                    return Err(Self::with_stop_audit_error(failed, report));
                 }
                 self.append_model_event(
                     "model_call_failed",
