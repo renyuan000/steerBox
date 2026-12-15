@@ -223,6 +223,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 .map_err(|error| format!("invalid payload JSON: {error}"))?;
             let config = RuntimeConfig::load(config_path)?;
             let mut log = EventLog::open(config.events_path())?;
+            let _writer = log.try_run_writer()?;
             let event = EventEnvelope::new(
                 aggregate_type,
                 event_id,
@@ -500,7 +501,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             let observation = args.next().ok_or("missing observation")?;
             let config = RuntimeConfig::load(config_path)?;
             check_repair_reservations(&config.events_path(), &loop_run_id, &task_run_id)?;
-            let log = EventLog::open(config.events_path())?;
+            let mut log = EventLog::open(config.events_path())?;
+            let _writer = log.try_run_writer()?;
+            check_repair_reservations(log.path(), &loop_run_id, &task_run_id)?;
             let event_project_id = project_id.clone();
             let goal = GoalContract::new(
                 goal_id,
@@ -600,7 +603,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 .unwrap_or_else(|| "local fixture response".into());
             let config = RuntimeConfig::load(config_path)?;
             check_repair_reservations(&config.events_path(), &loop_run_id, &task_run_id)?;
-            let log = EventLog::open(config.events_path())?;
+            let mut log = EventLog::open(config.events_path())?;
+            let _writer = log.try_run_writer()?;
+            check_repair_reservations(log.path(), &loop_run_id, &task_run_id)?;
             let trace_goal_id = goal_id.clone();
             let trace_loop_run_id = loop_run_id.clone();
             let goal = GoalContract::new(
@@ -715,6 +720,8 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             let config = RuntimeConfig::load(config_path)?;
             check_repair_reservations(&config.events_path(), &loop_run_id, &task_run_id)?;
             let mut log = EventLog::open(config.events_path())?;
+            let _writer = log.try_run_writer()?;
+            check_repair_reservations(log.path(), &loop_run_id, &task_run_id)?;
             let mut goal = GoalContract::new(
                 goal_id.clone(),
                 project_id.clone(),

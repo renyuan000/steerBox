@@ -343,7 +343,11 @@ fn run_with(
         )
         .map_err(|_| SCOPE_FAILED)?;
     validate_separation(&args.workspace, &events_path).map_err(|_| SCOPE_FAILED)?;
-    let events = EventLog::open(&events_path).map_err(|_| EXECUTION_FAILED)?;
+    let mut events = EventLog::open(&events_path).map_err(|_| EXECUTION_FAILED)?;
+    let _writer = events.try_run_writer().map_err(|error| match error {
+        steerbox::event_log::EventLogError::WriterBusy => "runtime writer busy",
+        _ => EXECUTION_FAILED,
+    })?;
     let calls = ModelCallStore::open(config.model_calls_path()).map_err(|_| EXECUTION_FAILED)?;
     revalidate(&paths, &args.workspace, &events_path).map_err(|_| EXECUTION_FAILED)?;
     let prepared = if let Some((parent_loop, parent_task)) = args.repair {

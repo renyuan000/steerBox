@@ -8,6 +8,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum EventLogError {
+    #[error("runtime writer busy")]
+    WriterBusy,
     #[error("event log I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("event log line {line} is invalid JSON: {source}")]
@@ -23,9 +25,41 @@ pub struct EventLog {
     path: PathBuf,
     next_sequence: u64,
     uncertain_append: bool,
+    writer: Option<RunWriter>,
+}
+
+/// Kept by both the active log and its caller through projection persistence.
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct RunWriter {
+    _file: std::sync::Arc<File>,
 }
 
 impl EventLog {
+    pub fn try_run_writer(&mut self) -> Result<RunWriter, EventLogError> {
+        if let Some(writer) = &self.writer {
+            return Ok(writer.clone());
+        }
+        let file = self
+            .open_history()?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => EventLogError::WriterBusy,
+            std::fs::TryLockError::Error(error) => EventLogError::Io(error),
+        })?;
+        // Another run may have completed since this log was opened.
+        let fresh = Self::open(&self.path)?;
+        if fresh.next_sequence < self.next_sequence {
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+        }
+        let writer = RunWriter {
+            _file: std::sync::Arc::new(file),
+        };
+        self.next_sequence = fresh.next_sequence;
+        self.writer = Some(writer.clone());
+        Ok(writer)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EventLogError> {
         Self::open_with_access(path.as_ref(), false)
     }
@@ -107,6 +141,7 @@ impl EventLog {
             path,
             next_sequence,
             uncertain_append: false,
+            writer: None,
         })
     }
 
@@ -498,6 +533,7 @@ mod tests {
             path: PathBuf::new(),
             next_sequence: 7,
             uncertain_append: false,
+            writer: None,
         };
         let mut probe = AppendProbe::default();
         let calls = probe.calls.clone();
@@ -530,6 +566,7 @@ mod tests {
                 path: PathBuf::new(),
                 next_sequence: 7,
                 uncertain_append: false,
+                writer: None,
             };
             let mut probe = AppendProbe {
                 write_limit: write_failure.then_some(1),
@@ -563,6 +600,7 @@ mod tests {
             path: PathBuf::new(),
             next_sequence: 7,
             uncertain_append: false,
+            writer: None,
         };
         let mut probe = AppendProbe::default();
         let calls = probe.calls.clone();

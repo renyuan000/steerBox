@@ -203,7 +203,8 @@ EventLog/ModelCall/Checkpoint/SideEffect 审计和 State 投影；使用合成 b
 即使进程在启动事件前退出，普通供应商运行也会拒绝复用已领取的子 Loop 或
 TaskRun ID。只有确认是独立的新任务时才使用新身份，换 ID 不解除父任务的修正限制。
 供应商执行入口以及 `loop readonly`、`loop fixture`、`dev markdown` 都会在启动前检查领取标记。
-这不是普通运行与修正之间的全局写锁，仍需避免其他写入者并发操作同一项目。
+同一事件日志上的普通供应商运行和修正互斥，竞争时返回 `runtime writer busy`。
+不同日志或外部程序仍能并发修改工作区，应避免同时写入同一目标。
 
 ## 查询执行结果
 

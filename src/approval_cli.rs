@@ -133,9 +133,11 @@ fn run_with(
             model.model_id
         ));
     }
+    let mut events = EventLog::open(config.events_path())?;
+    let _writer = events.try_run_writer()?;
     let result = execute(
         prepared,
-        EventLog::open(config.events_path())?,
+        events,
         ModelCallStore::open(config.model_calls_path())?,
     );
     // These failures precede identity validation or reject an existing run.

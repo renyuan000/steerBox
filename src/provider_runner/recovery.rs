@@ -120,6 +120,7 @@ impl ForegroundRecoveryProviderRun {
     {
         let deadline = Instant::now() + self.total_timeout;
         let Self { inner, config, .. } = self;
+        let events = lock_run(events)?;
         reject_reused_run_identity(&events, &model_calls, &inner.request)?;
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         let tool_calls = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;

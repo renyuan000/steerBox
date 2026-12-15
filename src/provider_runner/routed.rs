@@ -123,6 +123,7 @@ impl ForegroundRoutedProviderRun {
         let entry = primary.route.clone();
         let limit = primary.reported_token_limit;
         let request = &primary.request;
+        let events = lock_run(events)?;
         reject_reused_run_identity(&events, &calls, request)?;
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         let tools = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;

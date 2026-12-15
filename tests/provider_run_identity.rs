@@ -533,6 +533,59 @@ fn identity_guard_precedes_disabled_zero_and_positive_token_budget() {
 }
 
 #[test]
+fn ordinary_provider_writer_busy_prevents_send_until_release() {
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let mut log = EventLog::open(fixture.directory.path().join("events.jsonl")).unwrap();
+        let guard = log.try_run_writer().unwrap();
+        let before = fixture.snapshot();
+        let error = fixture.run(provider, false, "loop", "task").unwrap_err();
+        assert!(error.to_string().contains("busy"), "{provider}: {error}");
+        assert_eq!(fixture.sends.get(), 0);
+        assert_eq!(fixture.snapshot(), before);
+
+        drop(guard);
+        drop(log);
+        fixture.run(provider, false, "loop", "task").unwrap();
+        assert_eq!(fixture.sends.get(), 1);
+    }
+}
+
+#[test]
+fn ordinary_provider_writer_refreshes_stale_event_sequence_after_release() {
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join("events.jsonl");
+        let stale = EventLog::open(&path).unwrap();
+        let mut log = EventLog::open(&path).unwrap();
+        let guard = log.try_run_writer().unwrap();
+        let prior = EventEnvelope::new(
+            "loop_run",
+            "prior:started",
+            "loop_started",
+            "prior",
+            "prior",
+            json!({"status":"running"}),
+        )
+        .unwrap();
+        assert_eq!(log.append(prior).unwrap(), 1);
+        drop(guard);
+        drop(log);
+        fixture
+            .run_with_events(provider, false, "loop", "task", Some(stale))
+            .unwrap();
+        assert_eq!(fixture.sends.get(), 1);
+        let rows = EventLog::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(rows[0].event_id, "prior:started");
+        assert_eq!(rows[1].event_type, "loop_started");
+        assert_eq!(rows[1].loop_run_id.as_deref(), Some("loop"));
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row.sequence_no, Some(index as u64 + 1), "{provider}");
+        }
+    }
+}
+
+#[test]
 fn distinct_foreground_runs_share_history_and_rebuild_loop_scoped_steps() {
     for provider in ["openai-compatible", "anthropic"] {
         let fixture = Fixture::new();

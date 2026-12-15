@@ -185,6 +185,8 @@ impl BoundedReadOnlyProviderRun {
         calls: ModelCallStore,
         sink: S,
     ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
+        let events = lock_run(events)?;
+        self.preflight(&events, &calls)?;
         let tools = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         let request = &self.inner.request;

@@ -17,6 +17,7 @@ foreground 在协议校验之后、工具日志打开与 controller 启动之前
 | 任意 EventEnvelope | 顶层 `loop_run_id` 或 `task_run_id` 与请求对应身份相同 |
 | 明确类型的事件聚合 | `aggregate_type=loop_run/task_run` 且 `aggregate_id` 与对应身份相同，即使可选 lineage 字段为空 |
 | 成功或失败 ModelCallRecord | `task_run_id` 相同，或 `model_call_id` 精确等于下一次 `call-{loop_run_id}-step-1` |
+| 写后修正领取文件 | 子 Loop 或子 TaskRun 已占用，即使尚无启动事件 |
 
 不按完成态过滤事件：只有 started 的中断残留也必须拒绝。不从 payload、event ID、correlation ID 或字符串前缀猜身份；其他类型聚合的同名 ID 不构成冲突。
 
@@ -31,9 +32,18 @@ foreground 在协议校验之后、工具日志打开与 controller 启动之前
 
 调用者在进入 runner 前执行的 `EventLog::open()` 仍可能先行失败，其诊断不在此 guard 的固定错误覆盖范围。协议和 Markdown 路径错误也保留既有优先级。
 
+## 运行写锁
+
+共享同一事件日志文件的供应商运行在最终检查身份前尝试独占文件锁，锁内刷新序号。
+CLI 持锁至执行和状态投影收尾。审批模型 review、本地 readonly、fixture、
+dev markdown 和 event append 参与互斥。竞争时返回 `runtime writer busy`，
+不排队、不自动重发。用户命令提交和查询无需运行写锁。
+进程退出释放临时锁，不释放持久化修正领取文件。
+
 ## 明确不保证的边界
 
-- EventLog 没有跨进程原子身份认领；检查与启动之间存在 TOCTOU。ModelCallStore 的单次读取锁不覆盖整个运行。
+- 该锁只协调使用同一文件并遵守加锁协议的入口。直接调用底层 append、替换日志文件、
+  不同日志共用同一工作区均不受保护。身份检查不等于持久化的全局原子认领。
 - 删除、截断、更换路径或丢失日志会失去历史证据；仅保留孤立 tool/checkpoint/trace/side-effect 文件不在本片检查范围。可信调用者必须保留原日志集合。
 - provider 已发送、审计未落盘时崩溃，远端是否执行或计费仍未知；不得把缺少完成记录当成可安全自动重发的依据。
 - 每次 runner 仍新建 TaskRun，本片不恢复 TaskRun/Attempt/位置或累计预算，不提供跨运行 token 配额。

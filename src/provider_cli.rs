@@ -179,7 +179,8 @@ fn run_with(
     let args = parse(args)?;
     let config = RuntimeConfig::load(&args.config_path)?;
     let prepared = prepare(&config, &args)?;
-    let events = EventLog::open(config.events_path())?;
+    let mut events = EventLog::open(config.events_path())?;
+    let _writer = events.try_run_writer()?;
     let calls = ModelCallStore::open(config.model_calls_path())?;
     let result = execute(prepared, args.credentials, events, calls);
     let projection = (|| -> Result<(), Box<dyn Error>> {

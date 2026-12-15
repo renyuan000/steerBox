@@ -81,6 +81,8 @@ pub enum ProviderRunError {
     Cancelled,
     #[error("provider run history could not be checked safely")]
     RunHistoryUnavailable,
+    #[error("runtime writer busy")]
+    WriterBusy,
     #[error("bounded Markdown run did not reach a completed decision")]
     IncompleteMarkdownRun,
     /// The Markdown run failed and its single terminal close attempt also failed.
@@ -600,6 +602,7 @@ impl ForegroundProviderRun {
         ) {
             return Err(ProviderRunError::UnsupportedProtocol);
         }
+        let events = lock_run(events)?;
         reject_reused_run_identity(&events, &model_calls, &self.request)?;
         let adapter = self.profile.build_openai_adapter(transport)?;
         let request = self.request;
@@ -666,6 +669,7 @@ impl ForegroundProviderRun {
         if self.profile.endpoint_protocol != ANTHROPIC_MESSAGES_PROTOCOL {
             return Err(ProviderRunError::UnsupportedProtocol);
         }
+        let events = lock_run(events)?;
         reject_reused_run_identity(&events, &model_calls, &self.request)?;
         let request = self.request;
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
@@ -764,6 +768,7 @@ impl ForegroundUpgradeProviderRun {
         evaluate: E,
     ) -> Result<ProviderRunOutcome, ProviderRunError> {
         let Self { inner, config } = self;
+        let events = lock_run(events)?;
         reject_reused_run_identity(&events, &model_calls, &inner.request)?;
         let transport = Rc::new(transport);
         let request = inner.request;
@@ -1339,6 +1344,7 @@ impl BoundedMarkdownProviderRun {
         let snapshot_root = events.path().with_file_name("markdown-snapshots");
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         paths.revalidate()?;
+        let events = lock_run(events)?;
         reject_reused_run_identity(&events, &model_calls, &inner.request)?;
         let inherited = if let Some((config, parent_loop, parent_task)) = repair {
             if feedback.is_some()
@@ -1734,12 +1740,20 @@ fn claim_markdown_repair(
     Ok(())
 }
 
+fn lock_run(mut events: EventLog) -> Result<EventLog, ProviderRunError> {
+    let _writer = events.try_run_writer().map_err(|error| match error {
+        crate::event_log::EventLogError::WriterBusy => ProviderRunError::WriterBusy,
+        _ => ProviderRunError::RunHistoryUnavailable,
+    })?;
+    Ok(events)
+}
+
 fn reject_reused_run_identity(
     events: &EventLog,
     model_calls: &ModelCallStore,
     request: &ProviderRunRequest,
 ) -> Result<(), ProviderRunError> {
-    // Reject serial reuse; concurrent checks and controller start can still race.
+    // Preliminary checks are repeated under the writer lock before startup.
     let event_match = events
         .contains_run_identity(&request.loop_run_id, &request.task_run_id)
         .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
