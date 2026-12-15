@@ -1973,6 +1973,158 @@ fn list_returns_one_record_per_started_execution_and_ignores_unbound_events() {
 }
 
 #[test]
+fn interleaved_executions_preserve_binding_precedence_and_snapshot_order() {
+    let start = |seq, id: &str, run: &str| {
+        event(
+            seq,
+            id,
+            "loop_started",
+            "loop_run",
+            run,
+            json!({"goal_id":format!("goal-{run}"), "task_run_id":format!("task-{run}")}),
+        )
+    };
+    let mut a = start(2, "start-a", "a");
+    a.project_id = None;
+    let mut top = event(
+        30,
+        "top-a",
+        "diagnostic",
+        "loop_run",
+        "b",
+        json!({"loop_run_id":"b"}),
+    );
+    top.loop_run_id = Some("a".into());
+    top.project_id = Some("project-a".into());
+    let mut payload = event(
+        40,
+        "payload-b",
+        "diagnostic",
+        "loop_run",
+        "a",
+        json!({"loop_run_id":"b"}),
+    );
+    payload.project_id = Some("later-project".into());
+    let mut orphan = event(99, "orphan", "diagnostic", "loop_run", "a", json!({}));
+    orphan.loop_run_id = Some("never-started".into());
+    let events = [
+        start(1, "start-b", "b"),
+        a,
+        top,
+        payload,
+        orphan,
+        event(5, "tail-a", "diagnostic", "loop_run", "a", json!({})),
+        event(6, "tail-b", "diagnostic", "loop_run", "b", json!({})),
+    ];
+    let query = ExecutionQuery::from_events(&events).unwrap();
+    let records = query.list();
+    assert_eq!(records.len(), 2);
+    for (index, run, project, maximum, ids) in [
+        (0, "a", "project-a", 30, ["start-a", "top-a", "tail-a"]),
+        (1, "b", "project-1", 40, ["start-b", "payload-b", "tail-b"]),
+    ] {
+        let record = &records[index];
+        assert_eq!(record.loop_run_id, run);
+        assert_eq!(record.project_id.as_deref(), Some(project));
+        assert_eq!(record.goal_id, format!("goal-{run}"));
+        assert_eq!(record.task_run_id, format!("task-{run}"));
+        assert_eq!(record.event_count, ids.len());
+        assert_eq!(record.captured_through_sequence, Some(maximum));
+        assert_eq!(query.record(run).as_ref(), Some(record));
+        let show = query.surface_snapshot(run).unwrap();
+        assert_eq!(&show.execution, record);
+        assert_eq!(show.captured_through_seq, Some(maximum));
+        assert_eq!(show.events.len(), ids.len());
+        for (row, id) in show.events.iter().zip(ids) {
+            assert_eq!(row.loop_run_id, run);
+            assert_eq!(row.event_id, id);
+        }
+        for (offset, limit, range, more) in [
+            (0, 2, 0..2, true),
+            (1, 1, 1..2, true),
+            (1, usize::MAX, 1..3, false),
+            (2, 0, 2..2, false),
+            (3, 1, 3..3, false),
+            (usize::MAX, usize::MAX, 3..3, false),
+        ] {
+            let page = query.events_page(run, offset, limit).unwrap();
+            assert_eq!(page.loop_run_id, run);
+            assert_eq!((page.offset, page.limit), (offset, limit));
+            assert_eq!(page.total, ids.len());
+            assert_eq!(page.has_more, more);
+            assert_eq!(page.events, show.events[range]);
+        }
+    }
+    assert!(query.record("never-started").is_none());
+    assert!(query.surface_snapshot("never-started").is_none());
+    assert!(query.events_page("never-started", 0, 1).is_none());
+}
+
+#[test]
+fn history_keeps_pre_start_metadata_and_only_typed_quality_notices() {
+    let mut before = event(
+        9,
+        "before",
+        "diagnostic",
+        "loop_run",
+        "a",
+        json!({"reported_model_differs":true}),
+    );
+    before.project_id = Some("first".into());
+    let mut start = event(
+        1,
+        "start",
+        "loop_started",
+        "loop_run",
+        "a",
+        json!({"goal_id":"goal","task_run_id":"task"}),
+    );
+    start.sequence_no = None;
+    start.project_id = None;
+    let empty = ExecutionQuery::from_events(std::slice::from_ref(&start))
+        .unwrap()
+        .surface_snapshot("a")
+        .unwrap();
+    assert_eq!(empty.execution.project_id, None);
+    assert_eq!(empty.execution.captured_through_sequence, None);
+    assert_eq!(empty.captured_through_seq, None);
+
+    let mut events = vec![before, start];
+    for (id, value) in [
+        ("typed", json!(true)),
+        ("false", json!(false)),
+        ("string", json!("true")),
+    ] {
+        events.push(event(
+            events.len() as u64,
+            id,
+            "model_quality_assessed",
+            "loop_run",
+            "a",
+            json!({"reported_model_differs":value}),
+        ));
+    }
+    let query = ExecutionQuery::from_events(&events).unwrap();
+    let snapshot = query.surface_snapshot("a").unwrap();
+    assert_eq!(snapshot.execution.project_id.as_deref(), Some("first"));
+    assert_eq!(snapshot.captured_through_seq, Some(9));
+    assert_eq!(snapshot.events[0].event_id, "before");
+    assert_eq!(snapshot.events[1].sequence_no, None);
+    assert_eq!(
+        snapshot
+            .events
+            .iter()
+            .map(|row| row.reported_model_differs)
+            .collect::<Vec<_>>(),
+        [None, None, Some(true), None, None]
+    );
+    assert_eq!(
+        query.events_page("a", 0, 5).unwrap().events,
+        snapshot.events
+    );
+}
+
+#[test]
 fn query_preserves_log_only_event_surface_for_events_without_loop_binding() {
     let events = vec![
         event(

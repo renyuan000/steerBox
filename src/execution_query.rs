@@ -1,7 +1,8 @@
 use crate::domain::{EventEnvelope, LoopStatus};
 use crate::event_log::{EventLog, EventLogError};
-use crate::state_store::{LoopState, StateStore, StateStoreError};
+use crate::state_store::{StateStore, StateStoreError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 mod markdown;
@@ -81,16 +82,54 @@ pub enum ExecutionQueryError {
 /// It never returns event payloads and does not subscribe to future writes.
 #[derive(Debug, Clone)]
 pub struct ExecutionQuery {
-    events: Vec<EventEnvelope>,
-    state: StateStore,
+    snapshots: BTreeMap<String, ExecutionSurfaceSnapshot>,
 }
 
 impl ExecutionQuery {
     pub fn from_events(events: &[EventEnvelope]) -> Result<Self, ExecutionQueryError> {
-        Ok(Self {
-            events: events.to_vec(),
-            state: StateStore::rebuild(events)?,
-        })
+        let state = StateStore::rebuild(events)?;
+        let mut snapshots = BTreeMap::new();
+        for run in state.loops() {
+            let execution = ExecutionRecord {
+                loop_run_id: run.loop_run_id.clone(),
+                project_id: None,
+                goal_id: run.goal_id.clone(),
+                task_run_id: run.task_run_id.clone(),
+                status: run.status,
+                started_at: run.started_at.clone(),
+                finished_at: run.finished_at.clone(),
+                event_count: 0,
+                captured_through_sequence: None,
+            };
+            snapshots.insert(
+                run.loop_run_id.clone(),
+                ExecutionSurfaceSnapshot {
+                    execution,
+                    captured_through_seq: None,
+                    events: Vec::new(),
+                },
+            );
+        }
+        // Resolve bindings after rebuild so earlier metadata for a later start
+        // remains visible. Retain only the fields exposed by history queries.
+        for event in events {
+            let Some(snapshot) = event_loop_run_id(event).and_then(|id| snapshots.get_mut(id))
+            else {
+                continue;
+            };
+            let record = &mut snapshot.execution;
+            if record.project_id.is_none() {
+                record.project_id.clone_from(&event.project_id);
+            }
+            record.captured_through_sequence =
+                record.captured_through_sequence.max(event.sequence_no);
+            snapshot.captured_through_seq = record.captured_through_sequence;
+            snapshot
+                .events
+                .push(ExecutionEventRecord::project(&record.loop_run_id, event));
+            record.event_count = snapshot.events.len();
+        }
+        Ok(Self { snapshots })
     }
 
     pub fn from_event_log(log: &EventLog) -> Result<Self, ExecutionQueryError> {
@@ -98,28 +137,18 @@ impl ExecutionQuery {
     }
 
     pub fn list(&self) -> Vec<ExecutionRecord> {
-        self.state
-            .loops()
-            .map(|loop_state| self.record_from_state(loop_state))
+        self.snapshots
+            .values()
+            .map(|snapshot| snapshot.execution.clone())
             .collect()
     }
 
     pub fn record(&self, loop_run_id: &str) -> Option<ExecutionRecord> {
-        self.state
-            .loop_run(loop_run_id)
-            .map(|loop_state| self.record_from_state(loop_state))
+        Some(self.snapshots.get(loop_run_id)?.execution.clone())
     }
 
     pub fn surface_snapshot(&self, loop_run_id: &str) -> Option<ExecutionSurfaceSnapshot> {
-        let execution = self.record(loop_run_id)?;
-        let events = self.event_records(loop_run_id);
-        let captured_through_seq = events.iter().filter_map(|event| event.sequence_no).max();
-
-        Some(ExecutionSurfaceSnapshot {
-            execution,
-            captured_through_seq,
-            events,
-        })
+        self.snapshots.get(loop_run_id).cloned()
     }
 
     pub fn events_page(
@@ -128,8 +157,7 @@ impl ExecutionQuery {
         offset: usize,
         limit: usize,
     ) -> Option<ExecutionEventPage> {
-        self.record(loop_run_id)?;
-        let all_events = self.event_records(loop_run_id);
+        let all_events = &self.snapshots.get(loop_run_id)?.events;
         let total = all_events.len();
         let start = offset.min(total);
         let end = start.saturating_add(limit).min(total);
@@ -145,77 +173,43 @@ impl ExecutionQuery {
             events,
         })
     }
+}
 
-    fn event_records(&self, loop_run_id: &str) -> Vec<ExecutionEventRecord> {
-        self.events
-            .iter()
-            .filter(|event| event_belongs_to_loop(event, loop_run_id))
-            .map(|event| ExecutionEventRecord {
-                loop_run_id: loop_run_id.to_owned(),
-                event_id: event.event_id.clone(),
-                sequence_no: event.sequence_no,
-                event_type: event.event_type.clone(),
-                occurred_at: event.occurred_at.clone(),
-                reported_model_differs: (event.event_type == "model_quality_assessed"
-                    && event
-                        .payload
-                        .get("reported_model_differs")
-                        .and_then(|v| v.as_bool())
-                        == Some(true))
-                .then_some(true),
-                surface: if is_current_surface_event(&event.event_type) {
-                    ExecutionEventSurface::Current
-                } else {
-                    ExecutionEventSurface::LogOnly
-                },
-            })
-            .collect()
-    }
-
-    fn record_from_state(&self, loop_state: &LoopState) -> ExecutionRecord {
-        let loop_events = self
-            .events
-            .iter()
-            .filter(|event| event_belongs_to_loop(event, &loop_state.loop_run_id))
-            .collect::<Vec<_>>();
-        let project_id = loop_events
-            .iter()
-            .find_map(|event| event.project_id.clone());
-        let captured_through_sequence = loop_events
-            .iter()
-            .filter_map(|event| event.sequence_no)
-            .max();
-
-        ExecutionRecord {
-            loop_run_id: loop_state.loop_run_id.clone(),
-            project_id,
-            goal_id: loop_state.goal_id.clone(),
-            task_run_id: loop_state.task_run_id.clone(),
-            status: loop_state.status,
-            started_at: loop_state.started_at.clone(),
-            finished_at: loop_state.finished_at.clone(),
-            event_count: loop_events.len(),
-            captured_through_sequence,
+impl ExecutionEventRecord {
+    fn project(loop_run_id: &str, event: &EventEnvelope) -> Self {
+        Self {
+            loop_run_id: loop_run_id.to_owned(),
+            event_id: event.event_id.clone(),
+            sequence_no: event.sequence_no,
+            event_type: event.event_type.clone(),
+            occurred_at: event.occurred_at.clone(),
+            reported_model_differs: (event.event_type == "model_quality_assessed"
+                && event
+                    .payload
+                    .get("reported_model_differs")
+                    .and_then(|v| v.as_bool())
+                    == Some(true))
+            .then_some(true),
+            surface: if is_current_surface_event(&event.event_type) {
+                ExecutionEventSurface::Current
+            } else {
+                ExecutionEventSurface::LogOnly
+            },
         }
     }
 }
 
-fn event_loop_run_id(event: &EventEnvelope) -> Option<String> {
+fn event_loop_run_id(event: &EventEnvelope) -> Option<&str> {
     event
         .loop_run_id
-        .clone()
+        .as_deref()
         .or_else(|| {
             event
                 .payload
                 .get("loop_run_id")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
         })
-        .or_else(|| (event.aggregate_type == "loop_run").then(|| event.aggregate_id.clone()))
-}
-
-fn event_belongs_to_loop(event: &EventEnvelope, loop_run_id: &str) -> bool {
-    event_loop_run_id(event).as_deref() == Some(loop_run_id)
+        .or_else(|| (event.aggregate_type == "loop_run").then_some(event.aggregate_id.as_str()))
 }
 
 fn is_current_surface_event(event_type: &str) -> bool {
