@@ -1,5 +1,16 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-16 安装版写入复审
+
+程序和模板取自 `8ea94d1`，使用本轮[验收脚本](../scripts/verify_local_install.sh)分别运行
+`bash scripts/verify_local_install.sh --committed` 和 `bash scripts/verify_local_install.sh --release-package`。
+两种安装均返回 `local_install=passed`，后者同时返回 `release_package=passed`、`published=false`。
+本地 `dev markdown` 不提供试写模式。给 `approved` 追加 `--dry-run` 时退出码为 1，目录内容不变。
+去掉该参数后，README 内容从 `old` 变为 `new`，摘要记录 `completed` 和 `passed`。本例没有调用模型。
+
+另用可遍历的外置构建目录串行运行全量离线测试，114 组 1,972 项通过，0 失败、0 忽略。
+全量结果对应含未提交源码预检改动的工作区。安装验收不包含该改动。包 1 至 4 仍需真实服务联合验收。
+
 ## 能力全景（2026-12-15）
 
 代码基线 `a150b7c`。现在可以通过 CLI 配置第三方中转，在给定范围内执行只读任务，

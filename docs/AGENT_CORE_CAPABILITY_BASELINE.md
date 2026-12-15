@@ -73,6 +73,9 @@
 | 2026-12-15 | fb8a879（程序）、5b783e2（脚本） | 1.5 | [隔离安装验收](../scripts/verify_local_install.sh)通过。合成任务在模型发送前取消，调用记录为零，工作区不变。 | 同一取消命令重放返回 `applied`，终态收到新取消时退出码为 1。两次检查命令历史均逐字节不变。 | 尚需实测网络请求进行中的干预、并行任务隔离及跨进程恢复。 |
 | 2026-12-15 | 6ed9b52 | 1.5 | [三协议本机 HTTP 测试](../src/provider_markdown_http_tests.rs)：服务端读完首个请求、发回响应前提交取消。 | 响应返回后取消从 `Pending` 变为 `Applied`。每个协议各保留一次用量记录，工具调用为零，未写入工作区。 | 证明响应后的安全边界生效，未证明立即中断请求、免计费或真实中转的干预延迟。 |
 | 2026-12-15 | 1b0647a | 1.6 | [交付成本报表](PROVIDER_PROTOCOL_MATRIX.md#每份验收合格交付的模型成本)及[合成对账测试](../tests/task_usage_cli.rs)。 | 多次运行可归入同一委托，分母只计外部验收合格的委托。失败与取消费用照计。缺账单、缺事件、有待验收项或零成功时不给出确定单价。 | 调用方负责核实账单与验收证据。尚无真实可比样本，未据此自动切换模型。 |
+| 2026-12-16 | e2a1dfb、91855cd | 1.0、1.6 | 三协议本机回环和[历史查询回归](../tests/execution_query.rs)。 | 可解析响应中报告的模型名与请求不同时，即便决策被拒也能提示。查询只透出质量事件中的布尔差异标记。 | 无标记不保证模型相同。未证明中转实际换模、修改提示词或注入内容。 |
+| 2026-12-16 | 191a6e5 | 1.5 | [运行历史查询复测](PHASE_1_VALIDATION_PLAN.md#2026-12-16-运行历史查询v19)，1 万条合成事件，1,000 次运行。 | 已构建查询对象的列表耗时中位数从 443.86 ms 降至 0.123 ms。交错运行的事件顺序、归属和分页均有回归检查。 | 启动时仍要读取完整日志。未测端到端时延，也未验证常驻调度与恢复。 |
+| 2026-12-16 | 8ea94d1（程序） | 1.0、1.3 | [安装脚本](../scripts/verify_local_install.sh)分别验证提交快照调试版和解包后的发布版。 | 本地 `dev markdown` 误传 `approved --dry-run` 时拒绝且项目内容不变。去掉多余参数后核对 README 字节、运行完成和验证通过。 | 调用者指定修改内容，无模型参与。自主定位、修改源码及根据测试结果纠错仍待验证。 |
 
 在仓库根目录依次复测验证结果、本地读取、安装版取消、在途取消和交付成本。安装脚本从当前提交构建临时安装版。
 
@@ -80,6 +83,8 @@
 cargo test --offline --locked --test model_call_controller_audit --test loop_model_routing --test controller_snapshot_integration -- --test-threads=1
 cargo test --offline --locked --test tool_executor
 bash scripts/verify_local_install.sh --committed
+bash scripts/verify_local_install.sh --release-package
+cargo test --offline --locked --test execution_query --test runtime_cli
 cargo test --offline --locked --bin steerbox real_http_cancel_during_first_request
 cargo test --offline --locked --test task_usage_cli --test model_coverage_cli
 ```

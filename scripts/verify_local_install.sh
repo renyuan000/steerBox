@@ -17,7 +17,11 @@ runtime=
 append_runtime=
 draft_runtime=
 import_runtime=
+dev_runtime=
 cleanup() {
+    if [[ -n $dev_runtime ]]; then
+        rm -rf -- "$dev_runtime"
+    fi
     if [[ -n $append_runtime ]]; then
         rm -rf -- "$append_runtime"
     fi
@@ -373,6 +377,30 @@ cli model-call usage "$config" --by-task | jq -e '
     and (.[0].usage | has("estimated_usd") and .estimated_usd == null)
 ' >/dev/null || fail 'unexpected failure usage'
 diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'failed execution changed workspace'
+
+# dev markdown edits the runtime itself, so snapshot the whole isolated project.
+dev_runtime=$(mktemp -d /temp/steerbox/install-dev-XXXXXXXX)
+dev_project=${dev_runtime##*/}
+cli runtime init "$dev_project"
+printf 'old' >"$dev_runtime/README.md"
+cp -a -- "$dev_runtime" "$tmp/dev-before"
+dev_args=(dev markdown "$dev_runtime/config.json" "$dev_project" goal-dev loop-dev task-dev step-dev
+    README.md old new approved)
+status=0
+cli "${dev_args[@]}" --dry-run >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 && ! -s $tmp/out && -s $tmp/err ]] || fail 'dev markdown did not reject trailing --dry-run'
+grep -Fxq 'steerbox: unexpected dev markdown argument' "$tmp/err" || fail 'wrong dev markdown argument error'
+diff -qr -- "$tmp/dev-before" "$dev_runtime" || fail 'rejected dev markdown changed runtime'
+
+cli "${dev_args[@]}"
+printf 'new' | cmp -s - "$dev_runtime/README.md" || fail 'dev markdown wrote unexpected content'
+jq -e '
+    .loop_run_id == "loop-dev" and .task_run_id == "task-dev"
+    and .final_status == "completed" and .verification_status == "passed"
+    and .file_changes == ["README.md"]
+' "$dev_runtime/.steerbox/runs/loop-dev/summary.json" >/dev/null || fail 'unexpected dev markdown summary'
+printf 'dev_markdown_dry_run=rejected runtime=unchanged dev_markdown=completed verification=passed\n'
+
 if [[ $mode == --release-package ]]; then
     printf 'release_package=passed sha=%s package_sha256=%s binary_sha256=%s template_sha256=%s published=false\n' \
         "$sha" "${package_hash%% *}" "${binary_hash%% *}" "${template_hash%% *}"

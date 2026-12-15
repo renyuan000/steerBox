@@ -19,6 +19,8 @@ cargo install --locked --path . --root "$HOME/.local"
 本地工具链可用且默认 Cargo registry 已缓存锁定依赖时，可运行 [`bash scripts/verify_local_install.sh`](./scripts/verify_local_install.sh)
 离线安装临时调试版。脚本需要 `jq`，检查参数拒绝、合成中转模板初始化、防覆盖、Markdown 预检、
 发送前取消和零调用对账，以及默认禁用凭据解析时的失败分类、任务用量与工作区不变性。
+脚本还会在独立项目中验证本地 `dev markdown` 写入和链接检查。该命令不支持 `--dry-run`，
+在 `auto` 或 `approved` 后追加参数会在加载配置前报错。不要用旧版命令附加该选项试写。
 脚本退出时清理临时安装和测试项目，不替换日常使用的程序，也不验证真实凭据或供应商连通性。
 
 运行 `bash scripts/verify_local_install.sh --committed` 可检查当前 HEAD 能否独立安装。
