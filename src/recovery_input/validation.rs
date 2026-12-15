@@ -175,14 +175,13 @@ pub(super) fn validate(state: &RecoveryState) -> Result<(), RecoveryInputError> 
     if attempt_count == 0 || task_run.budget.attempts_used < attempt_count {
         return Err(RecoveryInputError::InvalidRecord);
     }
-    let mut seen = HashSet::new();
+    let mut prior_ids = HashSet::with_capacity(task_run.attempts.len());
     for (index, attempt) in task_run.attempts.iter().enumerate() {
         let expected_number = u32::try_from(index)
             .ok()
             .and_then(|number| number.checked_add(1))
             .ok_or(RecoveryInputError::InvalidRecord)?;
         if attempt.attempt_id.trim().is_empty()
-            || !seen.insert(attempt.attempt_id.as_str())
             || attempt.task_run_id != task_run.task_run_id
             || attempt.attempt_no != expected_number
             || attempt.status.is_terminal() != attempt.finished_at.is_some()
@@ -196,13 +195,14 @@ pub(super) fn validate(state: &RecoveryState) -> Result<(), RecoveryInputError> 
                 return Err(RecoveryInputError::InvalidRecord);
             }
             (_, Some(parent_id)) => {
-                if !task_run.attempts[..index]
-                    .iter()
-                    .any(|parent| parent.attempt_id == parent_id && parent.status.is_terminal())
-                {
+                // Only the final attempt may be running, so all earlier IDs are terminal.
+                if !prior_ids.contains(parent_id) {
                     return Err(RecoveryInputError::InvalidRecord);
                 }
             }
+        }
+        if !prior_ids.insert(attempt.attempt_id.as_str()) {
+            return Err(RecoveryInputError::InvalidRecord);
         }
         check_timestamp(&attempt.started_at)?;
         check_optional_timestamp(attempt.finished_at.as_deref())?;
@@ -417,6 +417,26 @@ mod tests {
         assert!(validate(&snapshot).is_err());
         let mut snapshot = state();
         snapshot.task_run.current_attempt_id = Some("missing".into());
+        assert!(validate(&snapshot).is_err());
+    }
+
+    #[test]
+    fn parent_must_precede_child_and_attempt_ids_must_be_unique() {
+        let mut snapshot = state();
+        snapshot
+            .task_run
+            .finish_attempt("attempt-1", AttemptStatus::Failed, "failed", vec![], vec![])
+            .unwrap();
+        snapshot
+            .task_run
+            .start_attempt("attempt-2", AttemptReason::Retry, Some("attempt-1".into()))
+            .unwrap();
+        assert!(validate(&snapshot).is_ok());
+        snapshot.task_run.attempts[1].parent_attempt_id = Some("attempt-2".into());
+        assert!(validate(&snapshot).is_err());
+        snapshot.task_run.attempts[1].parent_attempt_id = Some("attempt-1".into());
+        snapshot.task_run.attempts[1].attempt_id = "attempt-1".into();
+        snapshot.task_run.current_attempt_id = Some("attempt-1".into());
         assert!(validate(&snapshot).is_err());
     }
 
