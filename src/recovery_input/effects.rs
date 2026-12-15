@@ -1,16 +1,18 @@
 use super::RecoveryState;
+use crate::approval_contract::{ApprovalRecord, ApprovalScope, ApprovalStatus};
 use crate::audit_store::{
     CheckpointWithIntent, RecoveryCheckpoint, SideEffectAuditStatus as Status, SideEffectRecord,
 };
 use crate::domain::EventEnvelope;
 use crate::tool_registry::SideEffectClass;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn reconcile(
     state: &RecoveryState,
     events: &[EventEnvelope],
     effects: Option<&[SideEffectRecord]>,
     checkpoints: Option<&[CheckpointWithIntent]>,
+    approvals: Option<&BTreeMap<String, ApprovalRecord>>,
     pending: &mut bool,
 ) -> bool {
     let run = state.loop_run.loop_run_id.as_str();
@@ -61,6 +63,15 @@ pub(super) fn reconcile(
             // Legacy single terminal rows are not proof of a paired invocation.
             (_, ["completed" | "failed" | "blocked"]) => {}
             (_, ["planned"] | ["started"] | ["planned", "started"]) => *pending = true,
+            ("restore_workspace_snapshot", [_] | ["planned", "started", _])
+                if matches!(
+                    chain.last().unwrap().audit_status(),
+                    Status::Unknown | Status::Uncertain
+                ) =>
+            {
+                *pending = true;
+            }
+            ("restore_workspace_snapshot", _) => return false,
             _ if chain
                 .iter()
                 .any(|r| matches!(r.audit_status(), Status::Unknown | Status::Uncertain)) =>
@@ -84,6 +95,7 @@ pub(super) fn reconcile(
         }
     }
     let mut captures = HashMap::new();
+    let mut policies = HashMap::new();
     let mut writes = HashMap::new();
     let mut restores = HashMap::new();
     for event in events
@@ -92,17 +104,27 @@ pub(super) fn reconcile(
     {
         let id = event.local_event_id();
         match event.event_type.as_str() {
-            "workspace_snapshot_restore_requested" | "workspace_snapshot_restored" => {
-                let Some(snapshot) = event.payload["snapshot_id"].as_str() else {
+            "policy_decision" if approvals.is_some() => {
+                policies.insert(event.event_id.as_str(), event);
+            }
+            "workspace_snapshot_restore_requested"
+            | "workspace_snapshot_restored"
+            | "workspace_snapshot_restore_failed"
+            | "workspace_snapshot_restore_blocked"
+            | "workspace_snapshot_restore_approval_consume_uncertain" => {
+                let Some(snapshot) = event.payload["snapshot_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                else {
                     return false;
                 };
                 let restore = restores
                     .entry(format!("{snapshot}:restore"))
                     .or_insert((None, None));
-                let slot = if event.event_type == "workspace_snapshot_restored" {
-                    &mut restore.1
-                } else {
+                let slot = if event.event_type == "workspace_snapshot_restore_requested" {
                     &mut restore.0
+                } else {
+                    &mut restore.1
                 };
                 if slot.replace(event).is_some() {
                     return false;
@@ -141,25 +163,76 @@ pub(super) fn reconcile(
             }
             continue;
         }
-        let Some((Some(request), result)) = restores.remove(id) else {
-            *pending = true;
-            continue;
-        };
-        let completed = chain.last().is_some_and(|r| r.status == "completed");
-        if let Some(done) = result {
-            if !completed
-                || request.sequence_no >= done.sequence_no
-                || request.payload["step_id"] != done.payload["step_id"]
-                || request.payload["relative_path"] != done.payload["relative_path"]
-            {
-                return false;
-            }
-        } else if completed {
+        if !restores.contains_key(id) {
             *pending = true;
         }
     }
-    if effects.is_some() && !restores.is_empty() {
-        *pending = true;
+    let mut used = HashSet::new();
+    for (id, (request, result)) in restores {
+        let Some(request) = request else {
+            return false;
+        };
+        let chain = chains.get(&(run, id.as_str()));
+        if effects.is_some() && chain.is_none_or(|rows| rows.len() != 3) {
+            *pending = true;
+        }
+        let status = chain
+            .and_then(|rows| rows.last())
+            .map(|r| r.audit_status())
+            .filter(|s| !matches!(s, Status::Planned | Status::Started | Status::Unknown));
+        let outcome = if let Some(end) = result {
+            let Some(expected) = restore_outcome(request, end) else {
+                return false;
+            };
+            if status.is_some_and(|actual| actual != expected) {
+                return false;
+            }
+            *pending |= expected == Status::Uncertain;
+            Some(expected)
+        } else {
+            *pending = true;
+            status
+        };
+        if let Some(grants) = approvals {
+            let payload = &request.payload;
+            let (Some(key), Some(step), Some(policy)) = (
+                payload["approval_request_id"].as_str(),
+                payload["step_id"].as_str(),
+                payload["policy_event_id"].as_str(),
+            ) else {
+                return false;
+            };
+            let (Some(grant), Some(capture), Some(decision)) =
+                (grants.get(key), captures.get(step), policies.remove(policy))
+            else {
+                return false;
+            };
+            if !used.insert(key) || !restore_grant_matches(state, request, capture, decision, grant)
+            {
+                return false;
+            }
+            // Either journal may be the last surviving evidence of an attempted write.
+            match outcome {
+                Some(Status::Completed | Status::Failed) => {
+                    if grant.status != ApprovalStatus::Consumed {
+                        return false;
+                    }
+                }
+                Some(Status::Blocked) if grant.status == ApprovalStatus::Approved => return false,
+                _ => *pending |= grant.status == ApprovalStatus::Consumed,
+            }
+        }
+    }
+    if let Some(grants) = approvals {
+        *pending |= grants.values().any(|grant| {
+            let req = &grant.request;
+            req.project_id == state.goal.project_id
+                && req.session_id == run
+                && req.task_run_id == state.task_run.task_run_id
+                && req.tool_id == "restore_workspace_snapshot"
+                && grant.status == ApprovalStatus::Consumed
+                && !used.contains(req.request_id.as_str())
+        });
     }
     for (step, start) in writes {
         let key = format!("{step}:side-effect");
@@ -223,6 +296,74 @@ pub(super) fn reconcile(
         *pending = true;
     }
     true
+}
+
+fn restore_grant_matches(
+    state: &RecoveryState,
+    request: &EventEnvelope,
+    capture: &EventEnvelope,
+    policy: &EventEnvelope,
+    grant: &ApprovalRecord,
+) -> bool {
+    let payload = &request.payload;
+    let (Some(snapshot), Some(path), Some(hash)) = (
+        payload["snapshot_id"].as_str(),
+        payload["relative_path"].as_str(),
+        payload["expected_after_hash"].as_str(),
+    ) else {
+        return false;
+    };
+    let req = &grant.request;
+    capture.sequence_no < policy.sequence_no
+        && policy.sequence_no < request.sequence_no
+        && capture.payload["snapshot_id"] == snapshot
+        && capture.payload["relative_path"] == path
+        && policy.step_id.as_deref() == payload["step_id"].as_str()
+        && policy.payload["tool_id"] == "restore_workspace_snapshot"
+        && policy.payload["decision"] == "require_human_approval"
+        && req.project_id == state.goal.project_id
+        && req.session_id == state.loop_run.loop_run_id
+        && req.task_run_id == state.task_run.task_run_id
+        && req.tool_id == "restore_workspace_snapshot"
+        && req.data_class == "metadata_only"
+        && grant.scope == Some(ApprovalScope::Once)
+        && grant
+            .resolved_at
+            .is_some_and(|at| req.created_at <= at && at < req.expires_at)
+        && crate::workspace_snapshot::validate_content_hash(hash).is_ok()
+        && req.capability
+            == crate::loop_controller::snapshot_restore_capability(snapshot, path, hash)
+}
+
+fn restore_outcome(request: &EventEnvelope, end: &EventEnvelope) -> Option<Status> {
+    let matches_field = |name: &str| {
+        request.payload[name]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty() && end.payload[name] == value)
+    };
+    if request.sequence_no >= end.sequence_no
+        || !matches_field("step_id")
+        || request.attempt_id != end.attempt_id
+    {
+        return None;
+    }
+    let same_path = matches_field("relative_path");
+    let same_grant = matches_field("approval_request_id");
+    match end.event_type.as_str() {
+        "workspace_snapshot_restored" if same_path => Some(Status::Completed),
+        "workspace_snapshot_restore_failed" if same_path => Some(Status::Failed),
+        "workspace_snapshot_restore_blocked"
+            if same_grant && end.payload["reason"] == "approval_not_consumed" =>
+        {
+            Some(Status::Blocked)
+        }
+        "workspace_snapshot_restore_approval_consume_uncertain"
+            if same_grant && end.payload["reason"] == "approval_consume_uncertain" =>
+        {
+            Some(Status::Uncertain)
+        }
+        _ => None,
+    }
 }
 
 fn checkpoint_pair(

@@ -224,6 +224,10 @@ pub(crate) enum PolicyApproval {
 }
 
 impl ApprovalStore {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Advisory snapshot only. No directory, ledger or lock file is created.
     pub fn inspect(path: impl AsRef<Path>) -> Result<Vec<ApprovalRecord>, ApprovalError> {
         let Some(parent) = AuditParent::open(path.as_ref(), false)? else {
@@ -541,18 +545,27 @@ fn replay_records(file: File) -> Result<BTreeMap<String, ApprovalRecord>, Approv
         let line_number = line_index + 1;
         let record = serde_json::from_str::<ApprovalRecord>(&line)
             .map_err(|_| ApprovalError::InvalidJson { line: line_number })?;
-        record.request.validate()?;
-        if let Some(previous) = records.get(&record.request.request_id) {
-            if previous == &record {
-                continue;
-            }
-            validate_replay_transition(previous, &record, line_number)?;
-        } else {
-            validate_initial_snapshot(&record, line_number)?;
-        }
-        records.insert(record.request.request_id.clone(), record);
+        replay_snapshot(&mut records, record, line_number)?;
     }
     Ok(records)
+}
+
+pub(crate) fn replay_snapshot(
+    records: &mut BTreeMap<String, ApprovalRecord>,
+    record: ApprovalRecord,
+    line_number: usize,
+) -> Result<(), ApprovalError> {
+    record.request.validate()?;
+    if let Some(previous) = records.get(&record.request.request_id) {
+        if previous == &record {
+            return Ok(());
+        }
+        validate_replay_transition(previous, &record, line_number)?;
+    } else {
+        validate_initial_snapshot(&record, line_number)?;
+    }
+    records.insert(record.request.request_id.clone(), record);
+    Ok(())
 }
 
 fn append_snapshot(parent: &AuditParent, record: &ApprovalRecord) -> Result<(), ApprovalError> {

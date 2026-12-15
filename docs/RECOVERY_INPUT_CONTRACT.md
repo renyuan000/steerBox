@@ -27,11 +27,12 @@ Existing runs do not begin saving private inputs by default.
 
 Trusted callers supply source paths; records never supply filesystem read paths.
 EventLog is required. Optional sources are model successes, model failures,
-tool calls, side effects, traces, checkpoint metadata and the command inbox. RuntimeConfig
+tool calls, side effects, traces, checkpoint metadata, the command inbox and approvals. RuntimeConfig
 can calculate these paths without reading config or credential files. Unconfigured,
 missing and present-empty sources are distinct. Paths are not serialized.
 Capture checks the supplied EventLog path against the controller's actual path.
 When Commands is supplied it also requires a controller inbox at that path.
+When Approvals is supplied the controller must have an approval store at that path.
 It does not prove bindings to the controller's other stores: the trusted host must
 supply those paths correctly. Configured sources are scanned globally, not filtered
 to the current task; unrelated pending audits can conservatively block a verdict.
@@ -46,6 +47,9 @@ use `with_source(RecoverySource::Commands, path)` or `from_config` (which includ
 `commands_path()` even when absent). Schema 1 retains exactly the original seven
 boundaries. Schema 2 adds the configured inbox as the eighth. Switching source
 sets requires a fresh capture: a schema 1 record cannot vouch for an inbox.
+Schema 3 is opt-in via `with_source(RecoverySource::Approvals, path)`. It keeps
+the eighth slot for Commands (possibly unconfigured) and requires the ninth
+slot for Approvals. `from_config` alone still selects schema 2.
 
 The inbox scan checks complete typed rows and immutable command data from
 initial Pending through status updates. Match target-loop receipts to the
@@ -55,6 +59,17 @@ Unsettled entries for the selected project and loop block correspondence;
 pending commands for other loops do not. Only the source boundary is saved,
 not command payloads. These checks never consume commands, validate outstanding
 approvals or authorize restarting a paused loop.
+
+Approval scanning replays the bounded bytes using the store's transition checks,
+without opening a writable store or creating missing history. Only the source
+boundary is saved, not the approval records. For a snapshot restore, match the
+earlier capture and human-approval policy decision to the requested step. Check
+project, loop, task, tool, data class, Once scope and the capability derived from
+snapshot ID, path and expected current hash. A completed or failed restore in
+either journal requires consumption. A blocked attempt is not a write: the
+grant may have expired or been consumed elsewhere. Uncertain consumption,
+unmatched consumption or missing execution outcomes require review. Conflicting
+outcomes are inconsistent. Never infer a write or a fresh grant from consumption.
 
 The tool ledger pairs each start with at most one later terminal by tool call ID,
 not by step name. Reused steps can represent separate calls. Duplicate starts,
@@ -124,7 +139,7 @@ Do not overwrite or automatically delete/retry an unconfirmed write. Source and
 record destinations must not alias, including a configured missing source.
 Non-Unix protected I/O fails closed in this slice.
 
-Loading requires complete bounded JSON plus LF, schema 1 or 2, no duplicate or unknown
+Loading requires complete bounded JSON plus LF, schema 1, 2 or 3, no duplicate or unknown
 nested fields, coherent identities and Attempt parent chain. Preserve legitimate
 over-budget and zero-limit states, blocked token accounting, exhausted trackers,
 and individually valid Paused/Cancelled loop vs Running TaskRun states. Never
@@ -146,8 +161,9 @@ assessment reports `inconsistent_state`. Persistence success means a confirmed
 private save, not a successful recovery assessment. Nonempty auxiliary audits,
 even completed ones, report `audit_reconciliation_required` until joins exist.
 
-Absent capabilities in assessment include snapshot body checks, approval cursor
-reconciliation, scheduler recovery and a consistent multi-store commit protocol.
+Absent capabilities in assessment include snapshot body checks, general tool
+approval reconciliation (including reusable scopes), scheduler recovery and a
+consistent multi-store commit protocol.
 Matching inputs alone cannot prove that repeating an external effect is safe.
 
 ## Acceptance evidence

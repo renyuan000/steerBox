@@ -1,5 +1,20 @@
 # Phase 1 Validation Plan
 
+## 2026-12-15 快照恢复审批对账
+
+复验：
+
+```sh
+cargo test --offline --locked --jobs 2 --test recovery_input --test controller_snapshot_integration --test loop_approval --lib --no-fail-fast -- --test-threads=1
+```
+
+使用外置 target，288 项通过。真实控制器在隔离夹具中完成编辑、审批、消费和恢复，
+过期阻断保留工作区；其余异常通过修改合成流水后重新捕获验证，不等同于实际断电。
+失败或消费不确定事件已写、账本仅到 started 的两例先误报矛盾，现为 PendingAudit。
+阻断后仍是 Approved、批准时间等于截止时间先未报矛盾，现为 InconsistentState。
+另覆盖审批文件丢失不重建、错误路径、非法迁移、策略和能力错配、审批已消费但终态缺失、
+旧格式双缺路径不匹配。未证明具体消费时刻、跨存储原子性、通用授权重放或自动恢复。
+
 ## 2026-12-15 命令收件箱扫描（D294）
 
 复测：

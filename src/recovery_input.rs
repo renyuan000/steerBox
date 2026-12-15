@@ -87,9 +87,11 @@ pub enum RecoverySource {
     Traces,
     Checkpoints,
     Commands,
+    Approvals,
 }
 const V1_SOURCE_COUNT: usize = 7;
-const SOURCES: [RecoverySource; 8] = [
+const V2_SOURCE_COUNT: usize = 8;
+const SOURCES: [RecoverySource; 9] = [
     RecoverySource::Events,
     RecoverySource::ModelCalls,
     RecoverySource::ModelFailures,
@@ -98,6 +100,7 @@ const SOURCES: [RecoverySource; 8] = [
     RecoverySource::Traces,
     RecoverySource::Checkpoints,
     RecoverySource::Commands,
+    RecoverySource::Approvals,
 ];
 
 /// Paths supplied by the trusted host, never from the saved record or a model action.
@@ -132,6 +135,7 @@ impl RecoveryInputPaths {
                 Some(config.traces_path()),
                 Some(config.checkpoints_path()),
                 Some(config.commands_path()),
+                None, // Approval reconciliation requires an explicitly attached store.
             ],
         }
     }
@@ -150,6 +154,18 @@ impl RecoveryInputPaths {
     }
     pub(crate) fn commands(&self) -> Option<&Path> {
         self.paths[V1_SOURCE_COUNT].as_deref()
+    }
+    pub(crate) fn approvals(&self) -> Option<&Path> {
+        self.paths[V2_SOURCE_COUNT].as_deref()
+    }
+    fn schema(&self) -> (u32, usize) {
+        if self.approvals().is_some() {
+            (3, SOURCES.len())
+        } else if self.commands().is_some() {
+            (2, V2_SOURCE_COUNT)
+        } else {
+            (1, V1_SOURCE_COUNT)
+        }
     }
     fn validate(&self) -> Result<(), RecoveryInputError> {
         if self.paths[0].is_none() {
@@ -244,7 +260,7 @@ impl RecoveryInput {
         validation::validate(&state)?;
         let scan = reconcile::scan(paths, &state)?;
         let record = Self {
-            schema_version: if paths.commands().is_some() { 2 } else { 1 },
+            schema_version: paths.schema().0,
             state,
             sources: scan.sources,
             event_sequence: scan.event_sequence,
@@ -297,14 +313,18 @@ impl RecoveryInput {
     fn validate(&self) -> Result<(), RecoveryInputError> {
         let expected = match self.schema_version {
             1 => V1_SOURCE_COUNT,
-            2 if self.sources.last().is_some_and(|boundary| {
-                !matches!(boundary.content, SourceContent::Unconfigured)
-            }) =>
-            {
-                SOURCES.len()
-            }
+            2 => V2_SOURCE_COUNT,
+            3 => SOURCES.len(),
             _ => return Err(RecoveryInputError::InvalidRecord),
         };
+        if self.schema_version > 1
+            && self
+                .sources
+                .last()
+                .is_none_or(|boundary| matches!(boundary.content, SourceContent::Unconfigured))
+        {
+            return Err(RecoveryInputError::InvalidRecord);
+        }
         if self.sources.len() != expected || self.event_sequence == 0 {
             return Err(RecoveryInputError::InvalidRecord);
         }

@@ -334,6 +334,141 @@ fn configured_command_source_requires_the_bound_inbox_and_distinguishes_missing_
 }
 
 #[test]
+fn approval_source_requires_a_matching_store_and_does_not_create_missing_history() {
+    use steerbox::approval_contract::ApprovalStore;
+
+    let dir = private_dir();
+    let (mut c, paths) = controller(dir.path());
+    let path = dir.path().join("approvals.jsonl");
+    let paths = paths.with_source(RecoverySource::Approvals, &path);
+    assert_eq!(
+        c.capture_recovery_input(&paths).unwrap_err(),
+        RecoveryInputError::InvalidRecord
+    );
+    let mut c = c.with_approval_store(ApprovalStore::open(&path));
+    let wrong = paths
+        .clone()
+        .with_source(RecoverySource::Approvals, dir.path().join("other.jsonl"));
+    assert_eq!(
+        c.capture_recovery_input(&wrong).unwrap_err(),
+        RecoveryInputError::InvalidRecord
+    );
+
+    // ApprovalStore::open creates an empty ledger; simulate its loss after binding.
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    fs::remove_file(&path).unwrap();
+    assert!(!path.exists());
+    let missing = c.capture_recovery_input(&paths).unwrap();
+    assert_verdict(
+        "missing approvals",
+        &missing,
+        &paths,
+        RecoveryVerdict::SourcesUnavailable,
+    );
+    assert!(!path.exists());
+    fs::write(&path, []).unwrap();
+    assert_verdict("created", &missing, &paths, RecoveryVerdict::SourcesChanged);
+    let empty = c.capture_recovery_input(&paths).unwrap();
+    assert_verdict("empty", &empty, &paths, RecoveryVerdict::InputsMatchOnly);
+}
+
+fn consumed_approval_store(path: &Path) -> steerbox::approval_contract::ApprovalStore {
+    use chrono::{Duration, Utc};
+    use steerbox::approval_contract::{
+        ApprovalDecision, ApprovalRequest, ApprovalScope, ApprovalStore,
+    };
+
+    let store = ApprovalStore::open(path);
+    let now = Utc::now();
+    let request = ApprovalRequest::at(
+        "approval-1",
+        "project",
+        "loop",
+        "task-run",
+        "read_file",
+        "tool-call-registration",
+        "metadata_only",
+        "synthetic approval summary",
+        now,
+        now + Duration::minutes(15),
+    )
+    .unwrap();
+    store.submit(request.clone()).unwrap();
+    store
+        .resolve(
+            &request.request_id,
+            ApprovalDecision::Approve(ApprovalScope::Once),
+        )
+        .unwrap();
+    assert!(store.consume(&request).unwrap());
+    store
+}
+
+#[test]
+fn approval_source_round_trips_v3_without_commands_or_approval_body() {
+    let dir = private_dir();
+    let (c, legacy) = controller(dir.path());
+    let path = dir.path().join("approvals.jsonl");
+    let mut c = c.with_approval_store(consumed_approval_store(&path));
+    let paths = legacy.clone().with_source(RecoverySource::Approvals, &path);
+    let saved = dir.path().join("v3.json");
+    let input = c.capture_recovery_input(&paths).unwrap();
+    input.persist_new(&saved, &paths).unwrap();
+    let raw = fs::read_to_string(&saved).unwrap();
+    assert!(!raw.contains("synthetic approval summary"));
+    let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(record["schema_version"], 3);
+    let sources = record["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 9);
+    assert_eq!(sources[7]["kind"], "commands");
+    assert_eq!(sources[7]["content"]["presence"], "unconfigured");
+    assert_eq!(sources[8]["kind"], "approvals");
+    assert_eq!(sources[8]["content"]["presence"], "present");
+    assert_eq!(sources[8]["content"]["records"], 3);
+
+    let loaded = RecoveryInput::load(&saved).unwrap();
+    assert_verdict(
+        "approval history",
+        &loaded,
+        &paths,
+        RecoveryVerdict::AuditReconciliationRequired,
+    );
+    assert_verdict("omitted", &loaded, &legacy, RecoveryVerdict::SourcesChanged);
+    rewrite_record(&saved, |record| {
+        record["sources"][8]["content"] = serde_json::json!({"presence": "unconfigured"});
+    });
+    assert_eq!(
+        RecoveryInput::load(&saved).unwrap_err(),
+        RecoveryInputError::InvalidRecord
+    );
+}
+
+#[test]
+fn approval_source_rejects_forged_initial_consumption_and_skipped_approval() {
+    let dir = private_dir();
+    let (c, paths) = controller(dir.path());
+    let path = dir.path().join("approvals.jsonl");
+    let mut c = c.with_approval_store(consumed_approval_store(&path));
+    let paths = paths.with_source(RecoverySource::Approvals, &path);
+    let input = c.capture_recovery_input(&paths).unwrap();
+    let history = fs::read_to_string(&path).unwrap();
+    let rows: Vec<_> = history.split_inclusive('\n').collect();
+    assert_eq!(rows.len(), 3);
+    for (case, invalid) in [
+        ("initial consumed", rows[2].to_owned()),
+        ("pending to consumed", format!("{}{}", rows[0], rows[2])),
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert_eq!(
+            c.capture_recovery_input(&paths).unwrap_err(),
+            RecoveryInputError::InvalidRecord,
+            "{case}"
+        );
+        assert_verdict(case, &input, &paths, RecoveryVerdict::InvalidSources);
+    }
+}
+
+#[test]
 fn repeated_inbox_status_does_not_duplicate_the_transition() {
     for (status, expected) in [
         (CommandStatus::Classified, RecoveryVerdict::PendingAudit),

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use steerbox::approval_contract::{
-    ApprovalDecision, ApprovalRequest, ApprovalScope, ApprovalStore,
+    ApprovalDecision, ApprovalRecord, ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStore,
 };
 use steerbox::audit_store::{CheckpointStore, RecoveryAction, SideEffectLedger};
 use steerbox::domain::{GoalContract, HumanSteeringMode, LoopBudget};
@@ -480,6 +480,377 @@ fn opt_in_controller_edit_captures_snapshot_before_mutation_and_explicit_restore
     assert_eq!(
         fs::read(fixture.workspace.join("README.md")).unwrap(),
         b"before\n"
+    );
+}
+
+fn completed_restore_for_recovery() -> (Fixture, ReadOnlyLoopController) {
+    let fixture = Fixture::new();
+    let mut controller = fixture.controller();
+    let step = "step-restore-recovery";
+    let request = "restore-recovery";
+    fixture
+        .run_edit(&mut controller, &fixture.action("after\n"), step)
+        .unwrap();
+    let snapshot = fixture.snapshot_ids().pop().unwrap();
+    let hash = sha256(b"after\n");
+    controller = fixture.with_restore_approval(controller, request, &snapshot, &hash);
+    fixture
+        .restore_authorized(&mut controller, request, step, &snapshot, &hash)
+        .unwrap();
+    assert_eq!(
+        fs::read(fixture.workspace.join("README.md")).unwrap(),
+        b"before\n"
+    );
+
+    let events = fixture.events();
+    let requested = events
+        .iter()
+        .find(|e| e.event_type == "workspace_snapshot_restore_requested")
+        .unwrap();
+    assert_eq!(requested.payload["approval_request_id"], request);
+    assert_eq!(requested.payload["snapshot_id"], snapshot);
+    assert_eq!(requested.payload["expected_after_hash"], hash);
+    let restored = events.last().unwrap();
+    assert_eq!(restored.event_type, "workspace_snapshot_restored");
+    assert_eq!(restored.payload["snapshot_id"], snapshot);
+    let effects = SideEffectLedger::open(&fixture.side_effects)
+        .read_all()
+        .unwrap();
+    let completed = effects.last().unwrap();
+    assert_eq!(completed.side_effect_id, format!("{snapshot}:restore"));
+    assert_eq!(completed.status, "completed");
+    let consumed = controller
+        .approval_store()
+        .unwrap()
+        .latest(request)
+        .unwrap();
+    assert_eq!(consumed.status, ApprovalStatus::Consumed);
+    assert_eq!(consumed.scope, Some(ApprovalScope::Once));
+    assert_eq!(
+        consumed.request.capability,
+        restore_capability(&snapshot, "README.md", &hash)
+    );
+    (fixture, controller)
+}
+
+fn restore_recovery_verdict(
+    fixture: &Fixture,
+    controller: &mut ReadOnlyLoopController,
+    status: ApprovalStatus,
+) -> RecoveryVerdict {
+    let approvals = fixture.workspace.join("approvals.jsonl");
+    // Even the conflicting histories must replay as legal approval transitions.
+    let latest = ApprovalStore::open(&approvals).read_all().unwrap();
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].status, status);
+    let paths = RecoveryInputPaths::events_only(&fixture.events)
+        .with_source(RecoverySource::SideEffects, &fixture.side_effects)
+        .with_source(RecoverySource::Checkpoints, &fixture.checkpoints)
+        .with_source(RecoverySource::Approvals, approvals);
+    // Capture the modified journals, not a digest of their earlier contents.
+    let input = controller.capture_recovery_input(&paths).unwrap();
+    let result = input.assess(&paths);
+    assert!(!result.resume_authorized);
+    assert!(!result.complete_recovery_coverage);
+    result.verdict
+}
+
+fn remove_last_journal_row(path: &Path) {
+    let mut bytes = fs::read(path).unwrap();
+    assert_eq!(bytes.pop(), Some(b'\n'));
+    let end = bytes.iter().rposition(|&byte| byte == b'\n').unwrap();
+    fs::write(path, &bytes[..=end]).unwrap();
+}
+
+#[test]
+fn restore_recovery_matches_consumed_approval_to_events_and_effects() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Consumed),
+        RecoveryVerdict::AuditReconciliationRequired
+    );
+}
+
+#[test]
+fn restore_recovery_rejects_consistently_substituted_capability() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    let path = fixture.workspace.join("approvals.jsonl");
+    let snapshot = fixture.snapshot_ids().pop().unwrap();
+    let other = restore_capability(&snapshot, "OTHER.md", &sha256(b"after\n"));
+    let mut bytes = Vec::new();
+    for line in fs::read_to_string(&path).unwrap().lines() {
+        let mut row: ApprovalRecord = serde_json::from_str(line).unwrap();
+        assert_ne!(row.request.capability, other);
+        row.request.capability.clone_from(&other);
+        serde_json::to_writer(&mut bytes, &row).unwrap();
+        bytes.push(b'\n');
+    }
+    fs::write(path, bytes).unwrap();
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Consumed),
+        RecoveryVerdict::InconsistentState
+    );
+}
+
+#[test]
+fn restore_recovery_rejects_completed_restore_without_consumption() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    remove_last_journal_row(&fixture.workspace.join("approvals.jsonl"));
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Approved),
+        RecoveryVerdict::InconsistentState
+    );
+}
+
+#[test]
+fn restore_recovery_consumed_without_execution_outcome_is_pending() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    // Keep the request, planned/started effects and consumption, but neither outcome.
+    remove_last_journal_row(&fixture.events);
+    remove_last_journal_row(&fixture.side_effects);
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Consumed),
+        RecoveryVerdict::PendingAudit
+    );
+}
+
+fn replace_restore_outcome(fixture: &Fixture, status: &str) {
+    let mut events = fixture.events();
+    let mut end = events.pop().unwrap();
+    let request = events.last().unwrap();
+    assert_eq!(request.event_type, "workspace_snapshot_restore_requested");
+    let payload = &request.payload;
+    let snapshot = payload["snapshot_id"].as_str().unwrap();
+    let (suffix, kind, outcome) = match status {
+        "blocked" => (
+            "approval_not_consumed",
+            "workspace_snapshot_restore_blocked",
+            serde_json::json!({
+                "snapshot_id": snapshot,
+                "step_id": payload["step_id"],
+                "approval_request_id": payload["approval_request_id"],
+                "reason": "approval_not_consumed",
+            }),
+        ),
+        "uncertain" => (
+            "approval_consume_uncertain",
+            "workspace_snapshot_restore_approval_consume_uncertain",
+            serde_json::json!({
+                "snapshot_id": snapshot,
+                "step_id": payload["step_id"],
+                "approval_request_id": payload["approval_request_id"],
+                "reason": "approval_consume_uncertain",
+            }),
+        ),
+        "failed" => (
+            "restore_failed",
+            "workspace_snapshot_restore_failed",
+            serde_json::json!({
+                "snapshot_id": snapshot,
+                "step_id": payload["step_id"],
+                "relative_path": payload["relative_path"],
+                "error": "snapshot_restore_failed",
+            }),
+        ),
+        _ => panic!("unexpected restore status: {status}"),
+    };
+    end.event_id = format!("{snapshot}:{suffix}");
+    end.event_type = kind.into();
+    end.payload = outcome;
+    let ledger = SideEffectLedger::open(&fixture.side_effects);
+    let mut effect = ledger.read_all().unwrap().pop().unwrap();
+    effect.status = status.into();
+    effect.summary = format!("workspace snapshot restore {status}");
+    remove_last_journal_row(&fixture.side_effects);
+    ledger.append(&effect).unwrap();
+    remove_last_journal_row(&fixture.events);
+    EventLog::open(&fixture.events)
+        .unwrap()
+        .append(end)
+        .unwrap();
+}
+
+#[test]
+fn restore_recovery_uncertain_consumption_with_only_approval_is_pending() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    replace_restore_outcome(&fixture, "uncertain");
+    remove_last_journal_row(&fixture.workspace.join("approvals.jsonl"));
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Approved),
+        RecoveryVerdict::PendingAudit
+    );
+}
+
+#[test]
+fn restore_recovery_failed_execution_requires_consumption() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    replace_restore_outcome(&fixture, "failed");
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Consumed),
+        RecoveryVerdict::AuditReconciliationRequired
+    );
+    remove_last_journal_row(&fixture.workspace.join("approvals.jsonl"));
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Approved),
+        RecoveryVerdict::InconsistentState
+    );
+}
+
+#[test]
+fn restore_recovery_failed_event_with_only_started_effect_is_pending() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    replace_restore_outcome(&fixture, "failed");
+    remove_last_journal_row(&fixture.side_effects);
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Consumed),
+        RecoveryVerdict::PendingAudit
+    );
+}
+
+#[test]
+fn restore_recovery_uncertain_event_with_only_started_effect_is_pending() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    replace_restore_outcome(&fixture, "uncertain");
+    remove_last_journal_row(&fixture.workspace.join("approvals.jsonl"));
+    remove_last_journal_row(&fixture.side_effects);
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Approved),
+        RecoveryVerdict::PendingAudit
+    );
+}
+
+#[test]
+fn restore_recovery_rejects_blocked_restore_with_still_approved_grant() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    replace_restore_outcome(&fixture, "blocked");
+    remove_last_journal_row(&fixture.workspace.join("approvals.jsonl"));
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Approved),
+        RecoveryVerdict::InconsistentState
+    );
+}
+
+#[test]
+fn restore_recovery_blocked_restore_with_consumed_grant_is_pending() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    replace_restore_outcome(&fixture, "blocked");
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Consumed),
+        RecoveryVerdict::PendingAudit
+    );
+}
+
+#[test]
+fn restore_recovery_rejects_uncertain_effect_after_completion() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    let ledger = SideEffectLedger::open(&fixture.side_effects);
+    let mut extra = ledger.read_all().unwrap().pop().unwrap();
+    extra.status = "uncertain".into();
+    extra.summary = "workspace snapshot restore uncertain".into();
+    extra.created_at = Utc::now().to_rfc3339();
+    ledger.append(&extra).unwrap();
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Consumed),
+        RecoveryVerdict::InconsistentState
+    );
+}
+
+#[test]
+fn restore_recovery_rejects_approval_at_exact_expiry() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    let path = fixture.workspace.join("approvals.jsonl");
+    let mut bytes = Vec::new();
+    for line in fs::read_to_string(&path).unwrap().lines() {
+        let mut row: ApprovalRecord = serde_json::from_str(line).unwrap();
+        // Consumption preserves the approval timestamp; change both snapshots together.
+        if matches!(
+            row.status,
+            ApprovalStatus::Approved | ApprovalStatus::Consumed
+        ) {
+            assert!(row.resolved_at.unwrap() < row.request.expires_at);
+            row.resolved_at = Some(row.request.expires_at);
+        }
+        serde_json::to_writer(&mut bytes, &row).unwrap();
+        bytes.push(b'\n');
+    }
+    fs::write(path, bytes).unwrap();
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Consumed),
+        RecoveryVerdict::InconsistentState
+    );
+}
+
+#[test]
+fn restore_recovery_legacy_sources_require_actual_matching_paths() {
+    let (fixture, controller) = completed_restore_for_recovery();
+    let inbox = fixture.workspace.join("commands.jsonl");
+    fs::write(&inbox, []).unwrap();
+    let mut controller = controller.with_command_inbox(UserCommandInbox::open(&inbox));
+    let mut events = fixture.events();
+    let mut end = events.pop().unwrap();
+    let mut request = events.pop().unwrap();
+    for event in [&mut request, &mut end] {
+        assert_eq!(event.payload["relative_path"], "README.md");
+        event
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("relative_path");
+        remove_last_journal_row(&fixture.events);
+    }
+    let mut log = EventLog::open(&fixture.events).unwrap();
+    log.append(request).unwrap();
+    log.append(end).unwrap();
+    let v1 = RecoveryInputPaths::events_only(&fixture.events);
+    let v2 = v1.clone().with_source(RecoverySource::Commands, inbox);
+    for paths in [v1, v2] {
+        let input = controller.capture_recovery_input(&paths).unwrap();
+        assert_eq!(
+            input.assess(&paths).verdict,
+            RecoveryVerdict::InconsistentState
+        );
+    }
+}
+
+#[test]
+fn restore_recovery_completed_effect_without_event_still_requires_consumption() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    remove_last_journal_row(&fixture.events);
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Consumed),
+        RecoveryVerdict::PendingAudit
+    );
+    remove_last_journal_row(&fixture.workspace.join("approvals.jsonl"));
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Approved),
+        RecoveryVerdict::InconsistentState
+    );
+}
+
+#[test]
+fn restore_recovery_rejects_reference_to_verifier_policy() {
+    let (fixture, mut controller) = completed_restore_for_recovery();
+    let mut events = fixture.events();
+    let end = events.pop().unwrap();
+    let mut request = events.pop().unwrap();
+    assert_eq!(request.event_type, "workspace_snapshot_restore_requested");
+    let verifier = events
+        .iter()
+        .find(|e| {
+            e.event_type == "policy_decision" && e.payload["tool_id"] == "markdown_link_check"
+        })
+        .unwrap();
+    assert_eq!(verifier.loop_run_id, request.loop_run_id);
+    assert_ne!(request.payload["policy_event_id"], verifier.event_id);
+    request.payload["policy_event_id"] = serde_json::json!(verifier.event_id);
+    remove_last_journal_row(&fixture.events);
+    remove_last_journal_row(&fixture.events);
+    let mut log = EventLog::open(&fixture.events).unwrap();
+    log.append(request).unwrap();
+    log.append(end).unwrap();
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Consumed),
+        RecoveryVerdict::InconsistentState
     );
 }
 
@@ -1180,8 +1551,6 @@ fn restore_ledger_preflight_failure_does_not_consume_approval_or_modify_workspac
 
 #[test]
 fn restore_expired_approval_records_blocked_without_modifying_workspace() {
-    use steerbox::approval_contract::ApprovalStatus;
-
     let fixture = Fixture::new();
     let mut controller = fixture.controller();
     fixture
@@ -1286,6 +1655,10 @@ fn restore_expired_approval_records_blocked_without_modifying_workspace() {
         .any(|record| {
             record.tool_id == "restore_workspace_snapshot" && record.status == "blocked"
         }));
+    assert_eq!(
+        restore_recovery_verdict(&fixture, &mut controller, ApprovalStatus::Expired),
+        RecoveryVerdict::AuditReconciliationRequired
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@ use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use crate::state_store::StateStore;
 use crate::user_command_inbox::{CommandKind, CommandStatus, UserCommandEntry};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) const RECORD_LIMIT: u32 = 10_000;
 const LINE_CAP: usize = 1024 * 1024;
@@ -38,10 +38,9 @@ pub(super) fn scan(
     let mut checkpoints = None;
     let mut calls = HashMap::new();
     let mut commands = None;
-    for (index, kind) in SOURCES.into_iter().enumerate() {
-        if kind == RecoverySource::Commands && paths.commands().is_none() {
-            continue;
-        }
+    let mut approvals = None;
+    let (_, count) = paths.schema();
+    for (index, kind) in SOURCES.into_iter().take(count).enumerate() {
         let content = if let Some(path) = &paths.paths[index] {
             let cap = if kind == RecoverySource::Events {
                 EVENT_CAP
@@ -216,6 +215,19 @@ pub(super) fn scan(
                         }
                         commands = Some(inbox);
                     }
+                    RecoverySource::Approvals => {
+                        let mut grants = BTreeMap::new();
+                        for (index, line) in lines.iter().enumerate() {
+                            crate::approval_contract::replay_snapshot(
+                                &mut grants,
+                                validation::decode(line)?,
+                                index + 1,
+                            )
+                            .map_err(|_| RecoveryInputError::InvalidRecord)?;
+                        }
+                        approvals = Some(grants);
+                        audit_records |= !lines.is_empty();
+                    }
                 }
                 SourceContent::Present {
                     bytes: bytes.len() as u64,
@@ -241,6 +253,7 @@ pub(super) fn scan(
         &history,
         effects.as_deref(),
         checkpoints.as_deref(),
+        approvals.as_ref(),
         &mut pending,
     );
     result.verdict = if !consistent {

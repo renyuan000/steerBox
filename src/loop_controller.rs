@@ -1380,6 +1380,11 @@ impl ReadOnlyLoopController {
                     .as_ref()
                     .is_none_or(|inbox| inbox.path() != path)
             })
+            || paths.approvals().is_some_and(|path| {
+                self.approval_store
+                    .as_ref()
+                    .is_none_or(|store| store.path() != path)
+            })
         {
             return Err(RecoveryInputError::InvalidRecord);
         }
@@ -6328,7 +6333,7 @@ fn tool_recipe_ref(registry: &ToolRegistry, tool_id: &str) -> Option<String> {
         .and_then(|profile| profile.recipe_ref.clone())
 }
 
-fn snapshot_restore_capability(
+pub(crate) fn snapshot_restore_capability(
     snapshot_id: &str,
     relative_path: &str,
     expected_after_hash: &str,
