@@ -479,6 +479,43 @@ fn invalid_model_contracts_and_unreadable_audit_paths_fail_closed() {
 }
 
 #[test]
+fn ordinary_runs_respect_repair_identity_claims_without_event_history() {
+    use sha2::{Digest, Sha256};
+
+    for provider in ["openai-compatible", "anthropic"] {
+        for (kind, reserved, free_loop, free_task) in [
+            ("loop", "loop-1", "loop-2", "task-1"),
+            ("task", "task-1", "loop-1", "task-2"),
+        ] {
+            let fixture = Fixture::new();
+            let root = fixture.directory.path();
+            let key = Sha256::digest(reserved.as_bytes());
+            let claim = root.join(format!("markdown-repair-{kind}-{key:x}.claim"));
+            let contents = format!("{:x}\n", Sha256::digest(b"loop-1"));
+            fs::write(&claim, &contents).unwrap();
+            let before = fixture.snapshot();
+
+            let result = fixture.run(provider, false, "loop-1", "task-1");
+            assert!(
+                matches!(result, Err(ProviderRunError::DuplicateRunIdentity)),
+                "{provider} {kind}: {result:?}"
+            );
+            assert_eq!(fixture.sends.get(), 0);
+            assert_eq!(fixture.snapshot(), before);
+            assert!(EventLog::open(root.join("events.jsonl"))
+                .unwrap()
+                .read_all()
+                .unwrap()
+                .is_empty());
+
+            fixture.run(provider, false, free_loop, free_task).unwrap();
+            assert_eq!(fixture.sends.get(), 1);
+            assert_eq!(fs::read_to_string(claim).unwrap(), contents);
+        }
+    }
+}
+
+#[test]
 fn identity_guard_precedes_disabled_zero_and_positive_token_budget() {
     for limit in [None, Some(0), Some(10)] {
         let fixture = Fixture::new();

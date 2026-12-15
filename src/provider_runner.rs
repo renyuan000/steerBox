@@ -1643,6 +1643,17 @@ fn repair_claim_survives_process_exit_without_audit() {
     codes.sort();
     assert_eq!(codes, [41, 42]);
     assert!(!dir.path().join("events.jsonl").exists());
+    // Both contenders reserved their child IDs before competing for the parent.
+    let events = dir.path().join("events.jsonl");
+    for kind in ["loop", "task"] {
+        for id in ["first", "second"] {
+            assert!(matches!(
+                check_repair_identity(&events, kind, id),
+                Err(ProviderRunError::DuplicateRunIdentity)
+            ));
+        }
+        check_repair_identity(&events, kind, "third").unwrap();
+    }
     let mut replay = spawn("third");
     replay.stdin.take().unwrap().write_all(&[1]).unwrap();
     assert_eq!(replay.wait().unwrap().code(), Some(42));
@@ -1654,6 +1665,38 @@ fn repair_claim_survives_process_exit_without_audit() {
     assert!(["first", "second"]
         .iter()
         .any(|id| winner == format!("{:x}\n", Sha256::digest(id.as_bytes()))));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn dangling_repair_marker_still_reserves_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    let marker = repair_identity_path(&events, "loop", "child");
+    std::os::unix::fs::symlink("missing", &marker).unwrap();
+    assert!(matches!(
+        check_repair_identity(&events, "loop", "child"),
+        Err(ProviderRunError::DuplicateRunIdentity)
+    ));
+    assert!(marker.is_symlink());
+}
+
+fn repair_identity_path(events: &std::path::Path, kind: &str, id: &str) -> std::path::PathBuf {
+    let key = Sha256::digest(id.as_bytes());
+    events.with_file_name(format!("markdown-repair-{kind}-{key:x}.claim"))
+}
+
+// Even an empty or dangling marker prevents exclusive creation after a crash.
+fn check_repair_identity(
+    events: &std::path::Path,
+    kind: &str,
+    id: &str,
+) -> Result<(), ProviderRunError> {
+    match repair_identity_path(events, kind, id).symlink_metadata() {
+        Ok(_) => Err(ProviderRunError::DuplicateRunIdentity),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ProviderRunError::RunHistoryUnavailable),
+    }
 }
 
 fn claim_markdown_repair(
@@ -1671,21 +1714,12 @@ fn claim_markdown_repair(
         ("task", request.task_run_id.as_str()),
         ("parent", parent_loop),
     ] {
-        let key = Sha256::digest(id.as_bytes());
         let path = if kind == "parent" {
+            check_repair_identity(events, "loop", id)?;
             crate::execution_query::repair_slot(events, id)
         } else {
-            events.with_file_name(format!("markdown-repair-{kind}-{key:x}.claim"))
+            repair_identity_path(events, kind, id)
         };
-        if kind == "parent" {
-            let prior = events.with_file_name(format!("markdown-repair-loop-{key:x}.claim"));
-            if prior
-                .try_exists()
-                .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
-            {
-                return Err(ProviderRunError::DuplicateRunIdentity);
-            }
-        }
         let parent = AuditParent::open(&path, false)
             .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
             .ok_or(ProviderRunError::RunHistoryUnavailable)?;
@@ -1716,7 +1750,8 @@ fn reject_reused_run_identity(
     if event_match || call_match {
         return Err(ProviderRunError::DuplicateRunIdentity);
     }
-    Ok(())
+    check_repair_identity(events.path(), "loop", &request.loop_run_id)?;
+    check_repair_identity(events.path(), "task", &request.task_run_id)
 }
 
 fn configure_reported_token_budget(
