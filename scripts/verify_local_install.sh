@@ -178,7 +178,7 @@ cli config profiles "$config" | jq -e '
 cancel=$(jq -nc --arg project "$project" '{
     command_id:"cancel-preview", actor_ref:"install-check", project_id:$project,
     goal_id:"goal-preview", loop_run_id:"loop-preview", task_run_id:"task-preview",
-    command_kind:"cancel", correlation_id:"check-preview", expected_object_version:null,
+    command_kind:"cancel", correlation_id:"cancel-preview", expected_object_version:null,
     requested_at:(now | todateiso8601), payload:{}
 }')
 check_command() {
@@ -197,6 +197,17 @@ cli loop provider-markdown "$config" "$project" goal-preview loop-preview task-p
 [[ $status == 1 ]] || fail 'unexpected exit status for cancelled run'
 grep -Fq 'cause=cancelled close_failed=false projection_failed=false' "$tmp/err" || fail 'wrong cancellation cause'
 cli command show "$config" cancel-preview | check_command applied
+commands="$runtime/.steerbox/commands.jsonl"
+cp -- "$commands" "$tmp/commands-before-replay"
+cli command cancel "$config" loop-preview cancel-preview install-check | check_command applied
+cmp -s -- "$tmp/commands-before-replay" "$commands" || fail 'cancel replay changed command history'
+status=0
+cli command cancel "$config" loop-preview cancel-after-terminal install-check \
+    >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 && ! -s $tmp/out ]] || fail 'expected rejection of new cancellation on terminal run'
+grep -Fq 'execution is already terminal' "$tmp/err" || fail 'wrong terminal cancellation error'
+cmp -s -- "$tmp/commands-before-replay" "$commands" || fail 'terminal rejection changed command history'
+printf 'cancel_replay=applied terminal_cancel=rejected command_history=unchanged\n'
 cli execution show "$config" loop-preview | jq -e '
     .execution.loop_run_id == "loop-preview" and .execution.task_run_id == "task-preview"
     and .execution.status == "cancelled"
