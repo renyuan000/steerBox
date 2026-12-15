@@ -72,6 +72,15 @@ result semantics: a diagnostic action may report a nonzero Git exit or missing
 links as evidence, whereas its explicitly selected verifier must pass its own
 criterion. Passing a verifier does not mean every diagnostic action found no
 issue. Tool execution errors and policy denials still stop the run.
+
+The shared controller also serves callers with other authorized tools. It
+requires explicit execution evidence and a known verifier recipe. Git status
+and diff require exit zero (not a clean tree); fixed-string search requires
+exit zero (a match). A file read only establishes readability, not completeness
+or correctness. A file digest check requires an explicit boolean match.
+Missing evidence or an unknown recipe cannot establish success. These checks
+do not add any tool to the bounded provider allowlist.
+
 The Markdown verifier scans complete UTF-8 input up to a 2 MiB byte budget;
 over-limit, invalid UTF-8 and read failures stop verification rather than passing
 a truncated prefix. This differs from the unchanged 16 KiB display truncation of

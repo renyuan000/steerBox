@@ -2965,6 +2965,80 @@ fn resolved_model_loop_runs_only_after_verified_action_and_stops_on_completion()
 }
 
 #[test]
+fn hash_verifier_mismatch_stops_before_second_send_and_records_failed_quality() {
+    let directory = TestDirectory::new();
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(workspace.path().join("sample.txt"), "fixture contents").unwrap();
+    let (pack, route) = resolved_fixture();
+    let first = json!({
+        "decision": "continue_observation", "summary": "inspect file",
+        "action": {
+            "schema_version": 1, "action_id": "inspect-sample",
+            "tool_id": "read_file", "parameters": {"path":"sample.txt"},
+            "path_scope": {"root":workspace.path(), "allowed_paths":["sample.txt"]},
+            "verification": {
+                "verifier_tool_id": "file_write_verification",
+                "parameters": {"path":"sample.txt", "expected_sha256":format!("sha256:{}", "0".repeat(64))}
+            }
+        }
+    });
+    let transport = SequenceTransport::new(vec![
+        openai_response(first.to_string()),
+        openai_response(json!({"decision":"complete_loop", "summary":"done"}).to_string()),
+    ]);
+    let sends = transport.sends.clone();
+    let adapter = ProviderModelAdapter::new(
+        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+        None,
+    );
+    let mut controller = controller_with_budget(
+        &directory,
+        vec!["read_file".into(), "file_write_verification".into()],
+        LoopBudget::new(3, 4, 3, 1, 0, 3, 2, 1),
+    )
+    .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+    let registry = ToolRegistry::baseline().unwrap();
+    let gate = PolicyGate::new();
+    let runtime =
+        ModelActionRuntime::new(&registry, &gate, &ReadOnlyToolExecutor, workspace.path());
+    let result = controller.run_resolved_model_loop(
+        &adapter,
+        token_budget_request(&pack, "step-hash"),
+        &pack,
+        &route,
+        &runtime,
+        3,
+    );
+    assert_eq!(sends.lock().unwrap().len(), 1);
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::ReadOnlyVerificationFailed)
+    ));
+    let records = ModelCallStore::open(directory.model_calls())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].tool_call_count, 2);
+    assert_eq!(records[0].verification_status, "failed");
+    assert_eq!(
+        records[0].error_class.as_deref(),
+        Some("verification_failed")
+    );
+    let events = EventLog::open(directory.events())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "model_quality_assessed"
+            && event.payload["signal"] == "verification_failed"));
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "model_action_verified"));
+}
+
+#[test]
 fn resolved_model_loop_reports_request_human_stop_without_spinning() {
     let directory = TestDirectory::new();
     let workspace = std::env::current_dir().expect("workspace exists");

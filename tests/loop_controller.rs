@@ -1372,6 +1372,103 @@ fn controller_executes_model_action_through_policy_and_verification() {
         .any(|event| event.event_type == "model_action_verified"));
 }
 
+fn check_read_only_verifier(verifier: &str, parameters: serde_json::Value, should_pass: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("README.md"), "verified content\n").unwrap();
+    let event_path = directory.path().join("events.jsonl");
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&event_path).unwrap(),
+        GoalContract::new(
+            "goal-action",
+            "project-action",
+            "verify a local file",
+            vec!["read_file".into(), verifier.into()],
+            Vec::new(),
+            vec!["completed".into()],
+        ),
+        "loop-action",
+        "task-run-action",
+        LoopBudget::new(2, 0, 0, 1, 0, 2, 1, 1),
+    )
+    .unwrap();
+    let action = ModelActionEnvelope {
+        schema_version: steerbox::model_contracts::MODEL_ACTION_SCHEMA_VERSION,
+        action_id: "action-read".into(),
+        tool_id: "read_file".into(),
+        parameters: serde_json::json!({"path": "README.md"}),
+        path_scope: ActionPathScope {
+            root: workspace.display().to_string(),
+            allowed_paths: vec!["README.md".into()],
+        },
+        verification: VerificationContract {
+            verifier_tool_id: verifier.into(),
+            parameters,
+        },
+    };
+    let result = controller.execute_model_action(
+        &ToolRegistry::baseline().unwrap(),
+        &PolicyGate::new(),
+        &ReadOnlyToolExecutor,
+        &workspace,
+        &action,
+        "step-action",
+    );
+    let events = EventLog::open(event_path).unwrap().read_all().unwrap();
+    let check = events
+        .iter()
+        .find(|e| e.local_event_id() == "step-action:verification:tool_completed")
+        .expect("the verifier ran to completion");
+    assert_eq!(check.event_type, "tool_call_completed");
+    assert_eq!(check.payload["tool_id"], verifier);
+    match verifier {
+        "git_diff" => assert_ne!(check.payload["exit_code"].as_i64().unwrap(), 0),
+        "rg_fixed" => assert_eq!(check.payload["exit_code"], 1),
+        _ => {}
+    }
+    let verified = events
+        .iter()
+        .filter(|e| e.event_type == "model_action_verified");
+    assert_eq!(verified.count(), usize::from(should_pass), "{verifier}");
+    if should_pass {
+        assert_eq!(result.unwrap().verification_output.result["verified"], true);
+    } else {
+        assert!(matches!(
+            result,
+            Err(LoopControllerError::ReadOnlyVerificationFailed)
+        ));
+    }
+}
+
+#[test]
+fn read_only_action_requires_matching_file_sha256() {
+    use sha2::{Digest, Sha256};
+
+    for (content, matches) in [("verified content\n", true), ("different content\n", false)] {
+        let expected = format!("sha256:{:x}", Sha256::digest(content.as_bytes()));
+        check_read_only_verifier(
+            "file_write_verification",
+            serde_json::json!({"path": "README.md", "expected_sha256": expected}),
+            matches,
+        );
+    }
+}
+
+#[test]
+fn read_only_action_rejects_git_diff_outside_repository() {
+    check_read_only_verifier("git_diff", serde_json::json!({"scope": "workspace"}), false);
+}
+
+#[test]
+fn read_only_action_rejects_rg_fixed_without_matches() {
+    check_read_only_verifier(
+        "rg_fixed",
+        serde_json::json!({"path": "README.md", "query": "absent marker"}),
+        false,
+    );
+}
+
 fn workspace_edit_action(workspace: &std::path::Path) -> ModelActionEnvelope {
     ModelActionEnvelope {
         schema_version: steerbox::model_contracts::MODEL_ACTION_SCHEMA_VERSION,

@@ -5129,23 +5129,10 @@ impl ReadOnlyLoopController {
                 })
             }
         };
-        let verification_passed = match registry
+        let verifier_recipe = registry
             .get(&verification_action.tool_id)
-            .and_then(|profile| profile.recipe_ref.as_deref())
-        {
-            Some("git-status-readonly") => {
-                verification_output
-                    .result
-                    .get("exit_code")
-                    .and_then(|value| value.as_i64())
-                    == Some(0)
-            }
-            Some("markdown-link-check") => {
-                check_markdown_links(&verification_output.result).is_ok()
-            }
-            _ => true,
-        };
-        if !verification_passed {
+            .and_then(|profile| profile.recipe_ref.as_deref());
+        if !read_only_verification_passed(verifier_recipe, &verification_output.result) {
             return Err(ModelActionFailure {
                 error: LoopControllerError::ReadOnlyVerificationFailed,
                 attempted_tool_calls: 2,
@@ -6627,6 +6614,22 @@ enum MarkdownLinkFailure {
     InvalidEvidence,
 }
 
+// Diagnostic actions may report problems. Only the verifier needs positive evidence.
+fn read_only_verification_passed(recipe: Option<&str>, result: &serde_json::Value) -> bool {
+    if result["executed"].as_bool() != Some(true) {
+        return false;
+    }
+    match recipe {
+        Some("git-status-readonly" | "git-diff-readonly" | "rg-fixed-search") => {
+            result["exit_code"].as_i64() == Some(0)
+        }
+        Some("file-write-verification") => result["verified"].as_bool() == Some(true),
+        Some("read-file-readonly") => result["content"].is_string(),
+        Some("markdown-link-check") => check_markdown_links(result).is_ok(),
+        _ => false,
+    }
+}
+
 fn check_markdown_links(result: &serde_json::Value) -> Result<(), MarkdownLinkFailure> {
     match result["missing_local_links"].as_array() {
         Some(missing) if missing.is_empty() => Ok(()),
@@ -6772,6 +6775,33 @@ fn append_step_event(
     event.loop_run_id = Some(loop_run.loop_run_id.clone());
     event.step_id = Some(step.step_id.clone());
     Ok(event_log.append(event)?)
+}
+
+#[test]
+fn read_only_verifiers_require_explicit_recipe_evidence() {
+    let executed = json!({"executed":true});
+    for recipe in [
+        "file-write-verification",
+        "read-file-readonly",
+        "git-diff-readonly",
+        "rg-fixed-search",
+    ] {
+        assert!(!read_only_verification_passed(Some(recipe), &executed));
+    }
+    let result = json!({"executed":true, "content":"", "exit_code":0, "verified":"true"});
+    assert!(!read_only_verification_passed(None, &result));
+    assert!(!read_only_verification_passed(Some("unknown"), &result));
+    assert!(!read_only_verification_passed(
+        Some("file-write-verification"),
+        &result
+    ));
+    for recipe in ["read-file-readonly", "git-diff-readonly", "rg-fixed-search"] {
+        assert!(read_only_verification_passed(Some(recipe), &result));
+    }
+    assert!(!read_only_verification_passed(
+        Some("file-write-verification"),
+        &json!({"executed":false, "verified":true}),
+    ));
 }
 
 #[test]
