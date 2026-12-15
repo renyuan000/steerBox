@@ -125,7 +125,11 @@ steerbox approval review <config.json> <request_id> <review_run_id> --credential
 `real_http_markdown_unmappable_decision_warns_only_on_wire_model_mismatch`。
 响应包无法解析、协议层提前拒绝、缺少有效调用摘要或响应模型名时，无法据此判定差异。
 stderr 不可写时可能收不到提醒。名称一致也不能证明实际模型身份或最终输入。
-旧记录不追溯。多跳审计、别名集合、持久化与主代理通知留待后续实现。
+控制器写入本次 `model_quality_assessed` 时，仅在观察到差异的情况下附上
+`reported_model_differs: true`。可用 `steerbox execution show "$config" "$loop"` 或
+`steerbox execution page "$config" "$loop" 0 50` 查看该事件及序号。标记不包含响应模型名。
+字段缺失可能来自历史数据、名称一致、模型名未知或评估事件未写入，不能证明上游身份。
+旧记录不追溯。多跳审计、别名集合与主代理通知留待后续实现。
 
 目标：利用原有调用自动报告证据差异，不增加模型请求，不向提示词追加探针，不污染缓存前缀。
 本地计算、存储和通知仍有开销。先回答“哪里有证据”，再回答“哪里不同”。

@@ -3077,6 +3077,15 @@ impl ReadOnlyLoopController {
             });
         // Stop before usage settlement, progress callbacks, tools and verification.
         let latency_ms = u64::try_from(adapter_started.elapsed().as_millis()).ok();
+        let reported_model_differs = match &proposal {
+            Ok(response) => {
+                let reported = &response.provider_response.model;
+                !reported.trim().is_empty() && reported != pack.model_name()
+            }
+            Err(failure) => failure
+                .evidence()
+                .is_some_and(|e| e.reported_model_differs()),
+        };
         let resolved = match proposal {
             Ok(response) => {
                 if let Some(budget) = self.task_run.reported_token_budget.as_mut() {
@@ -3087,8 +3096,7 @@ impl ReadOnlyLoopController {
                         usage.and_then(|usage| usage.completion_tokens),
                     );
                 }
-                let reported = &response.provider_response.model;
-                if !reported.trim().is_empty() && reported != pack.model_name() {
+                if reported_model_differs {
                     if let Some(holder) = &mut self.progress_sink {
                         holder.sink.reported_model_differs();
                     }
@@ -3097,10 +3105,7 @@ impl ReadOnlyLoopController {
             }
             Err(failure) => {
                 let (error, evidence) = failure.into_parts();
-                if evidence
-                    .as_ref()
-                    .is_some_and(|e| e.reported_model_differs())
-                {
+                if reported_model_differs {
                     if let Some(holder) = &mut self.progress_sink {
                         holder.sink.reported_model_differs();
                     }
@@ -3209,7 +3214,7 @@ impl ReadOnlyLoopController {
                         "model_call_id": model_call_id,
                     }),
                 )?;
-                self.append_quality_assessment(
+                self.append_provider_quality_assessment(
                     &step_id,
                     Some(&route.route_decision_id),
                     QualityAssessment::from_observation(QualityObservation {
@@ -3230,6 +3235,7 @@ impl ReadOnlyLoopController {
                         ..QualityObservation::default()
                     }),
                     "provider_failure",
+                    reported_model_differs,
                 )?;
                 append_step_event(
                     &mut self.event_log,
@@ -3444,7 +3450,7 @@ impl ReadOnlyLoopController {
             action_failure,
             Some(LoopControllerError::MarkdownDraftRejected { .. })
         );
-        self.append_quality_assessment(
+        self.append_provider_quality_assessment(
             &step_id,
             Some(&route.route_decision_id),
             QualityAssessment::from_observation(QualityObservation {
@@ -3462,6 +3468,7 @@ impl ReadOnlyLoopController {
             } else {
                 "structured_provider_response"
             },
+            reported_model_differs,
         )?;
         if let Some(error) = action_failure {
             let failure_payload = if let LoopControllerError::MarkdownDraftRejected {
@@ -5346,16 +5353,37 @@ impl ReadOnlyLoopController {
         assessment: QualityAssessment,
         evidence_kind: &str,
     ) -> Result<u64, LoopControllerError> {
+        self.append_provider_quality_assessment(
+            step_id,
+            route_decision_id,
+            assessment,
+            evidence_kind,
+            false,
+        )
+    }
+
+    fn append_provider_quality_assessment(
+        &mut self,
+        step_id: &str,
+        route_decision_id: Option<&str>,
+        assessment: QualityAssessment,
+        evidence_kind: &str,
+        reported_model_differs: bool,
+    ) -> Result<u64, LoopControllerError> {
+        let mut payload = json!({
+            "route_decision_id": route_decision_id,
+            "schema_version": assessment.schema_version,
+            "status": assessment.status,
+            "signal": assessment.signal,
+            "evidence_kind": evidence_kind,
+        });
+        if reported_model_differs {
+            payload["reported_model_differs"] = json!(true);
+        }
         self.append_model_event(
             "model_quality_assessed",
             &format!("{step_id}:quality_assessed"),
-            json!({
-                "route_decision_id": route_decision_id,
-                "schema_version": assessment.schema_version,
-                "status": assessment.status,
-                "signal": assessment.signal,
-                "evidence_kind": evidence_kind,
-            }),
+            payload,
         )
     }
 

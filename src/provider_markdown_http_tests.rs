@@ -1363,6 +1363,50 @@ impl Write for Warnings {
     }
 }
 
+fn assert_persisted_model_warning(log: &EventLog, reported: &str) {
+    const FLAG: &str = "reported_model_differs";
+    let expected = (reported != WIRE_MODEL).then_some(Value::Bool(true));
+    let events = log.read_all().unwrap();
+    let mut quality = events
+        .iter()
+        .filter(|event| event.event_type == "model_quality_assessed");
+    let assessed = quality.next().unwrap();
+    assert!(quality.next().is_none());
+    assert_eq!(assessed.payload.get(FLAG), expected.as_ref());
+    for event in &events {
+        if event.event_type != "model_quality_assessed" {
+            assert!(event.payload.get(FLAG).is_none());
+        }
+    }
+
+    let query = steerbox::execution_query::ExecutionQuery::from_event_log(log).unwrap();
+    let snapshot = query.surface_snapshot("loop").unwrap();
+    let page = query.events_page("loop", 0, events.len()).unwrap();
+    assert!(!page.has_more);
+    for view in [
+        serde_json::to_value(snapshot).unwrap(),
+        serde_json::to_value(page).unwrap(),
+    ] {
+        let serialized = view.to_string();
+        for label in [LOCAL_MODEL_ID, WIRE_MODEL, reported] {
+            assert!(!serialized.contains(label));
+        }
+        let mut quality = view["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["event_type"] == "model_quality_assessed");
+        let record = quality.next().unwrap();
+        assert!(quality.next().is_none());
+        assert_eq!(record["event_id"], assessed.event_id);
+        assert_eq!(record.get(FLAG), expected.as_ref());
+        assert_eq!(
+            serialized.matches(FLAG).count(),
+            usize::from(expected.is_some())
+        );
+    }
+}
+
 #[test]
 fn real_http_markdown_warns_only_when_reported_model_differs_from_wire() {
     const OTHER_MODEL: &str = "synthetic-private-reported-model";
@@ -1391,14 +1435,13 @@ fn real_http_markdown_warns_only_when_reported_model_differs_from_wire() {
             );
             assert_request(&server.finish(), protocol);
             assert_eq!(snapshot(&fixture.workspace), expected);
-            let events = EventLog::open(fixture.config.events_path())
-                .unwrap()
-                .read_all()
-                .unwrap();
+            let log = EventLog::open(fixture.config.events_path()).unwrap();
+            let events = log.read_all().unwrap();
             let writes = events
                 .iter()
                 .filter(|e| e.event_type == "file_change_recorded");
             assert_eq!(writes.count(), 1, "{protocol}");
+            assert_persisted_model_warning(&log, reported);
 
             let warning = String::from_utf8(warnings.0.take()).unwrap();
             if reported == WIRE_MODEL {
@@ -1451,13 +1494,12 @@ fn real_http_markdown_unmappable_decision_warns_only_on_wire_model_mismatch() {
             assert_eq!(failures.len(), 1);
             assert_eq!(failures[0].model_id, LOCAL_MODEL_ID);
             assert_eq!(failures[0].failure_class, "response_unmappable");
-            let events = EventLog::open(fixture.config.events_path())
-                .unwrap()
-                .read_all()
-                .unwrap();
+            let log = EventLog::open(fixture.config.events_path()).unwrap();
+            let events = log.read_all().unwrap();
             assert!(!events
                 .iter()
                 .any(|e| e.event_type == "file_change_recorded"));
+            assert_persisted_model_warning(&log, reported);
 
             let warning = String::from_utf8(warnings.0.take()).unwrap();
             if reported == WIRE_MODEL {

@@ -30,6 +30,9 @@ pub struct ExecutionEventRecord {
     pub event_type: String,
     pub occurred_at: String,
     pub surface: ExecutionEventSurface,
+    /// Only positive observations are recorded. Absence includes unknown models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_model_differs: Option<bool>,
 }
 
 /// Detached identity and current state for one logical loop execution.
@@ -153,6 +156,13 @@ impl ExecutionQuery {
                 sequence_no: event.sequence_no,
                 event_type: event.event_type.clone(),
                 occurred_at: event.occurred_at.clone(),
+                reported_model_differs: (event.event_type == "model_quality_assessed"
+                    && event
+                        .payload
+                        .get("reported_model_differs")
+                        .and_then(|v| v.as_bool())
+                        == Some(true))
+                .then_some(true),
                 surface: if is_current_surface_event(&event.event_type) {
                     ExecutionEventSurface::Current
                 } else {
