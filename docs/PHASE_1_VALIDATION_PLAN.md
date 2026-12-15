@@ -32,6 +32,14 @@ cargo test --offline --locked --jobs 2 --bin steerbox --test provider_markdown_c
   在独立项目对非空 README 启用 `--append-only once`，核对取消命令从 pending 变为 applied、
   执行状态 cancelled、模型和工具均无调用记录、工作区不变。没有验证实际发送和追加成功。
 
+## 2026-12-15 安装版取消重放
+
+用 `bash scripts/verify_local_install.sh --committed` 离线验证程序及模板 `fb8a879`，脚本变更见 `5b783e2`。
+合成任务发送前取消后，使用同一命令 ID、关联 ID 和操作者执行 `command cancel`，
+返回 `applied`。改用新命令 ID 时退出码为 1，标准输出为空，错误说明运行已终止。
+两次操作前后 `commands.jsonl` 逐字节相同，`execution show` 保持 `cancelled`，
+没有模型调用记录，工作区不变。网络请求进行中的取消和恢复仍待验证。
+
 ## 2026-12-15 快照恢复审批对账
 
 复验：
