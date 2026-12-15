@@ -1179,6 +1179,8 @@ fn restore_ledger_preflight_failure_does_not_consume_approval_or_modify_workspac
 
 #[test]
 fn restore_expired_approval_records_blocked_without_modifying_workspace() {
+    use steerbox::approval_contract::ApprovalStatus;
+
     let fixture = Fixture::new();
     let mut controller = fixture.controller();
     fixture
@@ -1190,9 +1192,7 @@ fn restore_expired_approval_records_blocked_without_modifying_workspace() {
         .unwrap();
     let snapshot_id = fixture.snapshot_ids().pop().unwrap();
     let expected_after_hash = sha256(b"after\n");
-    controller = controller.with_approval_store(ApprovalStore::open(
-        fixture.workspace.join("approvals.jsonl"),
-    ));
+    let seed = ApprovalStore::open(fixture.workspace.join("seed-approvals.jsonl"));
     let now = Utc::now();
     let request = ApprovalRequest::at(
         "restore-expired-approval",
@@ -1204,23 +1204,42 @@ fn restore_expired_approval_records_blocked_without_modifying_workspace() {
         "metadata_only",
         "restore one controller-bound workspace snapshot",
         now,
-        now + Duration::milliseconds(250),
+        now + Duration::hours(1),
     )
     .unwrap();
-    controller
-        .approval_store()
-        .unwrap()
-        .submit(request)
-        .unwrap();
-    controller
-        .approval_store()
-        .unwrap()
+    let mut pending = seed.submit(request).unwrap();
+    let mut grant = seed
         .resolve(
             "restore-expired-approval",
             ApprovalDecision::Approve(ApprovalScope::Once),
         )
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(350));
+    // Replay a real grant after its deadline without racing the approval write.
+    pending.request.created_at -= Duration::days(1);
+    pending.request.expires_at -= Duration::days(1);
+    grant.request = pending.request.clone();
+    let approved_at = grant.resolved_at.unwrap() - Duration::days(1);
+    grant.resolved_at = Some(approved_at);
+    assert!(grant.request.created_at <= approved_at && approved_at < grant.request.expires_at);
+    assert!(grant.request.expires_at < now);
+    assert_eq!(grant.status, ApprovalStatus::Approved);
+    assert_eq!(grant.scope, Some(ApprovalScope::Once));
+    let ledger = fixture.workspace.join("approvals.jsonl");
+    fs::write(
+        &ledger,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&pending).unwrap(),
+            serde_json::to_string(&grant).unwrap()
+        ),
+    )
+    .unwrap();
+    let reopened = ApprovalStore::open(&ledger);
+    assert_eq!(
+        reopened.latest("restore-expired-approval"),
+        Some(grant.clone())
+    );
+    controller = controller.with_approval_store(reopened);
 
     let result = controller.restore_workspace_snapshot_with_authorization(
         &ToolRegistry::baseline().unwrap(),
@@ -1235,6 +1254,11 @@ fn restore_expired_approval_records_blocked_without_modifying_workspace() {
             snapshot_id: snapshot_id.clone(),
             expected_after_hash,
         },
+    );
+    grant.status = ApprovalStatus::Expired;
+    assert_eq!(
+        ApprovalStore::open(&ledger).read_all().unwrap(),
+        vec![grant]
     );
     assert!(matches!(
         result,
