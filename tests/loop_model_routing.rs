@@ -356,8 +356,8 @@ fn routed_model_step_records_route_decision_before_model_call() {
         .iter()
         .find(|event| event.event_type == "model_quality_assessed")
         .expect("ordinary model quality event exists");
-    assert_eq!(quality.payload["status"], json!("verified"));
-    assert_eq!(quality.payload["signal"], json!("verification_passed"));
+    assert_eq!(quality.payload["status"], json!("acceptable"));
+    assert_eq!(quality.payload["signal"], json!("accepted"));
     let route_id = events[route_index].payload["route_decision_id"]
         .as_str()
         .expect("route decision id exists");

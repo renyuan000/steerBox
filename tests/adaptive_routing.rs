@@ -185,6 +185,70 @@ fn quality_observation_prioritizes_deterministic_failures_over_quality_hints() {
 }
 
 #[test]
+fn acceptance_without_verification_is_only_acceptable() {
+    let accepted = QualityAssessment::from_observation(QualityObservation {
+        accepted: true,
+        ..QualityObservation::default()
+    });
+    assert_eq!(accepted.status, QualityStatus::Acceptable);
+    assert_eq!(serde_json::to_value(accepted.signal).unwrap(), "accepted");
+}
+
+#[test]
+fn quality_signals_round_trip_new_acceptance_and_existing_verification() {
+    for (wire, signal) in [
+        ("accepted", QualitySignal::Accepted),
+        ("verification_passed", QualitySignal::VerificationPassed),
+    ] {
+        let decoded: QualitySignal = serde_json::from_value(serde_json::json!(wire)).unwrap();
+        assert_eq!(decoded, signal);
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    }
+}
+
+#[test]
+fn explicit_verification_takes_precedence_over_acceptance() {
+    for accepted in [false, true] {
+        let passed = QualityAssessment::from_observation(QualityObservation {
+            accepted,
+            verification_passed: true,
+            ..QualityObservation::default()
+        });
+        assert_eq!(passed.status, QualityStatus::Verified);
+        assert_eq!(passed.signal, QualitySignal::VerificationPassed);
+    }
+
+    let failed = QualityAssessment::from_observation(QualityObservation {
+        accepted: true,
+        verification_failed: true,
+        ..QualityObservation::default()
+    });
+    assert_eq!(failed.status, QualityStatus::NeedsUpgrade);
+    assert_eq!(failed.signal, QualitySignal::VerificationFailed);
+}
+
+#[test]
+fn accepted_and_verified_results_continue_without_another_attempt() {
+    let mut controller =
+        BoundedAdaptationController::new(EffectLevel::Balanced, EffectLevel::XHigh, 2, true)
+            .expect("valid controller");
+    let before = controller.clone();
+    for verification_passed in [false, true] {
+        let observation = QualityObservation {
+            accepted: true,
+            verification_passed,
+            ..QualityObservation::default()
+        };
+        let decision = controller.assess(observation, true).unwrap();
+        assert_eq!(decision.action, AdaptationAction::Continue);
+        assert_eq!(decision.to_effect_level, None);
+        assert!(!decision.creates_new_attempt);
+        controller.apply(&decision).unwrap();
+        assert_eq!(controller, before);
+    }
+}
+
+#[test]
 fn quality_observation_never_treats_missing_evidence_as_success() {
     let assessment = QualityAssessment::from_observation(QualityObservation::default());
     assert_eq!(assessment.status, QualityStatus::Failed);

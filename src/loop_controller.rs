@@ -3429,7 +3429,7 @@ impl ReadOnlyLoopController {
             }),
             if draft_rejected {
                 "markdown_draft_rejected"
-            } else if action_failure.is_some() {
+            } else if action_failure.is_some() || record.verification_status == "passed" {
                 "tool_or_verification_result"
             } else {
                 "structured_provider_response"
@@ -3782,6 +3782,7 @@ impl ReadOnlyLoopController {
             Some(model_decision_progress_summary(decision)),
             None,
         )?;
+        let mut verification_passed = false;
         if let (Some(context), Some(action)) = (action_context, response.action.as_ref()) {
             if let Err(error) = self.execute_model_action(
                 context.registry,
@@ -3796,6 +3797,10 @@ impl ReadOnlyLoopController {
                     route_decision_id,
                     QualityAssessment::from_observation(QualityObservation {
                         structured_output_valid: Some(true),
+                        verification_failed: matches!(
+                            error,
+                            LoopControllerError::ReadOnlyVerificationFailed
+                        ),
                         tool_result_failed: true,
                         ..QualityObservation::default()
                     }),
@@ -3829,6 +3834,7 @@ impl ReadOnlyLoopController {
                 )?;
                 return Err(error);
             }
+            verification_passed = true;
         }
         if decision == ModelDecision::RequestHuman {
             self.append_model_event(
@@ -3863,10 +3869,15 @@ impl ReadOnlyLoopController {
             route_decision_id,
             QualityAssessment::from_observation(QualityObservation {
                 accepted: true,
+                verification_passed,
                 structured_output_valid: Some(true),
                 ..QualityObservation::default()
             }),
-            "structured_model_response",
+            if verification_passed {
+                "tool_or_verification_result"
+            } else {
+                "structured_model_response"
+            },
         )?;
         Ok(decision)
     }
@@ -5242,7 +5253,12 @@ impl ReadOnlyLoopController {
         route_decision_id: &str,
         observation: QualityObservation,
     ) -> Result<QualityAssessment, LoopControllerError> {
-        let assessment = QualityAssessment::from_observation(observation);
+        let mut assessment = QualityAssessment::from_observation(observation);
+        // This pure-model callback has no verifier. Never log its claim as proof.
+        if assessment.status == QualityStatus::Verified {
+            assessment =
+                QualityAssessment::new(QualityStatus::Failed, QualitySignal::InsufficientEvidence);
+        }
         self.append_quality_assessment(
             &format!("{step_id}:host"),
             Some(route_decision_id),

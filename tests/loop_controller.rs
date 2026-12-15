@@ -1858,9 +1858,84 @@ fn model_step_routes_provider_action_through_policy_and_verification() {
     assert!(events
         .iter()
         .any(|event| event.event_type == "model_action_verified"));
+    let quality = events
+        .iter()
+        .find(|event| event.event_type == "model_quality_assessed")
+        .unwrap();
+    assert_eq!(quality.payload["status"], "verified");
+    assert_eq!(quality.payload["signal"], "verification_passed");
+    assert_eq!(
+        quality.payload["evidence_kind"],
+        "tool_or_verification_result"
+    );
     assert!(events
         .iter()
         .any(|event| event.event_type == "step_completed"));
+}
+
+#[test]
+fn model_step_distinguishes_failed_verification_from_tool_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("README.md"), "[missing](absent.md)").unwrap();
+    let event_path = directory.path().join("events.jsonl");
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&event_path).unwrap(),
+        GoalContract::new(
+            "goal-model-action",
+            "project-model-action",
+            "check links",
+            vec!["read_file".into(), "markdown_link_check".into()],
+            Vec::new(),
+            vec!["completed".into()],
+        ),
+        "loop-model-action",
+        "task-run-model-action",
+        LoopBudget::new(2, 0, 1, 1, 0, 4, 1, 1),
+    )
+    .unwrap();
+    let adapter = ActionFixtureAdapter {
+        action: ModelActionEnvelope {
+            schema_version: steerbox::model_contracts::MODEL_ACTION_SCHEMA_VERSION,
+            action_id: "check-links".into(),
+            tool_id: "read_file".into(),
+            parameters: serde_json::json!({"path": "README.md"}),
+            path_scope: ActionPathScope {
+                root: workspace.display().to_string(),
+                allowed_paths: vec!["README.md".into()],
+            },
+            verification: VerificationContract {
+                verifier_tool_id: "markdown_link_check".into(),
+                parameters: serde_json::json!({"path": "README.md"}),
+            },
+        },
+    };
+    let registry = ToolRegistry::baseline().unwrap();
+    let gate = PolicyGate::new();
+    let runtime = ModelActionRuntime::new(&registry, &gate, &ReadOnlyToolExecutor, &workspace);
+    let result = controller.run_model_step_with_action(
+        &adapter,
+        &runtime,
+        "fixture-action-model",
+        "step-model-action",
+        "inspect README",
+    );
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::ReadOnlyVerificationFailed)
+    ));
+    let events = EventLog::open(event_path).unwrap().read_all().unwrap();
+    let quality = events
+        .iter()
+        .find(|event| event.event_type == "model_quality_assessed")
+        .unwrap();
+    assert_eq!(quality.payload["status"], "needs_upgrade");
+    assert_eq!(quality.payload["signal"], "verification_failed");
+    assert!(!events.iter().any(|event| matches!(
+        event.event_type.as_str(),
+        "model_action_verified" | "step_completed"
+    )));
 }
 
 #[test]

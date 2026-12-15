@@ -1601,6 +1601,16 @@ fn resolved_effect_upgrade_audits_non_upgradeable_quality_without_another_call()
             "upgrade_observation_not_authorized",
         ),
         (
+            QualityObservation {
+                accepted: true,
+                verification_passed: true,
+                ..QualityObservation::default()
+            },
+            "failed",
+            "insufficient_evidence",
+            "upgrade_observation_not_authorized",
+        ),
+        (
             QualityObservation::default(),
             "failed",
             "insufficient_evidence",
@@ -1645,6 +1655,8 @@ fn resolved_effect_upgrade_audits_non_upgradeable_quality_without_another_call()
             .position(|event| event.event_type == "loop_failed")
             .unwrap();
         assert!(quality_index < stopped_index && stopped_index < failed_index);
+        assert_eq!(events[quality_index].payload["status"], expected_status);
+        assert_eq!(events[quality_index].payload["signal"], expected_signal);
         assert_eq!(
             events
                 .iter()
@@ -3914,8 +3926,8 @@ fn successful_model_step_persists_complete_audit_identity_and_actual_output_refe
         .iter()
         .find(|event| event.event_type == "model_quality_assessed")
         .expect("quality assessment event exists");
-    assert_eq!(quality.payload["status"], json!("verified"));
-    assert_eq!(quality.payload["signal"], json!("verification_passed"));
+    assert_eq!(quality.payload["status"], json!("acceptable"));
+    assert_eq!(quality.payload["signal"], json!("accepted"));
     assert!(!quality.payload.to_string().contains("fixture response"));
     for field in [
         "model_call_id",
@@ -4772,6 +4784,13 @@ fn resolved_action_executes_verification_and_persists_final_audit_fields() {
             .expect("event exists for ordering assertion")
     };
     assert!(event_index("model_action_started") < event_index("model_action_verified"));
+    let quality = &events[event_index("model_quality_assessed")];
+    assert_eq!(quality.payload["status"], "verified");
+    assert_eq!(quality.payload["signal"], "verification_passed");
+    assert_eq!(
+        quality.payload["evidence_kind"],
+        "tool_or_verification_result"
+    );
     assert!(event_index("model_action_verified") < event_index("model_call_completed"));
     assert!(event_index("model_call_completed") < event_index("step_completed"));
     assert!(!events.iter().any(|event| {

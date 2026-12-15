@@ -44,6 +44,7 @@ pub enum QualityStatus {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum QualitySignal {
+    Accepted,
     VerificationPassed,
     VerificationFailed,
     LowQuality,
@@ -122,8 +123,11 @@ impl QualityAssessment {
         if observation.no_progress {
             return Self::new(QualityStatus::NeedsUpgrade, QualitySignal::NoProgress);
         }
-        if observation.verification_passed || observation.accepted {
+        if observation.verification_passed {
             return Self::new(QualityStatus::Verified, QualitySignal::VerificationPassed);
+        }
+        if observation.accepted {
+            return Self::new(QualityStatus::Acceptable, QualitySignal::Accepted);
         }
         Self::new(QualityStatus::Failed, QualitySignal::InsufficientEvidence)
     }
@@ -285,6 +289,7 @@ fn quality_reason(signal: QualitySignal) -> String {
         QualitySignal::LowQuality => "quality_below_target",
         QualitySignal::OutputTruncated => "output_truncated",
         QualitySignal::NoProgress => "no_progress_detected",
+        QualitySignal::Accepted => "accepted",
         QualitySignal::VerificationPassed => "verification_passed",
         QualitySignal::ProviderTimeout => "provider_timeout",
         QualitySignal::ProviderUnavailable => "provider_unavailable",

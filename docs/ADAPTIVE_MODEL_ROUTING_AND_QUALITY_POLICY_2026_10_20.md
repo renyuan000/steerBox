@@ -122,12 +122,23 @@ ProviderAdapter       使用受保护 endpoint/credential 发请求
 
 ```text
 Verified       确定性验证通过
-Acceptable     达到任务最低质量目标
+Acceptable     当前响应可接受，尚无独立验证通过的证据
 NeedsUpgrade   未达目标但仍可在预算内升级
 Retryable      Provider/瞬态故障，可创建新 Attempt
 Blocked        触碰安全、预算、权限或停止边界
 Failed         无法在允许范围内继续
 ```
+
+### 2026-12-15 模型步骤的证据边界
+
+在没有更高优先级失败信号时，单纯接受响应记为 `acceptable / accepted`。
+动作经验证器确认通过，才在该步骤记为 `verified / verification_passed`，并标记证据来自工具或验证结果。
+纯模型升档回调不能提供验证凭据，虚报通过会记录为 `failed / insufficient_evidence` 并按原规则阻断。
+两种正常结果均可继续，均不因此新增尝试、重置预算或扩大授权。单步通过不能直接计作任务交付成功。
+
+历史日志不改写。旧记录的 `verification_passed` 可能只表示响应被接受，统计时需核对实际验证事件及产物。
+新版仍能读取原信号，严格匹配旧枚举的外部读取方需支持新增的 `accepted`。
+成功调用记录的 `latency_ms` 只覆盖适配器调用，不能当作首个有效进展或任务总耗时。失败记录缺值时不得按零计。
 
 ## 自适应状态机
 
