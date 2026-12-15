@@ -1,5 +1,17 @@
 # Phase 1 Validation Plan
 
+## 单文件追加（D88）
+
+```sh
+cargo test --offline --locked --jobs 2 --bin steerbox --test provider_markdown_cli --test provider_markdown_runner --test resolved_prompt --no-fail-fast
+```
+
+- 真实 CLI 子进程：非法组合不得创建运行历史；零预算可记录失败生命周期，不得写入工作区或调用模型。
+- 注入式运行器：限制原文及片段字节数、保留原文字节、拒绝路径与参数扩张，覆盖发送前、响应时和工具启动时的漂移。
+  无动作人工请求保留模型用量和决策，编辑失败；携带动作则拒绝。不能据此推断存在人工续跑入口。
+- Chat、Responses、Messages 本地回环：请求不含原文，审计不含正文或模型自拟标签；
+  成功时核验产物，断链时保留实际文件并记录验证失败。不是并发写入、真实费用或远端模型验收。
+
 ## 2026-12-15 快照恢复审批对账
 
 复验：

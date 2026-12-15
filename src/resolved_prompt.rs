@@ -7,9 +7,12 @@
 
 pub use crate::model_adapter::{
     DECISION_OUTPUT_CONTRACT_ID, DECISION_OUTPUT_CONTRACT_VERSION,
+    MARKDOWN_APPEND_OUTPUT_CONTRACT_ID, MARKDOWN_APPEND_OUTPUT_CONTRACT_VERSION,
     MARKDOWN_EDIT_OUTPUT_CONTRACT_ID, MARKDOWN_EDIT_OUTPUT_CONTRACT_VERSION,
 };
-use crate::model_adapter::{DECISION_SYSTEM_PROMPT, MARKDOWN_EDIT_SYSTEM_PROMPT};
+use crate::model_adapter::{
+    DECISION_SYSTEM_PROMPT, MARKDOWN_APPEND_SYSTEM_PROMPT, MARKDOWN_EDIT_SYSTEM_PROMPT,
+};
 use crate::model_contracts::{ModelContractError, RouteDecision};
 use crate::model_registry::ModelRegistry;
 use crate::prompt_registry::PromptRegistry;
@@ -404,24 +407,27 @@ pub fn resolve_prompt(
 
     // All instruction bodies come from explicit trusted configuration. There is
     // no interpolation of user-controlled objective, observation, or context.
-    let bounded_markdown_contract = route.prompt_profile_id == "bounded-markdown-edit"
-        && version == 1
-        && route.agent_role == "software_developer"
-        && route.task_type == "bounded_markdown_edit";
-    let output_contract_id = if bounded_markdown_contract {
-        MARKDOWN_EDIT_OUTPUT_CONTRACT_ID
-    } else {
-        DECISION_OUTPUT_CONTRACT_ID
-    };
-    let output_contract_version = if bounded_markdown_contract {
-        MARKDOWN_EDIT_OUTPUT_CONTRACT_VERSION
-    } else {
-        DECISION_OUTPUT_CONTRACT_VERSION
-    };
-    let output_contract_prompt = if bounded_markdown_contract {
-        MARKDOWN_EDIT_SYSTEM_PROMPT
-    } else {
-        DECISION_SYSTEM_PROMPT
+    let (output_contract_id, output_contract_version, output_contract_prompt) = match (
+        route.prompt_profile_id.as_str(),
+        version,
+        route.agent_role.as_str(),
+        route.task_type.as_str(),
+    ) {
+        ("bounded-markdown-edit", 1, "software_developer", "bounded_markdown_edit") => (
+            MARKDOWN_EDIT_OUTPUT_CONTRACT_ID,
+            MARKDOWN_EDIT_OUTPUT_CONTRACT_VERSION,
+            MARKDOWN_EDIT_SYSTEM_PROMPT,
+        ),
+        ("bounded-markdown-append", 1, "software_developer", "bounded_markdown_edit") => (
+            MARKDOWN_APPEND_OUTPUT_CONTRACT_ID,
+            MARKDOWN_APPEND_OUTPUT_CONTRACT_VERSION,
+            MARKDOWN_APPEND_SYSTEM_PROMPT,
+        ),
+        _ => (
+            DECISION_OUTPUT_CONTRACT_ID,
+            DECISION_OUTPUT_CONTRACT_VERSION,
+            DECISION_SYSTEM_PROMPT,
+        ),
     };
     let system = format!(
         "Base harness instructions:\n{}\n\nProvider instructions:\n{}\n\nModel instructions:\n{}\n\nFixed decision-output contract:\n{}",

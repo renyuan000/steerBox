@@ -97,6 +97,11 @@ config=/temp/steerbox/my-first-project/config.json
 请勿将实际文件正文或秘密填入命令行、shell 历史或模型输入。实际执行所需的
 `auth_ref` 和授权参数见[受限 Markdown 执行合同](./docs/BOUNDED_MARKDOWN_EXECUTION_CLI.md)。
 
+只需在一个已有文件末尾增加内容时，见[单文件追加示例](./docs/BOUNDED_MARKDOWN_EXECUTION_CLI.md#单文件追加)。
+实际执行时同时指定 `--authorize-markdown once --append-only once`，模型只提供新片段，
+宿主在本地拼接，不发送原文。模型请求可能计费，不能把这两个选项加到离线预检中。
+执行期间须保证只有一个写入者；写后整文件链接验证失败不会回滚。
+
 ## English
 
 Practice Harness Engineering through four professional agent directions in a safe, steered environment: software development, continuous operations, security assessment and vulnerability research, and security operations.

@@ -756,6 +756,114 @@ fn markdown_execution_rechecks_all_destinations_and_workspace_runtime_separation
     }
 }
 
+const APPEND_MARKER: &str = "synthetic-private-append-source-92b7";
+
+fn append_fixture() -> (Fixture, Vec<String>) {
+    let mut fixture = Fixture::new(OPENAI_COMPATIBLE_CHAT_PROTOCOL);
+    // Keep even a parser regression behind a zero budget and a loopback-only endpoint.
+    fixture.config.reported_token_limit = Some(0);
+    fixture.config.model_profiles[0].endpoint = "https://127.0.0.1:1/v1".into();
+    fixture
+        .config
+        .write_json(fixture.config.config_path())
+        .unwrap();
+    fs::write(fixture.workspace.join("README.md"), APPEND_MARKER).unwrap();
+    let mut args = fixture.args();
+    args[1] = "provider-markdown".into();
+    (fixture, args)
+}
+
+fn reject_append(args: &[String], error: &str) -> std::process::Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(APPEND_MARKER));
+    }
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with(error));
+    output
+}
+
+#[test]
+fn markdown_append_rejects_invalid_arguments_without_writes() {
+    let (fixture, base) = append_fixture();
+    let before = fixture.inventory();
+    let mut authorized = base.clone();
+    authorized.extend(["--authorize-markdown".into(), "once".into()]);
+    let mut append = authorized.clone();
+    append.extend(["--append-only".into(), "once".into()]);
+    let digest = "a".repeat(64);
+    for (prefix, flags) in [
+        (&base, vec!["--append-only", "once"]),
+        (&authorized, vec!["--append-only"]),
+        (&authorized, vec!["--append-only", "always"]),
+        (&append, vec!["--append-only", "once"]),
+        (&append, vec!["--path", "OTHER.md"]),
+        (&append, vec!["--authorize-source-sha256", digest.as_str()]),
+        (&append, vec!["--authorize-feedback", "once"]),
+        (&append, vec!["--authorize-snapshot", "once"]),
+        (&append, vec!["--authorize-draft-correction", "once"]),
+    ] {
+        let mut args = prefix.clone();
+        args.extend(flags.into_iter().map(str::to_owned));
+        let output = reject_append(&args, "steerbox: invalid provider-markdown arguments");
+        assert!(output.stdout.is_empty());
+        assert!(
+            fixture.inventory() == before,
+            "invalid arguments changed files"
+        );
+    }
+}
+
+#[test]
+fn markdown_append_zero_budget_fails_before_model_or_workspace_activity() {
+    let (fixture, mut args) = append_fixture();
+    args.extend(["--authorize-markdown", "once", "--append-only", "once"].map(String::from));
+    let workspace = || {
+        fixture
+            .inventory()
+            .into_iter()
+            .filter(|entry| entry.path.starts_with(&fixture.workspace))
+            .collect::<Vec<_>>()
+    };
+    let before = workspace();
+    let output = reject_append(&args, "steerbox: provider-markdown execution failed;");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("decision="));
+    assert!(workspace() == before, "zero budget changed the workspace");
+
+    // A failed loop may persist metadata, but not a call, checkpoint or source body.
+    let events = fs::read_to_string(fixture.config.events_path()).unwrap();
+    let kinds: Vec<_> = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|event| event["event_type"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["loop_started", "loop_failed"]);
+    assert!(fixture.config.state_path().is_file());
+    let runtime = fixture.config.data_root.join(".steerbox");
+    for entry in fixture.inventory() {
+        if entry.path.starts_with(&runtime) {
+            assert!(!String::from_utf8_lossy(&entry.bytes).contains(APPEND_MARKER));
+        }
+    }
+    for name in [
+        "model-calls.jsonl",
+        "model-calls.failures.jsonl",
+        "tool-calls.jsonl",
+        "checkpoints.jsonl",
+        "side-effects.jsonl",
+    ] {
+        let path = runtime.join(name);
+        assert!(
+            !path.try_exists().unwrap() || fs::read(path).unwrap().is_empty(),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn markdown_execution_default_credentials_fail_closed_with_safe_lifecycle_only() {
     for protocol in [OPENAI_COMPATIBLE_CHAT_PROTOCOL, "anthropic-messages"] {

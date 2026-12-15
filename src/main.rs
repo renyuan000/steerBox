@@ -1211,6 +1211,8 @@ fn print_usage() {
     eprintln!("    Default credential source is fail-closed; `--credential-source env` resolves only opaque env:NAME references.");
     eprintln!("  steerbox loop preflight-markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --path <relative.md>... [--check-draft-model <id>]");
     eprintln!("  steerbox loop provider-markdown <same scope arguments as preflight-markdown> --authorize-markdown once [--authorize-source-sha256 <digest>] [--authorize-snapshot once] [--authorize-feedback once | --authorize-draft-correction once [--draft-correction-model <id>]] [--credential-source env]");
+    eprintln!("  steerbox loop provider-markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --path <relative.md> --authorize-markdown once --append-only once [--credential-source env]");
+    eprintln!("    Append only: one existing file, original kept local, 16 KiB each for original and fragment. Requires a single writer. No feedback, snapshot, source disclosure or repair.");
     eprintln!("    Snapshot capture requires --authorize-source-sha256 and stores a local copy of the original with restricted permissions.");
     eprintln!("    Draft correction requires --authorize-source-sha256, excludes feedback and may resend the source for an extra charge.");
     eprintln!("    For one post-write repair add --repair-loop <parent_loop> --repair-task <parent_task> --authorize-repair once with fresh run IDs and --authorize-source-sha256; excludes feedback and draft correction.");

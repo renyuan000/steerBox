@@ -43,8 +43,8 @@ Main 负责复核。12 月 13 至 15 日同一父会话的 32 个具名子会话
 | D265、D291、D294 | 状态投影重建、恢复记录格式、交付与验证方向、预算父链及安装包 | tests/recovery_rebuild_cli.rs、src/recovery_input/validation.rs、docs/TRACKS_AND_CAPABILITIES.md、scripts/verify_local_install.sh |
 
 未结：父侧派单失败与线程上限需按接手关系核实；旧版审查报告和逐条收件仍待核对。
-D88 静态复核：完整替换不能保证无原文时可靠追加。待设计显式追加模式，由宿主冻结原文、
-本地合成并复核版本，模型只产生追加片段；不得隐含授权外发原文。
+D88 已实现[单文件追加](BOUNDED_MARKDOWN_EXECUTION_CLI.md#单文件追加)：单写者条件下，
+宿主本地冻结原文摘要、复核版本并拼接；模型只提供新片段。付费中转追加仍未验收。
 D121：失败账本不可写、路由停止及升档收尾故障见 tests/model_call_controller_audit.rs。
 纯观察 CLI 在执行与状态投影同时失败时保留两个诊断对象，显示固定错误类别和失败阶段；
 历史读取、状态重建、落盘和复合停止错误回归见 src/provider_cli.rs 的测试。

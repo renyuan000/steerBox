@@ -595,6 +595,145 @@ fn real_http_authorized_source_then_tool_free_feedback_on_same_wire_model() {
 const BROKEN_DRAFT: &str = "[a](private-broken-a.md)\n[b](private-broken-b.md)\n";
 const VALID_DRAFT: &str = "[ok](OTHER.md)\n";
 
+fn check_http_append(protocol: &str, append: &str, expected_suffix: &str, succeeds: bool) {
+    use steerbox::execution_query::{verify_markdown_artifact, MarkdownResultStatus};
+
+    const MARKER: &str = "synthetic-private-original-d88";
+    let mut fixture = prepare_fixture(protocol);
+    let source = format!("# {MARKER}\r\nOriginal without trailing LF");
+    fs::write(fixture.workspace.join("README.md"), &source).unwrap();
+    let mut decision = SyntheticTransport::new(&fixture.workspace, "").action;
+    decision["action"]["parameters"] = json!({"path":"README.md","append":append});
+    decision["action"]["action_id"] = json!(MARKER);
+    decision["summary"] = json!("synthetic-d88-model-label");
+    let server = LocalServer::new(wire_response(protocol, decision, false), false);
+    configure_http(&mut fixture, &server.endpoint);
+    let mut args = http_args(&fixture);
+    args.extend(["--append-only".into(), "once".into()]);
+    let result = run_http_args(args, protocol);
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1, "{protocol}: append must never retry");
+    assert_wire_request(&requests[0], protocol);
+    let (headers, body) = &requests[0];
+    assert!(!headers.contains(MARKER));
+    let wire = body.to_string();
+    assert!(!wire.contains(MARKER));
+    assert!(!wire.contains("Copy it exactly into expected"));
+    assert!(!wire.contains("entire updated file"));
+    let user = user_payload(body, protocol);
+    let context = &user["context_package"];
+    assert_eq!(context["allowed_paths"], json!(["README.md"]));
+    assert!(context.get("markdown_source").is_none());
+    let developer = developer_payload(body, protocol);
+    let summary = &developer["tool_summary"];
+    assert_eq!(summary["decision_for_action"], "complete_loop");
+    let schema = &summary["action_schema"];
+    assert_eq!(schema["tool_id"], "edit_markdown");
+    let parameters = schema["parameters"].as_object().unwrap();
+    assert_eq!(parameters.len(), 2);
+    for key in ["path", "append"] {
+        assert!(!parameters[key].as_str().unwrap().trim().is_empty());
+    }
+    assert_eq!(
+        schema["verification"]["verifier_tool_id"],
+        "markdown_link_check"
+    );
+    let paths = schema["path_scope"]["allowed_paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 1);
+    assert!(!paths[0].as_str().unwrap().trim().is_empty());
+
+    let expected = if succeeds {
+        assert_eq!(
+            result.unwrap(),
+            "decision=CompleteLoop loop_status=Completed scope=markdown"
+        );
+        assert_state(&fixture, LoopStatus::Completed, true);
+        MarkdownResultStatus::Success
+    } else {
+        assert_eq!(result.unwrap_err().to_string(), EXECUTION_FAILED);
+        assert_state(&fixture, LoopStatus::Failed, false);
+        MarkdownResultStatus::Failed
+    };
+    assert_eq!(
+        fixture.contents("README.md"),
+        format!("{source}{expected_suffix}")
+    );
+    assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+    let calls = ModelCallStore::open(fixture.config.model_calls_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].verification_status,
+        if succeeds { "passed" } else { "failed" }
+    );
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let mut checks = events.iter().filter(|event| {
+        event.event_type == "tool_call_completed"
+            && event.payload["tool_id"] == "markdown_link_check"
+    });
+    let sequence = checks.next().unwrap().sequence_no.unwrap();
+    assert!(checks.next().is_none());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "model_action_verified")
+            .count(),
+        usize::from(succeeds)
+    );
+    if !succeeds {
+        assert!(events.iter().any(|event| {
+            event.event_type == "model_action_failed"
+                && event.payload["verification_sequence"].as_u64() == Some(sequence)
+                && event.payload["verification_failure"] == "missing_local_links"
+                && event.payload["missing_local_links"] == 2
+        }));
+    }
+    let artifact = verify_markdown_artifact(
+        &fixture.config,
+        "loop",
+        "task",
+        &fixture.workspace,
+        "README.md",
+    )
+    .unwrap();
+    assert_eq!(artifact.history_status, expected, "{protocol}");
+    assert_eq!(artifact.verified, succeeds, "{protocol}");
+    assert_eq!(artifact.verification_sequence, Some(sequence));
+    let history = snapshot(fixture.config.events_path().parent().unwrap());
+    for bytes in history.values().flatten() {
+        let text = String::from_utf8_lossy(bytes);
+        for marker in [
+            MARKER,
+            "synthetic-d88-model-label",
+            "synthetic-d88-fragment",
+        ] {
+            assert!(!text.contains(marker), "unexpected audit echo: {marker}");
+        }
+    }
+}
+
+#[test]
+fn real_http_markdown_append_only_three_protocols_preserve_private_source() {
+    let append = format!("synthetic-d88-fragment\n{VALID_DRAFT}");
+    for protocol in PROTOCOLS {
+        check_http_append(protocol, &append, &format!("\n{append}"), true);
+    }
+}
+
+#[test]
+fn real_http_markdown_append_only_broken_links_fail_after_write_without_retry() {
+    let append = format!("\n\nsynthetic-d88-fragment\n{BROKEN_DRAFT}");
+    for protocol in PROTOCOLS {
+        check_http_append(protocol, &append, &append, false);
+    }
+}
+
 #[test]
 fn draft_correction_with_budget_stops_on_incomplete_usage() {
     for protocol in PROTOCOLS {

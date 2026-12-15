@@ -1197,6 +1197,10 @@ fn markdown_cli_preserves_execution_classification_when_projection_also_fails() 
 #[test]
 fn markdown_cli_reports_cancel_and_compound_errors_without_inner_text() {
     assert_eq!(
+        execution_failure(&ProviderRunError::IncompleteMarkdownRun, false),
+        format!("{EXECUTION_FAILED}; cause=incomplete_decision close_failed=false projection_failed=false")
+    );
+    assert_eq!(
         execution_failure(&ProviderRunError::Cancelled, false),
         format!("{EXECUTION_FAILED}; cause=cancelled close_failed=false projection_failed=false")
     );
@@ -1214,6 +1218,93 @@ fn markdown_cli_reports_cancel_and_compound_errors_without_inner_text() {
             "{EXECUTION_FAILED}; cause=workspace_action close_failed=true projection_failed=true"
         )
     );
+}
+
+#[test]
+fn markdown_cli_append_requires_exclusive_one_shot_authorization() {
+    let fixture = Fixture::new(false);
+    let mut args = fixture.args();
+    args.extend(["--append-only".into(), "once".into()]);
+    let digest = source_sha256(b"before\n");
+    for extra in [
+        ["--append-only", "once"],
+        ["--path", "OTHER.md"],
+        ["--authorize-source-sha256", &digest],
+        ["--authorize-feedback", "once"],
+        ["--authorize-draft-correction", "once"],
+        ["--authorize-snapshot", "once"],
+        ["--authorize-repair", "once"],
+    ] {
+        let mut invalid = args.clone();
+        invalid.extend(extra.map(String::from));
+        assert!(parse(invalid.into_iter(), true).is_err(), "{extra:?}");
+    }
+    args.drain(8..10);
+    assert!(parse(args.clone().into_iter(), true).is_err());
+    assert!(parse(args.into_iter(), false).is_err());
+    let mut only_append = SyntheticTransport::new(&fixture.workspace, "");
+    only_append.action["action"]["parameters"] = json!({"path":"README.md","append":"next"});
+    let sends = only_append.sends.clone();
+    assert!(fixture.run(only_append).is_err());
+    assert_eq!(sends.get(), 1);
+    assert_eq!(fixture.contents("README.md"), "before\n");
+}
+
+#[test]
+fn markdown_cli_append_stops_before_transport_on_cancel_or_zero_budget() {
+    use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
+    for cancel in [true, false] {
+        let mut fixture = Fixture::new(false);
+        if cancel {
+            let command = UserCommand::new(
+                "stop",
+                "actor",
+                "project",
+                "goal",
+                "task",
+                "loop",
+                CommandKind::Cancel,
+                "stop",
+                json!({}),
+            )
+            .unwrap();
+            UserCommandInbox::open(fixture.config.commands_path())
+                .submit(command)
+                .unwrap();
+        } else {
+            fixture.config.reported_token_limit = Some(0);
+            fixture
+                .config
+                .write_json(fixture.config.config_path())
+                .unwrap();
+        }
+        let mut args = fixture.args();
+        args.extend(["--append-only".into(), "once".into()]);
+        let transport = SyntheticTransport::new(&fixture.workspace, "");
+        let sends = transport.sends.clone();
+        let mut invoked = false;
+        run_with(args.into_iter(), |prepared, _, events, calls| {
+            invoked = true;
+            let result = execute(prepared, events, calls.clone(), transport, false);
+            assert!(matches!(
+                (cancel, &result),
+                (true, Err(ProviderRunError::Cancelled))
+                    | (
+                        false,
+                        Err(ProviderRunError::Controller(
+                            LoopControllerError::ReportedTokenBudget(_)
+                        ))
+                    )
+            ));
+            assert!(calls.read_all().unwrap().is_empty());
+            assert!(calls.read_failures().unwrap().is_empty());
+            result
+        })
+        .unwrap_err();
+        assert!(invoked);
+        assert_eq!(sends.get(), 0);
+        assert_eq!(fixture.contents("README.md"), "before\n");
+    }
 }
 
 #[test]

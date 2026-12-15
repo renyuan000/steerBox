@@ -31,6 +31,57 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
 没有可恢复的消费账本、跨进程去重或重新执行许可。失败不会自动退款、回滚或重试；
 不确定现场必须人工核对，不能给同一任务换新 ID 后盲目重跑。
 
+## 单文件追加
+
+这是与上方全文替换互斥的另一种写入方式。
+当新内容不依赖原文时，使用 `--append-only once`。仅限 `loop provider-markdown`，必须同时给出
+`--authorize-markdown once` 和唯一一个 `--path`。不能与原文授权、快照、反馈、草案修正
+（含 `--draft-correction-model`）或写后修复参数组合。重复指定或值不是 `once` 均拒绝。
+
+**离线预检**。以下示例假定项目已初始化、模型已配置、工作区中已有 `README.md`。
+将示例项目、模型和绝对路径换成实际值，为每次新执行分配未使用的 loop 和 task ID。
+预检不接受追加或执行授权参数，只检查通用准备条件，不验证追加专属限制，也不调用模型。
+
+```bash
+config=/temp/steerbox/docs-demo/config.json
+workspace=/tmp/docs-demo-workspace
+steerbox loop preflight-markdown "$config" docs-demo goal-notes \
+  loop-notes-01 task-notes-01 relay-chat "Append a release notes heading" \
+  "Use a level-two heading without links." --workspace "$workspace" --path README.md
+```
+
+**实际执行，可能计费并写入文件**。只有获得调用和写入许可、确认可信 HTTPS 服务及环境凭据引用后，
+才在同一 shell 中执行下例。README 中的合成中转地址不能用于真实调用。
+
+```bash
+steerbox loop provider-markdown "$config" docs-demo goal-notes \
+  loop-notes-01 task-notes-01 relay-chat "Append a release notes heading" \
+  "Use a level-two heading without links." --workspace "$workspace" --path README.md \
+  --authorize-markdown once --append-only once --credential-source env
+```
+
+1. 宿主在本地读取已有文件（允许空文件），按原始字节计算 SHA-256，发送前和响应后复核。
+   原文须为 UTF-8，最多 16 KiB，沿用下节的文件权限、单链接和脱敏检查。调用者无需提供摘要。
+2. 请求不含 `context_package.markdown_source`。模型和中转服务仍能看到目标、`observation`、
+   工作区和授权路径等信息。不要在这些字段中夹带正文或秘密。宿主使用固定动作 ID 和摘要，
+   常规审计保留路径、哈希和验证结果等元数据，不把原文或新增片段作为审计正文。
+3. 模型必须返回 `complete_loop` 和同路径验证，`edit_markdown` 的 `parameters` 只能有
+   `path`、`append`。片段须为非空白 UTF-8 字符串，最多 16 KiB，不含 NUL。拒绝模型提供
+   `expected`、`replacement` 或其他额外参数。原文和片段的大小分别计算。
+4. 宿主保留原文字节和片段空白。仅当原文非空且不以 LF 结尾、片段也不以 LF 或 CRLF 开头时，
+   在两者之间补一个 LF。宿主用原文作 `expected`、拼接后的全文作 `replacement`，走既有写入流程。
+   **必须保证单写者**：这是校验后整文件写入，不是原子并发追加。发现版本变化会停止，
+   但最后一次检查与写入之间仍可能发生竞争，已发出的请求也可能计费。
+5. 至多一次模型调用、一次编辑。写后 `markdown_link_check` 检查同一文件的全部本地链接，
+   原有断链也会导致验证失败。失败返回非零，已写入的片段不会自动回滚或重试；先核对现场和历史，
+   不要直接重跑，以免重复追加。
+
+模型也可以返回无动作的 `request_human`。此时一笔有效模型响应保留用量和决策，
+不执行工具、不重试，编辑任务以失败收尾；CLI 非零退出并报告 `cause=incomplete_decision`。
+这不是人工批准或自动续跑许可。附带动作的人工请求仍按非法响应拒绝。
+
+追加模式的合成 runner 和三协议回环测试不代表付费服务验收；本文既有验收数字不涵盖本次新增契约。
+
 ## 单文件原文授权
 
 默认仅授权编辑。需要让所选模型看到原文时，先检查配置的中转地址、上游模型和文件内容，
@@ -61,7 +112,7 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   [首次配置和预检命令](../README.md#首次配置与离线-markdown-预检)。已有项目只合并单个
   profile，保留原配置的项目身份、路径及其他 profile。
 - 默认模型请求包含 `objective`、调用者提供的 `observation` 和工作区、授权路径等元数据，
-  不会自动读入目标文件原文。`--path` 用于限定操作范围。编辑时模型返回的 `expected`
+  不会自动读入目标文件原文。`--path` 用于限定操作范围。非追加模式下模型返回的 `expected`
   仍须精确匹配实际原文。演练只使用可公开的合成 README 内容。勿将实际文件正文或秘密
   粘贴到参数、shell 历史或 `observation`。
 - 复用 `prepare_markdown`、`validate_runtime_paths` 和双协议 runner，支持既有
@@ -88,7 +139,7 @@ store 打开或锁查询可能产生运行文件，故实际 run 不承诺零磁
 已开始的编辑不会被异步中断。通过 `command show` 和 `execution show` 复查生效情况。
 
 本命令默认至多调用一次模型，接受至多一次授权范围内的 `edit_markdown`，并要求同文件
-`markdown_link_check`。请求中的 `tool_summary.action_schema` 描述完整动作结构、原文精确匹配
+`markdown_link_check`。请求中的 `tool_summary.action_schema` 描述完整动作结构、各模式的参数
 和同路径验证要求。成功必须到达 `CompleteLoop`/`Completed`；`RequestHuman`、
 无动作或其它未完成结果不算成功，返回执行失败分类，不输出成功摘要。
 不能把模型自报完成当成产物验证。

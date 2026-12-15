@@ -664,11 +664,9 @@ mod markdown_source {
         }
     }
 
-    fn exercise(scenario: Scenario) {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let target = root.join("README.md");
-        fs::write(&target, SOURCE).unwrap();
+    pub(super) fn inputs(
+        root: &Path,
+    ) -> (RuntimeConfig, ProviderRunRequest, BoundedMarkdownRunConfig) {
         let config = RuntimeConfig::from_json_str(&json!({
             "schema_version":1,"project_ref":"source-test","data_root":"/temp/steerbox/source-test",
             "model_profiles":[{"model_id":"test-model","provider":"openai-compatible",
@@ -692,6 +690,15 @@ mod markdown_source {
             approved: true,
             human_steering_mode: HumanSteeringMode::HumanSteerableLoop,
         };
+        (config, request, run)
+    }
+
+    fn exercise(scenario: Scenario) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let target = root.join("README.md");
+        fs::write(&target, SOURCE).unwrap();
+        let (config, request, run) = inputs(root);
         let bytes = fs::read(&target).unwrap();
         let digest = if scenario == Scenario::WrongDigest {
             format!(
@@ -781,6 +788,282 @@ mod markdown_source {
     #[test]
     fn partial_expected_blocks_edit() {
         exercise(Scenario::PartialExpected);
+    }
+}
+
+mod markdown_append {
+    use super::*;
+    use serde_json::Value;
+
+    const ORIGINAL: &str = "# private-731\r\ntail-492";
+    const CHANGED: &str = "# private-731\r\ntail-493";
+    const LIMIT: usize = 16 * 1024;
+
+    struct AppendTransport<'a> {
+        target: &'a Path,
+        reply: Value,
+        drift: bool,
+        sends: Cell<usize>,
+    }
+
+    impl ProviderTransport for &AppendTransport<'_> {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            body: &str,
+            _: Duration,
+            _: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            self.sends.set(self.sends.get() + 1);
+            assert!(!body.contains("private-731") && !body.contains("tail-492"));
+            if self.drift {
+                fs::write(self.target, CHANGED).unwrap();
+            }
+            let envelope = json!({
+                "id":"fixture-append","model":"test-model",
+                "choices":[{"message":{"content":self.reply.to_string()},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":2}
+            });
+            Ok(TransportResponse::body(200, envelope.to_string()))
+        }
+    }
+
+    enum Expected<'a> {
+        Verified(&'a str),
+        BrokenLink(&'a str),
+        BeforeSend,
+        DuringSend,
+        BeforeWrite,
+        HumanRequired,
+        Rejected,
+    }
+    use Expected::*;
+
+    struct DriftOnToolStart(Option<std::path::PathBuf>);
+
+    impl ProgressSink for DriftOnToolStart {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Tool && event.status == ProgressStatus::Started {
+                if let Some(path) = self.0.take() {
+                    fs::write(path, CHANGED)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[track_caller]
+    fn exercise(source: &str, append: &str, expected: Expected<'_>, edit: impl FnOnce(&mut Value)) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let target = root.join("README.md");
+        fs::write(&target, source).unwrap();
+        fs::write(root.join("other.md"), "untouched").unwrap();
+        let (config, request, run) = markdown_source::inputs(root);
+        let prepared =
+            ForegroundProviderRun::prepare_markdown_append(&config, request, run).unwrap();
+        let mut reply = json!({
+            "decision":"complete_loop","summary":"append",
+            "action":{"schema_version":1,"action_id":"append-1","tool_id":"edit_markdown",
+                "parameters":{"path":"README.md","append":append},
+                "path_scope":{"root":root,"allowed_paths":["README.md"]},
+                "verification":{"verifier_tool_id":"markdown_link_check","parameters":{"path":"README.md"}}}
+        });
+        edit(&mut reply);
+        if matches!(expected, BeforeSend) {
+            fs::write(&target, CHANGED).unwrap();
+        }
+        let transport = AppendTransport {
+            target: &target,
+            reply,
+            drift: matches!(expected, DuringSend),
+            sends: Cell::new(0),
+        };
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let result = prepared.run_with_transport(
+            &transport,
+            EventLog::open(root.join("events.jsonl")).unwrap(),
+            calls.clone(),
+            DriftOnToolStart(matches!(expected, BeforeWrite).then(|| target.clone())),
+        );
+        let expected_sends = usize::from(!matches!(expected, BeforeSend));
+        assert_eq!(transport.sends.get(), expected_sends);
+        assert_eq!(fs::read(root.join("other.md")).unwrap(), b"untouched");
+        let retained = match expected {
+            Verified(content) | BrokenLink(content) => {
+                let records = calls.read_all().unwrap();
+                assert_eq!(records.len(), 1);
+                let tools = tool_call_records(root);
+                assert_eq!(tools.len(), 4);
+                assert_eq!(tools[1].tool_id, "edit_markdown");
+                assert_eq!(tools[3].tool_id, "markdown_link_check");
+                if matches!(expected, Verified(_)) {
+                    assert_eq!(result.unwrap().loop_status, LoopStatus::Completed);
+                    assert_eq!(records[0].verification_status, "passed");
+                } else {
+                    assert!(result.is_err());
+                    assert_eq!(records[0].verification_status, "failed");
+                }
+                content
+            }
+            BeforeWrite => {
+                assert!(result.is_err());
+                assert!(!tool_call_records(root).is_empty());
+                CHANGED
+            }
+            HumanRequired => {
+                assert!(matches!(
+                    result,
+                    Err(ProviderRunError::IncompleteMarkdownRun)
+                ));
+                assert!(tool_call_records(root).is_empty());
+                assert!(calls.read_failures().unwrap().is_empty());
+                let records = calls.read_all().unwrap();
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].verification_status, "not_run");
+                assert_eq!(records[0].output_tokens, Some(2));
+                let history = root.join("events.jsonl");
+                let events = EventLog::open(&history).unwrap().read_all().unwrap();
+                assert!(events
+                    .iter()
+                    .any(|event| event.event_type == "model_call_completed"
+                        && event.payload["decision"] == "request_human"));
+                assert!(events.iter().any(|event| event.event_type == "loop_failed"));
+                assert!(!events
+                    .iter()
+                    .any(|event| event.event_type == "loop_completed"));
+                assert!(!fs::read_to_string(history)
+                    .unwrap()
+                    .contains("private-reason"));
+                source
+            }
+            BeforeSend | DuringSend | Rejected => {
+                assert!(result.is_err());
+                assert!(tool_call_records(root).is_empty());
+                if matches!(expected, Rejected) {
+                    source
+                } else {
+                    CHANGED
+                }
+            }
+        };
+        assert_eq!(fs::read(&target).unwrap(), retained.as_bytes());
+    }
+
+    #[test]
+    fn frozen_version_blocks_drift_before_during_and_after_send() {
+        exercise(ORIGINAL, "next", BeforeSend, |_| {});
+        exercise(ORIGINAL, "next", DuringSend, |_| {});
+        exercise(ORIGINAL, "next", BeforeWrite, |_| {});
+    }
+
+    #[test]
+    fn preserves_prefix_and_only_inserts_a_missing_lf() {
+        for (source, append, suffix) in [
+            (ORIGINAL, "  next \r\n", "\n  next \r\n"),
+            (ORIGINAL, "\nnext", "\nnext"),
+            (ORIGINAL, "\r\nnext", "\r\nnext"),
+            ("tail-492\r\n", "next", "next"),
+            ("tail-492\n", "\nnext", "\nnext"),
+            ("", "next", "next"),
+        ] {
+            let content = format!("{source}{suffix}");
+            exercise(source, append, Verified(&content), |_| {});
+        }
+        let full = "abc ".repeat(LIMIT / 4);
+        exercise(&full, &full, Verified(&format!("{full}\n{full}")), |_| {});
+    }
+
+    #[test]
+    fn broken_link_fails_after_one_write_without_retry() {
+        let expected = BrokenLink("tail-492\n[x](missing.md)");
+        exercise("tail-492", "[x](missing.md)", expected, |_| {});
+        exercise(
+            "[old](missing.md)",
+            "valid",
+            BrokenLink("[old](missing.md)\nvalid"),
+            |_| {},
+        );
+    }
+
+    #[track_caller]
+    fn reject(edit: impl FnOnce(&mut Value)) {
+        exercise(ORIGINAL, "next", Rejected, edit);
+    }
+
+    #[test]
+    fn rejects_blank_oversize_replacement_and_extra_parameters() {
+        for parameters in [
+            json!({"path":"README.md","append":""}),
+            json!({"path":"README.md","append":"a\0b"}),
+            json!({"path":"README.md","append":42}),
+            json!({"path":"README.md","append":" \t\r\n"}),
+            json!({"path":"README.md","append":format!("{}\u{e9}", "x".repeat(LIMIT - 1))}),
+            json!({"path":"README.md","expected":ORIGINAL,"replacement":"overwrite"}),
+            json!({"path":"README.md","append":"next","expected":ORIGINAL,"replacement":"overwrite"}),
+            json!({"path":"README.md","append":"next","extra":true}),
+        ] {
+            reject(|r| r["action"]["parameters"] = parameters);
+        }
+    }
+
+    #[test]
+    fn rejects_scope_path_verifier_and_decision_changes() {
+        for path in ["other.md", "../README.md", "./README.md"] {
+            reject(|r| r["action"]["parameters"]["path"] = json!(path));
+        }
+        for second in ["other.md", "README.md"] {
+            reject(|r| r["action"]["path_scope"]["allowed_paths"] = json!(["README.md", second]));
+        }
+        reject(|r| r["action"]["verification"]["parameters"]["path"] = json!("other.md"));
+        reject(|r| r["action"]["verification"]["verifier_tool_id"] = json!("edit_markdown"));
+        reject(|r| r["decision"] = json!("continue_observation"));
+        reject(|r| r["decision"] = json!("request_human"));
+    }
+
+    #[test]
+    fn human_request_is_a_valid_model_decision_but_not_a_completed_edit() {
+        exercise(ORIGINAL, "next", HumanRequired, |r| {
+            *r = json!({"decision":"request_human","summary":"private-reason"});
+        });
+    }
+
+    #[test]
+    fn append_cannot_enable_source_or_second_call_grants() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), ORIGINAL).unwrap();
+        let (config, request, mut run) = markdown_source::inputs(root);
+        let prepare = || {
+            ForegroundProviderRun::prepare_markdown_append(&config, request.clone(), run.clone())
+                .unwrap()
+        };
+        assert!(prepare().with_feedback_once(&config).is_err());
+        assert!(prepare().with_snapshot_once().is_err());
+        assert!(prepare().with_draft_correction_once(&config).is_err());
+        assert!(prepare()
+            .with_repair_once(&config, "prior", "parent")
+            .is_err());
+        run.approved = false;
+        assert!(ForegroundProviderRun::prepare_markdown_append(&config, request, run).is_err());
+    }
+
+    #[test]
+    fn preparation_requires_one_path_and_bounded_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("other.md"), "other").unwrap();
+        for (paths, size) in [
+            (vec![], 1),
+            (vec!["README.md", "other.md"], 1),
+            (vec!["README.md"], LIMIT + 1),
+        ] {
+            fs::write(root.join("README.md"), "x".repeat(size)).unwrap();
+            let (config, request, mut run) = markdown_source::inputs(root);
+            run.allowed_paths = paths.into_iter().map(Into::into).collect();
+            assert!(ForegroundProviderRun::prepare_markdown_append(&config, request, run).is_err());
+        }
     }
 }
 

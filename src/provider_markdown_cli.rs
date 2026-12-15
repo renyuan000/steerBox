@@ -30,7 +30,13 @@ fn execution_failure(error: &ProviderRunError, projection_failed: bool) -> Strin
         }
         other => (other, false),
     };
-    if !close_failed && !projection_failed && !matches!(original, ProviderRunError::Cancelled) {
+    if !close_failed
+        && !projection_failed
+        && !matches!(
+            original,
+            ProviderRunError::Cancelled | ProviderRunError::IncompleteMarkdownRun
+        )
+    {
         return EXECUTION_FAILED.into();
     }
     let cause = match original {
@@ -60,6 +66,7 @@ struct Arguments {
     paths: Vec<String>,
     credentials: CliCredentialResolver,
     source_digest: Option<String>,
+    append_only: bool,
     feedback: bool,
     draft_correction: bool,
     draft_correction_model: Option<String>,
@@ -91,6 +98,7 @@ fn parse(
     let mut authorized = false;
     let mut credentials = None;
     let mut source_digest = None;
+    let mut append_only = false;
     let mut feedback = false;
     let mut draft_correction = false;
     let mut draft_correction_model = None;
@@ -124,6 +132,9 @@ fn parse(
             }
             "--authorize-markdown" if executing && !authorized && value == "once" => {
                 authorized = true;
+            }
+            "--append-only" if executing && !append_only && value == "once" => {
+                append_only = true;
             }
             "--authorize-feedback" if executing && !feedback && value == "once" => {
                 feedback = true;
@@ -165,6 +176,7 @@ fn parse(
     }
     if paths.is_empty()
         || (executing && !authorized)
+        || (append_only && (paths.len() != 1 || source_digest.is_some() || feedback))
         || (source_digest.is_some() && paths.len() != 1)
         || (draft_correction && (source_digest.is_none() || feedback))
         || (draft_correction_model.is_some()
@@ -194,6 +206,7 @@ fn parse(
         paths,
         credentials: credentials.unwrap_or(CliCredentialResolver::Unconfigured),
         source_digest,
+        append_only,
         feedback,
         draft_correction,
         draft_correction_model,
@@ -310,6 +323,9 @@ fn run_with(
     let prepared = match args.source_digest.as_deref() {
         Some(digest) => {
             ForegroundProviderRun::prepare_markdown_with_source(&config, args.request, run, digest)
+        }
+        None if args.append_only => {
+            ForegroundProviderRun::prepare_markdown_append(&config, args.request, run)
         }
         None => ForegroundProviderRun::prepare_markdown(&config, args.request, run),
     }

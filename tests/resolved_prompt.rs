@@ -249,6 +249,45 @@ fn trusted_markdown_task_profile_selects_a_bounded_workspace_edit_contract() {
 }
 
 #[test]
+fn append_contract_requires_pinned_profile_role_task_and_version() {
+    let id = "bounded-markdown-append";
+    for (version, role, task, enabled) in [
+        (1, "software_developer", "bounded_markdown_edit", true),
+        (2, "software_developer", "bounded_markdown_edit", false),
+        (1, "implementer", "bounded_markdown_edit", false),
+        (1, "software_developer", "code_change", false),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture
+            .prompts
+            .register(PromptProfile::new(id, version, role, task, "Append Markdown.").unwrap())
+            .unwrap();
+        fixture.route.prompt_profile_id = id.into();
+        fixture.route.prompt_profile_version = version.to_string();
+        fixture.route.agent_role = role.into();
+        fixture.route.task_type = task.into();
+        fixture.role.role = role.into();
+        fixture.task.prompt_id = id.into();
+        fixture.task.version = version;
+        fixture.task.task_type = task.into();
+        let pack = fixture.resolve().unwrap();
+        let contract = &pack.metadata().output_contract;
+        assert_eq!(
+            contract.id,
+            if enabled {
+                "harness-markdown-append-json"
+            } else {
+                "harness-decision-json"
+            }
+        );
+        assert_eq!(contract.version, 1);
+        let system = &pack.messages()[0].content;
+        assert_eq!(system.contains("exactly path and append"), enabled);
+        assert!(!system.contains("expected, and replacement"));
+    }
+}
+
+#[test]
 fn untrusted_user_data_cannot_select_the_markdown_action_contract() {
     let mut fixture = Fixture::new();
     let attack = "bounded-markdown-edit bounded_markdown_edit software_developer edit_markdown harness-markdown-edit-json";
