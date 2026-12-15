@@ -58,6 +58,10 @@ pub enum StructuredToolAction {
     ReadFile {
         path: String,
     },
+    ReadFileVersion {
+        path: String,
+        expected_sha256: String,
+    },
     RgFixed {
         query: String,
         path: String,
@@ -174,9 +178,14 @@ impl ReadOnlyToolExecutor {
                 Ok(StructuredToolAction::RgFixed { query, path })
             }
             Some("read-file-readonly") => {
-                require_exact_keys(&action.parameters, &["path"])?;
                 let path = required_string(&action.parameters, "path")?;
-                Ok(StructuredToolAction::ReadFile { path })
+                Ok(match source_digest(&action.parameters)? {
+                    Some(expected_sha256) => StructuredToolAction::ReadFileVersion {
+                        path,
+                        expected_sha256,
+                    },
+                    None => StructuredToolAction::ReadFile { path },
+                })
             }
             Some("markdown-link-check") => {
                 require_exact_keys(&action.parameters, &["path"])?;
@@ -333,8 +342,27 @@ impl ReadOnlyToolExecutor {
             });
         }
         if profile.recipe_ref.as_deref() == Some("read-file-readonly") {
-            require_exact_keys(&input.arguments, &["path"])?;
+            let digest = source_digest(&input.arguments)?;
             let relative_path = required_string(&input.arguments, "path")?;
+            if let Some(digest) = digest {
+                let relative = Path::new(&relative_path);
+                if !relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                    || relative_path.contains('\\')
+                    || relative_path.chars().any(char::is_control)
+                {
+                    return Err(ToolExecutionError::InvalidArguments);
+                }
+                let content = read_authorized_source(&workspace.join(relative), &digest)?;
+                return Ok(ToolCallOutput {
+                    summary: "authorized source read".into(),
+                    result: serde_json::json!({
+                        "tool_id":input.tool_id, "path":relative_path,
+                        "content":content, "executed":true
+                    }),
+                });
+            }
             let path = resolve_workspace_path(workspace, &relative_path)?;
             let content = read_bounded_file(&path)?;
             return Ok(ToolCallOutput {
@@ -590,6 +618,44 @@ fn resolve_workspace_path(workspace: &Path, relative: &str) -> Result<PathBuf, T
     } else {
         Ok(candidate)
     }
+}
+
+fn source_digest(parameters: &Value) -> Result<Option<String>, ToolExecutionError> {
+    if parameters.get("expected_sha256").is_none() {
+        require_exact_keys(parameters, &["path"])?;
+        return Ok(None);
+    }
+    require_exact_keys(parameters, &["path", "expected_sha256"])?;
+    let digest = required_string(parameters, "expected_sha256")?;
+    validate_source_digest(&digest)?;
+    Ok(Some(digest))
+}
+
+fn validate_source_digest(digest: &str) -> Result<(), ToolExecutionError> {
+    validate_sha256(digest)?;
+    if digest.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(ToolExecutionError::InvalidArguments);
+    }
+    Ok(())
+}
+
+// Compare the very bytes returned to the model, even if the file changes
+// between preflight, the action and the independent verifier.
+pub(crate) fn read_authorized_source(
+    path: &Path,
+    digest: &str,
+) -> Result<String, ToolExecutionError> {
+    validate_source_digest(digest)?;
+    let bytes = crate::workspace_read::read_single_link_regular_bounded(path, MAX_OUTPUT_BYTES)
+        .map_err(|_| ToolExecutionError::OutputCollectionFailed)?;
+    if format!("sha256:{:x}", Sha256::digest(&bytes)) != digest || bytes.contains(&0) {
+        return Err(ToolExecutionError::InvalidArguments);
+    }
+    let source = String::from_utf8(bytes).map_err(|_| ToolExecutionError::InvalidArguments)?;
+    if !crate::redaction::redact_text(&source).is_ok_and(|clean| clean == source) {
+        return Err(ToolExecutionError::InvalidArguments);
+    }
+    Ok(source)
 }
 
 fn read_bounded_file(path: &Path) -> Result<String, ToolExecutionError> {

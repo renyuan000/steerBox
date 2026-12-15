@@ -117,6 +117,59 @@ fn baseline_read_only_recipes_execute_without_shell_arguments() {
 }
 
 #[test]
+#[cfg(unix)]
+fn versioned_read_preserves_digest_and_rejects_changed_or_incomplete_content() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("lib.rs");
+    let registry = ToolRegistry::baseline().unwrap();
+    let original = "fn sample() {}\r\n";
+    let digest = format!("sha256:{:x}", sha2::Sha256::digest(original));
+    let mut read = action(
+        "read_file",
+        json!({"path":"lib.rs","expected_sha256":digest}),
+        "lib.rs",
+    );
+    read.path_scope.root = workspace.path().display().to_string();
+    assert_eq!(
+        ReadOnlyToolExecutor.map_action(&registry, workspace.path(), &read),
+        Ok(StructuredToolAction::ReadFileVersion {
+            path: "lib.rs".into(),
+            expected_sha256: digest.clone(),
+        })
+    );
+    read.parameters["expected_sha256"] = json!(format!("sha256:{}", "A".repeat(64)));
+    assert_eq!(
+        ReadOnlyToolExecutor.map_action(&registry, workspace.path(), &read),
+        Err(ToolExecutionError::InvalidArguments)
+    );
+    let execute = |expected: &str| {
+        ReadOnlyToolExecutor.execute(
+            &registry,
+            workspace.path(),
+            ToolCallInput {
+                tool_id: "read_file".into(),
+                arguments: json!({"path":"lib.rs","expected_sha256":expected}),
+            },
+        )
+    };
+    std::fs::write(&file, original).unwrap();
+    let output = execute(&digest).unwrap();
+    assert_eq!(output.result["content"], original);
+    assert!(!output.summary.contains("sample"));
+    std::fs::write(&file, "fn sample() {}\n").unwrap();
+    assert!(matches!(
+        execute(&digest),
+        Err(ToolExecutionError::InvalidArguments)
+    ));
+
+    for bytes in [vec![0xff], vec![0], vec![b'x'; 16 * 1024 + 1]] {
+        std::fs::write(&file, &bytes).unwrap();
+        let version = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
+        assert!(execute(&version).is_err());
+    }
+}
+
+#[test]
 fn executor_rejects_registry_profile_that_is_not_read_only() {
     let workspace = std::env::current_dir().expect("current directory exists");
     let mut registry = ToolRegistry::new();
