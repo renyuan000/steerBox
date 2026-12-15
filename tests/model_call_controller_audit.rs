@@ -3939,6 +3939,7 @@ fn successful_model_step_persists_complete_audit_identity_and_actual_output_refe
         .expect("model call records read");
     assert_eq!(records.len(), 1, "successful model calls must be persisted");
     let record = &records[0];
+    assert!(record.latency_ms.is_some());
     assert_eq!(record.model_id, "logical-model");
     assert_eq!(record.task_run_id, "task-run-model-audit");
     assert!(record.model_call_id.starts_with("call-"));

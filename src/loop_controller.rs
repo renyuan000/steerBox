@@ -3039,6 +3039,7 @@ impl ReadOnlyLoopController {
         // A request for human input must not also dispatch a tool. Keep the
         // response evidence so a rejected action still consumes its usage.
         let tool_run = action_runtime.is_some();
+        let adapter_started = std::time::Instant::now();
         let proposal = adapter
             .complete_resolved_with_action(request, pack)
             .and_then(|reply| {
@@ -3054,6 +3055,8 @@ impl ReadOnlyLoopController {
                 }
                 Ok(reply)
             });
+        // Stop before usage settlement, progress callbacks, tools and verification.
+        let latency_ms = u64::try_from(adapter_started.elapsed().as_millis()).ok();
         let resolved = match proposal {
             Ok(response) => {
                 if let Some(budget) = self.task_run.reported_token_budget.as_mut() {
@@ -3332,7 +3335,7 @@ impl ReadOnlyLoopController {
             resolved_prompt_pack_id: pack.metadata().prompt_pack_id.clone(),
             input_context_hash: resolved.input_context_hash.clone(),
             output_artifact_ref: output_artifact_ref.clone(),
-            latency_ms: None,
+            latency_ms,
             input_tokens: resolved
                 .provider_response
                 .usage
