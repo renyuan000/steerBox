@@ -3,6 +3,7 @@ mod io;
 pub mod markdown;
 mod reconcile;
 mod validation;
+pub(crate) use validation::decode as decode_strict;
 
 use crate::domain::{GoalContract, LoopRun, NoProgressTracker, TaskRun};
 use crate::model_call_store::ModelCallStore;

@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::{RecoveryInputError, RecoveryState};
 use crate::domain::{AttemptReason, AttemptStatus, TaskRunStatus};
 
-pub(super) fn decode<T: DeserializeOwned + Serialize>(
+pub(crate) fn decode<T: DeserializeOwned + Serialize>(
     bytes: &[u8],
 ) -> Result<T, RecoveryInputError> {
     let raw: UniqueJson =

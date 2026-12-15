@@ -32,6 +32,7 @@ pub mod provider_recovery;
 pub mod provider_runner;
 pub mod recovery_input;
 pub mod recovery_inspector;
+pub mod recovery_rebuild;
 pub mod redaction;
 pub mod reported_token_budget;
 pub mod resolved_prompt;

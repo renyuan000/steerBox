@@ -131,7 +131,13 @@ pub fn inspect_files(
     limits: InspectLimits,
 ) -> Result<RecoveryInspectionReport, InspectRequestError> {
     limits.validate()?;
-    let mut report = RecoveryInspectionReport {
+    let mut report = empty_report(state.is_some());
+    inspect_projection(events, state, limits, &mut report);
+    Ok(report)
+}
+
+fn empty_report(compare_state: bool) -> RecoveryInspectionReport {
+    RecoveryInspectionReport {
         schema_version: 1,
         mode: "diagnostic_only",
         coverage: "events_state_projection_only",
@@ -149,29 +155,52 @@ pub fn inspect_files(
             step_count: 0,
         },
         state: StateReport {
-            status: if state.is_some() {
+            status: if compare_state {
                 "not_compared"
             } else {
                 "not_requested"
             },
         },
         issues: Vec::new(),
-    };
+    }
+}
+
+pub(crate) fn sealed_events(file: &mut File) -> Option<Vec<EventEnvelope>> {
+    let limits = InspectLimits::default();
+    let input = read_open_file(file, limits.events_bytes, |_| {});
+    if input.status != "complete" {
+        return None;
+    }
+    let mut report = empty_report(false);
+    let events = scan_events(&input.bytes, true, limits, &mut report);
+    (report.events.status == "complete" && !events.is_empty()).then_some(events)
+}
+
+pub(crate) fn bounded_state(path: &Path) -> Result<Option<Vec<u8>>, &'static str> {
+    let input = read_file(path, InspectLimits::default().state_bytes);
+    match input.status {
+        "missing" => Ok(None),
+        "complete" => Ok(Some(input.bytes)),
+        _ => Err("state unavailable or exceeds inspection limit"),
+    }
+}
+
+fn inspect_projection(
+    events: &Path,
+    state: Option<&Path>,
+    limits: InspectLimits,
+    report: &mut RecoveryInspectionReport,
+) {
     let input = read_file(events, limits.events_bytes);
     report.events.read_bytes = input.bytes.len();
     if input.status != "complete" && input.status != "limit_reached" {
         report.events.status = input.status;
         report.issue("events", input.status, None, None);
-        return Ok(report);
+        return;
     }
-    let parsed = scan_events(
-        &input.bytes,
-        input.status == "complete",
-        limits,
-        &mut report,
-    );
+    let parsed = scan_events(&input.bytes, input.status == "complete", limits, report);
     if report.events.status != "complete" {
-        return Ok(report);
+        return;
     }
     // Do not render StateStoreError: it may contain arbitrary IDs or payload fields.
     let rebuilt = match StateStore::rebuild(&parsed) {
@@ -179,7 +208,7 @@ pub fn inspect_files(
         Err(_) => {
             report.projection.status = "invalid";
             report.issue("projection", "invalid_projection", None, None);
-            return Ok(report);
+            return;
         }
     };
     report.projection = ProjectionReport {
@@ -202,7 +231,6 @@ pub fn inspect_files(
             report.issue("state", report.state.status, None, None);
         }
     }
-    Ok(report)
 }
 
 fn scan_events(
@@ -352,7 +380,7 @@ fn read_open_file(file: &mut File, cap: usize, after_read: impl FnOnce(&File)) -
 }
 
 #[cfg(unix)]
-fn metadata_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+pub(crate) fn metadata_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     let fingerprint = |meta: &std::fs::Metadata| {
         (
@@ -373,7 +401,7 @@ fn metadata_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bo
 }
 
 #[cfg(not(unix))]
-fn metadata_changed(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+pub(crate) fn metadata_changed(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
     true
 }
 

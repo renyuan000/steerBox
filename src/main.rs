@@ -58,6 +58,17 @@ fn main() {
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     match (args.next().as_deref(), args.next().as_deref()) {
         (Some("recovery"), Some("inspect")) => recovery_inspect_cli::run(args)?,
+        (Some("recovery"), Some("rebuild-state")) => {
+            let path = args.next().ok_or("missing config path")?;
+            if args.next().as_deref() != Some("--apply") || args.next().is_some() {
+                return Err("expected recovery rebuild-state <config> --apply".into());
+            }
+            let status = steerbox::recovery_rebuild::rebuild_state(path)?;
+            println!(
+                "{}",
+                serde_json::json!({"status":status,"execution_resumed":false})
+            );
+        }
         (Some("recovery"), Some("compare-markdown")) => {
             recovery_inspect_cli::compare_markdown(args)?
         }
@@ -1103,6 +1114,7 @@ fn init_project(project_ref: String, template: Option<String>) -> Result<(), Box
 
 fn print_usage() {
     eprintln!("Usage:");
+    eprintln!("  steerbox recovery rebuild-state <config> --apply");
     eprintln!("  steerbox recovery inspect <events.jsonl> [--state <state.json>] [--tools <tools.jsonl>] [--side-effects <side-effects.jsonl>]");
     eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative-path>");
     eprintln!("  steerbox init <project_ref> [--template <config.json>]");

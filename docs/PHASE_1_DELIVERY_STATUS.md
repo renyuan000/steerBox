@@ -2,6 +2,24 @@
 
 ## 定位与证据边界
 
+### 2026-12-15 状态投影恢复
+
+在可信运行目录内，先用 `recovery inspect` 核对日志与状态。明确需要重建时执行：
+
+```bash
+steerbox recovery rebuild-state "$config" --apply
+```
+
+命令从配置定位已有事件日志，持有与供应商运行相同的独占锁，检查非空日志、
+完整行、版本和连续序号。默认上限沿用 inspect（日志小于 16 MiB、单行含换行
+最多 1 MiB、最多 10,000 条、状态小于 2 MiB）。仅当状态缺失或与非空历史前缀
+的 Loop/Step 投影完全匹配时才发布并回读验证，返回 `rebuilt`。已匹配返回
+`unchanged`，保留原字节。冲突时保留现场，发布结果不确定时应先重新检查。
+
+此命令不补写事件、不调用模型、不恢复执行，成功输出 `execution_resumed=false`。
+不支持外部进程绕过写锁修改或替换运行目录。预算、Attempt、工具及副作用仍须另行对账。
+离线复验：`cargo test --offline --locked --test recovery_rebuild_cli`。
+
 ### 2026-12-14 当前入口
 
 代码基线 `91028d2` 通过 1,734 项离线测试、严格 Clippy 和格式检查。
