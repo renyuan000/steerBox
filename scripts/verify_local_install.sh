@@ -113,6 +113,20 @@ cli() {
     env -i HOME="$tmp/home" "$binary" "$@"
 }
 
+# Independent byte-level check of the installed preview, without running candidate code.
+mkdir -p "$tmp/preview/src"
+printf 'fn value() -> i32 { 1 }\n' >"$tmp/preview/src/value.rs"
+cp -a -- "$tmp/preview" "$tmp/preview-before"
+before_digest=$(sha256sum <"$tmp/preview/src/value.rs")
+after_digest=$(printf 'fn value() -> i32 { 2 }\n' | sha256sum)
+printf '%s\n' '{"expected":"{ 1 }","replacement":"{ 2 }"}' |
+    cli dev preview-source "$tmp/preview" src/value.rs "sha256:${before_digest%% *}" >"$tmp/preview.json"
+jq -es --arg before "sha256:${before_digest%% *}" --arg after "sha256:${after_digest%% *}" '
+    . == [{status:"preview",before_sha256:$before,after_sha256:$after,start_line:1,written:false,tests_run:false}]
+' "$tmp/preview.json" >/dev/null || fail 'unexpected source preview'
+diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail 'source preview changed workspace'
+printf 'source_preview=passed workspace=unchanged tests_run=false\n'
+
 # The CLI requires the runtime to be a direct child of /temp/steerbox.
 mkdir -p /temp/steerbox
 runtime=$(mktemp -d /temp/steerbox/install-check-XXXXXXXX)

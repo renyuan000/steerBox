@@ -15,6 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+pub mod source_patch;
+
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VERIFICATION_BYTES: usize = 2 * 1024 * 1024;

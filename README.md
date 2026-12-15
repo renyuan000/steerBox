@@ -36,6 +36,27 @@ cargo install --locked --path . --root "$HOME/.local"
 安装程序独立复验 README、估价和[交付费用](./docs/PROVIDER_PROTOCOL_MATRIX.md#每份验收合格交付的模型成本)。
 每种方向通过后输出一次 `installed_draft_delivery=passed`。该检查不连接真实中转，也不产生模型费用。
 
+### 离线预览源码修改
+
+在仓库根目录用[固定样例](./docs/AGENT_CORE_CAPABILITY_BASELINE.md#固定对照任务empty-sum-v1)试算一次单片段替换。
+该例不需要初始化、模型或凭据。请先核实目标版本；下面仅对仓库内已知的合成样例直接计算原文摘要。
+
+```bash
+workspace="$PWD/docs/fixtures/empty-sum-v1"
+before=$(sha256sum <"$workspace/src/totals.rs")
+printf '%s\n' '{"expected":"let mut total = i64::from(values[0]);\n    for &value in &values[1..] {","replacement":"let mut total = 0_i64;\n    for &value in values {"}' |
+    steerbox dev preview-source "$workspace" src/totals.rs "sha256:${before%% *}"
+```
+
+预期 `status=preview`、`start_line=2`、`written=false`、`tests_run=false`。前后摘要各自覆盖完整文件字节，
+不含路径。命令不输出正文、不写文件、不运行测试、不授权后续写入。预览成功不代表代码正确。
+
+仅支持 Unix 上绝对工作区内 `src/` 下已有的普通源文件（rs、py、go、js、ts、tsx、jsx、c、h、cpp、hpp、java）。
+要求规范相对路径、无隐藏路径分量、无符号链接或硬链接，文件属于当前用户，无组写、其他人写或特殊权限。
+原文与候选均为不超过 16 KiB 的 UTF-8 文本，不含 NUL，须通过本地脱敏检查。标准输入上限 64 KiB，
+只接受包含 `expected`、`replacement` 两个字符串的单个 JSON 对象。原片段不能全为空白，须逐字节唯一匹配，
+包括换行；重叠匹配、内容不变或结果全为空白均拒绝。正式写入仍需重新核实版本、审批和独立验证。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回

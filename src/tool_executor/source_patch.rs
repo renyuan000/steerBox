@@ -1,0 +1,191 @@
+//! Local, read-only preflight for a single host-selected source version.
+
+use super::{read_authorized_source, MAX_OUTPUT_BYTES};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::Path;
+use thiserror::Error;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PreviewError {
+    #[error("invalid source patch input")]
+    Input,
+    #[error("source path or version unavailable")]
+    Source,
+    #[error("source patch must match exactly once")]
+    Match,
+    #[error("invalid source patch result")]
+    Result,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Patch {
+    expected: String,
+    replacement: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourcePreview {
+    status: &'static str,
+    before_sha256: String,
+    after_sha256: String,
+    start_line: usize,
+    written: bool,
+    tests_run: bool,
+}
+
+/// The caller supplies the target and digest separately. Patch input cannot
+/// redirect the read, authorize a write, or select a verification command.
+pub fn preview(
+    workspace: &Path,
+    relative: &str,
+    digest: &str,
+    input: impl Read,
+) -> Result<SourcePreview, PreviewError> {
+    const EXTENSIONS: &[&str] = &[
+        "rs", "py", "go", "js", "ts", "tsx", "jsx", "c", "h", "cpp", "hpp", "java",
+    ];
+    let target = Path::new(relative);
+    if !workspace.is_absolute()
+        || workspace.parent().is_none()
+        || workspace
+            .components()
+            .collect::<std::path::PathBuf>()
+            .as_os_str()
+            != workspace.as_os_str()
+        || workspace
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || !relative.starts_with("src/")
+        || relative.chars().any(char::is_control)
+        || crate::workspace_edit::safe_relative_path(relative).as_deref() != Some(relative)
+        || relative.split('/').any(|part| part.starts_with('.'))
+        || !target
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| EXTENSIONS.contains(&ext))
+    {
+        return Err(PreviewError::Source);
+    }
+    const MAX_INPUT: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_INPUT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| PreviewError::Input)?;
+    if bytes.len() > MAX_INPUT || !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(PreviewError::Input);
+    }
+    let patch: Patch = serde_json::from_slice(&bytes).map_err(|_| PreviewError::Input)?;
+    let source = read_authorized_source(&workspace.join(target), digest)
+        .map_err(|_| PreviewError::Source)?;
+    let (candidate, start_line) = splice(&source, &patch.expected, &patch.replacement)?;
+    Ok(SourcePreview {
+        status: "preview",
+        before_sha256: digest.to_owned(),
+        after_sha256: format!("sha256:{:x}", Sha256::digest(candidate.as_bytes())),
+        start_line,
+        written: false,
+        tests_run: false,
+    })
+}
+
+fn splice(
+    source: &str,
+    expected: &str,
+    replacement: &str,
+) -> Result<(String, usize), PreviewError> {
+    if expected.trim().is_empty() || expected == replacement {
+        return Err(PreviewError::Input);
+    }
+    // The last match may overlap the first (e.g. "aa" in "aaa").
+    let start = source.find(expected).ok_or(PreviewError::Match)?;
+    if source.rfind(expected) != Some(start) {
+        return Err(PreviewError::Match);
+    }
+    let size = source.len() - expected.len() + replacement.len();
+    if size > MAX_OUTPUT_BYTES || replacement.contains('\0') {
+        return Err(PreviewError::Result);
+    }
+    let prefix = &source[..start];
+    let mut candidate = String::with_capacity(size);
+    candidate.push_str(prefix);
+    candidate.push_str(replacement);
+    candidate.push_str(&source[start + expected.len()..]);
+    if candidate.trim().is_empty()
+        || !crate::redaction::redact_text(&candidate).is_ok_and(|clean| clean == candidate)
+    {
+        return Err(PreviewError::Result);
+    }
+    Ok((
+        candidate,
+        1 + prefix.bytes().filter(|&b| b == b'\n').count(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_even_when_occurrences_overlap() {
+        for (source, expected) in [("aaa", "aa"), ("abc abc", "abc"), ("ababa", "aba")] {
+            assert!(splice(source, expected, "ok").is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_and_single_link_are_required_even_for_matching_content() {
+        use std::{fs, os::unix::fs::symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::create_dir(root.join("src/.hidden")).unwrap();
+        let digest = format!("sha256:{:x}", Sha256::digest(b"old"));
+        let request = br#"{"expected":"old","replacement":"new"}"#;
+        let check = |path| preview(&root, path, &digest, request.as_slice());
+        for file in [
+            "src/code.rs",
+            "src/.hidden/code.rs",
+            "src/code.md",
+            "checks.rs",
+        ] {
+            fs::write(root.join(file), b"old").unwrap();
+        }
+        assert!(check("src/code.rs").is_ok());
+        symlink("code.rs", root.join("src/link.rs")).unwrap();
+        for file in [
+            "src/.hidden/code.rs",
+            "src/code.md",
+            "checks.rs",
+            "src/link.rs",
+            "src//code.rs",
+        ] {
+            assert_eq!(check(file).unwrap_err(), PreviewError::Source, "{file}");
+        }
+        fs::hard_link(root.join("src/code.rs"), root.join("src/alias.rs")).unwrap();
+        assert_eq!(check("src/code.rs").unwrap_err(), PreviewError::Source);
+    }
+
+    #[test]
+    fn exact_span_preserves_newlines_and_multibyte_neighbors() {
+        let (candidate, line) = splice("// \u{e9}\r\n  old\r\n", "old", "new").unwrap();
+        assert_eq!(candidate, "// \u{e9}\r\n  new\r\n");
+        assert_eq!(line, 2);
+        assert_eq!(splice("a+b", "+b", "").unwrap(), ("a".into(), 1));
+    }
+
+    #[test]
+    fn reject_no_op_missing_empty_binary_and_oversized_result() {
+        for (before, after) in [("x", "x"), ("y", "z"), ("", "new"), ("x", "\0"), ("x", "")] {
+            assert!(splice("x", before, after).is_err());
+        }
+        let full = "a".repeat(MAX_OUTPUT_BYTES - 1);
+        let source = format!("{full}b");
+        assert!(splice(&source, "b", "c").is_ok());
+        assert!(splice(&source, "b", "cd").is_err());
+    }
+}
