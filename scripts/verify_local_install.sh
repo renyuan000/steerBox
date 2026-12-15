@@ -119,9 +119,11 @@ printf 'fn value() -> i32 { 1 }\n' >"$tmp/preview/src/value.rs"
 cp -a -- "$tmp/preview" "$tmp/preview-before"
 before_digest=$(sha256sum <"$tmp/preview/src/value.rs")
 after_digest=$(printf 'fn value() -> i32 { 2 }\n' | sha256sum)
-printf '%s\n' '{"expected":"{ 1 }","replacement":"{ 2 }"}' |
-    cli dev preview-source "$tmp/preview" src/value.rs "sha256:${before_digest%% *}" >"$tmp/preview.json"
-jq -es --arg before "sha256:${before_digest%% *}" --arg after "sha256:${after_digest%% *}" '
+source_before="sha256:${before_digest%% *}"
+source_after="sha256:${after_digest%% *}"
+printf '%s\n' '{"expected":"{ 1 }","replacement":"{ 2 }"}' >"$tmp/source-patch.json"
+cli dev preview-source "$tmp/preview" src/value.rs "$source_before" <"$tmp/source-patch.json" >"$tmp/preview.json"
+jq -es --arg before "$source_before" --arg after "$source_after" '
     . == [{status:"preview",before_sha256:$before,after_sha256:$after,start_line:1,written:false,tests_run:false}]
 ' "$tmp/preview.json" >/dev/null || fail 'unexpected source preview'
 diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail 'source preview changed workspace'
@@ -418,6 +420,33 @@ jq -e '
     and .file_changes == ["README.md"]
 ' "$dev_runtime/.steerbox/runs/loop-dev/summary.json" >/dev/null || fail 'unexpected dev markdown summary'
 printf 'dev_markdown_dry_run=rejected runtime=unchanged dev_markdown=completed verification=passed\n'
+
+apply_source() {
+    cli dev apply-source "$dev_runtime/config.json" "$1" "$tmp/preview" src/value.rs \
+        "$source_before" --approve-once "$2" <"$tmp/source-patch.json"
+}
+reject_source() {
+    local status=0 snapshot="$tmp/dev-before-$1"
+    cp -a -- "$dev_runtime" "$snapshot"
+    apply_source "$1" "$2" >"$tmp/out" 2>"$tmp/err" || status=$?
+    [[ $status == 1 && ! -s $tmp/out ]] || fail "expected source rejection: $1"
+    [[ $(head -n 1 "$tmp/err") == "steerbox: $3" ]] || fail "wrong source rejection error: $1"
+    diff -qr -- "$snapshot" "$dev_runtime" || fail "source rejection changed runtime: $1"
+    diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail "source rejection changed workspace: $1"
+}
+reject_source wrong-approval "$source_before" 'source patch or approved version does not match'
+apply_source install-source "$source_after" >"$tmp/applied.json"
+jq -es --arg before "$source_before" --arg after "$source_after" '
+    length == 1 and (.[0] | .status == "applied" and .written == true
+        and .bytes_verified == true and .tests_run == false
+        and .before_sha256 == $before and .after_sha256 == $after
+        and .loop_run_id == "loop-install-source" and .task_run_id == "task-install-source")
+' "$tmp/applied.json" >/dev/null || fail 'unexpected source publication result'
+printf 'fn value() -> i32 { 2 }\n' | cmp -s - "$tmp/preview/src/value.rs" || fail 'unexpected published source bytes'
+# Restore only the fixture bytes so a stale source digest cannot mask run-key reuse.
+cp -- "$tmp/preview-before/src/value.rs" "$tmp/preview/src/value.rs"
+reject_source install-source "$source_after" 'source patch history unavailable or run key already used'
+printf 'source_apply=passed wrong_approval=rejected replay=rejected bytes_verified=true tests_run=false\n'
 
 if [[ $mode == --committed || $mode == --release-package ]]; then
     # Run the fixture from the same archive as the installed binary, not the working tree.

@@ -515,6 +515,11 @@ fn match_tool_events(
             "model_action_started" if event.payload["tool_id"] == "edit_markdown" => {
                 (":action_started", None)
             }
+            "source_patch_started" => (":publish", None),
+            // Source publication is one tool call including the read-back. Its
+            // intermediate change and authorization are checked in effects.
+            "file_change_recorded" if event.payload["tool_id"] == "edit_source" => continue,
+            "source_bytes_verified" => (":bytes_verified", Some("completed")),
             "file_change_recorded" => (":file_change_recorded", Some("completed")),
             "model_action_failed" if event.payload["phase"] == "execute" => {
                 (":action_failed", Some("failed"))
@@ -602,7 +607,7 @@ struct Usage {
     output: Option<u64>,
 }
 
-fn same_call_context(a: &EventEnvelope, b: &EventEnvelope) -> bool {
+pub(super) fn same_call_context(a: &EventEnvelope, b: &EventEnvelope) -> bool {
     a.loop_run_id == b.loop_run_id
         && a.task_run_id == b.task_run_id
         && a.attempt_id == b.attempt_id

@@ -57,6 +57,30 @@ printf '%s\n' '{"expected":"let mut total = i64::from(values[0]);\n    for &valu
 只接受包含 `expected`、`replacement` 两个字符串的单个 JSON 对象。原片段不能全为空白，须逐字节唯一匹配，
 包括换行；重叠匹配、内容不变或结果全为空白均拒绝。正式写入仍需重新核实版本、审批和独立验证。
 
+### 本地批准一次源码写入
+
+仅限可信操作者在独占的 Unix 工作区使用。先备份原文件，或确认能从版本控制精确恢复。
+不要在仓库的固定样例上直接写入。工作区和项目运行目录不能相互包含。使用上面的补丁格式，
+先检查原文和实际替换文本，再核对预览返回的完整候选摘要。**不要把预览输出自动传给批准参数。**
+
+以下命令中的 `config` 是已初始化项目的配置文件，`workspace` 是待修改项目的绝对路径，
+`relative` 是授权的相对源码路径。`before` 和 `approved_after` 均为带 `sha256:` 前缀的完整小写摘要。
+
+```bash
+steerbox dev preview-source "$workspace" "$relative" "$before" < patch.json
+# 人工检查补丁和摘要后，再单独执行：
+steerbox dev apply-source "$config" fix-001 "$workspace" "$relative" "$before" --approve-once "$approved_after" < patch.json
+```
+
+运行键（例：`fix-001`）限 1 至 64 个英文字母、数字、下划线或短横线。每次委托使用新键，
+对应 `goal-fix-001`、`loop-fix-001` 和 `task-fix-001`。写入前核对审批、待处理控制命令和文件版本。
+成功返回 `written=true`、`bytes_verified=true`、`tests_run=false`。只确认写后字节与批准内容一致，
+没有调用模型、编译或运行测试。命令行标志代表本地调用者的明确授权，不提供独立的人类身份认证。
+
+检查点只记录文件和版本边界，不保存原文。改名发布不保证与其他写入者互斥。
+出现 `check workspace`、审计不完整、进程中断或未收到结果时，文件可能已经改变。
+先人工核对实际文件、审批及运行历史，不能更换运行键盲目重试。没有自动回滚或断点续写。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回

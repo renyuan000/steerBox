@@ -1,0 +1,492 @@
+//! Operator-only source publication. No model, shell, or provider tool registration.
+use super::*;
+use crate::approval_contract::{ApprovalDecision, ApprovalScope};
+use crate::runtime_config::RuntimeConfig;
+use crate::tool_executor::source_patch::{prepare, PreparedPatch};
+use crate::tool_registry::{SideEffectClass, ToolProfile};
+use std::path::Path;
+
+const TOOL: &str = "edit_source";
+const STEP: &str = "step-1";
+
+#[derive(Debug, Error)]
+pub enum ApplyError {
+    #[error("invalid source patch configuration, workspace or run key")]
+    Invalid,
+    #[error("source patch or approved version does not match")]
+    Mismatch,
+    #[error("source patch history unavailable or run key already used")]
+    History,
+    #[error("source patch stopped: {reason}; {state}; audit_incomplete={audit_incomplete}")]
+    Stopped {
+        reason: &'static str,
+        state: &'static str,
+        audit_incomplete: bool,
+    },
+}
+
+struct Publication<'a> {
+    workspace: &'a Path,
+    relative: &'a str,
+    root: String,
+    before: &'a str,
+    patch: PreparedPatch,
+}
+
+#[cfg(unix)]
+fn identity(config: &RuntimeConfig, workspace: &Path) -> Result<String, ApplyError> {
+    use std::os::unix::fs::MetadataExt;
+    let runtime = &config.data_root;
+    if workspace.starts_with(runtime)
+        || runtime.starts_with(workspace)
+        || workspace.canonicalize().ok().as_deref() != Some(workspace)
+        || runtime.canonicalize().ok().as_deref() != Some(runtime.as_path())
+    {
+        return Err(ApplyError::Invalid);
+    }
+    let meta = workspace.metadata().map_err(|_| ApplyError::Invalid)?;
+    Ok(crate::workspace_read::workspace_root_hash(
+        workspace,
+        meta.dev(),
+        meta.ino(),
+    ))
+}
+
+#[cfg(not(unix))]
+fn identity(_: &RuntimeConfig, _: &Path) -> Result<String, ApplyError> {
+    Err(ApplyError::Invalid)
+}
+
+/// Both trusted digests must come from the operator, outside the patch document.
+pub fn apply_once(
+    config_path: &Path,
+    key: &str,
+    workspace: &Path,
+    relative: &str,
+    before: &str,
+    approved_after: &str,
+    input: impl std::io::Read,
+) -> Result<serde_json::Value, ApplyError> {
+    if !(1..=64).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || !crate::redaction::redact_text(relative).is_ok_and(|clean| clean == relative)
+    {
+        return Err(ApplyError::Invalid);
+    }
+    let config = RuntimeConfig::load(config_path).map_err(|_| ApplyError::Invalid)?;
+    let root = identity(&config, workspace)?;
+    let patch = prepare(workspace, relative, before, input).map_err(|_| ApplyError::Mismatch)?;
+    if patch.after_sha256 != approved_after || identity(&config, workspace)? != root {
+        return Err(ApplyError::Mismatch);
+    }
+    let publication = Publication {
+        workspace,
+        relative,
+        root,
+        before,
+        patch,
+    };
+    let loop_id = format!("loop-{key}");
+    let task_id = format!("task-{key}");
+    let mut events = EventLog::open(config.events_path()).map_err(|_| ApplyError::History)?;
+    let _writer = events.try_run_writer().map_err(|_| ApplyError::History)?;
+    if identity(&config, workspace)? != publication.root {
+        return Err(ApplyError::Invalid);
+    }
+    let tools =
+        check_history(&config, &events, &loop_id, &task_id).map_err(|_| ApplyError::History)?;
+    let mut goal = GoalContract::new(
+        format!("goal-{key}"),
+        config.project_ref.clone(),
+        "publish one approved source patch and verify bytes",
+        vec![relative.into()],
+        vec![".steerbox".into()],
+        vec!["source_bytes_verified".into()],
+    );
+    goal.allowed_tools = vec![TOOL.into()];
+    goal.risk_level = RiskLevel::High;
+    goal.rollback_or_compensation_plan = "manual_reconciliation".into();
+    let mut controller = ReadOnlyLoopController::start(
+        events,
+        goal,
+        &loop_id,
+        &task_id,
+        LoopBudget::new(1, 1, 0, 1, 0, 1, 1, 1),
+    )
+    .map_err(|_| ApplyError::History)?
+    .with_command_inbox(UserCommandInbox::open(config.commands_path()))
+    .with_tool_call_store(tools)
+    .with_audit_stores(config.traces_path(), config.side_effects_path());
+    controller.bind_workspace_root(publication.root.clone());
+    let mut started = false;
+    let mut audit_incomplete = false;
+    if let Err(error) = publication.execute(
+        &config,
+        &mut controller,
+        &mut started,
+        &mut audit_incomplete,
+    ) {
+        let state = if started {
+            "check workspace and history before any further write"
+        } else {
+            "not published"
+        };
+        audit_incomplete |= matches!(
+            error,
+            LoopControllerError::EventLog(_)
+                | LoopControllerError::EventEnvelope(_)
+                | LoopControllerError::ToolCallStore(_)
+                | LoopControllerError::AuditStore(_)
+                | LoopControllerError::ApprovalContract(_)
+                | LoopControllerError::PolicyGate(_)
+                | LoopControllerError::UserCommandInbox(_)
+        );
+        audit_incomplete |= controller.close_failed_run(state).is_err();
+        return Err(ApplyError::Stopped {
+            reason: error.stop_audit_summary(),
+            state,
+            audit_incomplete,
+        });
+    }
+    Ok(
+        json!({"status":"applied","written":true,"bytes_verified":true,"tests_run":false,
+        "before_sha256":before,"after_sha256":approved_after,"loop_run_id":loop_id,"task_run_id":task_id}),
+    )
+}
+
+fn rejected() -> LoopControllerError {
+    LoopControllerError::WorkspaceToolExecution("source publication rejected".into())
+}
+
+// A valid final JSON object without a newline is readable but unsafe to append to.
+fn check_append_boundaries(config: &RuntimeConfig) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    for path in [
+        config.approvals_path(),
+        config.checkpoints_path(),
+        config.commands_path(),
+        config.tool_calls_path(),
+        config.side_effects_path(),
+        config.traces_path(),
+    ] {
+        let Some(parent) = crate::audit_store::AuditParent::open(&path, false)? else {
+            continue;
+        };
+        let Some(mut file) = parent.open_read()? else {
+            continue;
+        };
+        if file.metadata()?.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut byte = [0];
+            file.read_exact(&mut byte)?;
+            if byte[0] != b'\n' {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_history(
+    config: &RuntimeConfig,
+    events: &EventLog,
+    id: &str,
+    task: &str,
+) -> Result<ToolCallRecordStore, LoopControllerError> {
+    check_append_boundaries(config).map_err(|_| rejected())?;
+    crate::provider_runner::check_repair_reservations(events.path(), id, task)
+        .map_err(|_| rejected())?;
+    if events.contains_run_identity(id, task)?
+        || ModelCallStore::open(config.model_calls_path())?
+            .contains_run_identity(task, &format!("call-{id}-step-1"))?
+        || CheckpointStore::open(config.checkpoints_path())
+            .latest_for(id, None)?
+            .is_some()
+        || SideEffectLedger::open(config.side_effects_path())
+            .read_all()?
+            .iter()
+            .any(|r| r.loop_run_id == id)
+        || TraceStore::open(config.traces_path())
+            .read_all()?
+            .iter()
+            .any(|r| r.loop_run_id.as_deref() == Some(id))
+        || ApprovalStore::inspect(config.approvals_path())?
+            .iter()
+            .any(|r| r.request.session_id == id || r.request.task_run_id == task)
+    {
+        return Err(rejected());
+    }
+    let tools = ToolCallRecordStore::open(config.tool_calls_path())?;
+    if tools.contains_run_identity(id, task)? {
+        return Err(rejected());
+    }
+    Ok(tools)
+}
+
+impl Publication<'_> {
+    fn execute(
+        &self,
+        config: &RuntimeConfig,
+        c: &mut ReadOnlyLoopController,
+        started: &mut bool,
+        audit_incomplete: &mut bool,
+    ) -> Result<(), LoopControllerError> {
+        c.prepare_action()?;
+        let mut registry = ToolRegistry::new();
+        registry
+            .register(ToolProfile {
+                tool_id: TOOL.into(),
+                name: "Apply source patch".into(),
+                description: "Publish one approved candidate and verify its bytes".into(),
+                input_schema: json!({"type":"object","required":["expected","replacement"]}),
+                output_schema: json!({"type":"object","required":["written","bytes_verified"]}),
+                side_effect_class: SideEffectClass::WorkspaceWrite,
+                risk_level: RiskLevel::High,
+                allowed_in_modes: vec![crate::domain::HumanSteeringMode::HumanSteerableLoop],
+                recipe_ref: Some("source-patch-workspace".into()),
+                version: 1,
+            })
+            .map_err(|_| rejected())?;
+        c.budget
+            .consume_step()
+            .map_err(LoopControllerError::BudgetExhausted)?;
+        c.sync_task_run_budget();
+        let mut step = LoopStep::new(STEP, &c.loop_run.loop_run_id, c.next_step_no, "act");
+        c.next_step_no += 1;
+        append_step_event(
+            &mut c.event_log,
+            &c.goal,
+            &c.loop_run,
+            &step,
+            "step_started",
+            "step-1:started",
+            json!({"phase":"act","step_no":step.step_no}),
+            c.task_run.current_attempt_id.clone(),
+        )?;
+        if let Err(error) = self.publish(config, c, &registry, started, audit_incomplete) {
+            step.fail("source publication failed");
+            *audit_incomplete |= append_step_event(
+                &mut c.event_log,
+                &c.goal,
+                &c.loop_run,
+                &step,
+                "step_failed",
+                "step-1:failed",
+                json!({"summary": step.summary}),
+                c.task_run.current_attempt_id.clone(),
+            )
+            .is_err();
+            return Err(error);
+        }
+        let summary = "source bytes verified; tests not run";
+        c.record_attempt_verification("bytes_verified_tests_not_run");
+        step.complete(summary);
+        // Completion append may fail after writing. Never append a conflicting terminal.
+        append_step_event(
+            &mut c.event_log,
+            &c.goal,
+            &c.loop_run,
+            &step,
+            "step_completed",
+            "step-1:completed",
+            json!({"summary":summary}),
+            c.task_run.current_attempt_id.clone(),
+        )?;
+        c.complete()?;
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        config: &RuntimeConfig,
+        c: &mut ReadOnlyLoopController,
+        registry: &ToolRegistry,
+        started: &mut bool,
+        audit_incomplete: &mut bool,
+    ) -> Result<(), LoopControllerError> {
+        self.authorize(config, c, registry)?;
+        let before = workspace_content_hash(self.relative, self.patch.source.as_bytes());
+        let after = workspace_content_hash(self.relative, self.patch.candidate.as_bytes());
+        let checkpoints = CheckpointStore::open(config.checkpoints_path());
+        let mut boundary = CheckpointMetadata {
+            checkpoint_id: "step-1:checkpoint:before-write".into(),
+            goal_id: c.goal.goal_id.clone(),
+            loop_run_id: c.loop_run.loop_run_id.clone(),
+            step_id: Some(STEP.into()),
+            files: vec![self.relative.into()],
+            diff_boundary: format!("before={before};after=pending"),
+            recoverability: WORKSPACE_WRITE_UNCERTAIN.into(),
+            side_effect_refs: vec!["step-1:side-effect".into()],
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        checkpoints.append_write_intent(boundary.clone(), after.clone())?;
+        c.budget
+            .consume_tool_call()
+            .map_err(LoopControllerError::BudgetExhausted)?;
+        c.sync_task_run_budget();
+        let sequence = c.append_model_event(
+            "source_patch_started",
+            "step-1:publish",
+            json!({"tool_id":TOOL,"workspace_root_hash":self.root,"action_id":"source-step-1",
+                "path":self.relative,"side_effect_class":"workspace_write"}),
+        )?;
+        let call = tool_call_identity(&c.loop_run.loop_run_id, sequence, STEP, TOOL)?;
+        c.record_tool_call_record(
+            registry,
+            TOOL,
+            STEP,
+            &call,
+            "started",
+            "source publication started",
+        )?;
+        c.record_tool_audit(
+            registry,
+            TOOL,
+            STEP,
+            "started",
+            "source publication started",
+        )?;
+        let result = (|| {
+            c.prepare_action()?;
+            if identity(config, self.workspace).ok().as_ref() != Some(&self.root) {
+                return Err(rejected());
+            }
+            *started = true;
+            crate::workspace_edit::publish_source(
+                self.workspace,
+                &c.goal,
+                self.relative,
+                &self.patch.source,
+                &self.patch.candidate,
+            )
+            .map_err(|_| rejected())?;
+            c.append_model_event(
+                "file_change_recorded",
+                "step-1:file_change_recorded",
+                json!({"tool_id":TOOL, "path":self.relative, "recipe_ref":"source-patch-workspace",
+                    "action_id":"source-step-1","workspace_root_hash":self.root}),
+            )?;
+            // Reopen with the same FD, link, size and digest rules as preparation.
+            let actual = crate::tool_executor::read_authorized_source(
+                &self.workspace.join(self.relative),
+                &self.patch.after_sha256,
+            )?;
+            if actual != self.patch.candidate
+                || identity(config, self.workspace).ok().as_ref() != Some(&self.root)
+            {
+                return Err(rejected());
+            }
+            boundary.checkpoint_id = "step-1:checkpoint:after-write".into();
+            boundary.diff_boundary = format!("before={before};after={after}");
+            boundary.recoverability = "verified_local_workspace_restore_or_escalate".into();
+            boundary.created_at = chrono::Utc::now().to_rfc3339();
+            checkpoints.append(&boundary)?;
+            c.append_model_event(
+                "source_bytes_verified",
+                "step-1:bytes_verified",
+                json!({"tool_id":TOOL,"after_sha256":self.patch.after_sha256,"tests_run":false,
+                    "action_id":"source-step-1","path":self.relative,"workspace_root_hash":self.root}),
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            if *started {
+                *audit_incomplete |= c
+                    .append_workspace_recovery_required(
+                        STEP,
+                        self.relative,
+                        &boundary.side_effect_refs,
+                        crate::audit_store::RecoveryAction::ManualIntervention,
+                    )
+                    .is_err();
+            }
+            *audit_incomplete |= c
+                .record_tool_audit(
+                    registry,
+                    TOOL,
+                    STEP,
+                    if *started { "uncertain" } else { "failed" },
+                    "source publication interrupted",
+                )
+                .is_err();
+            *audit_incomplete |= c
+                .record_tool_call_record(
+                    registry,
+                    TOOL,
+                    STEP,
+                    &call,
+                    "failed",
+                    "source publication interrupted",
+                )
+                .is_err();
+            return Err(error);
+        }
+        let summary = "source bytes verified; tests not run";
+        c.record_tool_audit(registry, TOOL, STEP, "completed", summary)?;
+        c.record_tool_call_record(registry, TOOL, STEP, &call, "completed", summary)?;
+        Ok(())
+    }
+
+    fn authorize(
+        &self,
+        config: &RuntimeConfig,
+        c: &mut ReadOnlyLoopController,
+        registry: &ToolRegistry,
+    ) -> Result<(), LoopControllerError> {
+        let id = &c.loop_run.loop_run_id;
+        let request = PolicyRequest {
+            policy_event_id: c.event_log.invocation_id(id, "step-1:policy")?,
+            tool_id: TOOL.into(),
+            project_id: c.goal.project_id.clone(),
+            goal_id: c.goal.goal_id.clone(),
+            task_run_id: c.loop_run.task_run_id.clone(),
+            loop_run_id: id.clone(),
+            step_id: STEP.into(),
+            correlation_id: id.clone(),
+            human_steering_mode: c.goal.human_steering_mode,
+        };
+        let gate = PolicyGate::new();
+        let decision = gate.evaluate(registry, &c.goal, &request);
+        gate.record_decision(&mut c.event_log, &request, &decision)?;
+        if decision.decision != PolicyDecision::RequireHumanApproval {
+            return Err(rejected());
+        }
+        let intent = serde_json::to_vec(&(
+            &self.root,
+            self.relative,
+            self.before,
+            &self.patch.after_sha256,
+        ))
+        .map_err(|_| rejected())?;
+        let now = chrono::Utc::now();
+        let approval = ApprovalRequest::at(
+            format!("{id}:{STEP}:{TOOL}:approval"),
+            request.project_id,
+            id.clone(),
+            request.task_run_id,
+            TOOL,
+            format!("source-edit:{:x}", Sha256::digest(intent)),
+            "metadata_only",
+            "local operator approved one version-bound source edit",
+            now,
+            now + chrono::Duration::minutes(15),
+        )?;
+        let approvals = ApprovalStore::open(config.approvals_path());
+        if approvals.submit(approval.clone())?.status != ApprovalStatus::Pending {
+            return Err(rejected());
+        }
+        approvals.resolve(
+            &approval.request_id,
+            ApprovalDecision::Approve(ApprovalScope::Once),
+        )?;
+        if !approvals.consume(&approval)? {
+            return Err(rejected());
+        }
+        c.append_model_event("source_patch_authorized", "step-1:authorized",
+            json!({"approval_request_id":approval.request_id,"workspace_root_hash":self.root,
+            "path":self.relative,"before_sha256":self.before,"after_sha256":self.patch.after_sha256}))?;
+        Ok(())
+    }
+}

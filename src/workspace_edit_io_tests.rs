@@ -428,3 +428,117 @@ fn expected_content_mismatch_does_not_create_or_publish_a_temporary() {
     assert_eq!(current.mode(), original.mode());
     assert_only_target(directory.path());
 }
+
+const SOURCE_PATH: &str = "src/lib.rs";
+const ORIGINAL: &str = "fn value() -> u8 { 1 }\n";
+const UPDATED: &str = "fn value() -> u8 { 42 }\n";
+
+fn source_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    let target = root.join(SOURCE_PATH);
+    fs::write(&target, ORIGINAL).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    (dir, root, target)
+}
+
+#[test]
+fn source_publication_requires_exact_scoped_existing_file_and_preserves_mode() {
+    let (_dir, root, target) = source_fixture();
+    let mut excluded = goal();
+    excluded.out_of_scope.push(SOURCE_PATH.into());
+    assert!(matches!(
+        publish_source(&root, &excluded, SOURCE_PATH, ORIGINAL, UPDATED),
+        Err(WorkspaceEditError::OutOfScope(_))
+    ));
+    assert!(publish_source(&root, &goal(), "src/missing.rs", "", UPDATED).is_err());
+    assert_eq!(
+        publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL.trim_end(), UPDATED),
+        Err(WorkspaceEditError::ExpectedContentMismatch)
+    );
+    assert_eq!(fs::read(&target).unwrap(), ORIGINAL.as_bytes());
+    let old = fs::metadata(&target).unwrap();
+    let result = publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED).unwrap();
+    assert!(result.changed);
+    assert_eq!(result.bytes_before, ORIGINAL.len());
+    assert_eq!(result.bytes_after, UPDATED.len());
+    let new = fs::metadata(&target).unwrap();
+    assert_ne!(new.ino(), old.ino());
+    assert_eq!(new.mode(), old.mode());
+    assert_eq!(fs::read(&target).unwrap(), UPDATED.as_bytes());
+    assert_eq!(fs::read_dir(root.join("src")).unwrap().count(), 1);
+}
+
+#[test]
+fn source_publication_rejects_unsafe_modes_and_hardlinks() {
+    let (_dir, root, target) = source_fixture();
+    for mode in [0o664, 0o646, 0o4644, 0o2644, 0o1644] {
+        fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED).is_err());
+    }
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::hard_link(&target, root.join("alias")).unwrap();
+    assert!(publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED).is_err());
+    assert_eq!(fs::metadata(&target).unwrap().nlink(), 2);
+    assert_eq!(fs::read(&target).unwrap(), ORIGINAL.as_bytes());
+    assert_eq!(fs::read_dir(root.join("src")).unwrap().count(), 1);
+}
+
+#[test]
+fn source_publication_rechecks_target_after_staging_and_cleans_temporary() {
+    struct Drift<'a> {
+        target: &'a Path,
+        change: fn(&Path) -> io::Result<()>,
+        injected: bool,
+    }
+
+    impl WorkspaceEditIo for Drift<'_> {
+        fn sync_file(&mut self, file: &fs::File) -> io::Result<()> {
+            file.sync_all()?;
+            (self.change)(self.target)?;
+            self.injected = true;
+            Ok(())
+        }
+
+        fn publish(&mut self, _: &AuditParent, _: &OsStr) -> io::Result<()> {
+            panic!("drifted target reached rename");
+        }
+    }
+
+    const OTHER: &str = "fn value() -> u8 { 2 }\n";
+    let run = |change: fn(&Path) -> io::Result<()>, remaining: Option<&str>| {
+        let (_dir, root, target) = source_fixture();
+        let mut io = Drift {
+            target: &target,
+            change,
+            injected: false,
+        };
+        assert!(
+            publish_source_with_io(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED, &mut io)
+                .is_err()
+        );
+        assert!(io.injected);
+        if let Some(text) = remaining {
+            assert_eq!(fs::read(&target).unwrap(), text.as_bytes());
+        }
+        assert_eq!(
+            fs::read_dir(root.join("src")).unwrap().count(),
+            usize::from(remaining.is_some())
+        );
+    };
+    run(|path| fs::write(path, OTHER), Some(OTHER));
+    run(
+        |path| {
+            fs::remove_file(path)?;
+            fs::write(path, ORIGINAL)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o640))
+        },
+        Some(ORIGINAL),
+    );
+    run(
+        |path| fs::hard_link(path, path.parent().unwrap().with_file_name("alias")),
+        Some(ORIGINAL),
+    );
+    run(|path| fs::remove_file(path), None);
+}

@@ -140,6 +140,143 @@ fn edit_markdown_with_io(
             bytes_after: before.len(),
         });
     }
+    let permissions = source.metadata().map_err(io_error)?.permissions();
+    publish_replacement(
+        &target,
+        &parent,
+        permissions,
+        replacement,
+        io,
+        |_, _| Ok(()),
+    )?;
+    Ok(EditResult {
+        relative_path: relative,
+        changed: true,
+        bytes_before: before.len(),
+        bytes_after: replacement.len(),
+    })
+}
+
+/// Only for the controller after approval and checkpointing of this exact edit.
+pub(crate) fn publish_source(
+    workspace: &Path,
+    goal: &GoalContract,
+    relative_path: &str,
+    expected: &str,
+    replacement: &str,
+) -> Result<EditResult, WorkspaceEditError> {
+    publish_source_with_io(
+        workspace,
+        goal,
+        relative_path,
+        expected,
+        replacement,
+        &mut RealWorkspaceEditIo,
+    )
+}
+
+fn publish_source_with_io(
+    workspace: &Path,
+    goal: &GoalContract,
+    relative_path: &str,
+    expected: &str,
+    replacement: &str,
+    io: &mut impl WorkspaceEditIo,
+) -> Result<EditResult, WorkspaceEditError> {
+    if !crate::tool_executor::source_patch::valid_target(workspace, relative_path) {
+        return Err(WorkspaceEditError::InvalidPath("source".into()));
+    }
+    if !goal.is_within_scope(relative_path) {
+        return Err(WorkspaceEditError::OutOfScope("source".into()));
+    }
+    let target = workspace.join(relative_path);
+    let open_parent = || {
+        AuditParent::open(&target, false)
+            .map_err(io_error)?
+            .ok_or(WorkspaceEditError::ExpectedContentMismatch)
+    };
+    let parent = open_parent()?;
+    // Keep the original inode alive until publication, even if unlinked.
+    let (_original, metadata) = check_source(&parent, expected, None)?;
+    if expected != replacement {
+        publish_replacement(
+            &target,
+            &parent,
+            metadata.permissions(),
+            replacement,
+            io,
+            |entry, staged| {
+                let staged_metadata = staged.metadata().map_err(io_error)?;
+                check_source(entry, replacement, Some(&staged_metadata))?;
+                // Check both the visible path and the pinned entry. This narrows
+                // the race with other writers; rename itself is not a CAS.
+                check_source(&open_parent()?, expected, Some(&metadata))?;
+                check_source(&parent, expected, Some(&metadata))?;
+                Ok(())
+            },
+        )?;
+    }
+    Ok(EditResult {
+        relative_path: relative_path.into(),
+        changed: expected != replacement,
+        bytes_before: expected.len(),
+        bytes_after: replacement.len(),
+    })
+}
+
+#[cfg(unix)]
+fn check_source(
+    entry: &AuditParent,
+    expected: &str,
+    original: Option<&fs::Metadata>,
+) -> Result<(fs::File, fs::Metadata), WorkspaceEditError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let file = entry
+        .open_read()
+        .map_err(io_error)?
+        .ok_or(WorkspaceEditError::ExpectedContentMismatch)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o7022 != 0
+        || metadata.len() != expected.len() as u64
+        || original.is_some_and(|old| {
+            (old.dev(), old.ino(), old.mode()) != (metadata.dev(), metadata.ino(), metadata.mode())
+        })
+    {
+        return Err(WorkspaceEditError::ExpectedContentMismatch);
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes != expected.as_bytes() {
+        return Err(WorkspaceEditError::ExpectedContentMismatch);
+    }
+    Ok((file, metadata))
+}
+
+#[cfg(not(unix))]
+fn check_source(
+    _: &AuditParent,
+    _: &str,
+    _: Option<&fs::Metadata>,
+) -> Result<(fs::File, fs::Metadata), WorkspaceEditError> {
+    Err(io_error(io::ErrorKind::Unsupported.into()))
+}
+
+fn publish_replacement(
+    target: &Path,
+    parent: &AuditParent,
+    permissions: fs::Permissions,
+    replacement: &str,
+    io: &mut impl WorkspaceEditIo,
+    before_publish: impl FnOnce(&AuditParent, &fs::File) -> Result<(), WorkspaceEditError>,
+) -> Result<(), WorkspaceEditError> {
     let temporary = target.with_extension(format!(
         "{}.steerbox-tmp-{}",
         target
@@ -148,35 +285,30 @@ fn edit_markdown_with_io(
             .unwrap_or("md"),
         std::process::id()
     ));
-    let permissions = source.metadata().map_err(io_error)?.permissions();
     let temporary_name = temporary
         .file_name()
-        .ok_or_else(|| WorkspaceEditError::InvalidPath(relative.clone()))?;
+        .ok_or_else(|| WorkspaceEditError::InvalidPath("temporary".into()))?;
     let temporary_entry = parent.sibling(temporary_name).map_err(io_error)?;
     let mut temporary_file = temporary_entry.open_create_new().map_err(io_error)?;
     let staged = (|| {
         io.write(&mut temporary_file, replacement.as_bytes())?;
         io.set_permissions(&temporary_file, permissions)?;
         io.sync_file(&temporary_file)
-    })();
+    })()
+    .map_err(io_error)
+    .and_then(|()| before_publish(&temporary_entry, &temporary_file));
     drop(temporary_file);
     if let Err(error) = staged {
         let _ = temporary_entry.remove_file();
-        return Err(io_error(error));
+        return Err(error);
     }
-    if let Err(error) = io.publish(&parent, temporary_name) {
+    if let Err(error) = io.publish(parent, temporary_name) {
         let _ = temporary_entry.remove_file();
         return Err(io_error(error));
     }
     // Publication has happened; sync failure must report uncertainty without
     // rolling back or unlinking the now-published target.
-    io.sync_directory(&parent).map_err(io_error)?;
-    Ok(EditResult {
-        relative_path: relative,
-        changed: true,
-        bytes_before: before.len(),
-        bytes_after: replacement.len(),
-    })
+    io.sync_directory(parent).map_err(io_error)
 }
 
 pub fn verify_markdown_links(

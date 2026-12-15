@@ -7,6 +7,8 @@ use crate::domain::EventEnvelope;
 use crate::tool_registry::SideEffectClass;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod source_patch;
+
 pub(super) fn reconcile(
     state: &RecoveryState,
     events: &[EventEnvelope],
@@ -27,7 +29,7 @@ pub(super) fn reconcile(
         // Read-only invocations can reuse the same step and only emit a terminal.
         if matches!(
             row.tool_id.as_str(),
-            "edit_markdown" | "restore_workspace_snapshot"
+            "edit_markdown" | "edit_source" | "restore_workspace_snapshot"
         ) {
             if SideEffectClass::from_audit_label(&row.class) != SideEffectClass::WorkspaceWrite {
                 return false;
@@ -50,6 +52,9 @@ pub(super) fn reconcile(
         }
         let states: Vec<_> = chain.iter().map(|r| r.status.as_str()).collect();
         match (first.tool_id.as_str(), states.as_slice()) {
+            ("edit_source", ["started", "completed" | "failed"]) => {}
+            ("edit_source", ["started"] | ["started", "uncertain"]) => *pending = true,
+            ("edit_source", _) => return false,
             (
                 "edit_markdown",
                 ["started", "completed"]
@@ -138,6 +143,11 @@ pub(super) fn reconcile(
                     return false;
                 }
             }
+            "source_patch_started" => {
+                if writes.insert("step-1", event).is_some() {
+                    return false;
+                }
+            }
             "model_action_started" if event.payload["tool_id"] == "edit_markdown" => {
                 let Some(step) = id.strip_suffix(":action_started") else {
                     return false;
@@ -149,8 +159,19 @@ pub(super) fn reconcile(
             _ => {}
         }
     }
+    let source = chains.get(&(run, "step-1:side-effect"));
+    if !source_patch::matches_history(state, events, source.map(Vec::as_slice), approvals, pending)
+    {
+        return false;
+    }
     for (&(owner, id), chain) in &chains {
         if owner != run {
+            continue;
+        }
+        if chain[0].tool_id == "edit_source" {
+            if id != "step-1:side-effect" {
+                return false;
+            }
             continue;
         }
         if chain[0].tool_id == "edit_markdown" {
@@ -237,6 +258,9 @@ pub(super) fn reconcile(
     for (step, start) in writes {
         let key = format!("{step}:side-effect");
         let chain = chains.get(&(run, key.as_str()));
+        if chain.is_some_and(|c| start.payload["tool_id"] != c[0].tool_id) {
+            return false;
+        }
         if effects.is_some() && chain.is_none_or(|c| c[0].status != "started") {
             *pending = true;
         }
@@ -251,6 +275,16 @@ pub(super) fn reconcile(
         let [path] = before.files.as_slice() else {
             return false;
         };
+        if start.event_type == "source_patch_started"
+            && (start.payload["path"] != *path
+                || before.recoverability != crate::audit_store::WORKSPACE_WRITE_UNCERTAIN
+                || captures.contains_key(step)
+                || pair.get(1).is_some_and(|r| {
+                    r.checkpoint.recoverability != "verified_local_workspace_restore_or_escalate"
+                }))
+        {
+            return false;
+        }
         let mut refs = vec![key.clone()];
         if let Some(capture) = captures.get(step) {
             let Some(id) = capture.payload["snapshot_id"].as_str() else {

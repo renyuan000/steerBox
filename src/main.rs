@@ -745,6 +745,26 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("loop"), Some("preflight-provider")) => {
             println!("{}", provider_cli::preflight(args)?);
         }
+        (Some("dev"), Some("apply-source")) => {
+            let arguments: Vec<_> = args.take(8).collect();
+            let [config, key, workspace, relative, before, marker, after] = arguments.as_slice()
+            else {
+                return Err("invalid apply-source arguments".into());
+            };
+            if marker != "--approve-once" {
+                return Err("explicit source approval required".into());
+            }
+            let result = steerbox::loop_controller::source_patch::apply_once(
+                config.as_ref(),
+                key,
+                workspace.as_ref(),
+                relative,
+                before,
+                after,
+                std::io::stdin().lock(),
+            )?;
+            println!("{result}");
+        }
         (Some("dev"), Some("preview-source")) => {
             let arguments: Vec<_> = args.take(4).collect();
             let [workspace, relative, digest] = arguments.as_slice() else {
@@ -1234,6 +1254,7 @@ fn print_usage() {
     eprintln!("    For one post-write repair add --repair-loop <parent_loop> --repair-task <parent_task> --authorize-repair once with fresh run IDs and --authorize-source-sha256; excludes feedback and draft correction.");
     eprintln!("    Authorizes only this one-shot Markdown scope; no persistent approval, retries or automatic rollback.");
     eprintln!("  steerbox dev preview-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < patch.json");
+    eprintln!("  steerbox dev apply-source <config.json> <run-key> <absolute-workspace> <relative-path> <before_sha256> --approve-once <after_sha256> < patch.json");
     eprintln!("  steerbox dev markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <path> <expected> <replacement> <auto|ask|approved>");
 }
 

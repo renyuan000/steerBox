@@ -60,6 +60,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use thiserror::Error;
 
+pub mod source_patch;
+
 const MAX_MODEL_TOOL_CONTEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]

@@ -89,18 +89,46 @@ impl ToolCallRecordStore {
                 maximum: MAX_TOOL_CALL_PAGE_SIZE,
             });
         }
-        let (parent, _lock) = self.acquire_lock()?;
         let mut records = Vec::new();
-        if limit == 0 {
-            return Ok(records);
+        let mut index = 0;
+        self.scan(limit != 0, |record| {
+            if index >= offset {
+                records.push(record);
+            }
+            index += 1;
+            records.len() < limit
+        })?;
+        Ok(records)
+    }
+
+    pub(crate) fn contains_run_identity(
+        &self,
+        id: &str,
+        task: &str,
+    ) -> Result<bool, ToolCallStoreError> {
+        let mut found = false;
+        self.scan(true, |record| {
+            found = record.loop_run_id == id || record.task_run_id == task;
+            !found
+        })?;
+        Ok(found)
+    }
+
+    fn scan(
+        &self,
+        read: bool,
+        mut visit: impl FnMut(ToolCallRecord) -> bool,
+    ) -> Result<(), ToolCallStoreError> {
+        let (parent, _lock) = self.acquire_lock()?;
+        if !read {
+            return Ok(());
         }
 
         let Some(file) = parent.open_read().map_err(leaf_error)? else {
-            return Ok(records);
+            return Ok(());
         };
         validate_opened_file(&file)?;
         let reader = BufReader::new(file);
-        let mut record_index = 0usize;
         for (line_index, line) in reader.lines().enumerate() {
             let line = line.map_err(|error| tool_io_error("history read", error))?;
             if line.trim().is_empty() {
@@ -113,15 +141,11 @@ impl ToolCallRecordStore {
                     source,
                 }
             })?;
-            if record_index >= offset {
-                records.push(record);
-                if records.len() >= limit {
-                    break;
-                }
+            if !visit(record) {
+                break;
             }
-            record_index += 1;
         }
-        Ok(records)
+        Ok(())
     }
 
     fn acquire_lock(&self) -> Result<(AuditParent, File), ToolCallStoreError> {

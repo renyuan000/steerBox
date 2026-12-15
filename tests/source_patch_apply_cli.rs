@@ -1,0 +1,479 @@
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{ErrorKind, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+use steerbox::{
+    approval_contract::{ApprovalScope, ApprovalStatus, ApprovalStore},
+    audit_store::CheckpointStore,
+    domain::EventEnvelope,
+    event_log::EventLog,
+    runtime_config::RuntimeConfig,
+    user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox},
+};
+
+const SOURCE: &str = include_str!("../docs/fixtures/empty-sum-v1/src/totals.rs");
+const TARGET: &str = "src/totals.rs";
+const EXPECTED: &str = "let mut total = i64::from(values[0]);\n    for &value in &values[1..] {";
+const REPLACEMENT: &str = "let mut total = 0_i64;\n    for &value in values {";
+const CANDIDATE: &str = "pub fn sum(values: &[i32]) -> i64 {
+    let mut total = 0_i64;
+    for &value in values {
+        total += i64::from(value);
+    }
+    total
+}
+";
+
+fn digest(text: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn assert_no_body(bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    // Check individual lines so JSON escaping of newlines cannot hide the patch.
+    for fragment in EXPECTED.lines().chain(REPLACEMENT.lines()).chain([
+        "pub fn sum",
+        "total +=",
+        "values[0]",
+        "0_i64",
+    ]) {
+        assert!(!text.contains(fragment.trim()), "source text disclosed");
+    }
+}
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut entries = BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            entries.extend(snapshot(&path));
+            entries.insert(path, None);
+        } else {
+            assert!(kind.is_file());
+            entries.insert(path.clone(), Some(fs::read(path).unwrap()));
+        }
+    }
+    entries
+}
+
+fn seed_workspace(workspace: &Path) {
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    let target = workspace.join(TARGET);
+    fs::write(&target, SOURCE).unwrap();
+    fs::set_permissions(target, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+struct Fixture {
+    project: tempfile::TempDir,
+    config: RuntimeConfig,
+    workspace: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        fs::create_dir_all("/temp/steerbox").unwrap();
+        let project = tempfile::Builder::new()
+            .prefix("apply-source-")
+            .tempdir_in("/temp/steerbox")
+            .unwrap();
+        let name = project.path().file_name().unwrap().to_str().unwrap();
+        let config = RuntimeConfig::default_for_project(name).unwrap();
+        assert_eq!(config.data_root, project.path());
+        config.write_json(config.config_path()).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        seed_workspace(workspace.path());
+        Self {
+            project,
+            config,
+            workspace,
+        }
+    }
+
+    fn run(&self, before: &str, approval: &[&str]) -> Output {
+        let output = self.run_in(self.workspace.path(), before, approval);
+        for bytes in snapshot(self.project.path()).values().flatten() {
+            assert_no_body(bytes);
+        }
+        output
+    }
+
+    fn run_in(&self, workspace: &Path, before: &str, approval: &[&str]) -> Output {
+        self.run_with_setup(workspace, before, approval, |_| {})
+    }
+
+    fn run_with_setup(
+        &self,
+        workspace: &Path,
+        before: &str,
+        approval: &[&str],
+        setup: impl FnOnce(u32),
+    ) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .current_dir(self.project.path())
+            .args(["dev", "apply-source"])
+            .arg(self.config.config_path())
+            .arg("sum-fix")
+            .arg(workspace.canonicalize().unwrap())
+            .args([TARGET, before])
+            .args(approval)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        setup(child.id());
+        let request = json!({"expected": EXPECTED, "replacement": REPLACEMENT}).to_string();
+        let sent = child.stdin.take().unwrap().write_all(request.as_bytes());
+        let output = child.wait_with_output().unwrap();
+        if let Err(error) = sent {
+            assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+            assert!(!output.status.success());
+        }
+        assert_no_body(&output.stdout);
+        assert_no_body(&output.stderr);
+        output
+    }
+
+    fn apply(&self) -> Output {
+        self.run(&digest(SOURCE), &["--approve-once", &digest(CANDIDATE)])
+    }
+}
+
+fn assert_rejected(output: Output) {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+}
+
+#[test]
+fn apply_source_writes_exact_candidate_and_records_metadata_only() {
+    let fixture = Fixture::new();
+    let mut expected = snapshot(fixture.workspace.path());
+    expected.insert(
+        fixture.workspace.path().join(TARGET),
+        Some(CANDIDATE.as_bytes().to_vec()),
+    );
+    let output = fixture.apply();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(snapshot(fixture.workspace.path()), expected);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "applied");
+    assert_eq!(result["written"], true);
+    assert_eq!(result["bytes_verified"], true);
+    assert_eq!(result["tests_run"], false);
+    assert_eq!(result["before_sha256"], digest(SOURCE));
+    assert_eq!(result["after_sha256"], digest(CANDIDATE));
+    assert_eq!(result["loop_run_id"], "loop-sum-fix");
+    assert_eq!(result["task_run_id"], "task-sum-fix");
+    let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].scope, Some(ApprovalScope::Once));
+    assert_eq!(approvals[0].status, ApprovalStatus::Consumed);
+    assert_eq!(approvals[0].request.tool_id, "edit_source");
+
+    let checkpoints = CheckpointStore::open(fixture.config.checkpoints_path())
+        .read_all()
+        .unwrap();
+    assert_eq!(checkpoints.len(), 2);
+    assert_ne!(checkpoints[0].checkpoint_id, checkpoints[1].checkpoint_id);
+    for row in checkpoints {
+        assert_eq!(row.loop_run_id, "loop-sum-fix");
+        assert_eq!(row.files, [TARGET]);
+    }
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let sequence = |kind: &str| {
+        events
+            .iter()
+            .position(|event| event.event_type == kind)
+            .unwrap()
+    };
+    assert!(sequence("policy_decision") < sequence("source_patch_authorized"));
+    assert!(sequence("source_patch_authorized") < sequence("file_change_recorded"));
+    assert!(sequence("file_change_recorded") < sequence("source_bytes_verified"));
+    assert!(sequence("source_bytes_verified") < sequence("loop_completed"));
+    assert!(!events
+        .iter()
+        .any(|e| e.event_type == "model_action_verified"));
+    assert!(events.iter().any(|event| {
+        event.event_type == "policy_decision"
+            && event.loop_run_id.as_deref() == Some("loop-sum-fix")
+            && event.task_run_id.as_deref() == Some("task-sum-fix")
+            && event.payload["side_effect_class"] == "workspace_write"
+            && event.payload["decision"] == "require_human_approval"
+    }));
+}
+
+#[test]
+fn apply_source_rejects_missing_approval_and_wrong_digests_before_writing() {
+    let before = digest(SOURCE);
+    let after = digest(CANDIDATE);
+    let wrong = digest("different version");
+    for (version, approval) in [
+        (before.as_str(), vec![]),
+        (before.as_str(), vec![after.as_str()]),
+        (wrong.as_str(), vec!["--approve-once", after.as_str()]),
+        (before.as_str(), vec!["--approve-once", wrong.as_str()]),
+    ] {
+        let fixture = Fixture::new();
+        let original = snapshot(fixture.workspace.path());
+        assert_rejected(fixture.run(version, &approval));
+        assert_eq!(snapshot(fixture.workspace.path()), original);
+    }
+}
+
+#[test]
+fn apply_source_honors_prequeued_cancel_and_pause_before_writing() {
+    for (kind, transition) in [
+        (CommandKind::Cancel, "loop_cancelled"),
+        (CommandKind::Pause, "loop_paused"),
+    ] {
+        let fixture = Fixture::new();
+        let original = snapshot(fixture.workspace.path());
+        let inbox = UserCommandInbox::open(fixture.config.commands_path());
+        let command = UserCommand::new(
+            "stop",
+            "actor",
+            &fixture.config.project_ref,
+            "goal-sum-fix",
+            "task-sum-fix",
+            "loop-sum-fix",
+            kind,
+            "stop",
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            inbox.submit(command).unwrap().status,
+            CommandStatus::Pending
+        );
+        assert_rejected(fixture.apply());
+        assert_eq!(snapshot(fixture.workspace.path()), original);
+        assert_eq!(inbox.latest("stop").unwrap().status, CommandStatus::Applied);
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert!(events.iter().any(|event| {
+            event.event_type == transition
+                && event.loop_run_id.as_deref() == Some("loop-sum-fix")
+                && event.task_run_id.as_deref() == Some("task-sum-fix")
+                && event.payload["command_id"] == "stop"
+        }));
+        assert!(!events.iter().any(|event| matches!(
+            event.event_type.as_str(),
+            "file_change_recorded" | "loop_completed"
+        )));
+    }
+}
+
+#[test]
+fn apply_source_rejects_runtime_and_workspace_nested_in_either_direction() {
+    for workspace_inside_runtime in [false, true] {
+        let fixture = Fixture::new();
+        let runtime = fixture.config.events_path().parent().unwrap().to_owned();
+        fs::create_dir_all(&runtime).unwrap();
+        let workspace = if workspace_inside_runtime {
+            runtime.join("workspace")
+        } else {
+            fixture.project.path().to_owned()
+        };
+        seed_workspace(&workspace);
+        // The project now includes the source itself, so compare the entire tree.
+        let original = snapshot(fixture.project.path());
+        assert_rejected(fixture.run_in(
+            &workspace,
+            &digest(SOURCE),
+            &["--approve-once", &digest(CANDIDATE)],
+        ));
+        assert_eq!(snapshot(fixture.project.path()), original);
+    }
+}
+
+#[test]
+fn publication_failure_closes_the_step_and_preserves_existing_temporary() {
+    let fixture = Fixture::new();
+    let root = fixture.workspace.path();
+    let target = root.join(TARGET);
+    let mut collision = PathBuf::new();
+    let result = fixture.run_with_setup(
+        root,
+        &digest(SOURCE),
+        &["--approve-once", &digest(CANDIDATE)],
+        |pid| {
+            collision = target.with_extension(format!("rs.steerbox-tmp-{pid}"));
+            fs::write(&collision, "untouched").unwrap();
+        },
+    );
+    assert_rejected(result);
+    assert_eq!(fs::read_to_string(collision).unwrap(), "untouched");
+    assert_eq!(fs::read_to_string(target).unwrap(), SOURCE);
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let kinds: Vec<_> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert!(kinds.ends_with(&["workspace_recovery_required", "step_failed", "loop_failed"]));
+    assert!(!kinds.contains(&"file_change_recorded"));
+    assert_eq!(
+        ApprovalStore::inspect(fixture.config.approvals_path()).unwrap()[0].status,
+        ApprovalStatus::Consumed
+    );
+}
+
+#[test]
+fn post_write_event_exhaustion_never_reports_clean_audit_or_retries() {
+    let control = Fixture::new();
+    assert!(control.apply().status.success());
+    let events = EventLog::open(control.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    for kind in ["file_change_recorded", "step_completed", "loop_completed"] {
+        let fixture = Fixture::new();
+        let path = fixture.config.events_path();
+        EventLog::open(&path).unwrap();
+        let index = events
+            .iter()
+            .position(|event| event.event_type == kind)
+            .unwrap();
+        let mut prior = EventEnvelope::new(
+            "loop_run",
+            "other",
+            "loop_started",
+            "other",
+            "other",
+            json!({}),
+        )
+        .unwrap();
+        prior.sequence_no = Some(u64::MAX - index as u64 - 1);
+        fs::write(
+            &path,
+            format!("{prior}\n", prior = serde_json::to_string(&prior).unwrap()),
+        )
+        .unwrap();
+        let output = fixture.apply();
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains("audit_incomplete=true"),
+            "{kind}: {diagnostic}"
+        );
+        assert!(diagnostic.contains("check workspace"));
+        assert_rejected(output);
+        assert_eq!(
+            fs::read_to_string(fixture.workspace.path().join(TARGET)).unwrap(),
+            CANDIDATE
+        );
+        let history = fs::read_to_string(path).unwrap();
+        let last: EventEnvelope = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+        assert_eq!(last.event_type, kind);
+        assert_eq!(last.sequence_no, Some(u64::MAX));
+        assert_eq!(history.matches("source_patch_started").count(), 1);
+    }
+}
+
+#[test]
+fn refuses_unterminated_history_from_another_run_before_approval() {
+    let prior = Fixture::new();
+    assert!(prior.apply().status.success());
+    for path in [
+        prior.config.tool_calls_path(),
+        prior.config.traces_path(),
+        prior.config.checkpoints_path(),
+        prior.config.side_effects_path(),
+        prior.config.approvals_path(),
+    ] {
+        let fixture = Fixture::new();
+        let directory = fixture.config.events_path().parent().unwrap().to_owned();
+        fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join(path.file_name().unwrap());
+        let mut records = fs::read_to_string(path).unwrap();
+        assert_eq!(records.pop(), Some('\n'));
+        let mut rows: Vec<Value> = records
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for record in &mut rows {
+            if let Some(request) = record.get_mut("request") {
+                request["session_id"] = json!("loop-other");
+                request["task_run_id"] = json!("task-other");
+                request["request_id"] = json!("other-approval");
+            } else {
+                record["loop_run_id"] = json!("loop-other");
+                if let Some(task) = record.get_mut("task_run_id") {
+                    *task = json!("task-other");
+                }
+            }
+        }
+        let text = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&destination, &text).unwrap();
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600)).unwrap();
+        let original = snapshot(fixture.workspace.path());
+        let output = fixture.apply();
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .starts_with("steerbox: source patch history unavailable"));
+        assert_rejected(output);
+        assert_eq!(fs::read_to_string(destination).unwrap(), text);
+        assert_eq!(snapshot(fixture.workspace.path()), original);
+        assert!(ApprovalStore::inspect(fixture.config.approvals_path())
+            .unwrap()
+            .iter()
+            .all(|r| r.request.session_id != "loop-sum-fix"));
+    }
+}
+
+#[test]
+fn apply_source_rejects_orphan_tool_records_and_broken_history() {
+    let first = Fixture::new();
+    assert!(first.apply().status.success());
+    for corrupt in [true, false] {
+        let fixture = Fixture::new();
+        let tools = fixture.config.tool_calls_path();
+        fs::create_dir_all(tools.parent().unwrap()).unwrap();
+        if corrupt {
+            fs::write(&tools, b"broken record\n").unwrap();
+        } else {
+            fs::copy(first.config.tool_calls_path(), &tools).unwrap();
+        }
+        fs::set_permissions(&tools, fs::Permissions::from_mode(0o600)).unwrap();
+        let original = snapshot(fixture.workspace.path());
+        assert_rejected(fixture.apply());
+        assert_eq!(snapshot(fixture.workspace.path()), original);
+        assert!(!fixture.config.approvals_path().exists());
+    }
+}
+
+#[test]
+fn apply_source_cannot_reuse_run_key_even_after_restoring_source() {
+    let fixture = Fixture::new();
+    let target = fixture.workspace.path().join(TARGET);
+    assert!(fixture.apply().status.success());
+    assert_eq!(fs::read(&target).unwrap(), CANDIDATE.as_bytes());
+    let history = snapshot(fixture.project.path());
+    assert_rejected(fixture.apply());
+    assert_eq!(fs::read(&target).unwrap(), CANDIDATE.as_bytes());
+    assert_eq!(snapshot(fixture.project.path()), history);
+
+    // Remove stale content as a possible explanation for rejecting this replay.
+    fs::write(&target, SOURCE).unwrap();
+    assert_rejected(fixture.apply());
+    assert_eq!(fs::read(&target).unwrap(), SOURCE.as_bytes());
+    assert_eq!(snapshot(fixture.project.path()), history);
+}

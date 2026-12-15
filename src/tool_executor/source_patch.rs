@@ -1,4 +1,4 @@
-//! Local, read-only preflight for a single host-selected source version.
+//! Shared preparation for a single host-selected source version.
 
 use super::{read_authorized_source, MAX_OUTPUT_BYTES};
 use serde::{Deserialize, Serialize};
@@ -44,29 +44,56 @@ pub fn preview(
     digest: &str,
     input: impl Read,
 ) -> Result<SourcePreview, PreviewError> {
+    let patch = prepare(workspace, relative, digest, input)?;
+    Ok(SourcePreview {
+        status: "preview",
+        before_sha256: digest.to_owned(),
+        after_sha256: patch.after_sha256,
+        start_line: patch.start_line,
+        written: false,
+        tests_run: false,
+    })
+}
+
+pub(crate) struct PreparedPatch {
+    pub source: String,
+    pub candidate: String,
+    pub after_sha256: String,
+    start_line: usize,
+}
+
+pub(crate) fn valid_target(workspace: &Path, relative: &str) -> bool {
     const EXTENSIONS: &[&str] = &[
         "rs", "py", "go", "js", "ts", "tsx", "jsx", "c", "h", "cpp", "hpp", "java",
     ];
     let target = Path::new(relative);
-    if !workspace.is_absolute()
-        || workspace.parent().is_none()
-        || workspace
+    workspace.is_absolute()
+        && workspace.parent().is_some()
+        && workspace
             .components()
             .collect::<std::path::PathBuf>()
             .as_os_str()
-            != workspace.as_os_str()
-        || workspace
+            == workspace.as_os_str()
+        && !workspace
             .components()
             .any(|c| c == std::path::Component::ParentDir)
-        || !relative.starts_with("src/")
-        || relative.chars().any(char::is_control)
-        || crate::workspace_edit::safe_relative_path(relative).as_deref() != Some(relative)
-        || relative.split('/').any(|part| part.starts_with('.'))
-        || !target
+        && relative.starts_with("src/")
+        && !relative.chars().any(char::is_control)
+        && crate::workspace_edit::safe_relative_path(relative).as_deref() == Some(relative)
+        && !relative.split('/').any(|part| part.starts_with('.'))
+        && target
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|ext| EXTENSIONS.contains(&ext))
-    {
+}
+
+pub(crate) fn prepare(
+    workspace: &Path,
+    relative: &str,
+    digest: &str,
+    input: impl Read,
+) -> Result<PreparedPatch, PreviewError> {
+    if !valid_target(workspace, relative) {
         return Err(PreviewError::Source);
     }
     const MAX_INPUT: usize = 64 * 1024;
@@ -79,16 +106,14 @@ pub fn preview(
         return Err(PreviewError::Input);
     }
     let patch: Patch = serde_json::from_slice(&bytes).map_err(|_| PreviewError::Input)?;
-    let source = read_authorized_source(&workspace.join(target), digest)
+    let source = read_authorized_source(&workspace.join(relative), digest)
         .map_err(|_| PreviewError::Source)?;
     let (candidate, start_line) = splice(&source, &patch.expected, &patch.replacement)?;
-    Ok(SourcePreview {
-        status: "preview",
-        before_sha256: digest.to_owned(),
+    Ok(PreparedPatch {
         after_sha256: format!("sha256:{:x}", Sha256::digest(candidate.as_bytes())),
+        source,
+        candidate,
         start_line,
-        written: false,
-        tests_run: false,
     })
 }
 
