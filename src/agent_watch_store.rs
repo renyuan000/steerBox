@@ -41,11 +41,25 @@ impl WatchStore {
         Self { path: path.into() }
     }
 
-    pub fn reports(&self, now_ms: u64, timeout_ms: u64) -> io::Result<Vec<WatchReport>> {
+    fn snapshot(&self) -> io::Result<Tasks> {
         let Some(parent) = AuditParent::open(&self.path, false)? else {
-            return Ok(Vec::new());
+            return Ok(Tasks::new());
         };
-        Ok(read(&parent)?
+        read(&parent)
+    }
+
+    pub fn result_id(&self, task: &str, attempt: &str) -> io::Result<String> {
+        self.snapshot()?
+            .get(task)
+            .ok_or(io::ErrorKind::NotFound)?
+            .result_id(attempt)
+            .map(str::to_owned)
+            .map_err(io::Error::other)
+    }
+
+    pub fn reports(&self, now_ms: u64, timeout_ms: u64) -> io::Result<Vec<WatchReport>> {
+        Ok(self
+            .snapshot()?
             .values()
             .map(|watch| watch.report(now_ms, timeout_ms))
             .collect())
@@ -73,6 +87,7 @@ impl WatchStore {
             let result = change(task).map_err(io::Error::other)?;
             task.validate().map_err(|_| invalid())?;
             if task.task_id() != task_id
+                || !task.preserves_delivery(&previous)
                 || task.agent_id() != previous.agent_id()
                 || task.provider_id() != previous.provider_id()
                 || task.account_id() != previous.account_id()

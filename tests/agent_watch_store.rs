@@ -292,6 +292,154 @@ fn cli_project() -> (tempfile::TempDir, RuntimeConfig) {
     (dir, config)
 }
 
+fn first_notices(config: &RuntimeConfig) -> serde_json::Value {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .args(["agent", "notices"])
+        .arg(config.config_path())
+        .args(["100", "100"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let _ = tx.send(BufReader::new(output).lines().next());
+    });
+    let line = rx.recv_timeout(Duration::from_secs(5));
+    let _ = child.kill();
+    child.wait().unwrap();
+    reader.join().unwrap();
+    let line = line.unwrap().unwrap().unwrap();
+    assert!(!line.contains("account") && !line.contains("artifact"));
+    serde_json::from_str::<serde_json::Value>(&line).unwrap()["notices"].take()
+}
+
+#[test]
+fn batch_delivery_survives_reporter_restarts_and_partial_receipt() {
+    use steerbox::agent_watch::DeliveryPhase;
+    let (_dir, config) = cli_project();
+    config.write_json(config.config_path()).unwrap();
+    let path = config.events_path().with_file_name("agent-watch.json");
+    let store = WatchStore::new(&path);
+    for (task, attempt) in [("a", "one"), ("b", "two")] {
+        let row = AgentWatch::queued("worker", task, attempt, "relay", "account", 1).unwrap();
+        store.register(row).unwrap();
+        assert!(store.update(task, |w| w.complete(2)).is_err());
+        assert!(store
+            .update(task, |w| w.submit_result(attempt, "early", 2))
+            .is_err());
+        store.update(task, |w| w.start_attempt(attempt, 2)).unwrap();
+        store
+            .update(task, |w| {
+                w.submit_result(attempt, &format!("artifact-{task}"), 3)
+            })
+            .unwrap();
+    }
+    let bytes = fs::read(&path).unwrap();
+    let first = first_notices(&config);
+    assert_eq!(first.as_array().unwrap().len(), 2);
+    assert_eq!(first[0]["phase"], "result_ready");
+    assert_eq!(first[1]["attempt_id"], "two");
+    assert_eq!(first_notices(&config), first);
+    let fetch = |attempt: &str| {
+        Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["agent", "result"])
+            .arg(config.config_path())
+            .args(["a", attempt])
+            .output()
+            .unwrap()
+    };
+    let wrong = fetch("two");
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    let result = fetch("one");
+    assert!(result.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()["result_id"],
+        "artifact-a"
+    );
+    assert!(store
+        .update("a", |w| w.receive_result("two", "artifact-a", 4))
+        .is_err());
+    assert!(store
+        .update("a", |w| w.receive_result("one", "artifact-b", 4))
+        .is_err());
+    assert!(store
+        .update("a", |w| w.submit_result("one", "changed", 4))
+        .is_err());
+    assert!(store
+        .update("a", |w| w.accept_result("one", "artifact-a", "evidence", 4))
+        .is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    store
+        .update("a", |w| w.receive_result("one", "artifact-a", 4))
+        .unwrap();
+    let reopened = WatchStore::new(&path);
+    reopened
+        .update("a", |w| w.submit_result("one", "artifact-a", 3))
+        .unwrap();
+    reopened
+        .update("a", |w| w.receive_result("one", "artifact-a", 4))
+        .unwrap();
+    assert_eq!(first_notices(&config), serde_json::json!([first[1]]));
+    let reports = cli_reports(&config, 1);
+    assert_eq!(reports[0].status, WatchStatus::AwaitingReview);
+    assert_eq!(
+        reports[0].delegation.as_ref().unwrap().phase,
+        DeliveryPhase::Received
+    );
+    assert!(!reports[0].lost && !reports[1].lost);
+    reopened.update("a", |w| w.pause(5)).unwrap();
+    assert!(reopened
+        .update("a", |w| w.accept_result("one", "artifact-a", "proof", 6))
+        .is_err());
+    reopened.update("a", |w| w.resume(7)).unwrap();
+    reopened
+        .update("a", |w| w.accept_result("one", "artifact-a", "proof", 8))
+        .unwrap();
+    assert_eq!(cli_reports(&config, 1)[0].status, WatchStatus::Completed);
+    assert_eq!(first_notices(&config), serde_json::json!([first[1]]));
+}
+
+#[test]
+fn blocked_and_lost_attempts_remain_visible_beside_queued_work() {
+    let (_dir, config) = cli_project();
+    config.write_json(config.config_path()).unwrap();
+    let path = config.events_path().with_file_name("agent-watch.json");
+    let store = WatchStore::new(&path);
+    for task in ["a", "b", "c", "d"] {
+        store
+            .register(AgentWatch::queued("worker", task, "try1", "relay", "account", 1).unwrap())
+            .unwrap();
+        if task != "d" {
+            store.update(task, |w| w.start_attempt("try1", 2)).unwrap();
+        }
+    }
+    store.update("a", |w| w.balance_exhausted(3)).unwrap();
+    store
+        .update("b", |w| w.mark_side_effect_unknown(3))
+        .unwrap();
+    store.update("b", |w| w.cancel(4)).unwrap();
+    let before = fs::read(&path).unwrap();
+    for task in ["a", "b", "d"] {
+        assert!(store
+            .update(task, |w| w.submit_result("try1", "result", 5))
+            .is_err());
+    }
+    let notices = first_notices(&config);
+    assert_eq!(notices[0]["status"], "waiting_for_balance");
+    assert_eq!(notices[1]["side_effect_unknown"], true);
+    assert_eq!(notices[2]["lost"], true);
+    assert_eq!(notices[3]["status"], "queued");
+    assert_eq!(notices[3]["lost"], false);
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
 fn agent_status(config: &RuntimeConfig, timeout: &str) -> Output {
     let cwd = tempfile::tempdir().unwrap();
     let path = cwd.path().join("settings/config.json");

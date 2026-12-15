@@ -18,7 +18,9 @@ pub struct BalanceNotice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchStatus {
+    Queued,
     Running,
+    AwaitingReview,
     Paused,
     WaitingForApproval,
     WaitingForBalance,
@@ -47,6 +49,33 @@ pub struct WatchReport {
     pub waiting_since_ms: Option<u64>,
     pub pending_notice_id: Option<String>,
     pub claimed_notice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<DelegationReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationReport {
+    pub attempt_id: String,
+    pub phase: DeliveryPhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryPhase {
+    Queued,
+    Started,
+    ResultReady,
+    Received,
+    Accepted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delegation {
+    attempt_id: String,
+    phase: DeliveryPhase,
+    result_id: Option<String>,
+    review_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -108,6 +137,8 @@ pub struct AgentWatch {
     balance: Option<BalanceWait>,
     accepted_notice_ids: BTreeSet<String>,
     claimed_notice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegation: Option<Delegation>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -146,13 +177,166 @@ impl AgentWatch {
             balance: None,
             accepted_notice_ids: BTreeSet::new(),
             claimed_notice_id: None,
+            delegation: None,
         };
         watch.validate()?;
         Ok(watch)
     }
 
+    /// Register this record before dispatch. Task IDs cannot be reused in a store.
+    pub fn queued(
+        agent: &str,
+        task: &str,
+        attempt: &str,
+        provider: &str,
+        account: &str,
+        now: u64,
+    ) -> Result<Self, WatchError> {
+        let mut watch = Self::new(agent, task, provider, account, now)?;
+        watch.delegation = Some(Delegation {
+            attempt_id: attempt.into(),
+            phase: DeliveryPhase::Queued,
+            result_id: None,
+            review_id: None,
+        });
+        watch.validate()?;
+        Ok(watch)
+    }
+
+    fn attempt(&self, attempt: &str) -> Result<&Delegation, WatchError> {
+        self.delegation
+            .as_ref()
+            .filter(|d| d.attempt_id == attempt)
+            .ok_or(WatchError::InvalidTransition)
+    }
+
+    pub fn start_attempt(&mut self, attempt: &str, now: u64) -> Result<(), WatchError> {
+        self.check_safe(now)?;
+        if self.attempt(attempt)?.phase != DeliveryPhase::Queued
+            || self.report(now, u64::MAX).status != WatchStatus::Queued
+        {
+            return Err(WatchError::InvalidTransition);
+        }
+        self.heartbeat(now)?;
+        self.delegation.as_mut().unwrap().phase = DeliveryPhase::Started;
+        Ok(())
+    }
+
+    /// Only an opaque reference is persisted here; a duplicate cannot replace it.
+    pub fn submit_result(
+        &mut self,
+        attempt: &str,
+        result: &str,
+        now: u64,
+    ) -> Result<(), WatchError> {
+        if !valid_id(result) {
+            return Err(WatchError::InvalidId);
+        }
+        let d = self.attempt(attempt)?;
+        if d.result_id.as_deref() == Some(result) {
+            return Ok(());
+        }
+        self.check_safe(now)?;
+        if self.report(now, u64::MAX).status != WatchStatus::Running {
+            return Err(WatchError::InvalidTransition);
+        }
+        let d = self.delegation.as_mut().unwrap();
+        d.result_id = Some(result.into());
+        d.phase = DeliveryPhase::ResultReady;
+        self.updated_at_ms = now;
+        Ok(())
+    }
+
+    pub fn result_id(&self, attempt: &str) -> Result<&str, WatchError> {
+        self.attempt(attempt)?
+            .result_id
+            .as_deref()
+            .ok_or(WatchError::InvalidTransition)
+    }
+
+    /// A durable receipt does not certify the evidence or authorize work.
+    pub fn receive_result(
+        &mut self,
+        attempt: &str,
+        result: &str,
+        now: u64,
+    ) -> Result<(), WatchError> {
+        if self.result_id(attempt)? != result {
+            return Err(WatchError::InvalidTransition);
+        }
+        if self.attempt(attempt)?.phase != DeliveryPhase::ResultReady {
+            return Ok(());
+        }
+        self.check_active(now)?;
+        self.delegation.as_mut().unwrap().phase = DeliveryPhase::Received;
+        self.updated_at_ms = now;
+        Ok(())
+    }
+
+    /// Trusted Main only, after independent validation of the exact result.
+    pub fn accept_result(
+        &mut self,
+        attempt: &str,
+        result: &str,
+        review: &str,
+        now: u64,
+    ) -> Result<(), WatchError> {
+        if !valid_id(review) {
+            return Err(WatchError::InvalidId);
+        }
+        if self.result_id(attempt)? != result {
+            return Err(WatchError::InvalidTransition);
+        }
+        let d = self.attempt(attempt)?;
+        if d.review_id.as_deref() == Some(review) {
+            return Ok(());
+        }
+        if d.phase != DeliveryPhase::Received {
+            return Err(WatchError::InvalidTransition);
+        }
+        self.finish(now)?;
+        let d = self.delegation.as_mut().unwrap();
+        d.phase = DeliveryPhase::Accepted;
+        d.review_id = Some(review.into());
+        Ok(())
+    }
+
+    pub(crate) fn preserves_delivery(&self, previous: &Self) -> bool {
+        match (&previous.delegation, &self.delegation) {
+            (None, None) => true,
+            (Some(old), Some(new)) => {
+                old.attempt_id == new.attempt_id
+                    && self.created_at_ms == previous.created_at_ms
+                    && self.updated_at_ms >= previous.updated_at_ms
+                    && (!previous.cancelled || self.cancelled)
+                    && (!previous.completed || self.completed)
+                    && (old.result_id.is_none() || old.result_id == new.result_id)
+                    && (old.review_id.is_none() || old.review_id == new.review_id)
+                    && new.phase >= old.phase
+            }
+            _ => false,
+        }
+    }
+
     /// Validate a restored record before exposing it to the scheduler.
     pub(crate) fn validate(&self) -> Result<(), WatchError> {
+        if let Some(d) = &self.delegation {
+            use DeliveryPhase::*;
+            let submitted = matches!(d.phase, ResultReady | Received | Accepted);
+            if !valid_id(&d.attempt_id)
+                || d.result_id
+                    .iter()
+                    .chain(&d.review_id)
+                    .any(|id| !valid_id(id))
+                || d.result_id.is_some() != submitted
+                || d.review_id.is_some() != (d.phase == Accepted)
+                || self.completed != (d.phase == Accepted)
+                || (d.phase != Started
+                    && (self.balance.is_some() || self.claimed_notice_id.is_some()))
+            {
+                return Err(WatchError::InvalidSnapshot);
+            }
+        }
         if ![
             self.agent_id(),
             self.task_id(),
@@ -317,6 +501,13 @@ impl AgentWatch {
     }
 
     pub fn complete(&mut self, now_ms: u64) -> Result<(), WatchError> {
+        if self.delegation.is_some() {
+            return Err(WatchError::InvalidTransition);
+        }
+        self.finish(now_ms)
+    }
+
+    fn finish(&mut self, now_ms: u64) -> Result<(), WatchError> {
         self.check_safe(now_ms)?;
         if self.paused {
             return Err(WatchError::Paused);
@@ -347,7 +538,12 @@ impl AgentWatch {
 
     pub fn balance_exhausted(&mut self, now_ms: u64) -> Result<(), WatchError> {
         self.check_safe(now_ms)?;
-        if self.balance.is_some() {
+        if self.balance.is_some()
+            || self
+                .delegation
+                .as_ref()
+                .is_some_and(|d| d.phase != DeliveryPhase::Started)
+        {
             return Err(WatchError::InvalidTransition);
         }
         self.claimed_notice_id = None;
@@ -461,6 +657,12 @@ impl AgentWatch {
             WatchStatus::WaitingForBalance
         } else if self.claimed_notice_id.is_some() {
             WatchStatus::WakeClaimed
+        } else if let Some(d) = &self.delegation {
+            match d.phase {
+                DeliveryPhase::Queued => WatchStatus::Queued,
+                DeliveryPhase::Started => WatchStatus::Running,
+                _ => WatchStatus::AwaitingReview,
+            }
         } else {
             WatchStatus::Running
         };
@@ -482,6 +684,10 @@ impl AgentWatch {
             waiting_since_ms: self.balance.as_ref().map(|wait| wait.since_ms),
             pending_notice_id: pending.map(|notice| notice.notice_id.clone()),
             claimed_notice_id: self.claimed_notice_id.clone(),
+            delegation: self.delegation.as_ref().map(|d| DelegationReport {
+                attempt_id: d.attempt_id.clone(),
+                phase: d.phase,
+            }),
         }
     }
 }

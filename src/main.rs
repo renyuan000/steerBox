@@ -302,10 +302,27 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 return Err(Box::new(recovery_inspect_cli::FindingsReported));
             }
         }
-        (Some("agent"), Some(mode @ ("status" | "watch"))) => {
+        (Some("agent"), Some("result")) => {
+            let path = args.next().ok_or("missing config path")?;
+            let task = args.next().ok_or("missing task id")?;
+            let attempt = args.next().ok_or("missing attempt id")?;
+            if args.next().is_some() {
+                return Err("invalid result arguments".into());
+            }
+            let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
+            let store = WatchStore::new(config.events_path().with_file_name("agent-watch.json"));
+            let result = store
+                .result_id(&task, &attempt)
+                .map_err(|_| "result unavailable")?;
+            println!(
+                "{}",
+                serde_json::json!({"task_id":task,"attempt_id":attempt,"result_id":result})
+            );
+        }
+        (Some("agent"), Some(mode @ ("status" | "watch" | "notices"))) => {
             let path = args.next().ok_or("missing config path")?;
             let timeout_ms: u64 = args.next().ok_or("missing heartbeat timeout")?.parse()?;
-            let interval = if mode == "watch" {
+            let interval = if mode != "status" {
                 let ms: u64 = args.next().ok_or("missing report interval")?.parse()?;
                 if !(100..=86_400_000).contains(&ms) {
                     return Err("report interval must be 100..86400000 ms".into());
@@ -335,6 +352,31 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     break;
                 };
                 let frame = match reports {
+                    Ok(tasks) if mode == "notices" => {
+                        use steerbox::agent_watch::{DeliveryPhase, WatchStatus};
+                        let notices: Vec<_> = tasks
+                            .into_iter()
+                            .filter_map(|task| {
+                                let d = task.delegation?;
+                                if task.status == WatchStatus::Completed
+                                    || (task.status == WatchStatus::Cancelled
+                                        && !task.side_effect_unknown)
+                                    || (task.status == WatchStatus::Running && !task.lost)
+                                    || (task.status == WatchStatus::AwaitingReview
+                                        && d.phase == DeliveryPhase::Received)
+                                {
+                                    return None;
+                                }
+                                Some(serde_json::json!({
+                                    "task_id":task.task_id, "agent_id":task.agent_id,
+                                    "attempt_id":d.attempt_id, "phase":d.phase,
+                                    "status":task.status, "lost":task.lost,
+                                    "side_effect_unknown":task.side_effect_unknown
+                                }))
+                            })
+                            .collect();
+                        serde_json::json!({"observed_at_ms":now_ms,"notices":notices})
+                    }
                     Ok(tasks) => serde_json::json!({"observed_at_ms":now_ms,"tasks":tasks}),
                     Err(_) => {
                         serde_json::json!({"observed_at_ms":now_ms,"error":"snapshot_unavailable"})
@@ -1142,6 +1184,8 @@ fn print_usage() {
     eprintln!("  steerbox execution diagnose-markdown <same arguments as verify-markdown>");
     eprintln!("  steerbox agent status <config.json> <heartbeat_timeout_ms>");
     eprintln!("  steerbox agent watch <config.json> <heartbeat_timeout_ms> <interval_ms>");
+    eprintln!("  steerbox agent notices <config.json> <heartbeat_timeout_ms> <interval_ms>");
+    eprintln!("  steerbox agent result <config.json> <task_id> <attempt_id>");
     eprintln!("  steerbox execution page <config.json> <loop_run_id> <offset> <limit>");
     eprintln!("  steerbox model-call page <config.json> <offset> <limit>");
     eprintln!("  steerbox model-call failures <config.json> --by-task");
