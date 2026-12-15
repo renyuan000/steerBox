@@ -1350,20 +1350,21 @@ fn check_drafts(drafts: &[&str], accepted: Option<&str>) {
     }
 }
 
-#[test]
-fn real_http_markdown_warns_only_when_reported_model_differs_from_wire() {
-    #[derive(Clone, Default)]
-    struct Warnings(Rc<RefCell<Vec<u8>>>);
-    impl Write for Warnings {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.borrow_mut().write(buf)
-        }
+#[derive(Clone, Default)]
+struct Warnings(Rc<RefCell<Vec<u8>>>);
 
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+impl Write for Warnings {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(buf)
     }
 
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn real_http_markdown_warns_only_when_reported_model_differs_from_wire() {
     const OTHER_MODEL: &str = "synthetic-private-reported-model";
     const EDIT: &str = "synthetic-private-edit\n";
     assert_ne!(LOCAL_MODEL_ID, WIRE_MODEL);
@@ -1412,6 +1413,66 @@ fn real_http_markdown_warns_only_when_reported_model_differs_from_wire() {
                     AUTH,
                     EDIT.trim(),
                     "127.0.0.1",
+                ] {
+                    assert!(!warning.contains(private), "{protocol}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn real_http_markdown_unmappable_decision_warns_only_on_wire_model_mismatch() {
+    const OTHER_MODEL: &str = "synthetic-private-reported-model";
+    const PRIVATE_DECISION: &str = "synthetic-private-invalid-decision";
+    assert_ne!(LOCAL_MODEL_ID, WIRE_MODEL);
+    for protocol in PROTOCOLS {
+        for reported in [WIRE_MODEL, OTHER_MODEL] {
+            let mut fixture = prepare_fixture(protocol);
+            let decision = json!({"decision":PRIVATE_DECISION,"summary":"Inspect"});
+            let mut body: Value =
+                serde_json::from_str(&wire_response(protocol, decision, false)).unwrap();
+            body["model"] = json!(reported);
+            let server = LocalServer::new(body.to_string(), false);
+            configure_http(&mut fixture, &server.endpoint);
+            let before = snapshot(&fixture.workspace);
+            let warnings = Warnings::default();
+            let result =
+                run_http_args_with_warnings(http_args(&fixture), protocol, warnings.clone());
+            assert_eq!(result.unwrap_err().to_string(), EXECUTION_FAILED);
+            assert_request(&server.finish(), protocol);
+            assert_eq!(snapshot(&fixture.workspace), before);
+            assert!(!fixture.config.checkpoints_path().exists());
+            assert!(!fixture.config.side_effects_path().exists());
+            assert_state(&fixture, LoopStatus::Failed, false);
+            let calls = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+            assert!(calls.read_all().unwrap().is_empty());
+            let failures = calls.read_failures().unwrap();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].model_id, LOCAL_MODEL_ID);
+            assert_eq!(failures[0].failure_class, "response_unmappable");
+            let events = EventLog::open(fixture.config.events_path())
+                .unwrap()
+                .read_all()
+                .unwrap();
+            assert!(!events
+                .iter()
+                .any(|e| e.event_type == "file_change_recorded"));
+
+            let warning = String::from_utf8(warnings.0.take()).unwrap();
+            if reported == WIRE_MODEL {
+                assert!(warning.is_empty(), "{protocol}");
+            } else {
+                assert_eq!(warning.lines().count(), 1, "{protocol}");
+                assert_eq!(warning.matches("reported_model_differs").count(), 1);
+                for private in [
+                    LOCAL_MODEL_ID,
+                    WIRE_MODEL,
+                    OTHER_MODEL,
+                    PRIVATE_DECISION,
+                    AUTH,
+                    "127.0.0.1",
+                    "local-response",
                 ] {
                     assert!(!warning.contains(private), "{protocol}");
                 }

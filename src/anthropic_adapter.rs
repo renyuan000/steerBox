@@ -402,14 +402,17 @@ impl<T: AnthropicTransport> ResolvedModelAdapter for AnthropicAdapter<T> {
                     class: error.class(),
                 }),
             })?;
-        crate::provider_recovery::validate_generation(&provider_response, true).map_err(
-            |cause| {
-                ResolvedCallFailure::after_response(cause, &input_context_hash, &provider_response)
-            },
-        )?;
-        let response = parse_decision_with_action(&provider_response.text).map_err(|cause| {
-            ResolvedCallFailure::after_response(cause, &input_context_hash, &provider_response)
-        })?;
+        let rejected = |cause| {
+            ResolvedCallFailure::after_response(
+                cause,
+                &input_context_hash,
+                &provider_response,
+                pack.model_name(),
+            )
+        };
+        crate::provider_recovery::validate_generation(&provider_response, true)
+            .map_err(rejected)?;
+        let response = parse_decision_with_action(&provider_response.text).map_err(rejected)?;
         Ok(ResolvedModelResponseWithAction {
             response,
             provider_response,

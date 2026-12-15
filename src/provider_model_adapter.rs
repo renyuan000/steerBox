@@ -41,6 +41,7 @@ pub struct ResolvedModelResponseWithAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCallEvidence {
     input_context_hash: String,
+    reported_model_differs: bool,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     reported_total_tokens: Option<u64>,
@@ -50,7 +51,11 @@ pub struct ResolvedCallEvidence {
 }
 
 impl ResolvedCallEvidence {
-    fn from_response(input_context_hash: &str, response: &ProviderResponse) -> Option<Self> {
+    fn from_response(
+        input_context_hash: &str,
+        response: &ProviderResponse,
+        wire_model: &str,
+    ) -> Option<Self> {
         let digest = input_context_hash.strip_prefix("sha256:")?;
         if digest.len() != 64
             || !digest
@@ -61,6 +66,8 @@ impl ResolvedCallEvidence {
         }
         Some(Self {
             input_context_hash: input_context_hash.to_owned(),
+            reported_model_differs: !response.model.trim().is_empty()
+                && response.model != wire_model,
             input_tokens: response
                 .usage
                 .as_ref()
@@ -90,6 +97,10 @@ impl ResolvedCallEvidence {
 
     pub fn input_context_hash(&self) -> &str {
         &self.input_context_hash
+    }
+
+    pub(crate) fn reported_model_differs(&self) -> bool {
+        self.reported_model_differs
     }
 
     pub fn input_tokens(&self) -> Option<u64> {
@@ -136,6 +147,7 @@ impl ResolvedCallFailure {
             },
             evidence: Some(Box::new(ResolvedCallEvidence {
                 input_context_hash: input_context_hash.to_owned(),
+                reported_model_differs: false,
                 input_tokens: evidence.input_tokens,
                 output_tokens: evidence.output_tokens,
                 reported_total_tokens: evidence.reported_total_tokens,
@@ -157,10 +169,11 @@ impl ResolvedCallFailure {
         cause: ModelAdapterError,
         input_context_hash: &str,
         response: &ProviderResponse,
+        wire_model: &str,
     ) -> Self {
         Self {
             cause,
-            evidence: ResolvedCallEvidence::from_response(input_context_hash, response)
+            evidence: ResolvedCallEvidence::from_response(input_context_hash, response, wire_model)
                 .map(Box::new),
         }
     }
@@ -295,6 +308,7 @@ impl<T: ProviderTransport> ProviderModelAdapter<T> {
                 ModelAdapterError::ProviderTextUnmappable,
                 &resolved.input_context_hash,
                 &resolved.provider_response,
+                pack.model_name(),
             ));
         }
         Ok(ResolvedModelResponse {
@@ -376,6 +390,7 @@ impl<T: ProviderTransport> ProviderModelAdapter<T> {
                         },
                         evidence: Some(Box::new(ResolvedCallEvidence {
                             input_context_hash: input_context_hash.clone(),
+                            reported_model_differs: false,
                             input_tokens: usage.prompt_tokens,
                             output_tokens: usage.completion_tokens,
                             reported_total_tokens: usage.total_tokens,
@@ -389,14 +404,17 @@ impl<T: ProviderTransport> ProviderModelAdapter<T> {
                     class: error.class(),
                 }),
             })?;
-        crate::provider_recovery::validate_generation(&provider_response, false).map_err(
-            |cause| {
-                ResolvedCallFailure::after_response(cause, &input_context_hash, &provider_response)
-            },
-        )?;
-        let response = parse_decision_with_action(&provider_response.text).map_err(|cause| {
-            ResolvedCallFailure::after_response(cause, &input_context_hash, &provider_response)
-        })?;
+        let rejected = |cause| {
+            ResolvedCallFailure::after_response(
+                cause,
+                &input_context_hash,
+                &provider_response,
+                pack.model_name(),
+            )
+        };
+        crate::provider_recovery::validate_generation(&provider_response, false)
+            .map_err(rejected)?;
+        let response = parse_decision_with_action(&provider_response.text).map_err(rejected)?;
         // Partial Responses counts are useful for observation, but cannot
         // authorize an action that previously required a complete usage object.
         if response.action.is_some()
@@ -406,13 +424,9 @@ impl<T: ProviderTransport> ProviderModelAdapter<T> {
                 usage.prompt_tokens.is_none() || usage.completion_tokens.is_none()
             })
         {
-            return Err(ResolvedCallFailure::after_response(
-                ModelAdapterError::Provider {
-                    class: crate::provider_adapter::ProviderErrorClass::ResponseParse,
-                },
-                &input_context_hash,
-                &provider_response,
-            ));
+            return Err(rejected(ModelAdapterError::Provider {
+                class: crate::provider_adapter::ProviderErrorClass::ResponseParse,
+            }));
         }
         Ok(ResolvedModelResponseWithAction {
             response,
@@ -621,6 +635,7 @@ mod tests {
                     ModelAdapterError::ProviderTextUnmappable,
                     &hash,
                     &response,
+                    "fixture",
                 ),
             ] {
                 assert_eq!(
@@ -649,6 +664,7 @@ mod tests {
                 ModelAdapterError::ProviderTextUnmappable,
                 &hash,
                 &response,
+                "fixture",
             );
             assert!(failure.evidence().is_none());
             assert!(!format!("{failure}\n{failure:?}").contains("fixture-private"));

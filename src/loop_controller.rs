@@ -3070,6 +3070,7 @@ impl ReadOnlyLoopController {
                         ModelAdapterError::ProviderTextUnmappable,
                         &reply.input_context_hash,
                         &reply.provider_response,
+                        pack.model_name(),
                     ));
                 }
                 Ok(reply)
@@ -3096,6 +3097,14 @@ impl ReadOnlyLoopController {
             }
             Err(failure) => {
                 let (error, evidence) = failure.into_parts();
+                if evidence
+                    .as_ref()
+                    .is_some_and(|e| e.reported_model_differs())
+                {
+                    if let Some(holder) = &mut self.progress_sink {
+                        holder.sink.reported_model_differs();
+                    }
+                }
                 if let Some(budget) = self.task_run.reported_token_budget.as_mut() {
                     let _ = budget.settle(
                         &model_call_id,

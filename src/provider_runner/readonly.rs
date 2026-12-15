@@ -310,6 +310,7 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for ReadOnlyBoundAdapter<'_, 
                 ModelAdapterError::ProviderTextUnmappable,
                 &response.input_context_hash,
                 &response.provider_response,
+                pack.model_name(),
             ));
         }
         Ok(response)

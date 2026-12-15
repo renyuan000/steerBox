@@ -1038,6 +1038,7 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for MarkdownBoundAdapter<'_, 
                     ModelAdapterError::ProviderTextUnmappable,
                     &response.input_context_hash,
                     &response.provider_response,
+                    pack.model_name(),
                 ),
                 Err(failure) => failure,
             });
@@ -1064,6 +1065,7 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for MarkdownBoundAdapter<'_, 
                 ModelAdapterError::ProviderTextUnmappable,
                 &response.input_context_hash,
                 &response.provider_response,
+                pack.model_name(),
             ));
         }
         let action = response.response.action.as_mut().ok_or_else(|| {
@@ -1071,6 +1073,7 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for MarkdownBoundAdapter<'_, 
                 ModelAdapterError::ProviderTextUnmappable,
                 &response.input_context_hash,
                 &response.provider_response,
+                pack.model_name(),
             )
         })?;
         let path = action
@@ -1106,6 +1109,7 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for MarkdownBoundAdapter<'_, 
                 ModelAdapterError::ProviderTextUnmappable,
                 &response.input_context_hash,
                 &response.provider_response,
+                pack.model_name(),
             ));
         }
         if matches!(self.binding, MarkdownBinding::LocalAppend(_)) {
@@ -1114,6 +1118,7 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for MarkdownBoundAdapter<'_, 
                     ModelAdapterError::ProviderTextUnmappable,
                     &response.input_context_hash,
                     &response.provider_response,
+                    pack.model_name(),
                 )
             };
             if action.path_scope.allowed_paths != self.config.allowed_paths {
@@ -1157,6 +1162,7 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for FeedbackAdapter<'_, A> {
                 ModelAdapterError::ProviderTextUnmappable,
                 &response.input_context_hash,
                 &response.provider_response,
+                pack.model_name(),
             ));
         }
         Ok(response)

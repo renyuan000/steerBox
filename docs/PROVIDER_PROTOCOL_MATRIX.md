@@ -120,9 +120,12 @@ steerbox approval review <config.json> <request_id> <review_run_id> --credential
 正文，不改 stdout、审批、预算或重试条件。合法别名和模型快照也可能触发，请先核对映射。
 本地三协议用例见 `real_http_markdown_warns_only_when_reported_model_differs_from_wire`。
 
-目前不追溯旧记录，不覆盖解析失败或已被适配器拒绝的响应。stderr 不可写时可能收不到
-提醒。名称一致也不能证明实际模型身份或最终输入。以下多跳审计、别名集合、持久化与
-主代理通知为后续设计。
+对于协议已解析、随后被判定为无效决策或动作的响应，失败证据在内存中保留模型名差异标记，
+控制器按同一规则提醒。三协议离线回归见
+`real_http_markdown_unmappable_decision_warns_only_on_wire_model_mismatch`。
+响应包无法解析、协议层提前拒绝、缺少有效调用摘要或响应模型名时，无法据此判定差异。
+stderr 不可写时可能收不到提醒。名称一致也不能证明实际模型身份或最终输入。
+旧记录不追溯。多跳审计、别名集合、持久化与主代理通知留待后续实现。
 
 目标：利用原有调用自动报告证据差异，不增加模型请求，不向提示词追加探针，不污染缓存前缀。
 本地计算、存储和通知仍有开销。先回答“哪里有证据”，再回答“哪里不同”。
