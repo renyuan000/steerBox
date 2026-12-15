@@ -488,6 +488,71 @@ mod strict_budget_recovery {
     fn missing_row_in_present_journal_is_pending() {
         check_both(String::clear, RecoveryVerdict::PendingAudit);
     }
+
+    fn assess_limits(starts: [u64; 2], limit: u64) -> RecoveryVerdict {
+        use std::os::unix::fs::PermissionsExt;
+        use steerbox::recovery_input::RecoveryInput;
+
+        let (directory, mut controller) = mixed_budget_run();
+        let [success, failure, _, _] = ModelCallStore::storage_paths_for(directory.model_calls());
+        let paths = RecoveryInputPaths::events_only(directory.events())
+            .with_source(RecoverySource::ModelCalls, success)
+            .with_source(RecoverySource::ModelFailures, failure);
+        let mut history = Vec::new();
+        let mut limits = starts.into_iter();
+        for mut event in EventLog::open(directory.events())
+            .unwrap()
+            .read_all()
+            .unwrap()
+        {
+            if event.event_type == "model_call_started" {
+                assert_eq!(event.payload["reported_token_limit"], 10);
+                event.payload["reported_token_limit"] = json!(limits.next().unwrap());
+            }
+            serde_json::to_writer(&mut history, &event).unwrap();
+            history.push(b'\n');
+        }
+        assert!(limits.next().is_none());
+        fs::write(directory.events(), history).unwrap();
+        let input = controller.capture_recovery_input(&paths).unwrap();
+        fs::set_permissions(&directory.path, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path.join("recovery.json");
+        input.persist_new(&path, &paths).unwrap();
+        let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let budget = &mut saved["state"]["task_run"]["reported_token_budget"];
+        assert_eq!(budget["limit"], 10);
+        budget["limit"] = json!(limit);
+        fs::write(&path, format!("{saved}\n")).unwrap();
+        let result = RecoveryInput::load(&path).unwrap().assess(&paths);
+        assert!(!result.resume_authorized);
+        assert!(!result.complete_recovery_coverage);
+        result.verdict
+    }
+
+    #[test]
+    fn historical_send_after_budget_exhaustion_conflicts() {
+        // Each call cost five tokens. Only the final call may overshoot.
+        assert_eq!(
+            assess_limits([6, 6], 6),
+            RecoveryVerdict::AuditReconciliationRequired
+        );
+        for limit in [4, 5] {
+            assert_eq!(
+                assess_limits([limit; 2], limit),
+                RecoveryVerdict::InconsistentState
+            );
+        }
+    }
+
+    #[test]
+    fn historical_start_limit_must_match_snapshot() {
+        for starts in [[11, 10], [10, 9]] {
+            assert_eq!(
+                assess_limits(starts, 10),
+                RecoveryVerdict::InconsistentState
+            );
+        }
+    }
 }
 
 #[test]
