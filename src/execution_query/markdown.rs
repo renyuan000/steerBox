@@ -75,6 +75,16 @@ fn matching_rows<T>(records: &[T], matches: impl Fn(&T) -> bool) -> Vec<usize> {
         .collect()
 }
 
+/// Historical evidence positions only, not a fresh workspace verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarkdownVerifiedArtifactRefs {
+    pub verification_sequence: u64,
+    pub outcome_sequence: u64,
+    pub tool_started_row: usize,
+    pub tool_completed_row: usize,
+    pub artifact_checkpoint_row: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProviderMarkdownSummary {
     pub status: MarkdownResultStatus,
@@ -82,6 +92,8 @@ pub struct ProviderMarkdownSummary {
     pub plan_stage: Option<PlanExecutionStage>,
     pub verification_status: MarkdownVerificationStatus,
     pub verification_sequence: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_artifact: Option<MarkdownVerifiedArtifactRefs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feedback_status: Option<MarkdownFeedbackStatus>,
     pub evidence: MarkdownEvidenceCounts,
@@ -702,13 +714,21 @@ fn markdown_history(
                 return None;
             }
         }
-        if correction
-            && [write, change, request, check, verified]
-                .iter()
-                .any(|row| row.attempt_id != model_start.attempt_id)
-        {
+        let same_attempt = [write, change, request, check, verified]
+            .iter()
+            .all(|row| row.attempt_id == model_start.attempt_id);
+        if correction && !same_attempt {
             return None;
         }
+        // Legacy histories may still pass without explicit artifact bindings.
+        let bound_artifact = same_attempt
+            && model_start.payload["model_call_id"] == call.model_call_id
+            && model_start
+                .attempt_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+            && change.payload.get("path").is_some()
+            && verified.payload["verification_sequence"].as_u64() == Some(check_seq);
         let action = write.payload["action_id"]
             .as_str()
             .filter(|id| !id.trim().is_empty())?;
@@ -747,11 +767,11 @@ fn markdown_history(
                     &format!("{loop_run_id}:tool:{request_seq}:{verification_step}:{VERIFY}"),
                 )),
             ))
-        .then_some((check_seq, verified_seq))
+        .then_some((check_seq, verified_seq, bound_artifact))
     });
     let edit_complete = || {
         let (step, _, call) = bound_call?;
-        let (_, verified_seq) = native_verification?;
+        let (_, verified_seq, _) = native_verification?;
         event("model_call_completed", &format!("{step}:model_completed")).filter(
             |(model_end, seq)| {
                 *seq > verified_seq
@@ -765,7 +785,9 @@ fn markdown_history(
             },
         )
     };
-    let native_verification = native_verification.map(|(seq, _)| seq);
+    let artifact_sequences =
+        native_verification.and_then(|(check, outcome, bound)| bound.then_some((check, outcome)));
+    let native_verification = native_verification.map(|(seq, _, _)| seq);
     let feedback_complete = || {
         let ("step-1", _, edit) = bound_call? else {
             return None;
@@ -1211,7 +1233,30 @@ fn markdown_history(
             }
         }
     });
+    let verified_artifact = artifact_sequences.and_then(|(check, outcome)| {
+        let (_, model_start, _) = bound_call?;
+        if status != MarkdownResultStatus::Success
+            || plan.is_some()
+            || verification_sequence != Some(check)
+            || edit_complete()?.0.attempt_id != model_start.attempt_id
+        {
+            return None;
+        }
+        // tool_evidence matched exactly one ordered verifier pair before projection.
+        let mut rows = tools
+            .iter()
+            .zip(&refs.tool_rows)
+            .filter_map(|(tool, &row)| (tool.tool_id == VERIFY).then_some(row));
+        Some(MarkdownVerifiedArtifactRefs {
+            verification_sequence: check,
+            outcome_sequence: outcome,
+            tool_started_row: rows.next()?,
+            tool_completed_row: rows.next()?,
+            artifact_checkpoint_row: *refs.checkpoint_rows.last()?,
+        })
+    });
     let summary = ProviderMarkdownSummary {
+        verified_artifact,
         refs,
         status,
         feedback_status,
@@ -1493,6 +1538,7 @@ mod artifact_tests {
                 plan_stage: None,
                 verification_status: MarkdownVerificationStatus::Passed,
                 verification_sequence: Some(19),
+                verified_artifact: None,
                 feedback_status: None,
                 evidence: MarkdownEvidenceCounts {
                     policy: 2,

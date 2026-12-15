@@ -282,6 +282,13 @@ steerbox execution summary <config.json> <loop_run_id> <task_run_id>
 写后验证失败时，如果失败记录能关联同一步骤已完成的链接检查，
 `verification_sequence` 指向该检查。此引用用于诊断，历史结果仍为 `failed`。
 
+非计划执行的成功汇总可另含 `verified_artifact`，仅在写入、变更、检查请求、检查完成和
+验证结论与模型调用起止事件属于同一非空 attempt，调用 ID 明确，变更路径匹配写后检查点，且结论显式引用
+该检查时提供。它只含五个数字：`verification_sequence` 和 `outcome_sequence` 分别定位
+检查完成与验证结论事件；`tool_started_row`、`tool_completed_row` 定位检查工具的两条记录；
+`artifact_checkpoint_row` 定位写后检查点。行号沿用上述先编号再筛选规则。缺少明确关联时
+省略整个字段，旧历史的成功判定不变。引用不包含路径或正文，不证明当前文件仍然有效。
+
 ## 复验当前产物
 
 ```sh

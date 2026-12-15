@@ -592,6 +592,104 @@ mod markdown {
     }
 
     #[test]
+    fn verified_artifact_requires_explicit_matching_edit_evidence() {
+        let report = |events: &[EventEnvelope]| {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&root);
+            let hash = format!("sha256:{}", "b".repeat(64));
+            seed_artifact(&c, events, Some(hash.clone()), "README.md", hash);
+            let mut draft = call(1, "software_developer", 0, "not_run");
+            draft["error_class"] = json!("markdown_draft_rejected");
+            append_jsonl(c.model_calls_path(), &draft).unwrap();
+            append_jsonl(
+                c.model_calls_path(),
+                &call(2, "software_developer", 2, "passed"),
+            )
+            .unwrap();
+            let summary = provider_markdown_summary(&c, "loop", "task")
+                .unwrap()
+                .unwrap();
+            serde_json::to_value(summary).unwrap()
+        };
+        let mut rows = correction_with_terminal();
+        let legacy = report(&rows);
+        assert_eq!(legacy["status"], "success");
+        assert!(legacy.get("verified_artifact").is_none());
+        let change = rows
+            .iter()
+            .position(|e| e.event_type == "file_change_recorded")
+            .unwrap();
+        rows[change].payload["path"] = json!("README.md");
+        let result = report(&rows);
+        assert_eq!(result["status"], "success");
+        assert_eq!(
+            result["verified_artifact"],
+            json!({
+                "verification_sequence":14, "outcome_sequence":15,
+                "tool_started_row":3, "tool_completed_row":4, "artifact_checkpoint_row":2
+            })
+        );
+        assert!(!result.to_string().contains("README.md"));
+        for kind in [
+            "tool_call_requested",
+            "tool_call_completed",
+            "model_action_verified",
+        ] {
+            let mut mixed = rows.clone();
+            mixed
+                .iter_mut()
+                .find(|e| e.event_type == kind)
+                .unwrap()
+                .attempt_id = Some("other".into());
+            assert!(report(&mixed).get("verified_artifact").is_none(), "{kind}");
+        }
+        rows[change].payload["path"] = json!("other.md");
+        assert!(report(&rows).get("verified_artifact").is_none());
+    }
+
+    #[test]
+    fn verified_artifact_requires_explicit_call_and_matching_terminal_attempt() {
+        let report = |events: &[EventEnvelope]| {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&root);
+            let hash = format!("sha256:{}", "b".repeat(64));
+            seed_artifact(&c, events, Some(hash.clone()), "README.md", hash);
+            let edit = call(1, "software_developer", 2, "passed");
+            append_jsonl(c.model_calls_path(), &edit).unwrap();
+            let result = provider_markdown_summary(&c, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.status, MarkdownResultStatus::Success);
+            result.verified_artifact
+        };
+        let mut rows = feedback_history();
+        rows.drain(11..14);
+        rows.remove(1);
+        for row in &mut rows {
+            row.attempt_id = Some("edit".into());
+            if row.event_type == "file_change_recorded" {
+                row.payload["path"] = json!("README.md");
+            }
+        }
+        assert!(report(&rows).is_some());
+        let mut mixed = rows.clone();
+        mixed
+            .iter_mut()
+            .find(|e| e.event_type == "model_call_completed")
+            .unwrap()
+            .attempt_id = Some("other".into());
+        assert!(report(&mixed).is_none());
+        rows.iter_mut()
+            .find(|e| e.event_type == "model_call_started")
+            .unwrap()
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("model_call_id");
+        assert!(report(&rows).is_none());
+    }
+
+    #[test]
     fn correction_evidence_legacy_attempt_is_absent_or_consistent() {
         let mut rows = correction_history();
         let status = |events: &[EventEnvelope]| correction_status(events, |_| {}, &[]);

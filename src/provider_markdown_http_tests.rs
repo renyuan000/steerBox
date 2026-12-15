@@ -373,6 +373,31 @@ fn assert_state(fixture: &Fixture, status: LoopStatus, completed: bool) {
     }
 }
 
+fn assert_verified_artifact(
+    summary: Value,
+    events: &[steerbox::domain::EventEnvelope],
+    step: usize,
+) {
+    let event = |suffix: &str| {
+        let id = format!("step-{step}:{suffix}");
+        events.iter().find(|e| e.local_event_id() == id).unwrap()
+    };
+    let check = event("verification:tool_completed");
+    let outcome = event("action_verified");
+    assert_eq!(check.event_type, "tool_call_completed");
+    assert_eq!(check.payload["tool_id"], "markdown_link_check");
+    assert_eq!(outcome.event_type, "model_action_verified");
+    let reference = &summary["verified_artifact"];
+    assert_eq!(
+        reference["verification_sequence"],
+        check.sequence_no.unwrap()
+    );
+    assert_eq!(reference["outcome_sequence"], outcome.sequence_no.unwrap());
+    assert_eq!(reference["tool_started_row"], 3);
+    assert_eq!(reference["tool_completed_row"], 4);
+    assert_eq!(reference["artifact_checkpoint_row"], 2);
+}
+
 fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut entries = std::collections::BTreeMap::new();
     for entry in fs::read_dir(root).unwrap() {
@@ -1079,6 +1104,7 @@ fn run_cross_protocol_drafts(
                 .unwrap()
                 .unwrap();
             assert_eq!(summary.status, MarkdownResultStatus::Success);
+            assert_verified_artifact(serde_json::to_value(summary).unwrap(), &events, 2);
             let artifact = verify_markdown_artifact(
                 &fixture.config,
                 "loop",
@@ -1300,6 +1326,8 @@ fn check_drafts(drafts: &[&str], accepted: Option<&str>) {
             .unwrap()
             .unwrap();
         assert_eq!(summary.status, MarkdownResultStatus::Success, "{protocol}");
+        let summary = serde_json::to_value(summary).unwrap();
+        assert_verified_artifact(summary, &events, drafts.len());
         let artifact = verify_markdown_artifact(
             &fixture.config,
             "loop",
@@ -1340,6 +1368,15 @@ fn real_http_markdown_three_protocols_edit_verify_project_and_reject_replay() {
         assert_eq!(fixture.contents("README.md"), "after\n");
         assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
         assert_state(&fixture, LoopStatus::Completed, true);
+        let summary =
+            steerbox::execution_query::provider_markdown_summary(&fixture.config, "loop", "task")
+                .unwrap()
+                .unwrap();
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_verified_artifact(serde_json::to_value(summary).unwrap(), &events, 1);
         let calls = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
         let records = calls.read_all().unwrap();
         assert_eq!(records.len(), 1);
@@ -1830,6 +1867,8 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
             .unwrap();
         assert_eq!(summary.status, MarkdownResultStatus::Failed);
         assert_eq!(summary.verification_sequence, Some(sequence));
+        let summary = serde_json::to_value(summary).unwrap();
+        assert!(summary.get("verified_artifact").is_none(), "{protocol}");
         let events_path = fixture.config.events_path();
         let history_root = events_path.parent().unwrap();
         let history = snapshot(history_root);
