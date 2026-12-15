@@ -32,6 +32,15 @@ cargo test --offline --locked --jobs 2 --bin steerbox --test provider_markdown_c
   在独立项目对非空 README 启用 `--append-only once`，核对取消命令从 pending 变为 applied、
   执行状态 cancelled、模型和工具均无调用记录、工作区不变。没有验证实际发送和追加成功。
 
+## 2026-12-16 安装版跨协议修正与费用复验
+
+程序、模板和测试取自 `fac7025`，安装脚本见 `d38229c`。执行 `bash scripts/verify_local_install.sh --committed`
+和 `bash scripts/verify_local_install.sh --release-package`。两次均返回 `local_install=passed`，
+各运行一个指定测试并输出六个 `installed_draft_delivery=passed`。发布包模式另有 `release_package=passed`、
+`published=false`。测试进程用回环 HTTP 验证三协议间六个有向切换，安装版只读复验文件和费用。
+每个方向均核对一份合格交付、两次模型响应，缺首稿账单时不报完整单价，补齐后为 16,500 纳美元。
+详见[估价与合成结算的区别](PROVIDER_PROTOCOL_MATRIX.md#按调用核对结算明细)。未使用真实中转、凭据或账单。
+
 ## 2026-12-15 交付费用与回归
 
 `cargo test --offline --locked --test task_usage_cli --test model_coverage_cli` 通过 69 项。
