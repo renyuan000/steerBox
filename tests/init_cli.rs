@@ -498,6 +498,98 @@ fn failed_event_log_open_preserves_history_and_allows_retry() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn readable_history_requires_append_access_before_init_publishes_config() {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    use steerbox::domain::EventEnvelope;
+    use steerbox::event_log::EventLog;
+
+    // A root-only build tree may be inaccessible after dropping privileges.
+    let root = unsafe { libc::geteuid() } == 0;
+    let bin_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let mut binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_steerbox"));
+    if root {
+        let copy = bin_dir.path().join("steerbox");
+        fs::copy(&binary, &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(bin_dir.path(), fs::Permissions::from_mode(0o711)).unwrap();
+        binary = copy;
+    }
+
+    for command in COMMANDS {
+        let (dir, config) = project();
+        assert_eq!(config.data_root, dir.path());
+        let events = config.events_path();
+        let probe = dir.path().join("probe.json");
+        config.write_json(&probe).unwrap();
+        let event = EventEnvelope::new(
+            "task",
+            "init-history",
+            "synthetic_event",
+            "task-1",
+            "corr-1",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        EventLog::open(&events).unwrap().append(event).unwrap();
+        let history = fs::read(&events).unwrap();
+        let log = fs::File::open(&events).unwrap();
+        log.set_permissions(fs::Permissions::from_mode(0o400))
+            .unwrap();
+        if root {
+            for path in [
+                events.as_path(),
+                events.parent().unwrap(),
+                &probe,
+                dir.path(),
+            ] {
+                chown(path, Some(65534), Some(65534)).unwrap();
+            }
+        }
+        let assert_history = |mode: u32| {
+            let current = fs::metadata(&events).unwrap();
+            assert_eq!(current.ino(), log.metadata().unwrap().ino());
+            assert_eq!(current.mode() & 0o777, mode);
+            assert_eq!(fs::read(&events).unwrap(), history);
+        };
+        let invoke = |args: &[&str]| {
+            let mut child = Command::new(&binary);
+            if root {
+                child.gid(65534).uid(65534);
+            }
+            child
+                .env_clear()
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let listed = invoke(&["event", "list", "probe.json"]);
+        assert!(listed.status.success(), "{listed:?}");
+        assert!(String::from_utf8_lossy(&listed.stdout).contains("sequence=1 type=synthetic_event"));
+
+        let args = [command, &[config.project_ref.as_str()]].concat();
+        let failed = invoke(&args);
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        assert!(failed.stdout.is_empty());
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(error.contains("event log I/O failed") && error.contains("PermissionDenied"));
+        assert!(!config.config_path().try_exists().unwrap());
+        assert_no_staged_config(&config);
+        assert_history(0o400);
+
+        log.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let retry = invoke(&args);
+        assert!(retry.status.success(), "{retry:?}");
+        assert!(RuntimeConfig::load(config.config_path()).unwrap() == config);
+        assert_no_staged_config(&config);
+        assert_history(0o600);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn partial_config_write_leaves_no_config_and_allows_retry() {
     use std::os::unix::process::CommandExt;
 
