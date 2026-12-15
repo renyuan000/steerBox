@@ -310,3 +310,132 @@ fn snapshot_hash_preserves_the_checkpoint_path_spelling() {
 fn snapshot_accepts_controller_markdown_dotfile() {
     compare_snapshot_path(".md");
 }
+
+fn snapshot_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    controller_edit(&root, Some(&dir.path().join("snapshots")), RELATIVE);
+    dir
+}
+
+fn write_intent(log: &Path) -> Value {
+    fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["checkpoint_id"] == "step:checkpoint:before-write")
+        .unwrap()
+}
+
+fn compare_read_only(dir: &Path) -> std::process::Output {
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut entries = BTreeMap::new();
+        for entry in fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                entries.extend(tree(&path));
+                entries.insert(path, None);
+            } else {
+                assert!(kind.is_file());
+                entries.insert(path.clone(), Some(fs::read(path).unwrap()));
+            }
+        }
+        entries
+    }
+
+    let before = tree(dir);
+    let output = compare_command(&dir.join("workspace"), RELATIVE)
+        .current_dir(dir)
+        .arg("--snapshot-root")
+        .arg(dir.join("snapshots"))
+        .args(["--project-id", "project"])
+        .output()
+        .unwrap();
+    assert!(tree(dir) == before, "comparison changed the fixture");
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(
+            !text.contains(BEFORE) && !text.contains(AFTER),
+            "body disclosed"
+        );
+    }
+    output
+}
+
+#[test]
+fn compare_rejects_repeated_snapshot_reference_in_one_intent() {
+    let dir = snapshot_fixture();
+    let log = dir.path().join("workspace/checkpoints.jsonl");
+    let mut intent = write_intent(&log);
+    let refs = intent["side_effect_refs"].as_array_mut().unwrap();
+    assert_eq!(refs.len(), 2);
+    assert!(refs[1].as_str().unwrap().starts_with("snapshot:"));
+    refs.push(refs[1].clone());
+    fs::write(&log, format!("{intent}\n")).unwrap();
+
+    let output = compare_read_only(dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn compare_selects_legacy_intent_by_loop_and_step_in_mixed_history() {
+    let dir = snapshot_fixture();
+    let log = dir.path().join("workspace/checkpoints.jsonl");
+    let mut legacy = write_intent(&log);
+    let mut other_loop = legacy.clone();
+    other_loop["loop_run_id"] = json!("earlier-loop");
+    other_loop["side_effect_refs"] = json!(["step:side-effect"]);
+    let mut other_step = legacy.clone();
+    other_step["step_id"] = json!("later");
+    other_step["checkpoint_id"] = json!("later:checkpoint:before-write");
+    other_step["side_effect_refs"] = json!(["later:side-effect"]);
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_after_hash")
+        .unwrap();
+    fs::write(&log, format!("{other_loop}\n{legacy}\n{other_step}\n")).unwrap();
+
+    let output = compare_read_only(dir.path());
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "content_match": "manual_intervention",
+            "snapshot_verified": true,
+            "resume_authorized": false
+        })
+    );
+
+    // A legacy intent still needs its own snapshot when verification is requested.
+    legacy["side_effect_refs"] = json!(["step:side-effect"]);
+    fs::write(&log, format!("{other_loop}\n{legacy}\n{other_step}\n")).unwrap();
+    let rejected = compare_read_only(dir.path());
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+}
+
+#[test]
+fn compare_verifies_snapshot_without_restoring_missing_current_file() {
+    let dir = snapshot_fixture();
+    let target = dir.path().join("workspace").join(RELATIVE);
+    fs::remove_file(&target).unwrap();
+
+    let output = compare_read_only(dir.path());
+    assert!(!target.try_exists().unwrap());
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "content_match": "uncertain",
+            "snapshot_verified": true,
+            "resume_authorized": false
+        })
+    );
+}
