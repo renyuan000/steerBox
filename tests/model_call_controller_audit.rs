@@ -3057,6 +3057,120 @@ fn resolved_model_loop_reports_request_human_stop_without_spinning() {
 }
 
 #[test]
+fn resolved_request_human_notification_overflow_preserves_usage_and_blocks_resend() {
+    use steerbox::event_log::EventLogError;
+    use steerbox::reported_token_budget::ReportedTokenBudgetError;
+
+    let (pack, route) = resolved_fixture();
+    let registry = ToolRegistry::baseline().unwrap();
+    let gate = PolicyGate::new();
+    let workspace = std::env::current_dir().unwrap();
+    let runtime = ModelActionRuntime::new(&registry, &gate, &ReadOnlyToolExecutor, &workspace);
+    let run = |offset: Option<u64>| {
+        let directory = TestDirectory::new();
+        if let Some(offset) = offset {
+            let mut seed = steerbox::domain::EventEnvelope::new(
+                "fixture",
+                "seed",
+                "fixture_seed",
+                "seed",
+                "seed",
+                json!({}),
+            )
+            .unwrap();
+            seed.sequence_no = Some(u64::MAX - offset);
+            fs::write(directory.events(), format!("{}\n", json!(seed))).unwrap();
+        }
+        let mut controller = controller_with_allowed_tools(&directory, vec!["git_status".into()])
+            .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+        controller.enable_reported_token_budget(100).unwrap();
+        // Reopening after MAX would itself fail while computing the next sequence.
+        let reader = EventLog::open(directory.events()).unwrap();
+        let mut transport = FakeTransport::with_decision_content(
+            json!({"decision":"request_human","summary":"fixture needs review"}).to_string(),
+        );
+        let response = transport.result.as_mut().unwrap();
+        let mut body: Value = serde_json::from_str(&response.body).unwrap();
+        body["usage"] = json!({"prompt_tokens":3,"completion_tokens":2,"total_tokens":5});
+        response.body = body.to_string();
+        let sends = transport.sends.clone();
+        let adapter = ProviderModelAdapter::new(
+            OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+            None,
+        );
+        let result = controller.run_resolved_model_loop(
+            &adapter,
+            token_budget_request(&pack, "step-request-human"),
+            &pack,
+            &route,
+            &runtime,
+            3,
+        );
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        let events = reader.read_all().unwrap();
+        let human = events
+            .iter()
+            .find(|event| event.event_type == "human_intervention_required")
+            .expect("notification was persisted even if append reported overflow");
+        if offset.is_none() {
+            assert_eq!(
+                result.unwrap().stop_reason,
+                ResolvedModelLoopStopReason::RequestHuman
+            );
+            return human.sequence_no.unwrap();
+        }
+
+        assert!(matches!(
+            result,
+            Err(LoopControllerError::EventLog(
+                EventLogError::SequenceOverflow
+            ))
+        ));
+        assert_eq!(human.sequence_no, Some(u64::MAX));
+        assert_eq!(events.last().unwrap().sequence_no, human.sequence_no);
+        assert_eq!(controller.status(), steerbox::domain::LoopStatus::Running);
+        assert!(!events.iter().any(|event| {
+            event.event_type.starts_with("tool_call_")
+                || matches!(
+                    event.event_type.as_str(),
+                    "step_completed"
+                        | "loop_completed"
+                        | "loop_stop_condition"
+                        | "resolved_loop_stopped"
+                )
+        }));
+        let calls = ModelCallStore::open(directory.model_calls()).unwrap();
+        let records = calls.read_all().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(calls.read_failures().unwrap().is_empty());
+        assert_eq!(human.payload["model_call_id"], records[0].model_call_id);
+        let budget = controller.task_run().reported_token_budget().unwrap();
+        assert_eq!(budget.records().len(), 1);
+        assert_eq!(
+            budget.records()[0].model_call_id(),
+            records[0].model_call_id
+        );
+        assert_eq!(budget.known_total_tokens(), 5);
+        assert!(matches!(
+            controller.run_resolved_model_step(
+                &adapter,
+                token_budget_request(&pack, "next"),
+                &pack,
+                &route,
+                "next"
+            ),
+            Err(LoopControllerError::ReportedTokenBudget(
+                ReportedTokenBudgetError::AuditFailure
+            ))
+        ));
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        human.sequence_no.unwrap()
+    };
+    let notification_offset = run(None);
+    run(Some(notification_offset));
+}
+
+#[test]
 fn resolved_model_loop_reports_no_action_stop_without_spinning() {
     let directory = TestDirectory::new();
     let workspace = std::env::current_dir().expect("workspace exists");
