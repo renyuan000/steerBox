@@ -322,8 +322,7 @@ fn reported_token_budget_legacy_api_is_rejected_without_send_or_usage() {
         .is_empty());
 }
 
-#[test]
-fn reported_token_budget_success_and_failure_share_one_total() {
+fn mixed_budget_run() -> (TestDirectory, ReadOnlyLoopController) {
     let directory = TestDirectory::new();
     let (pack, route) = resolved_fixture();
     let good = token_usage_transport(Some(2), Some(3), true);
@@ -395,6 +394,100 @@ fn reported_token_budget_success_and_failure_share_one_total() {
     assert_eq!(controller.budget(), &before);
     assert_eq!(sends_good.lock().unwrap().len(), 1);
     assert_eq!(sends_bad.lock().unwrap().len(), 1);
+    (directory, controller)
+}
+
+#[test]
+fn reported_token_budget_success_and_failure_share_one_total() {
+    mixed_budget_run();
+}
+
+mod strict_budget_recovery {
+    use super::*;
+    use steerbox::recovery_input::{RecoveryInputPaths, RecoverySource, RecoveryVerdict};
+
+    fn assess(edit: impl FnOnce(&mut String, &mut String)) -> RecoveryVerdict {
+        let (directory, mut controller) = mixed_budget_run();
+        let [success, failure, _, _] = ModelCallStore::storage_paths_for(directory.model_calls());
+        let mut good = fs::read_to_string(&success).unwrap();
+        let mut bad = fs::read_to_string(&failure).unwrap();
+        edit(&mut good, &mut bad);
+        // Capture the edited boundary so assess checks meaning, not a changed file hash.
+        fs::write(&success, good).unwrap();
+        fs::write(&failure, bad).unwrap();
+        let paths = RecoveryInputPaths::events_only(directory.events())
+            .with_source(RecoverySource::ModelCalls, success)
+            .with_source(RecoverySource::ModelFailures, failure);
+        let input = controller.capture_recovery_input(&paths).unwrap();
+        let result = input.assess(&paths);
+        assert!(!result.resume_authorized);
+        assert!(!result.complete_recovery_coverage);
+        result.verdict
+    }
+
+    #[test]
+    fn matching_records_still_require_audit() {
+        assert_eq!(
+            assess(|_, _| {}),
+            RecoveryVerdict::AuditReconciliationRequired
+        );
+    }
+
+    fn check_both(edit: impl Fn(&mut String), expected: RecoveryVerdict) {
+        let success = assess(|good, _| edit(good));
+        let failure = assess(|_, bad| edit(bad));
+        assert_eq!([success, failure], [expected; 2], "[success, failure]");
+    }
+
+    #[test]
+    fn swapped_components_conflict_even_with_the_same_total() {
+        check_both(
+            |line| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                let input = row["input_tokens"].take();
+                row["input_tokens"] = row["output_tokens"].take();
+                row["output_tokens"] = input;
+                *line = format!("{row}\n");
+            },
+            RecoveryVerdict::InconsistentState,
+        );
+    }
+
+    #[test]
+    fn wrong_task_conflicts() {
+        check_both(
+            |line| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                row["task_run_id"] = json!("other-task");
+                *line = format!("{row}\n");
+            },
+            RecoveryVerdict::InconsistentState,
+        );
+    }
+
+    #[test]
+    fn duplicate_call_in_one_journal_conflicts() {
+        check_both(
+            |line| line.push_str(&line.clone()),
+            RecoveryVerdict::InconsistentState,
+        );
+    }
+
+    #[test]
+    fn duplicate_call_across_journals_conflicts() {
+        let verdict = assess(|good, bad| {
+            let success: Value = serde_json::from_str(good).unwrap();
+            let mut failure: Value = serde_json::from_str(bad).unwrap();
+            failure["model_call_id"] = success["model_call_id"].clone();
+            *bad = format!("{failure}\n");
+        });
+        assert_eq!(verdict, RecoveryVerdict::InconsistentState);
+    }
+
+    #[test]
+    fn missing_row_in_present_journal_is_pending() {
+        check_both(String::clear, RecoveryVerdict::PendingAudit);
+    }
 }
 
 #[test]

@@ -9,7 +9,7 @@ use crate::domain::{EventEnvelope, ToolCallRecord};
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use crate::state_store::StateStore;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(super) const RECORD_LIMIT: u32 = 10_000;
 const LINE_CAP: usize = 1024 * 1024;
@@ -34,6 +34,8 @@ pub(super) fn scan(
     let mut audit_records = false;
     let mut missing = false;
     let mut consistent = true;
+    let mut history = Vec::new();
+    let mut calls = HashMap::new();
     for (index, kind) in SOURCES.into_iter().enumerate() {
         let content = if let Some(path) = &paths.paths[index] {
             let cap = if kind == RecoverySource::Events {
@@ -94,6 +96,7 @@ pub(super) fn scan(
                         }
                         result.event_sequence = events.len() as u64;
                         consistent &= projected_state_matches(&events, state);
+                        history = events;
                     }
                     RecoverySource::ModelCalls => {
                         for line in &lines {
@@ -101,6 +104,19 @@ pub(super) fn scan(
                             record
                                 .validate()
                                 .map_err(|_| RecoveryInputError::InvalidRecord)?;
+                            consistent &= calls
+                                .insert(
+                                    record.model_call_id,
+                                    Usage {
+                                        task: record.task_run_id,
+                                        model: record.model_id,
+                                        route: record.route_decision_id,
+                                        pack: record.resolved_prompt_pack_id,
+                                        input: record.input_tokens,
+                                        output: record.output_tokens,
+                                    },
+                                )
+                                .is_none();
                         }
                         audit_records |= !lines.is_empty();
                     }
@@ -110,6 +126,19 @@ pub(super) fn scan(
                             record
                                 .validate()
                                 .map_err(|_| RecoveryInputError::InvalidRecord)?;
+                            consistent &= calls
+                                .insert(
+                                    record.model_call_id,
+                                    Usage {
+                                        task: record.task_run_id,
+                                        model: record.model_id,
+                                        route: record.route_decision_id,
+                                        pack: record.resolved_prompt_pack_id,
+                                        input: record.input_tokens,
+                                        output: record.output_tokens,
+                                    },
+                                )
+                                .is_none();
                         }
                         audit_records |= !lines.is_empty();
                     }
@@ -165,6 +194,7 @@ pub(super) fn scan(
         };
         result.sources.push(SourceBoundary { kind, content });
     }
+    consistent &= reconcile_budget(state, &history, &calls, &mut pending);
     result.verdict = if !consistent {
         RecoveryVerdict::InconsistentState
     } else if missing {
@@ -177,6 +207,168 @@ pub(super) fn scan(
         RecoveryVerdict::InputsMatchOnly
     };
     Ok(result)
+}
+
+struct Usage {
+    task: String,
+    model: String,
+    route: String,
+    pack: String,
+    input: Option<u64>,
+    output: Option<u64>,
+}
+
+fn reconcile_budget(
+    state: &RecoveryState,
+    history: &[EventEnvelope],
+    calls: &HashMap<String, Usage>,
+    pending: &mut bool,
+) -> bool {
+    let task = state.task_run.task_run_id.as_str();
+    let run = state.loop_run.loop_run_id.as_str();
+    let budget = state.task_run.reported_token_budget();
+    let mut claims = history
+        .iter()
+        .filter(|e| e.event_type == "markdown_repair_claimed" && belongs_to_loop(e, run));
+    let parent = if let Some(claim) = claims.next() {
+        let Some(limit) = budget.map(|b| b.limit()) else {
+            return false;
+        };
+        let (Some(id), Some(owner), Some(tokens)) = (
+            claim.payload["parent_loop_run_id"].as_str(),
+            claim.payload["parent_task_run_id"].as_str(),
+            claim.payload["inherited_tokens"].as_u64(),
+        ) else {
+            return false;
+        };
+        if claims.next().is_some()
+            || tokens >= limit
+            || history
+                .iter()
+                .any(|e| e.event_type == "markdown_repair_claimed" && belongs_to_loop(e, id))
+            || id == run
+            || owner == task
+            || id.trim().is_empty()
+            || owner.trim().is_empty()
+            || claim.payload["limit"].as_u64() != Some(limit)
+        {
+            return false;
+        }
+        Some((id, owner, tokens, claim.sequence_no))
+    } else {
+        None
+    };
+    let mut starts = HashSet::new();
+    let mut unrelated = HashSet::new();
+    let mut settlements = budget.into_iter().flat_map(|b| b.records());
+    let mut inherited = 0u64;
+    let mut parent_seen = false;
+    let mut parent_missing = false;
+    let mut spent = Some(0u64);
+    for event in history
+        .iter()
+        .filter(|e| e.event_type == "model_call_started")
+    {
+        let local = belongs_to_loop(event, run);
+        let owner = if local {
+            if parent.is_some_and(|p| event.sequence_no <= p.3) {
+                return false;
+            }
+            task
+        } else if let Some((id, owner, _, seq)) = parent.filter(|p| belongs_to_loop(event, p.0)) {
+            if event.sequence_no >= seq
+                || event.loop_run_id.as_deref() != Some(id)
+                || event.project_id.as_ref() != Some(&state.goal.project_id)
+                || event.payload["reported_token_limit"]
+                    .as_u64()
+                    .is_none_or(|limit| budget.is_none_or(|b| b.limit() > limit))
+            {
+                return false;
+            }
+            parent_seen = true;
+            owner
+        } else {
+            if let (Some(other), Some(id)) = (
+                event.loop_run_id.as_deref(),
+                event.payload["model_call_id"].as_str(),
+            ) {
+                if !other.trim().is_empty()
+                    && calls.get(id).is_some_and(|row| {
+                        event.task_run_id.as_ref() == Some(&row.task)
+                            && event.payload["route_decision_id"] == row.route
+                            && event.payload["model_id"] == row.model
+                            && event.payload["resolved_prompt_pack_id"] == row.pack
+                    })
+                    && !unrelated.insert(id)
+                {
+                    return false;
+                }
+            }
+            continue;
+        };
+        let payload = &event.payload;
+        let Some(id) = payload["model_call_id"].as_str() else {
+            if budget.is_some() {
+                *pending = true;
+            }
+            continue;
+        };
+        if !starts.insert(id)
+            || event.task_run_id.as_deref() != Some(owner)
+            || (local && payload["reported_token_limit"].as_u64() != budget.map(|b| b.limit()))
+        {
+            return false;
+        }
+        let settlement = settlements.next();
+        if budget.is_some() && settlement.is_none_or(|s| s.model_call_id() != id) {
+            return false;
+        }
+        // A final call may overshoot. A subsequent send must still have headroom.
+        if let (Some(limit), Some(usage)) = (budget.map(|b| b.limit()), settlement) {
+            if spent.is_none_or(|n| n >= limit) {
+                return false;
+            }
+            spent = spent.and_then(|n| {
+                n.checked_add(usage.input_tokens()?)?
+                    .checked_add(usage.output_tokens()?)
+            });
+        }
+        let Some(row) = calls.get(id) else {
+            parent_missing |= !local;
+            *pending = true;
+            continue;
+        };
+        if row.task != owner
+            || payload["model_id"] != row.model
+            || payload["route_decision_id"] != row.route
+            || payload["resolved_prompt_pack_id"] != row.pack
+            || settlement
+                .is_some_and(|s| s.input_tokens() != row.input || s.output_tokens() != row.output)
+        {
+            return false;
+        }
+        if !local {
+            let Some(sum) = row
+                .input
+                .zip(row.output)
+                .and_then(|(i, o)| i.checked_add(o))
+                .and_then(|n| inherited.checked_add(n))
+            else {
+                return false;
+            };
+            inherited = sum;
+        }
+    }
+    if parent.is_some_and(|p| !parent_seen || (!parent_missing && inherited != p.2)) {
+        return false;
+    }
+    starts.is_disjoint(&unrelated)
+        && settlements.next().is_none()
+        && calls.iter().all(|(id, row)| {
+            (row.task != task && parent.is_none_or(|p| row.task != p.1))
+                || starts.contains(id.as_str())
+                || unrelated.contains(id.as_str())
+        })
 }
 
 pub(super) fn lines(bytes: &[u8]) -> Result<Vec<&[u8]>, RecoveryInputError> {
