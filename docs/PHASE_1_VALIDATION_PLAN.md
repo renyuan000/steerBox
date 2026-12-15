@@ -32,6 +32,17 @@ cargo test --offline --locked --jobs 2 --bin steerbox --test provider_markdown_c
   在独立项目对非空 README 启用 `--append-only once`，核对取消命令从 pending 变为 applied、
   执行状态 cancelled、模型和工具均无调用记录、工作区不变。没有验证实际发送和追加成功。
 
+## 2026-12-15 交付费用与回归
+
+`cargo test --offline --locked --test task_usage_cli --test model_coverage_cli` 通过 69 项。
+报表实现见 `1b0647a`。合成金额为 123、37 和 40 纳美元，失败调用和失败委托均计入 200 纳美元。
+两次运行同属一份合格交付时分母为 1。仅有开始事件的运行仍须列入，完整金额和单价均为空。
+
+同轮工作区还包含未提交的源码预检改动。全量测试初次在 `recovery_inspect_cli` 的
+低权限子进程启动 CLI 时返回权限错误。保留原测试和目录权限，改用可遍历的外置构建目录，
+运行 `cargo test --offline --locked --jobs 2 --target-dir /tmp/steerbox-verify-1b0647a-dev --quiet --no-fail-fast -- --test-threads=1`，
+113 组共 1,967 项通过，零失败、零忽略。此数字只对应当时的工作区。
+
 ## 2026-12-15 安装版取消重放
 
 用 `bash scripts/verify_local_install.sh --committed` 离线验证程序及模板 `fb8a879`，脚本变更见 `5b783e2`。
