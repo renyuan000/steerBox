@@ -1823,10 +1823,124 @@ mod post_write_repair {
         result
     }
 
+    const MODE: &str = "STEERBOX_TEST_REPAIR_STAGE";
+    const PROCESS_TEST: &str =
+        "provider_markdown_cli::tests::http_tests::post_write_repair::repair_across_processes";
+
+    #[test]
+    fn repair_killed_after_request_before_response_rejects_another_child() {
+        use std::process::{Child, Command, Stdio};
+        use std::time::Instant;
+
+        struct Reap(Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                if self.0.kill().is_ok() {
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
+        let mut fixture = failed_run();
+        let workspace = snapshot(&fixture.workspace);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        configure_http(&mut fixture, &endpoint);
+        let args = repair_args(&fixture, ORIGINAL, CHILD);
+        let mut child = Reap(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", PROCESS_TEST])
+                .current_dir(fixture._directory.path())
+                .env_clear()
+                .env(MODE, "response")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        serde_json::to_writer(child.0.stdin.take().unwrap(), &args).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(child.0.try_wait().unwrap().is_none(), "child exited early");
+                    assert!(Instant::now() < deadline, "no repair request");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("repair listener failed: {e}"),
+            }
+        };
+        // Keep the connection open without sending any response until the child is dead.
+        let (headers, body) = read_request(&mut stream);
+        assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+        assert_eq!(body["model"], "fixture-model");
+        child.0.kill().unwrap();
+        let status = child.0.wait().unwrap();
+        assert!(!status.success());
+        #[cfg(unix)]
+        assert_eq!(status.code(), None);
+        drop(stream);
+
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let child_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.loop_run_id.as_deref() == Some(CHILD.0))
+            .collect();
+        let mut claims = child_events
+            .iter()
+            .filter(|e| e.event_type == "markdown_repair_claimed");
+        let claim = claims.next().unwrap();
+        assert!(claims.next().is_none());
+        assert_eq!(claim.task_run_id.as_deref(), Some(CHILD.1));
+        assert_eq!(claim.payload["parent_loop_run_id"], ORIGINAL.0);
+        assert_eq!(claim.payload["parent_task_run_id"], ORIGINAL.1);
+        let started = child_events.last().unwrap();
+        assert_eq!(started.event_type, "model_call_started");
+        assert_eq!(started.task_run_id.as_deref(), Some(CHILD.1));
+        let tasks: Value = serde_json::from_str(
+            &crate::model_coverage_cli::report_json(&fixture.config, true).unwrap(),
+        )
+        .unwrap();
+        let task = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["task_run_id"] == CHILD.1)
+            .unwrap();
+        assert_eq!(task["coverage"]["resolved_started_calls"], 1);
+        assert_eq!(task["coverage"]["started_without_record"], 1);
+        assert_eq!(task["coverage"]["record_without_start"], 0);
+        assert_eq!(snapshot(&fixture.workspace), workspace);
+
+        let mut before = snapshot(fixture._directory.path());
+        let retry = ("retry-loop", "retry-task");
+        assert_eq!(
+            repair(&fixture, ORIGINAL, retry, "fixed\n", 0)
+                .unwrap_err()
+                .to_string(),
+            EXECUTION_FAILED
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let mut after = snapshot(fixture._directory.path());
+        // Replay may refresh only the state projection of the interrupted run.
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        assert_eq!(state, StateStore::rebuild(&events).unwrap());
+        before.remove(&fixture.config.state_path());
+        after.remove(&fixture.config.state_path());
+        assert!(before == after, "replay changed runtime or workspace files");
+    }
+
     #[test]
     fn repair_across_processes() {
         use std::process::{Command, Stdio};
-        const MODE: &str = "STEERBOX_TEST_REPAIR_STAGE";
         fn coverage(config: &RuntimeConfig) -> Value {
             serde_json::from_str(&crate::model_coverage_cli::report_json(config, false).unwrap())
                 .unwrap()
@@ -1920,13 +2034,14 @@ mod post_write_repair {
             let mut fixture = Fixture::new(false);
             let run = |stage: &str, args: Vec<String>| {
                 let mut process = Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "provider_markdown_cli::tests::http_tests::post_write_repair::repair_across_processes"])
+                    .args(["--exact", PROCESS_TEST])
                     .current_dir(fixture._directory.path())
                     .env_clear()
                     .env(MODE, stage)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
-                    .spawn().unwrap();
+                    .spawn()
+                    .unwrap();
                 serde_json::to_writer(process.stdin.take().unwrap(), &args).unwrap();
                 assert_eq!(
                     process.wait().unwrap().code(),
