@@ -282,6 +282,23 @@ steerbox execution summary <config.json> <loop_run_id> <task_run_id>
 写后验证失败时，如果失败记录能关联同一步骤已完成的链接检查，
 `verification_sequence` 指向该检查。此引用用于诊断，历史结果仍为 `failed`。
 
+单步写入后发现本地断链时，若模型失败终态、策略、工具、检查点和副作用记录能相互核对，
+摘要还会给出 `failure`。以下示例表示**当时已记录内容变化，随后检查发现两处断链**：
+
+```json
+{
+  "stage": "post_write_verification",
+  "reason": "missing_local_links",
+  "missing_local_links": 2,
+  "write_recorded": true,
+  "next_step": "diagnose_markdown"
+}
+```
+
+这是 `failure` 字段的值，不含文件名、链接或正文。证据缺失、相互冲突或写入前后哈希相同时省略该字段；
+省略不代表未发生写入。后续补齐链接或另行修正不改变原记录。要核对当前文件，使用下方的
+[`execution diagnose-markdown`](#诊断写后失败)。提示本身不授权重试、恢复或再次写入。
+
 非计划执行的成功汇总可另含 `verified_artifact`，仅在写入、变更、检查请求、检查完成和
 验证结论与模型调用起止事件属于同一非空 attempt，调用 ID 明确，变更路径匹配写后检查点，且结论显式引用
 该检查时提供。它只含五个数字：`verification_sequence` 和 `outcome_sequence` 分别定位

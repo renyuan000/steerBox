@@ -2139,13 +2139,23 @@ fn real_http_markdown_snapshot_requires_source_sha256_and_capture_failure_blocks
 
 #[test]
 fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_success() {
+    use steerbox::audit_store::{append_jsonl, read_jsonl};
+    use steerbox::domain::ToolCallRecord;
     use steerbox::execution_query::{
         diagnose_failed_markdown, provider_markdown_summary, verify_markdown_artifact,
         MarkdownArtifactStatus, MarkdownResultStatus,
     };
 
+    let expected_failure = json!({
+        "stage": "post_write_verification",
+        "reason": "missing_local_links",
+        "missing_local_links": 2,
+        "write_recorded": true,
+        "next_step": "diagnose_markdown"
+    });
     for protocol in PROTOCOLS {
         let mut fixture = prepare_fixture(protocol);
+        assert_eq!(fixture.config.reported_token_limit, None);
         let replacement = "after\n[a](private-broken-a.md)\n[b](private-broken-b.md)\n";
         let server = LocalServer::new(response(&fixture, protocol, replacement, false), false);
         configure_http(&mut fixture, &server.endpoint);
@@ -2185,13 +2195,16 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
         assert_eq!(check.event_type, "tool_call_completed");
         assert_eq!(check.payload["tool_id"], "markdown_link_check");
         assert!(sequence < failure.sequence_no.unwrap());
-        let summary = provider_markdown_summary(&fixture.config, "loop", "task")
-            .unwrap()
-            .unwrap();
-        assert_eq!(summary.status, MarkdownResultStatus::Failed);
-        assert_eq!(summary.verification_sequence, Some(sequence));
-        let summary = serde_json::to_value(summary).unwrap();
-        assert!(summary.get("verified_artifact").is_none(), "{protocol}");
+        let mut terminals = events
+            .iter()
+            .filter(|event| event.event_type == "model_call_verification_failed");
+        let terminal = terminals.next().unwrap();
+        assert!(terminals.next().is_none());
+        assert_eq!(
+            terminal.payload["verification_failure_sequence"].as_u64(),
+            failure.sequence_no
+        );
+        assert_eq!(server.request_count(), 1);
         let events_path = fixture.config.events_path();
         let history_root = events_path.parent().unwrap();
         let history = snapshot(history_root);
@@ -2201,6 +2214,15 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
 
         let check_artifact = |expected, missing_links| {
             let workspace_before = snapshot(&fixture.workspace);
+            // The summary describes the original write, not today's link check.
+            let summary = provider_markdown_summary(&fixture.config, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(summary.status, MarkdownResultStatus::Failed);
+            assert_eq!(summary.verification_sequence, Some(sequence));
+            let summary = serde_json::to_value(summary).unwrap();
+            assert_eq!(summary["failure"], expected_failure, "{protocol}");
+            assert!(summary.get("verified_artifact").is_none(), "{protocol}");
             let diagnostic = diagnose_failed_markdown(
                 &fixture.config,
                 "loop",
@@ -2251,9 +2273,121 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
             assert!(!verification.verified, "{protocol}: {verification:?}");
             assert_eq!(snapshot(&fixture.workspace), workspace_before, "{protocol}");
             assert_eq!(snapshot(history_root), history, "{protocol}");
+            assert_eq!(server.request_count(), 1, "{protocol}");
         };
 
         check_artifact(MarkdownArtifactStatus::LinksFailed, Some(2));
+        // Change one piece of evidence per replay, never the original run.
+        let workspace_before = snapshot(&fixture.workspace);
+        for case in [
+            "intact",
+            "no-terminal",
+            "wrong-reference",
+            "no-verifier-end",
+            "wrong-verifier-id",
+            "duplicate-effect",
+            "foreign-attempt",
+            "same-hash",
+            "mismatched-trace",
+            "warn-policy",
+            "swapped-policies",
+        ] {
+            let replay = prepare_fixture(protocol);
+            let replay_path = replay.config.events_path();
+            let root = replay_path.parent().unwrap();
+            for (path, contents) in &history {
+                if path == &events_path {
+                    continue;
+                }
+                let target = root.join(path.strip_prefix(history_root).unwrap());
+                if matches!(case, "no-verifier-end" | "wrong-verifier-id")
+                    && target == replay.config.tool_calls_path()
+                {
+                    let tools: Vec<ToolCallRecord> = read_jsonl(path).unwrap();
+                    for mut row in tools {
+                        if row.tool_id == "markdown_link_check" && row.status == "completed" {
+                            if case == "no-verifier-end" {
+                                continue;
+                            }
+                            row.tool_call_id.push_str("-other");
+                        }
+                        append_jsonl(&target, &row).unwrap();
+                    }
+                } else if case == "same-hash" && target == replay.config.checkpoints_path() {
+                    let rows: Vec<serde_json::Value> = read_jsonl(path).unwrap();
+                    let after = rows[0]["expected_after_hash"].as_str().unwrap().to_owned();
+                    for mut row in rows {
+                        let (_, suffix) = row["diff_boundary"]
+                            .as_str()
+                            .unwrap()
+                            .split_once(';')
+                            .unwrap();
+                        row["diff_boundary"] = json!(format!("before={after};{suffix}"));
+                        append_jsonl(&target, &row).unwrap();
+                    }
+                } else if case == "mismatched-trace" && target == replay.config.traces_path() {
+                    let mut rows: Vec<steerbox::audit_store::TraceRecord> =
+                        read_jsonl(path).unwrap();
+                    rows[2].occurred_at = "2000-01-01T00:00:00Z".into();
+                    for row in rows {
+                        append_jsonl(&target, &row).unwrap();
+                    }
+                } else if let Some(bytes) = contents {
+                    fs::write(target, bytes).unwrap();
+                } else {
+                    fs::create_dir_all(target).unwrap();
+                }
+            }
+            if case == "duplicate-effect" {
+                let ledger = SideEffectLedger::open(replay.config.side_effects_path());
+                let effects = ledger.read_all().unwrap();
+                ledger.append(effects.last().unwrap()).unwrap();
+            }
+            let mut log = EventLog::open(&replay_path).unwrap();
+            let mut replay_events = events.clone();
+            if case == "swapped-policies" {
+                let positions: Vec<_> = replay_events
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.event_type == "policy_decision")
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(positions.len(), 2);
+                replay_events.swap(positions[0], positions[1]);
+            }
+            for mut event in replay_events {
+                match (case, event.local_event_id()) {
+                    ("warn-policy", "step-1:policy") => event.payload["decision"] = json!("warn"),
+                    ("no-terminal", "step-1:model_verification_failed") => continue,
+                    ("wrong-reference", "step-1:model_verification_failed") => {
+                        event.payload["verification_failure_sequence"] = json!(sequence);
+                    }
+                    ("foreign-attempt", "step-1:verification:tool_requested") => {
+                        event.attempt_id = Some("other-attempt".into());
+                    }
+                    _ => {}
+                }
+                log.append(event).unwrap();
+            }
+            let before = snapshot(root);
+            let replay_workspace = snapshot(&replay.workspace);
+            let summary = provider_markdown_summary(&replay.config, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(summary.status, MarkdownResultStatus::Failed);
+            assert_eq!(summary.verification_sequence, Some(sequence));
+            let summary = serde_json::to_value(summary).unwrap();
+            assert_eq!(
+                summary.get("failure"),
+                (case == "intact").then_some(&expected_failure),
+                "{protocol}: {case}"
+            );
+            assert_eq!(snapshot(root), before);
+            assert_eq!(snapshot(&replay.workspace), replay_workspace);
+            assert_eq!(server.request_count(), 1);
+        }
+        assert_eq!(snapshot(&fixture.workspace), workspace_before);
+        assert_eq!(snapshot(history_root), history);
         fs::write(fixture.workspace.join("private-broken-a.md"), "a\n").unwrap();
         fs::write(fixture.workspace.join("private-broken-b.md"), "b\n").unwrap();
         check_artifact(MarkdownArtifactStatus::MatchesCheckpoint, Some(0));
@@ -3286,6 +3420,7 @@ mod post_write_repair {
         .unwrap()
         .unwrap();
         assert_eq!(parent.loop_status, LoopStatus::Failed);
+        assert_eq!(parent.failure.unwrap().missing_local_links, 1);
     }
 
     #[test]

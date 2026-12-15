@@ -85,6 +85,16 @@ pub struct MarkdownVerifiedArtifactRefs {
     pub artifact_checkpoint_row: usize,
 }
 
+/// Historical evidence only. The current workspace may already have changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarkdownFailure {
+    pub stage: &'static str,
+    pub reason: &'static str,
+    pub missing_local_links: u64,
+    pub write_recorded: bool,
+    pub next_step: &'static str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProviderMarkdownSummary {
     pub status: MarkdownResultStatus,
@@ -94,6 +104,8 @@ pub struct ProviderMarkdownSummary {
     pub verification_sequence: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_artifact: Option<MarkdownVerifiedArtifactRefs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<MarkdownFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feedback_status: Option<MarkdownFeedbackStatus>,
     pub evidence: MarkdownEvidenceCounts,
@@ -1255,8 +1267,9 @@ fn markdown_history(
             artifact_checkpoint_row: *refs.checkpoint_rows.last()?,
         })
     });
-    let summary = ProviderMarkdownSummary {
+    let mut summary = ProviderMarkdownSummary {
         verified_artifact,
+        failure: None,
         refs,
         status,
         feedback_status,
@@ -1382,9 +1395,8 @@ fn markdown_history(
         .then(|| (path.clone(), expected.clone()))
     })
     .flatten();
-    // Only reconstruct a single, fully reconciled failed edit. A missing ledger
-    // or a second attempt is not evidence of zero consumption.
-    let failed_budget = failed_target.as_ref().and_then(|_| {
+    // Reconcile the failed call independently of today's limit and any later repair.
+    let failed_call = failed_target.as_ref().and_then(|_| {
         let (step, started, call) = bound_call?;
         let (_, sequence) = event("model_call_started", "step-1:model_started")?;
         let (action, write) = event("model_action_started", "step-1:action_started")?;
@@ -1394,12 +1406,6 @@ fn markdown_history(
             .as_deref()
             .filter(|id| !id.trim().is_empty())?;
         if step != "step-1"
-            || has("markdown_repair_claimed")
-            || history.iter().any(|e| {
-                e.event_type == "markdown_repair_claimed"
-                    && (e.payload["parent_loop_run_id"] == loop_run_id
-                        || e.payload["parent_task_run_id"] == task_run_id)
-            })
             || events.iter().any(|e| {
                 matches!(
                     e.event_type.as_str(),
@@ -1502,6 +1508,122 @@ fn markdown_history(
                 return None;
             }
         }
+        Some((started, call))
+    });
+    summary.failure = failed_call.and_then(|(started, _)| {
+        if verification_terminals != 1
+            || draft_terminals != 0
+            || execution.status != LoopStatus::Failed
+        {
+            return None;
+        }
+        let [intent, _] = checkpoints.as_slice() else {
+            return None;
+        };
+        let before = intent
+            .checkpoint
+            .diff_boundary
+            .strip_prefix("before=")?
+            .strip_suffix(";after=pending")?;
+        let after = intent.expected_after_hash.as_deref()?;
+        crate::workspace_snapshot::validate_content_hash(before).ok()?;
+        crate::workspace_snapshot::validate_content_hash(after).ok()?;
+        let (edit_policy, edit_allowed) = event("policy_decision", "step-1:policy")?;
+        let (_, write) = event("model_action_started", "step-1:action_started")?;
+        let (change, changed) = event("file_change_recorded", "step-1:file_change_recorded")?;
+        let (check_policy, check_allowed) = event("policy_decision", "step-1:verification:policy")?;
+        let (request, requested) =
+            event("tool_call_requested", "step-1:verification:tool_requested")?;
+        let (check, checked) = event("tool_call_completed", "step-1:verification:tool_completed")?;
+        let (failure, _) = event("model_action_failed", "step-1:verification_failed")?;
+        let (_, ended) = event("step_failed", "step-1:step_action_failed")?;
+        let (closed, finished) = event("loop_failed", &format!("{loop_run_id}:failed"))?;
+        // Policy decisions are scoped to the tool and step, without a model attempt.
+        let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+        let audit = [
+            ("step-1", EDIT, "started"),
+            ("step-1", EDIT, "completed"),
+            ("step-1:verification", VERIFY, "completed"),
+            ("step-1", EDIT, "verification_failed"),
+        ];
+        if before.eq_ignore_ascii_case(after)
+            || !(started.sequence_no? < edit_allowed
+                && edit_allowed < write
+                && changed < check_allowed
+                && check_allowed < requested
+                && requested < checked
+                && ended < finished)
+            || closed.payload["status"] != "failed"
+            || request.payload["tool_id"] != VERIFY
+            || count("file_change_recorded") != 1
+            || count("tool_call_requested") != 1
+            || count("tool_call_completed") != 1
+            || count("tool_call_failed") != 0
+            || count("loop_failed") != 1
+            || [change, request, check, closed].iter().any(|e| {
+                e.aggregate_type != "loop_run"
+                    || e.aggregate_id != loop_run_id
+                    || e.correlation_id != loop_run_id
+                    || e.attempt_id != started.attempt_id
+            })
+            || policies.len() != 2
+            || edit_policy.aggregate_id != EDIT
+            || check_policy.aggregate_id != VERIFY
+            || policies.iter().any(|e| {
+                e.aggregate_type != "policy"
+                    || e.payload["tool_id"] != e.aggregate_id
+                    || !matches!(
+                        e.payload["decision"].as_str(),
+                        Some("allow" | "require_human_approval")
+                    )
+                    || e.correlation_id != loop_run_id
+                    || (e.attempt_id.is_some() && e.attempt_id != started.attempt_id)
+            })
+            || !tools
+                .iter()
+                .map(|t| t.tool_id.as_str())
+                .eq([EDIT, EDIT, VERIFY, VERIFY])
+            || !tool_evidence(
+                VERIFY,
+                Some((
+                    "step-1:verification",
+                    &format!("{loop_run_id}:tool:{requested}:step-1:verification:{VERIFY}"),
+                )),
+            )
+            || effects.len() != audit.len()
+            || traces.len() != audit.len()
+            || audit.iter().zip(&effects).zip(&traces).any(
+                |((&(step, tool, status), effect), trace)| {
+                    effect.side_effect_id != format!("{step}:side-effect")
+                        || effect.tool_id != tool
+                        || effect.status != status
+                        || trace.step_id.as_deref() != Some(step)
+                        || trace.occurred_at != effect.created_at
+                        || trace.trace_id != format!("{step}:tool:{status}")
+                        || trace.kind != format!("tool_{status}")
+                },
+            )
+        {
+            return None;
+        }
+        Some(MarkdownFailure {
+            stage: "post_write_verification",
+            reason: "missing_local_links",
+            missing_local_links: failure.payload["missing_local_links"].as_u64()?,
+            write_recorded: true,
+            next_step: "diagnose_markdown",
+        })
+    });
+    let failed_budget = failed_call.and_then(|(started, call)| {
+        if has("markdown_repair_claimed")
+            || history.iter().any(|e| {
+                e.event_type == "markdown_repair_claimed"
+                    && (e.payload["parent_loop_run_id"] == loop_run_id
+                        || e.payload["parent_task_run_id"] == task_run_id)
+            })
+        {
+            return None;
+        }
         let limit = started.payload["reported_token_limit"]
             .as_u64()?
             .min(config.reported_token_limit?);
@@ -1539,6 +1661,7 @@ mod artifact_tests {
                 verification_status: MarkdownVerificationStatus::Passed,
                 verification_sequence: Some(19),
                 verified_artifact: None,
+                failure: None,
                 feedback_status: None,
                 evidence: MarkdownEvidenceCounts {
                     policy: 2,

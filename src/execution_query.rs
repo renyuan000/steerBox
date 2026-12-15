@@ -9,8 +9,8 @@ mod markdown;
 pub use markdown::{
     diagnose_failed_markdown, provider_markdown_summary, verify_markdown_artifact,
     MarkdownArtifactReport, MarkdownArtifactStatus, MarkdownEvidenceCounts, MarkdownEvidenceRefs,
-    MarkdownFeedbackStatus, MarkdownResultStatus, MarkdownSummaryError, MarkdownVerificationStatus,
-    MarkdownVerifiedArtifactRefs, ProviderMarkdownSummary,
+    MarkdownFailure, MarkdownFeedbackStatus, MarkdownResultStatus, MarkdownSummaryError,
+    MarkdownVerificationStatus, MarkdownVerifiedArtifactRefs, ProviderMarkdownSummary,
 };
 pub(crate) use markdown::{repair_budget, repair_slot};
 
