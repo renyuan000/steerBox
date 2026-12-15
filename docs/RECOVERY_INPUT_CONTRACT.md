@@ -94,6 +94,18 @@ also identify that loop. Allocated step numbers must be nonzero and strictly
 increasing, with their last number agreeing with the saved next step. This does
 not establish completeness of model-action lifecycle pairs or cross-store joins.
 
+For a Markdown repair claim, reconcile the inherited spend against one parent
+edit under the same project and goal, with distinct parent and child runs.
+The parent must have a single ordered chain from model start through write,
+file change, link check, verification failure, restore requirement and loop
+failure before the claim. Match local event IDs, call, route, attempt, action,
+path and verification reference. A supplied model record must agree with the
+verification failure. A second claim on that parent loop or task, a chained
+repair or contradictory evidence yields `InconsistentState`. A legitimate failed
+edit can lack a normal model terminal: retain `PendingAudit` with events and
+model rows alone, not permission to resend. This check does not read live
+workspace files, revalidate a repair reservation or authorize a repair.
+
 Read caps: recovery record 2 MiB, events 16 MiB, each other source 4 MiB. Filling
 a cap is rejected without an extra EOF probe. These are input limits, not a claim
 of constant peak RAM. Same-FD before/after metadata checks detect observed changes;

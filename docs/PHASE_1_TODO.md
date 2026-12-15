@@ -21,7 +21,7 @@ Main 负责复核。12 月 13 至 15 日同一父会话的 32 个具名子会话
 | D64 14日02:56:03 | 草案授权、顺序、错误角色及额外写入 | tests/execution_query.rs 的 draft_correction 系列 | 已复跑，不能代替 D102 |
 | D102 14日02:56:03 | 草案修正授权及误判成功审核 | tests/execution_query.rs 的 correction_evidence 系列 | 已验证预算、Attempt、变更路径冲突及旧格式兼容；只影响历史判定 |
 | D195 15日03:23:09 | 只读快照与检查点关联 | 2fab7e6、0e9f5ba | 已验证重复引用、历史检查点和当前文件缺失 |
-| D268 15日02:33:42 | 共享日志事件身份与恢复预算父链 | tests/recovery_input.rs、tests/loop_controller.rs | 已验证跨 Loop 同名双向顺序、重复预算拒绝、重开不等于可恢复。未结：父 Goal、写后失败资格及重复领取 |
+| D268 15日02:33:42 | 共享日志事件身份与恢复预算父链 | tests/recovery_input.rs、tests/loop_controller.rs、src/provider_markdown_http_tests.rs 的 repair_recovery 系列 | 已验证跨 Loop 同名双向顺序、重复预算拒绝、重开冲突、父 Goal、写后失败证据及重复领取。不授予自动恢复 |
 | D279 15日03:24:33 | 快照 CLI 子进程回归 | 0e9f5ba、tests/recovery_compare_markdown_cli.rs | 8 项复跑通过，未授权自动恢复 |
 
 ### 多指令轮次对账

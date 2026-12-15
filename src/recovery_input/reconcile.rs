@@ -123,6 +123,9 @@ pub(super) fn scan(
                                     record.model_call_id,
                                     Usage {
                                         terminal,
+                                        failed_verification: record.verification_status == "failed"
+                                            && record.error_class.as_deref()
+                                                == Some("verification_failed"),
                                         provider: record.provider_id,
                                         endpoint: record.endpoint_id,
                                         task: record.task_run_id,
@@ -148,6 +151,7 @@ pub(super) fn scan(
                                     record.model_call_id,
                                     Usage {
                                         terminal: "model_call_failed",
+                                        failed_verification: false,
                                         provider: record.provider_id,
                                         endpoint: record.endpoint_id,
                                         task: record.task_run_id,
@@ -571,6 +575,7 @@ fn match_tool_events(
 
 struct Usage {
     terminal: &'static str,
+    failed_verification: bool,
     provider: String,
     endpoint: String,
     task: String,
@@ -656,6 +661,82 @@ fn terminal_matches(
     true
 }
 
+// A repair inherits one failed edit, not an arbitrary run with the same spend.
+// This checks the event chain, not the current file or permission to retry.
+fn repair_parent_call<'a>(
+    history: &'a [EventEnvelope],
+    claim: &EventEnvelope,
+    run: &str,
+    task: &str,
+) -> Option<&'a EventEnvelope> {
+    let mut evidence = history.iter().filter(|e| {
+        belongs_to_loop(e, run)
+            && (matches!(
+                e.event_type.as_str(),
+                "loop_started"
+                    | "model_call_started"
+                    | "model_action_started"
+                    | "file_change_recorded"
+                    | "tool_call_completed"
+                    | "workspace_recovery_required"
+                    | "loop_failed"
+                    | "model_call_completed"
+                    | "model_call_failed"
+                    | "model_call_draft_rejected"
+                    | "markdown_draft_correction_authorized"
+                    | "markdown_feedback_authorized"
+            ) || (e.event_type == "model_action_failed"
+                && e.payload["phase"] == "verification"))
+    });
+    let mut next = |kind: &str, id: &str| {
+        evidence
+            .next()
+            .filter(|e| e.event_type == kind && e.local_event_id() == id)
+    };
+    let start = next("loop_started", &format!("{run}:started"))?;
+    let call = next("model_call_started", "step-1:model_started")?;
+    let write = next("model_action_started", "step-1:action_started")?;
+    let change = next("file_change_recorded", "step-1:file_change_recorded")?;
+    let check = next("tool_call_completed", "step-1:verification:tool_completed")?;
+    let failed = next("model_action_failed", "step-1:verification_failed")?;
+    let recovery = next(
+        "workspace_recovery_required",
+        "step-1:workspace_recovery_required",
+    )?;
+    let end = next("loop_failed", &format!("{run}:failed"))?;
+    (evidence.next().is_none()
+        && end.sequence_no < claim.sequence_no
+        && start.loop_run_id.as_deref() == Some(run)
+        && start.task_run_id.as_deref() == Some(task)
+        && start.project_id == claim.project_id
+        && start.goal_id == claim.goal_id
+        && start
+            .attempt_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        && [call, write, change, check, failed, recovery, end]
+            .iter()
+            .all(|e| same_call_context(start, e) && loop_identity_matches(e, run))
+        && call.payload["model_call_id"] == format!("call-{run}-step-1")
+        && call.payload["route_decision_id"] == format!("{run}:route:step-1")
+        && check.payload["tool_id"] == "markdown_link_check"
+        && failed.payload["verification_sequence"].as_u64() == check.sequence_no
+        && write.payload["action_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && [write, change, failed].iter().all(|e| {
+            e.payload["tool_id"] == "edit_markdown"
+                && e.payload["action_id"] == write.payload["action_id"]
+        })
+        && change.payload["path"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty())
+        && recovery.payload["relative_path"] == change.payload["path"]
+        && recovery.payload["recovery_action"] == "restore_required"
+        && recovery.payload["side_effect_status"] == "uncertain")
+        .then_some(call)
+}
+
 fn reconcile_budget(
     state: &RecoveryState,
     history: &[EventEnvelope],
@@ -681,14 +762,20 @@ fn reconcile_budget(
         };
         if claims.next().is_some()
             || tokens >= limit
-            || history
-                .iter()
-                .any(|e| e.event_type == "markdown_repair_claimed" && belongs_to_loop(e, id))
+            || history.iter().any(|e| {
+                e.event_type == "markdown_repair_claimed"
+                    && e.sequence_no != claim.sequence_no
+                    && (belongs_to_loop(e, id)
+                        || e.payload["parent_loop_run_id"] == id
+                        || e.payload["parent_task_run_id"] == owner)
+            })
             || id == run
             || owner == task
             || id.trim().is_empty()
             || owner.trim().is_empty()
             || claim.payload["limit"].as_u64() != Some(limit)
+            || claim.local_event_id() != "step-1:repair_claimed"
+            || repair_parent_call(history, claim, id, owner).is_none()
         {
             return false;
         }
@@ -834,6 +921,9 @@ fn reconcile_budget(
             return false;
         }
         if !local {
+            if !row.failed_verification {
+                return false;
+            }
             let Some(sum) = row
                 .input
                 .zip(row.output)

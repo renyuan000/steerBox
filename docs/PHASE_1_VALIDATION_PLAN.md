@@ -63,6 +63,19 @@ scope、时间、记录数量、密钥检查与复现入口见
 修复后全量 94 个 harness（含0项doctest）/1345项通过、0失败/忽略，严格 all-targets
 Clippy、lib/bin build、全仓 fmt/diff 通过；完整日志见该 live 验收文档的项目外证据目录。
 
+## 2026-12-15 写后修正的恢复对账
+
+复验：`cargo test --offline --locked --bin steerbox post_write_repair -- --test-threads=1`。
+18 项通过，含 7 项恢复输入回归。父运行用合成响应实际产生写后验链失败；子运行使用
+真实控制器和按父调用用量构造的继承账本，测试显式追加领取事件，不执行修正或重新发送。
+修改证据后再捕获，避免把来源摘要变化误当作语义冲突。父 Goal 冲突、重复领取、失败阶段
+错配均先复现错误的 `PendingAudit`，修正后返回 `InconsistentState`。合法无模型终态的
+失败仍为 `PendingAudit`，两类结果都不得授权续跑。
+
+本轮离线全量 `cargo test --offline --locked --jobs 2 --no-fail-fast -- --test-threads=1`
+通过 1,860 项，0 失败、0 忽略。使用外置 target；格式及 lib、bins、tests 严格 Clippy 通过。
+这不代表已实现跨进程恢复、自动重试或全部 Phase 1 验收。
+
 ## 2026-11-23 私有恢复输入 RI1
 
 基线 `c25aea491f468baae2a11f290d93df5b9e4f8d9d`；合同见

@@ -1768,6 +1768,10 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
 
 mod post_write_repair {
     use super::*;
+    use steerbox::domain::{EventEnvelope, GoalContract, LoopBudget, TaskRun};
+    use steerbox::loop_controller::ReadOnlyLoopController;
+    use steerbox::recovery_input::{RecoveryInputPaths, RecoverySource, RecoveryVerdict};
+    use steerbox::reported_token_budget::ReportedTokenBudget;
 
     const BROKEN: &str = "[broken](missing.md)\n";
     const ORIGINAL: (&str, &str) = ("loop", "task");
@@ -1789,6 +1793,199 @@ mod post_write_repair {
         assert_eq!(sends.get(), 1);
         assert_eq!(fixture.contents("README.md"), BROKEN);
         fixture
+    }
+
+    fn recovery_child(fixture: &Fixture, (run, task): (&str, &str)) -> ReadOnlyLoopController {
+        let calls = ModelCallStore::open(fixture.config.model_calls_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.task_run_id, ORIGINAL.1);
+        assert_eq!(call.verification_status, "failed");
+        let mut budget = ReportedTokenBudget::new(fixture.config.reported_token_limit.unwrap());
+        budget
+            .settle(&call.model_call_id, call.input_tokens, call.output_tokens)
+            .unwrap();
+        assert_eq!(budget.known_total_tokens(), 5);
+
+        // Recreate the inherited ledger without executing a repair or authorizing a model call.
+        let child = TaskRun::new(task, task, LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1)).unwrap();
+        let mut child = serde_json::to_value(child).unwrap();
+        child["reported_token_budget"] = serde_json::to_value(&budget).unwrap();
+        let path = fixture.config.events_path();
+        let controller = ReadOnlyLoopController::start_with_task_run(
+            EventLog::open(&path).unwrap(),
+            GoalContract::new("goal", "project", "repair", vec![], vec![], vec![]),
+            run,
+            serde_json::from_value(child).unwrap(),
+        )
+        .unwrap();
+
+        // Reopen after loop_started so the claim gets the next journal sequence number.
+        let mut log = EventLog::open(&path).unwrap();
+        let local_id = "step-1:repair_claimed";
+        let events = log.read_all().unwrap();
+        let id = if events.iter().any(|e| e.event_id == local_id) {
+            format!("@loop:{run}:{local_id}")
+        } else {
+            local_id.to_owned()
+        };
+        let mut claim = EventEnvelope::new(
+            "loop_run",
+            id,
+            "markdown_repair_claimed",
+            run,
+            run,
+            json!({
+                "parent_loop_run_id": ORIGINAL.0,
+                "parent_task_run_id": ORIGINAL.1,
+                "inherited_tokens": budget.known_total_tokens(),
+                "limit": budget.limit(),
+            }),
+        )
+        .unwrap();
+        claim.project_id = Some("project".into());
+        claim.goal_id = Some("goal".into());
+        claim.loop_run_id = Some(run.into());
+        claim.task_run_id = Some(task.into());
+        claim.attempt_id = controller.current_attempt_id().map(str::to_owned);
+        log.append(claim).unwrap();
+        controller
+    }
+
+    fn assert_repair_recovery(
+        fixture: &Fixture,
+        mut child: ReadOnlyLoopController,
+        expected: RecoveryVerdict,
+    ) {
+        let paths = RecoveryInputPaths::events_only(fixture.config.events_path()).with_source(
+            RecoverySource::ModelCalls,
+            fixture.config.model_calls_path(),
+        );
+        // Capture after any mutation: assess the evidence itself, not a changed source digest.
+        let input = child.capture_recovery_input(&paths).unwrap();
+        let assessment = input.assess(&paths);
+        assert!(!assessment.resume_authorized);
+        assert_eq!(assessment.verdict, expected);
+    }
+
+    fn change_parent_event(
+        fixture: &Fixture,
+        local_id: &str,
+        change: impl FnOnce(&mut EventEnvelope),
+    ) {
+        let path = fixture.config.events_path();
+        let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
+        let mut matches = events.iter_mut().filter(|e| {
+            e.loop_run_id.as_deref() == Some(ORIGINAL.0) && e.local_event_id() == local_id
+        });
+        let event = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        change(event);
+        let mut bytes = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut bytes, &event).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn repair_recovery_without_parent_model_terminal_remains_pending() {
+        let fixture = failed_run();
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert!(!events.iter().any(|e| matches!(
+            e.event_type.as_str(),
+            "model_call_completed" | "model_call_failed" | "model_call_draft_rejected"
+        )));
+        let child = recovery_child(&fixture, CHILD);
+        assert_repair_recovery(&fixture, child, RecoveryVerdict::PendingAudit);
+    }
+
+    #[test]
+    fn repair_recovery_rejects_parent_call_from_another_goal() {
+        let fixture = failed_run();
+        change_parent_event(&fixture, "step-1:model_started", |event| {
+            assert_eq!(event.goal_id.as_deref(), Some("goal"));
+            event.goal_id = Some("other-goal".into());
+        });
+        let child = recovery_child(&fixture, CHILD);
+        assert_repair_recovery(&fixture, child, RecoveryVerdict::InconsistentState);
+    }
+
+    #[test]
+    fn repair_recovery_rejects_two_children_claiming_the_same_parent() {
+        let fixture = failed_run();
+        let first = recovery_child(&fixture, CHILD);
+        let second = recovery_child(&fixture, ("other-loop", "other-task"));
+        assert_repair_recovery(&fixture, second, RecoveryVerdict::InconsistentState);
+        assert_repair_recovery(&fixture, first, RecoveryVerdict::InconsistentState);
+    }
+
+    #[test]
+    fn repair_recovery_rejects_foreign_step_or_verification_reference() {
+        for change in [
+            |e: &mut EventEnvelope| e.event_id = "step-2:verification_failed".into(),
+            |e: &mut EventEnvelope| e.payload["verification_sequence"] = json!(1),
+            |e: &mut EventEnvelope| e.attempt_id = Some("unrelated".into()),
+        ] {
+            let fixture = failed_run();
+            change_parent_event(&fixture, "step-1:verification_failed", change);
+            let child = recovery_child(&fixture, CHILD);
+            assert_repair_recovery(&fixture, child, RecoveryVerdict::InconsistentState);
+        }
+    }
+
+    #[test]
+    fn repair_recovery_rejects_conflicting_parent_journal() {
+        let fixture = failed_run();
+        let child = recovery_child(&fixture, CHILD);
+        change_parent_call(&fixture, |call| {
+            call.verification_status = "passed".into();
+            call.error_class = None;
+        });
+        assert_repair_recovery(&fixture, child, RecoveryVerdict::InconsistentState);
+    }
+
+    #[test]
+    fn repair_recovery_rejects_matching_but_foreign_route() {
+        let fixture = failed_run();
+        let child = recovery_child(&fixture, CHILD);
+        let route = "foreign:route:step-1";
+        change_parent_event(&fixture, "step-1:model_started", |event| {
+            event.payload["route_decision_id"] = json!(route);
+        });
+        change_parent_call(&fixture, |call| call.route_decision_id = route.into());
+        assert_repair_recovery(&fixture, child, RecoveryVerdict::InconsistentState);
+    }
+
+    fn change_parent_call(
+        fixture: &Fixture,
+        change: impl FnOnce(&mut steerbox::model_contracts::ModelCallRecord),
+    ) {
+        let path = fixture.config.model_calls_path();
+        let mut calls = ModelCallStore::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(calls.len(), 1);
+        let call = &mut calls[0];
+        change(call);
+        call.validate().unwrap();
+        fs::write(path, format!("{}\n", serde_json::to_string(call).unwrap())).unwrap();
+    }
+
+    #[test]
+    fn repair_recovery_rejects_parent_failure_outside_verification() {
+        let fixture = failed_run();
+        change_parent_event(&fixture, "step-1:verification_failed", |event| {
+            assert_eq!(event.payload["phase"], "verification");
+            event.payload["phase"] = json!("execute");
+        });
+        let child = recovery_child(&fixture, CHILD);
+        assert_repair_recovery(&fixture, child, RecoveryVerdict::InconsistentState);
     }
 
     fn repair_args(fixture: &Fixture, parent: (&str, &str), child: (&str, &str)) -> Vec<String> {
