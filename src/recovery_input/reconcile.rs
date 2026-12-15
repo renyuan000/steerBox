@@ -158,7 +158,7 @@ pub(super) fn scan(
                         audit_records |= !lines.is_empty();
                     }
                     RecoverySource::ToolCalls => {
-                        consistent &= reconcile_tools(&lines, state, &mut pending)?;
+                        consistent &= reconcile_tools(&lines, state, &history, &mut pending)?;
                         audit_records |= !lines.is_empty();
                     }
                     RecoverySource::SideEffects => {
@@ -221,10 +221,12 @@ pub(super) fn scan(
 fn reconcile_tools(
     lines: &[&[u8]],
     state: &RecoveryState,
+    history: &[EventEnvelope],
     pending: &mut bool,
 ) -> Result<bool, RecoveryInputError> {
     let mut open = HashMap::new();
     let mut seen = HashSet::new();
+    let mut local = HashMap::new();
     let mut consistent = true;
     for line in lines {
         let row: ToolCallRecord = validation::decode(line)?;
@@ -238,6 +240,7 @@ fn reconcile_tools(
             consistent &= row.task_run_id == state.task_run.task_run_id
                 && row.goal_id == state.goal.goal_id
                 && row.project_id == state.goal.project_id;
+            local.insert(row.tool_call_id.clone(), row.clone());
         }
         match row.status.as_str() {
             "started" => {
@@ -259,7 +262,97 @@ fn reconcile_tools(
         }
     }
     *pending |= !open.is_empty();
-    Ok(consistent)
+    Ok(consistent && match_tool_events(history, &state.loop_run.loop_run_id, local, pending))
+}
+
+fn match_tool_events(
+    history: &[EventEnvelope],
+    run: &str,
+    mut rows: HashMap<String, ToolCallRecord>,
+    pending: &mut bool,
+) -> bool {
+    let mut active: HashMap<_, (String, &EventEnvelope)> = HashMap::new();
+    for event in history.iter().filter(|e| belongs_to_loop(e, run)) {
+        // A read-only model action wraps its own tool request. The edit itself
+        // is recorded at mutation start, before its separate verifier runs.
+        let (suffix, outcome) = match event.event_type.as_str() {
+            "tool_call_requested" => (":tool_requested", None),
+            "tool_call_completed" => (":tool_completed", Some("completed")),
+            "tool_call_failed" => (":tool_failed", Some("failed")),
+            "model_action_started" if event.payload["tool_id"] == "edit_markdown" => {
+                (":action_started", None)
+            }
+            "file_change_recorded" => (":file_change_recorded", Some("completed")),
+            "model_action_failed" if event.payload["phase"] == "execute" => {
+                (":action_failed", Some("failed"))
+            }
+            _ => continue,
+        };
+        let Some(seq) = event.sequence_no else {
+            return false;
+        };
+        let Some(tool) = event.payload["tool_id"].as_str() else {
+            return false;
+        };
+        let local = event.local_event_id();
+        let prefix = format!("invocation:{seq}:");
+        let Some(step) = local
+            .strip_prefix(&prefix)
+            .unwrap_or(local)
+            .strip_suffix(suffix)
+        else {
+            return false;
+        };
+        let key = (step, tool);
+        if let Some(status) = outcome {
+            let Some((id, start)) = active.remove(&key) else {
+                return false;
+            };
+            if !same_call_context(start, event)
+                || event
+                    .payload
+                    .get("tool_call_id")
+                    .is_some_and(|v| v.as_str() != Some(&id))
+                || start.payload.get("action_id") != event.payload.get("action_id")
+            {
+                return false;
+            }
+            if let Some(row) = rows.remove(&id) {
+                if row.status != "started" && row.status != status {
+                    return false;
+                }
+            } else {
+                *pending = true;
+            }
+        } else {
+            let Ok(id) = crate::loop_controller::tool_call_identity(run, seq, step, tool) else {
+                return false;
+            };
+            use crate::tool_registry::SideEffectClass;
+            let class = if event.event_type == "model_action_started" {
+                SideEffectClass::WorkspaceWrite
+            } else if let Some(label) = event.payload["side_effect_class"].as_str() {
+                SideEffectClass::from_audit_label(label)
+            } else {
+                return false;
+            };
+            if class == SideEffectClass::Unknown
+                || rows.get(&id).is_some_and(|r| {
+                    r.step_id != step
+                        || r.tool_id != tool
+                        || SideEffectClass::from_audit_label(&r.side_effect_class) != class
+                })
+                || active.insert(key, (id, event)).is_some()
+            {
+                return false;
+            }
+        }
+    }
+    for (id, _) in active.into_values() {
+        rows.remove(&id);
+        *pending = true;
+    }
+    rows.is_empty()
 }
 
 struct Usage {

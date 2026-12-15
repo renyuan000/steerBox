@@ -92,6 +92,42 @@ fn missing_second_terminal_is_pending() {
 }
 
 #[test]
+fn missing_second_call_pair_is_pending() {
+    check_calls(|rows| rows.truncate(2), RecoveryVerdict::PendingAudit);
+}
+
+#[test]
+fn failed_terminal_against_completed_event_is_inconsistent() {
+    check_calls(
+        |rows| rows[3].status = "failed".into(),
+        RecoveryVerdict::InconsistentState,
+    );
+}
+
+#[test]
+fn forged_call_id_on_both_rows_is_inconsistent() {
+    check_calls(
+        |rows| {
+            let forged = "loop:tool:9999:same-step:git_status";
+            rows[2].tool_call_id = forged.into();
+            rows[3].tool_call_id = forged.into();
+        },
+        RecoveryVerdict::InconsistentState,
+    );
+}
+
+#[test]
+fn forged_effect_class_on_both_rows_conflicts_with_request() {
+    check_calls(
+        |rows| {
+            rows[2].side_effect_class = "workspace_write".into();
+            rows[3].side_effect_class = "workspace_write".into();
+        },
+        RecoveryVerdict::InconsistentState,
+    );
+}
+
+#[test]
 fn duplicate_terminal_is_inconsistent() {
     check_calls(
         |rows| rows.push(rows[3].clone()),

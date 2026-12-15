@@ -354,6 +354,16 @@ fn verification_failure_records_restore_required_without_automatic_restore() {
         "step-snapshot-verify-failed",
     );
     assert!(result.is_err(), "semantic verification must fail");
+    use steerbox::recovery_input::{RecoveryInputPaths, RecoverySource, RecoveryVerdict};
+    let paths = RecoveryInputPaths::events_only(&fixture.events)
+        .with_source(RecoverySource::ToolCalls, &fixture.tool_calls);
+    let input = controller.capture_recovery_input(&paths).unwrap();
+    let assessment = input.assess(&paths);
+    assert_eq!(
+        assessment.verdict,
+        RecoveryVerdict::AuditReconciliationRequired
+    );
+    assert!(!assessment.resume_authorized);
     assert_eq!(
         fs::read(fixture.workspace.join("README.md")).unwrap(),
         b"after\n[broken](missing.md)"

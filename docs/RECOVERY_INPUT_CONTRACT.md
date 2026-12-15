@@ -37,8 +37,12 @@ to the current task; unrelated pending audits can conservatively block a verdict
 The tool ledger pairs each start with at most one later terminal by tool call ID,
 not by step name. Reused steps can represent separate calls. Duplicate starts,
 orphan or duplicate terminals, and conflicting identities are inconsistent.
-Open calls and unknown statuses remain pending. A completed pair still requires
-independent event and side-effect reconciliation; it never grants resume.
+For the target loop, reconstruct call IDs from the request sequence, step and
+tool. Compare class, identity and outcome with the supplied ledger. A missing
+pair or missing terminal remains pending; contradictory outcomes are inconsistent.
+Markdown mutation starts at the write action and completes at the recorded file
+change. Its read-only verifier is a separate invocation. A failed link check
+does not undo the write. Tool reconciliation alone never grants resume.
 
 For each configured source retain raw byte count and SHA-256 of the same bounded
 bytes that were parsed. Require complete UTF-8 JSONL, a final LF, no blank lines,

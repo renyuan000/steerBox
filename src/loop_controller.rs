@@ -6624,7 +6624,7 @@ fn validate_model_context_identifier(
     Ok(value.to_owned())
 }
 
-fn tool_call_identity(
+pub(crate) fn tool_call_identity(
     loop_run_id: &str,
     request_sequence: u64,
     step_id: &str,
