@@ -14,9 +14,13 @@ command -v jq >/dev/null || { printf 'jq required\n' >&2; exit 1; }
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 tmp=$(mktemp -d /tmp/steerbox-install-XXXXXXXX)
 runtime=
+append_runtime=
 draft_runtime=
 import_runtime=
 cleanup() {
+    if [[ -n $append_runtime ]]; then
+        rm -rf -- "$append_runtime"
+    fi
     if [[ -n $import_runtime ]]; then
         rm -rf -- "$import_runtime"
     fi
@@ -206,6 +210,42 @@ cli model-call coverage "$config" --by-task | jq -e '. == []' >/dev/null || fail
 cli model-call usage "$config" --by-task | jq -e '. == []' >/dev/null || fail 'unexpected usage'
 diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'cancelled execution changed workspace'
 printf 'cancel_before_send=applied recorded_calls=0 workspace=unchanged\n'
+
+# D88: use a fresh command queue, call ledgers and nonempty source.
+append_runtime=$(mktemp -d /temp/steerbox/install-append-XXXXXXXX)
+append_project=${append_runtime##*/}
+append_config="$append_runtime/config.json"
+cli init "$append_project" --template "$template"
+mkdir "$tmp/append-workspace"
+printf '%s\n' '# Synthetic append source' >"$tmp/append-workspace/README.md"
+cp -a -- "$tmp/append-workspace" "$tmp/append-original"
+cancel=$(jq -c --arg project "$append_project" '.project_id = $project | .requested_at = (now | todateiso8601)' <<<"$cancel")
+cli command submit "$append_config" "$cancel" | check_command pending
+status=0
+cli loop provider-markdown "$append_config" "$append_project" goal-preview loop-preview task-preview \
+    relay-chat "Append a paragraph" "The synthetic README.md contains a heading." \
+    --workspace "$tmp/append-workspace" --path README.md --authorize-markdown once --append-only once \
+    >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 ]] || fail 'unexpected exit status for cancelled append'
+grep -Fq 'cause=cancelled close_failed=false projection_failed=false' "$tmp/err" || fail 'wrong append cancellation cause'
+cli command show "$append_config" cancel-preview | check_command applied
+cli execution show "$append_config" loop-preview | jq -e '
+    .execution.loop_run_id == "loop-preview" and .execution.task_run_id == "task-preview"
+    and .execution.status == "cancelled"
+    and ([.events[].event_type] | index("loop_cancelled") != null and index("user_command_applied") != null
+        and all(. != "file_change_recorded" and . != "loop_completed"
+            and (test("^(model_call_|model_action_|tool_)") | not)))
+' >/dev/null || fail 'unexpected append cancellation lifecycle'
+cli model-call coverage "$append_config" | jq -e '
+    type == "object" and length == 9 and all(.[]; . == 0)
+' >/dev/null || fail 'unexpected append call evidence'
+cli model-call coverage "$append_config" --by-task | jq -e '. == []' >/dev/null || fail 'unexpected append task coverage'
+cli model-call usage "$append_config" --by-task | jq -e '. == []' >/dev/null || fail 'unexpected append usage'
+for ledger in model-calls.jsonl model-calls.failures.jsonl tool-calls.jsonl; do
+    [[ ! -s $append_runtime/.steerbox/$ledger ]] || fail "unexpected append evidence in $ledger"
+done
+diff -qr -- "$tmp/append-original" "$tmp/append-workspace" || fail 'cancelled append changed workspace'
+printf 'append_only_cancel_before_send=applied recorded_calls=0 tool_calls=0 workspace=unchanged\n'
 
 # Keep cross-protocol correction evidence separate from the single-model checks.
 draft_runtime=$(mktemp -d /temp/steerbox/install-draft-XXXXXXXX)

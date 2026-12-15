@@ -11,6 +11,9 @@ cargo test --offline --locked --jobs 2 --bin steerbox --test provider_markdown_c
   无动作人工请求保留模型用量和决策，编辑失败；携带动作则拒绝。不能据此推断存在人工续跑入口。
 - Chat、Responses、Messages 本地回环：请求不含原文，审计不含正文或模型自拟标签；
   成功时核验产物，断链时保留实际文件并记录验证失败。不是并发写入、真实费用或远端模型验收。
+- 安装版预取消：`bash scripts/verify_local_install.sh --committed` 对 c911f6e 的二进制及模板离线通过。
+  在独立项目对非空 README 启用 `--append-only once`，核对取消命令从 pending 变为 applied、
+  执行状态 cancelled、模型和工具均无调用记录、工作区不变。没有验证实际发送和追加成功。
 
 ## 2026-12-15 快照恢复审批对账
 
