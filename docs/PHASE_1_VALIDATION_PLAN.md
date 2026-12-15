@@ -1,5 +1,18 @@
 # Phase 1 Validation Plan
 
+## 源码提案审查
+
+```sh
+cargo test --offline --locked --jobs 2 --test source_proposal_cli
+cargo test --offline --locked --jobs 2 --bin steerbox real_http_source_proposal
+bash scripts/verify_local_install.sh --committed
+```
+
+- CLI：以合成原始决策审查固定样例，返回的补丁重新预览后摘要一致。错误目标、过期摘要、重复字段、扩权和无效输入须拒绝，标准输出为空，诊断不含正文。
+- 回环：Chat、Responses、Messages 各测合法、截断、直接写入与重复字段。每例仅一次无源码请求，工作区不变。
+  另将 Messages 与 Chat 或 Responses 的结束标记交叉验证，或删除部分、全部用量，检查库入口拒绝。此检查无法区分 Chat 与 Responses。
+- 安装版：核对 `source_review=proposed edit_source=rejected workspace=unchanged tests_run=false`。后续写入使用独立准备的补丁与批准摘要，不直接消费提案。
+
 ## 受控源码发布与对账
 
 仅验收[本地单文件发布](../README.md#本地批准一次源码写入)，不授权模型读取源码、执行候选或自动续跑。

@@ -59,6 +59,20 @@ printf '%s\n' '{"expected":"let mut total = i64::from(values[0]);\n    for &valu
 只接受包含 `expected`、`replacement` 两个字符串的单个 JSON 对象。原片段不能全为空白，须逐字节唯一匹配，
 包括换行；重叠匹配、内容不变或结果全为空白均拒绝。正式写入仍需重新核实版本、审批和独立验证。
 
+### 离线审查源码提案
+
+沿用上例的 `workspace` 和 `before`。将**未经重新序列化**的决策 JSON 作为标准输入，不能先经过会合并重复键的工具。
+这里读取的是决策正文，不是供应商的 HTTP 响应外壳。格式示例见[合成提案](./tests/source_proposal_cli.rs)。
+
+```bash
+steerbox dev review-source "$workspace" src/totals.rs "sha256:${before%% *}" < response.json
+```
+
+只接受 `complete_loop`、非空摘要、一个 `propose_source_patch` 动作和 `preview_source` 验证器。
+虚拟根必须是 `/workspace`，唯一允许路径、修改和验证目标都必须与命令行指定的路径一致。沿用上面的大小、文件与版本限制。
+成功时返回 `status=proposed`、前后摘要、起始行、`written=false`、`tests_run=false` 和 **含源码正文的 `patch`**，请勿将输出写入公共日志。
+命令不联系供应商，不能核实模型身份、生成是否截断或费用。提案不代表批准，更不代表修复成功。
+
 ### 本地批准一次源码写入
 
 仅限可信操作者在独占的 Unix 工作区使用。先备份原文件，或确认能从版本控制精确恢复。
