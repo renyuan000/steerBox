@@ -224,6 +224,14 @@ fn run_http(fixture: &Fixture, protocol: &str) -> Result<String, Box<dyn Error>>
 }
 
 fn run_http_args(cli_args: Vec<String>, protocol: &str) -> Result<String, Box<dyn Error>> {
+    run_http_args_with_warnings(cli_args, protocol, std::io::sink())
+}
+
+fn run_http_args_with_warnings(
+    cli_args: Vec<String>,
+    protocol: &str,
+    warnings: impl Write + 'static,
+) -> Result<String, Box<dyn Error>> {
     // Only this existing private CLI test seam opts into plain loopback HTTP.
     // Production run_with_resolver continues to require HTTPS and real caller credentials.
     run_with(
@@ -231,6 +239,7 @@ fn run_http_args(cli_args: Vec<String>, protocol: &str) -> Result<String, Box<dy
         |prepared, credentials, events, calls| {
             assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
             let sink = MetadataProgress(StreamReporter::new(Vec::new()));
+            let sink = crate::provider_cli::ProviderProgress::new(sink, warnings);
             if protocol == ANTHROPIC_MESSAGES_PROTOCOL {
                 prepared.run_with_anthropic_transport(
                     HttpAnthropicTransport::new(SyntheticCredential)
@@ -1338,6 +1347,76 @@ fn check_drafts(drafts: &[&str], accepted: Option<&str>) {
         .unwrap();
         assert!(artifact.verified, "{protocol}: {artifact:?}");
         assert_eq!(artifact.verification_sequence, checks[0].sequence_no);
+    }
+}
+
+#[test]
+fn real_http_markdown_warns_only_when_reported_model_differs_from_wire() {
+    #[derive(Clone, Default)]
+    struct Warnings(Rc<RefCell<Vec<u8>>>);
+    impl Write for Warnings {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const OTHER_MODEL: &str = "synthetic-private-reported-model";
+    const EDIT: &str = "synthetic-private-edit\n";
+    assert_ne!(LOCAL_MODEL_ID, WIRE_MODEL);
+    for protocol in PROTOCOLS {
+        for reported in [WIRE_MODEL, OTHER_MODEL] {
+            let mut fixture = prepare_fixture(protocol);
+            let mut body: Value =
+                serde_json::from_str(&response(&fixture, protocol, EDIT, false)).unwrap();
+            assert_eq!(body["model"], WIRE_MODEL);
+            body["model"] = json!(reported);
+            let server = LocalServer::new(body.to_string(), false);
+            configure_http(&mut fixture, &server.endpoint);
+            let mut expected = snapshot(&fixture.workspace);
+            expected.insert(
+                fixture.workspace.join("README.md"),
+                Some(EDIT.as_bytes().to_vec()),
+            );
+            let warnings = Warnings::default();
+            let result =
+                run_http_args_with_warnings(http_args(&fixture), protocol, warnings.clone());
+            assert_eq!(
+                result.unwrap(),
+                "decision=CompleteLoop loop_status=Completed scope=markdown"
+            );
+            assert_request(&server.finish(), protocol);
+            assert_eq!(snapshot(&fixture.workspace), expected);
+            let events = EventLog::open(fixture.config.events_path())
+                .unwrap()
+                .read_all()
+                .unwrap();
+            let writes = events
+                .iter()
+                .filter(|e| e.event_type == "file_change_recorded");
+            assert_eq!(writes.count(), 1, "{protocol}");
+
+            let warning = String::from_utf8(warnings.0.take()).unwrap();
+            if reported == WIRE_MODEL {
+                assert!(warning.is_empty(), "{protocol}");
+            } else {
+                assert_eq!(warning.lines().count(), 1, "{protocol}");
+                assert_eq!(warning.matches("reported_model_differs").count(), 1);
+                for private in [
+                    LOCAL_MODEL_ID,
+                    WIRE_MODEL,
+                    OTHER_MODEL,
+                    AUTH,
+                    EDIT.trim(),
+                    "127.0.0.1",
+                ] {
+                    assert!(!warning.contains(private), "{protocol}");
+                }
+            }
+        }
     }
 }
 

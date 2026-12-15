@@ -12,7 +12,40 @@ use steerbox::provider_runner::{
 };
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
-use steerbox::stream_reporter::StreamReporter;
+use steerbox::stream_reporter::{ProgressEvent, ProgressSink, StreamReporter};
+
+pub(crate) struct ProviderProgress<S, W> {
+    inner: S,
+    warnings: W,
+    notified: bool,
+}
+
+impl<S, W> ProviderProgress<S, W> {
+    pub(crate) fn new(inner: S, warnings: W) -> Self {
+        Self {
+            inner,
+            warnings,
+            notified: false,
+        }
+    }
+}
+
+impl<S: ProgressSink, W: std::io::Write> ProgressSink for ProviderProgress<S, W> {
+    fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+        self.inner.report(event)
+    }
+
+    fn reported_model_differs(&mut self) {
+        if !self.notified {
+            // A closed stderr must not turn a received response into a retry.
+            self.notified = writeln!(
+                self.warnings,
+                "steerbox: warning=reported_model_differs; response model differs from requested wire model; check aliases or snapshots; upstream input unverified"
+            )
+            .is_ok();
+        }
+    }
+}
 
 const INVALID: &str = "invalid provider options; use [--credential-source env] [--recover-once --total-timeout-ms <1..120000> | --fallback-model <id> [--fallback-model <id>] [--total-timeout-ms <1..120000>]]; no inline credentials";
 const MAX_TIMEOUT_MS: u64 = 120_000;
@@ -144,29 +177,14 @@ pub fn preflight(args: impl Iterator<Item = String>) -> Result<String, Box<dyn E
 }
 
 pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>> {
-    run_with(
-        args,
-        |prepared, credentials, events, calls| match prepared {
-            Prepared::Single(run) => run.run_with_resolver(
-                credentials,
-                events,
-                calls,
-                StreamReporter::new(std::io::stdout()),
-            ),
-            Prepared::Recovering(run) => run.run_with_resolver(
-                credentials,
-                events,
-                calls,
-                StreamReporter::new(std::io::stdout()),
-            ),
-            Prepared::Routed(run) => run.run_with_resolver(
-                credentials,
-                events,
-                calls,
-                StreamReporter::new(std::io::stdout()),
-            ),
-        },
-    )
+    run_with(args, |prepared, credentials, events, calls| {
+        let sink = ProviderProgress::new(StreamReporter::new(std::io::stdout()), std::io::stderr());
+        match prepared {
+            Prepared::Single(run) => run.run_with_resolver(credentials, events, calls, sink),
+            Prepared::Recovering(run) => run.run_with_resolver(credentials, events, calls, sink),
+            Prepared::Routed(run) => run.run_with_resolver(credentials, events, calls, sink),
+        }
+    })
 }
 
 pub(super) struct ExecutionAndProjectionFailed {
@@ -325,6 +343,22 @@ mod tests {
     };
     use steerbox::provider_adapter::ProviderErrorClass;
     use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
+
+    #[test]
+    fn reported_model_notice_is_best_effort_and_once_per_run() {
+        let mut sink = ProviderProgress::new(StreamReporter::new(Vec::new()), Vec::new());
+        sink.reported_model_differs();
+        sink.reported_model_differs();
+        let message = String::from_utf8(sink.warnings).unwrap();
+        assert_eq!(message.lines().count(), 1);
+        assert!(message.contains("warning=reported_model_differs"));
+        assert!(message.contains("upstream input unverified"));
+
+        let mut empty = [];
+        let mut closed = ProviderProgress::new(sink.inner, &mut empty[..]);
+        closed.reported_model_differs();
+        assert!(!closed.notified);
+    }
 
     const PROTOCOLS: [&str; 3] = [
         "openai-compatible-chat",

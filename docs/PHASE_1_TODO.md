@@ -383,7 +383,7 @@ Memory 最小实现：
 
 ### P12. Model Registry、Prompt Resolution 与规则路由
 
-- [ ] [中转完整性审计与提醒](PROVIDER_PROTOCOL_MATRIX.md#中转完整性审计与提醒设计未接线)：先核对本机组包、返回模型映射与计量证据，零额外模型请求；多跳独立回执为后续可选能力，未见证的上游输入仍为未知。
+- [ ] [中转完整性审计与提醒](PROVIDER_PROTOCOL_MATRIX.md#中转完整性审计与提醒) 已有 CLI 返回模型名差异提示。待核对本机组包、允许别名与计量证据，补充失败路径和持久化提醒。多跳独立回执为后续可选能力，未见证的上游输入仍为未知。
 - [x] 实现静态 `ModelRegistry` 和 `PromptRegistry`（注册及 registry JSON 反序列化重验标识/关联；`ModelRegistry`/`RuntimeConfig` 对 `auth_ref` opaque reference 和 endpoint URL 认证材料的 focused 回归已通过；opt-in resolved bridge 已接线，所有入口自动解析与 live provider E2E 尚未完成）
 - [x] 建立 provider-neutral OpenAI-compatible adapter、fake transport 和严格错误分类；新增 non-stream HTTP transport、注入式 credential resolver、localhost 安全集成测试和显式 no-redirect/no-retry/response-limit 边界；完成 secret-free profile → provider adapter 绑定（focused 测试通过；配置绑定不调用 resolver、不读取环境变量、不发起网络请求；wire body 不包含 `auth_ref`，transport 只在出站边界解析引用并加入请求头；非 `openai`/`openai-compatible` endpoint 会在 resolved bridge 发送前拒绝；已缓冲 SSE 解析按完整空行 frame 处理多行 `data` 与 CRLF，不意味着 HTTP streaming transport 已交付）
 - [x] 增加独立 Anthropic non-stream protocol adapter（独立 `x-api-key` / `anthropic-version` envelope、状态分类、响应解析和 secret-free auth_ref 校验）；HTTP transport、profile binding 和 localhost/fake focused coverage 已有，live credential/provider 调用仍未验证

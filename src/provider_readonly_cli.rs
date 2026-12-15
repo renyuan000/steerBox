@@ -112,7 +112,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>>
             credentials,
             events,
             calls,
-            StreamReporter::new(std::io::stdout()),
+            crate::provider_cli::ProviderProgress::new(
+                StreamReporter::new(std::io::stdout()),
+                std::io::stderr(),
+            ),
         )
     })
 }

@@ -3064,6 +3064,12 @@ impl ReadOnlyLoopController {
                         usage.and_then(|usage| usage.completion_tokens),
                     );
                 }
+                let reported = &response.provider_response.model;
+                if !reported.trim().is_empty() && reported != pack.model_name() {
+                    if let Some(holder) = &mut self.progress_sink {
+                        holder.sink.reported_model_differs();
+                    }
+                }
                 response
             }
             Err(failure) => {

@@ -64,6 +64,9 @@ pub struct ProgressEvent {
 /// Output boundary used by the runtime and replaceable by a CLI, TUI, API, or test sink.
 pub trait ProgressSink {
     fn report(&mut self, event: ProgressEvent) -> io::Result<()>;
+
+    /// Advisory only: no untrusted model strings and no effect on call settlement.
+    fn reported_model_differs(&mut self) {}
 }
 
 /// Incremental, non-token provider stream lifecycle bridge.
