@@ -11,6 +11,8 @@ use steerbox::model_economics::{
 };
 use steerbox::runtime_config::RuntimeConfig;
 
+mod deliveries;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CallPrice {
@@ -289,7 +291,12 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     let mut by_task = false;
     let mut reconcile_events = false;
     let mut bills_path = None;
+    let mut deliveries_path = None;
     while let Some(flag) = args.next() {
+        if flag == "--deliveries" && deliveries_path.is_none() {
+            deliveries_path = Some(args.next().ok_or("missing delivery history path")?);
+            continue;
+        }
         if flag == "--bills" && bills_path.is_none() {
             bills_path = Some(args.next().ok_or("missing billing history path")?);
             continue;
@@ -323,6 +330,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     }
     if bills_path.is_some() && !reconcile_events {
         return Err("--bills requires --by-task --reconcile".into());
+    }
+    if deliveries_path.is_some() && bills_path.is_none() {
+        return Err("--deliveries requires --by-task --reconcile --bills".into());
     }
     let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
     let (calls, failures) = read_history(&config)?;
@@ -401,7 +411,12 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         if reconcile_events {
             tasks.sort_by(|a, b| a.task_run_id.cmp(&b.task_run_id));
         }
-        println!("{}", serde_json::to_string_pretty(&tasks)?);
+        if let Some(path) = deliveries_path {
+            let report = deliveries::report(&path, &tasks)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&tasks)?);
+        }
     } else {
         let report = usage_with_call_prices(&calls, &failures, &prices)?;
         println!(

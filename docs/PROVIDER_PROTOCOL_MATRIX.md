@@ -325,6 +325,56 @@ STEERBOX_TEST_INSTALLED_BIN="$(command -v steerbox)" cargo test --offline --lock
   既有路由规则仍检查能力、风险和隐私并综合评分。预算只约束单次报价，额外缓存写费和多次调用可使
   实际费用超过报价。该入口目前供宿主库调用，CLI 运行仍按显式 `model_id` 选取。
 
+### 每份验收合格交付的模型成本
+
+在项目停止写入后，使用按调用归并的账单和外部独立验收方准备的交付清单生成只读报表。
+原有选项的输出保持不变。
+
+```bash
+steerbox model-call usage "$config" --by-task --reconcile --bills call-bills.jsonl --deliveries deliveries.jsonl
+```
+
+`deliveries.jsonl` 必须是非空的严格 JSONL 文件。每个委托任务占一行，列全该委托的初次运行、
+重试、审批和子任务等所有运行 ID。以下合成清单包含两份委托，第一份经历两次运行。
+
+```jsonl
+{"schema_version":1,"delivery_id":"job-a","task_run_ids":["run-a","run-b"],"outcome":"accepted","evidence_ref":"check-a"}
+{"schema_version":1,"delivery_id":"job-b","task_run_ids":["run-c"],"outcome":"failed","evidence_ref":"check-b"}
+```
+
+`outcome` 仅允许 `accepted`、`failed`、`cancelled`、`pending`。每行必须提供非空的
+`evidence_ref` 和非空的 `task_run_ids` 列表。清单必须恰好覆盖当前项目对账中所有已归属的
+任务运行 ID。漏项、未知 ID 或重复使用交付 ID、证据标识、运行 ID 都会导致整份报表被拒绝。
+交付 ID 和证据标识使用项目的安全标识符格式，最长 128 字节，不含斜杠。仅有预取消等
+未进入调用对账的运行无法单独列入。全项目报表只适合比较任务范围和验收标准一致的样本。
+
+指定 `--deliveries` 时，输出为 JSON 对象。`tasks` 保留原任务数组，`delivery_cost` 汇总交付成本。
+假设三个运行的完整对账金额依次为 80、70、50 纳美元，失败委托的 50 纳美元也计入总额。
+两份委托中有一份验收合格，预期的 `delivery_cost` 字段如下。
+
+```json
+{
+  "outcome_source": "external",
+  "deliveries": 2,
+  "accepted": 1,
+  "failed": 1,
+  "cancelled": 0,
+  "pending": 0,
+  "complete_usd_nanos": 200,
+  "per_accepted_delivery": {"usd_nanos": 200, "divisor": 1}
+}
+```
+
+总额只累加已完整对账的任务行，包含失败和取消产生的费用。下属模型行不重复计入。
+累加溢出时拒绝生成报表。单价用总额 `usd_nanos` 除以验收合格的委托数 `divisor` 表示。
+
+- 存在无法归属到任务运行的事件、缺失事件或缺失账单等金额不完整的情况时，
+  `complete_usd_nanos` 和 `per_accepted_delivery` 均为 `null`。
+- 金额完整且仍有 `pending` 委托或验收合格数为零时，保留总额，`per_accepted_delivery` 为 `null`。
+
+调用方负责核实验收方的独立性、证据和交付结论。报表无法自动证明交付成功。
+输出不回显输入文件路径、证据标识或 `delivery_id`。查询不写入历史，也不改变授权。
+
 ## steerBox 的统一抽象
 
 统一层只承诺以下语义：

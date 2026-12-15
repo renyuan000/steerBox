@@ -747,6 +747,249 @@ mod reconcile {
             serde_json::from_slice(&output.stdout).unwrap()
         }
 
+        fn delivery_bills() -> [Value; 3] {
+            [
+                bill("a-ok", "run-a", "backup", 123),
+                bill("a-fail", "run-a", "primary", 37),
+                bill("b-ok", "run-b", "backup", 40),
+            ]
+        }
+
+        fn delivery(id: &str, runs: &[&str], outcome: &str) -> Value {
+            json!({
+                "schema_version":1, "delivery_id":format!("PRIVATE_FIXTURE-job-{id}"),
+                "task_run_ids":runs, "outcome":outcome,
+                "evidence_ref":format!("PRIVATE_FIXTURE-check-{id}")
+            })
+        }
+
+        fn delivery_query(fixture: &Fixture, bills: &[Value], deliveries: &[Value]) -> Output {
+            let bills_path = fixture.dir.path().join("PRIVATE_FIXTURE-bills.jsonl");
+            let path = fixture.dir.path().join("PRIVATE_FIXTURE-deliveries.jsonl");
+            fs::write(&bills_path, jsonl(bills)).unwrap();
+            fs::write(&path, jsonl(deliveries)).unwrap();
+            query(
+                fixture,
+                &[
+                    "--by-task",
+                    "--reconcile",
+                    "--bills",
+                    bills_path.to_str().unwrap(),
+                    "--deliveries",
+                    path.to_str().unwrap(),
+                ],
+            )
+        }
+
+        #[track_caller]
+        fn check_delivery_cost(
+            fixture: &Fixture,
+            bills: &[Value],
+            deliveries: &[Value],
+            expected: Value,
+        ) {
+            let tasks = report(fixture, bills, &[]);
+            let output = delivery_query(fixture, bills, deliveries);
+            assert!(output.status.success(), "{:?}", output.stderr);
+            let actual: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(actual, json!({"tasks":tasks, "delivery_cost":expected}));
+        }
+
+        #[test]
+        fn external_outcomes_count_failed_calls_and_failed_deliveries_once() {
+            let fixture = covered();
+            let bills = delivery_bills();
+            for (outcome, accepted, failed) in [("failed", 1, 1), ("accepted", 2, 0)] {
+                check_delivery_cost(
+                    &fixture,
+                    &bills,
+                    &[
+                        delivery("a", &["run-a"], "accepted"),
+                        delivery("b", &["run-b"], outcome),
+                    ],
+                    json!({
+                        "outcome_source":"external", "deliveries":2, "accepted":accepted,
+                        "failed":failed, "cancelled":0, "pending":0, "complete_usd_nanos":200,
+                        "per_accepted_delivery":{"usd_nanos":200, "divisor":accepted}
+                    }),
+                );
+            }
+        }
+
+        #[test]
+        fn one_accepted_delivery_spans_runs_and_requires_every_bill() {
+            let fixture = covered();
+            let bills = delivery_bills();
+            let deliveries = [delivery("a", &["run-b", "run-a"], "accepted")];
+            let mut expected = json!({
+                "outcome_source":"external", "deliveries":1, "accepted":1,
+                "failed":0, "cancelled":0, "pending":0, "complete_usd_nanos":200,
+                "per_accepted_delivery":{"usd_nanos":200, "divisor":1}
+            });
+            check_delivery_cost(&fixture, &bills, &deliveries, expected.clone());
+            expected["complete_usd_nanos"] = Value::Null;
+            expected["per_accepted_delivery"] = Value::Null;
+            let [ok, _, backup] = bills;
+            check_delivery_cost(&fixture, &[ok, backup], &deliveries, expected);
+        }
+
+        #[test]
+        fn complete_bills_cannot_replace_missing_or_unattributed_events() {
+            let missing = Fixture::new("a-fail");
+            let unattributed = covered();
+            let legacy = EventEnvelope::new(
+                "loop_run",
+                "legacy",
+                "model_call_started",
+                "old",
+                "old",
+                json!({}),
+            )
+            .unwrap();
+            EventLog::open(unattributed.config.events_path())
+                .unwrap()
+                .append(legacy)
+                .unwrap();
+            for fixture in [&missing, &unattributed] {
+                check_delivery_cost(
+                    fixture,
+                    &delivery_bills(),
+                    &[delivery("a", &["run-a", "run-b"], "accepted")],
+                    json!({
+                        "outcome_source":"external", "deliveries":1, "accepted":1,
+                        "failed":0, "cancelled":0, "pending":0, "complete_usd_nanos":null,
+                        "per_accepted_delivery":null
+                    }),
+                );
+            }
+        }
+
+        #[test]
+        fn delivery_manifest_must_include_event_only_runs_without_assuming_zero_cost() {
+            let fixture = covered();
+            let orphan = call("pending", "run-only", "primary", false);
+            event(&fixture, &orphan, "model_call_started");
+            let bills = delivery_bills();
+            let known = delivery("a", &["run-a", "run-b"], "accepted");
+            let omitted = delivery_query(&fixture, &bills, std::slice::from_ref(&known));
+            assert!(!omitted.status.success());
+            assert!(omitted.stdout.is_empty());
+            check_delivery_cost(
+                &fixture,
+                &bills,
+                &[known, delivery("b", &["run-only"], "failed")],
+                json!({
+                    "outcome_source":"external", "deliveries":2, "accepted":1,
+                    "failed":1, "cancelled":0, "pending":0, "complete_usd_nanos":null,
+                    "per_accepted_delivery":null
+                }),
+            );
+        }
+
+        #[test]
+        fn pending_or_no_accepted_delivery_keeps_total_without_unit_cost() {
+            let fixture = covered();
+            for (first, second, counts) in [
+                ("failed", "cancelled", [0, 1, 1, 0]),
+                ("accepted", "pending", [1, 0, 0, 1]),
+            ] {
+                let [accepted, failed, cancelled, pending] = counts;
+                check_delivery_cost(
+                    &fixture,
+                    &delivery_bills(),
+                    &[
+                        delivery("a", &["run-a"], first),
+                        delivery("b", &["run-b"], second),
+                    ],
+                    json!({
+                        "outcome_source":"external", "deliveries":2, "accepted":accepted,
+                        "failed":failed, "cancelled":cancelled, "pending":pending,
+                        "complete_usd_nanos":200, "per_accepted_delivery":null
+                    }),
+                );
+            }
+        }
+
+        #[test]
+        fn deliveries_require_exact_run_coverage_and_unique_external_evidence() {
+            let fixture = covered();
+            let a = delivery("a", &["run-a"], "accepted");
+            let b = delivery("b", &["run-b"], "failed");
+            let mut invalid = vec![
+                vec![],
+                vec![a.clone()],
+                vec![a.clone(), delivery("b", &["run-a", "run-b"], "failed")],
+                vec![delivery("a", &["run-a", "run-a", "run-b"], "accepted")],
+                vec![a.clone(), delivery("b", &["run-b", "unknown"], "failed")],
+                vec![a.clone(), b.clone(), delivery("c", &[], "pending")],
+            ];
+            for key in ["delivery_id", "evidence_ref"] {
+                let mut duplicate = b.clone();
+                duplicate[key] = a[key].clone();
+                invalid.push(vec![a.clone(), duplicate]);
+            }
+            for (key, value) in [
+                ("evidence_ref", json!("")),
+                ("outcome", json!("success")),
+                ("schema_version", json!(2)),
+                ("unknown", json!(true)),
+            ] {
+                let mut bad = b.clone();
+                bad[key] = value;
+                invalid.push(vec![a.clone(), bad]);
+            }
+            for deliveries in invalid {
+                let output = delivery_query(&fixture, &delivery_bills(), &deliveries);
+                assert!(!output.status.success());
+                assert!(output.stdout.is_empty());
+            }
+        }
+
+        #[test]
+        fn deliveries_require_a_single_manifest_and_reconciled_bills() {
+            let fixture = covered();
+            let bills = fixture.dir.path().join("PRIVATE_FIXTURE-bills.jsonl");
+            let manifest = fixture.dir.path().join("PRIVATE_FIXTURE-deliveries.jsonl");
+            let valid = [delivery("a", &["run-a", "run-b"], "accepted")];
+            assert!(delivery_query(&fixture, &delivery_bills(), &valid)
+                .status
+                .success());
+            let path = manifest.to_str().unwrap();
+            let base = [
+                "--by-task",
+                "--reconcile",
+                "--bills",
+                bills.to_str().unwrap(),
+            ];
+            reject(
+                &fixture,
+                &["--by-task", "--reconcile", "--deliveries", path],
+            );
+            reject(&fixture, &[&base[..], &["--deliveries"]].concat());
+            let args = [&base[..], &["--deliveries", path]].concat();
+            reject(&fixture, &[&args[..], &["--deliveries", path]].concat());
+            fs::write(&manifest, format!("{}\n", jsonl(&valid))).unwrap();
+            reject(&fixture, &args);
+        }
+
+        #[test]
+        fn delivery_sum_rejects_overflow_across_individually_valid_tasks() {
+            let fixture = covered();
+            let bills = [
+                bill("a-ok", "run-a", "backup", u64::MAX),
+                bill("a-fail", "run-a", "primary", 0),
+                bill("b-ok", "run-b", "backup", 1),
+            ];
+            assert_eq!(report(&fixture, &bills, &[]).len(), 2);
+            let deliveries = [
+                delivery("a", &["run-a"], "accepted"),
+                delivery("b", &["run-b"], "failed"),
+            ];
+            let output = delivery_query(&fixture, &bills, &deliveries);
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+        }
+
         fn model(task: &Value, name: &str) -> Value {
             let models = task["models"].as_array().unwrap();
             let expected = identity(name);
