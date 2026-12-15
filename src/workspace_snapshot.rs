@@ -163,7 +163,7 @@ impl WorkspaceSnapshotStore {
     ) -> Result<SnapshotMetadata, SnapshotError> {
         supported_platform()?;
         validate_id(snapshot_id)?;
-        validate_goal_identity(goal)?;
+        validate_goal_identity(&goal.project_id, &goal.goal_id)?;
         let binding = checked_workspace(workspace)?;
         let relative = scoped_path(goal, relative_path)?;
         let target =
@@ -232,9 +232,36 @@ impl WorkspaceSnapshotStore {
         expected_after_hash: &str,
     ) -> Result<PreparedSnapshotRestore, SnapshotError> {
         validate_content_hash(expected_after_hash)?;
+        let record = self.read_bound(workspace, &goal.project_id, &goal.goal_id, snapshot_id)?;
+        let binding = record.workspace_binding;
+        let relative = record.metadata.relative_path;
+        if !goal.is_within_scope(&relative) {
+            return Err(SnapshotError::InvalidPath);
+        }
+        let target =
+            checked_existing_file(&binding, &relative).map_err(|_| SnapshotError::InvalidPath)?;
+        let current = read_text(&target, MAX_SNAPSHOT_BYTES, false)?;
+        if content_hash(current.as_bytes()) != expected_after_hash {
+            return Err(SnapshotError::CurrentHashMismatch);
+        }
+        Ok(PreparedSnapshotRestore {
+            workspace: binding,
+            relative_path: relative,
+            current,
+            replacement: record.contents,
+        })
+    }
+
+    fn read_bound(
+        &self,
+        workspace: &Path,
+        project_id: &str,
+        goal_id: &str,
+        snapshot_id: &str,
+    ) -> Result<SnapshotRecord, SnapshotError> {
         supported_platform()?;
         validate_id(snapshot_id)?;
-        validate_goal_identity(goal)?;
+        validate_goal_identity(project_id, goal_id)?;
         let binding = checked_workspace(workspace)?;
         let root = self.checked_root(&binding, snapshot_id, false)?;
         // Keep the existing static-symlink error category; the following open
@@ -252,28 +279,37 @@ impl WorkspaceSnapshotStore {
         {
             return Err(SnapshotError::InvalidRecord);
         }
-        if metadata.project_id != goal.project_id
-            || metadata.goal_id != goal.goal_id
+        if metadata.project_id != project_id
+            || metadata.goal_id != goal_id
             || record.workspace_binding != binding
         {
             return Err(SnapshotError::BindingMismatch);
         }
-        let relative = scoped_path(goal, &metadata.relative_path)?;
+        let relative = markdown_path(&metadata.relative_path)?;
         if relative != metadata.relative_path {
             return Err(SnapshotError::InvalidRecord);
         }
-        let target =
-            checked_existing_file(&binding, &relative).map_err(|_| SnapshotError::InvalidPath)?;
-        let current = read_text(&target, MAX_SNAPSHOT_BYTES, false)?;
-        if content_hash(current.as_bytes()) != expected_after_hash {
-            return Err(SnapshotError::CurrentHashMismatch);
+        Ok(record)
+    }
+
+    pub(crate) fn verify_checkpoint(
+        &self,
+        workspace: &Path,
+        project_id: &str,
+        goal_id: &str,
+        snapshot_id: &str,
+        relative: &str,
+        before: &str,
+    ) -> Result<(), SnapshotError> {
+        let record = self.read_bound(workspace, project_id, goal_id, snapshot_id)?;
+        // Capture normalizes the file name, but the checkpoint hashes its original spelling.
+        if record.metadata.relative_path != markdown_path(relative)?
+            || !crate::workspace_read::workspace_content_hash(relative, record.contents.as_bytes())
+                .eq_ignore_ascii_case(before)
+        {
+            return Err(SnapshotError::BindingMismatch);
         }
-        Ok(PreparedSnapshotRestore {
-            workspace: binding,
-            relative_path: relative,
-            current,
-            replacement: record.contents,
-        })
+        Ok(())
     }
 
     pub(crate) fn restore_prepared(
@@ -340,8 +376,8 @@ fn validate_id(id: &str) -> Result<(), SnapshotError> {
     Ok(())
 }
 
-fn validate_goal_identity(goal: &GoalContract) -> Result<(), SnapshotError> {
-    for id in [&goal.project_id, &goal.goal_id] {
+fn validate_goal_identity(project_id: &str, goal_id: &str) -> Result<(), SnapshotError> {
+    for id in [project_id, goal_id] {
         if id.is_empty() || id.len() > MAX_IDENTITY_BYTES || id.chars().any(char::is_control) {
             return Err(SnapshotError::InvalidIdentity);
         }
@@ -350,13 +386,19 @@ fn validate_goal_identity(goal: &GoalContract) -> Result<(), SnapshotError> {
 }
 
 fn scoped_path(goal: &GoalContract, path: &str) -> Result<String, SnapshotError> {
+    let relative = markdown_path(path)?;
+    if !goal.is_within_scope(&relative) {
+        return Err(SnapshotError::InvalidPath);
+    }
+    Ok(relative)
+}
+
+fn markdown_path(path: &str) -> Result<String, SnapshotError> {
     if path.len() > MAX_PATH_BYTES || path.chars().any(char::is_control) {
         return Err(SnapshotError::InvalidPath);
     }
     let relative = safe_relative_path(path).ok_or(SnapshotError::InvalidPath)?;
-    if !goal.is_within_scope(&relative)
-        || (!relative.ends_with(".md") && !relative.ends_with(".markdown"))
-    {
+    if !relative.ends_with(".md") && !relative.ends_with(".markdown") {
         return Err(SnapshotError::InvalidPath);
     }
     Ok(relative)

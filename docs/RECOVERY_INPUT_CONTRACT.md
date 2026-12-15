@@ -19,8 +19,9 @@ configuration, credentials, endpoint, ApprovalStore or reusable authority.
 
 Entry points are `ReadOnlyLoopController::capture_recovery_input`,
 `RecoveryInput::persist_new`, `RecoveryInput::load` and `RecoveryInput::assess`.
-There is no capture timer, automatic startup reload, recovery CLI or resumed
-controller constructor. Existing runs do not begin saving private inputs by default.
+There is no capture timer, automatic startup reload or resumed controller
+constructor. The comparison CLI below does not load or resume a controller.
+Existing runs do not begin saving private inputs by default.
 
 ## Source boundaries
 
@@ -106,7 +107,7 @@ assessment reports `inconsistent_state`. Persistence success means a confirmed
 private save, not a successful recovery assessment. Nonempty auxiliary audits,
 even completed ones, report `audit_reconciliation_required` until joins exist.
 
-Absent capabilities include workspace snapshot bindings, command/approval cursor
+Absent capabilities in assessment include snapshot body checks, command/approval cursor
 reconciliation, scheduler recovery and a consistent multi-store commit protocol.
 Matching inputs alone cannot prove that repeating an external effect is safe.
 
@@ -133,6 +134,25 @@ The JSON report always carries `resume_authorized: false`. Use the result as
 content evidence alongside the event and side-effect logs. A match establishes
 byte correspondence in the supplied workspace. Authorship, verification and
 approval still require separate evidence.
+
+To check the pre-write snapshot as well, append both options in this order:
+
+```text
+--snapshot-root <absolute-directory> --project-id <id>
+```
+
+Supply the private snapshot directory outside the workspace. The selected
+checkpoint must reference exactly one snapshot after its mutation reference.
+The command checks the snapshot ID, project, goal, workspace, relative path,
+byte length and raw SHA-256, then hashes the stored bytes **with the path**
+against the checkpoint's before hash. Missing or invalid evidence fails the
+command without printing the body or falling back to file-only comparison.
+
+Only this mode adds `snapshot_verified: true` on success. It describes the
+original bytes, not the current file: `conflict`, `uncertain` and legacy
+`manual_intervention` remain possible. No event log is consulted to establish
+capture provenance. Neither mode writes files, authorizes replay or restores
+the snapshot.
 
 ### Recovery-input regression
 

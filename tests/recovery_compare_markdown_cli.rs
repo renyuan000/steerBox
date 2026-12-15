@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
 
 #[test]
 fn fresh_cli_compares_expected_content_without_mutating_sources() {
@@ -77,8 +77,11 @@ fn fresh_cli_compares_expected_content_without_mutating_sources() {
     assert!(!run("README.txt").status.success());
 }
 
-#[test]
-fn compare_accepts_controller_checkpoint_for_long_markdown_extension() {
+const RELATIVE: &str = "README.markdown";
+const BEFORE: &str = "private-original-body";
+const AFTER: &str = "private-edited-body";
+
+fn controller_edit(root: &Path, snapshot_root: Option<&Path>, relative: &str) {
     use steerbox::domain::{GoalContract, LoopBudget};
     use steerbox::event_log::EventLog;
     use steerbox::loop_controller::ReadOnlyLoopController;
@@ -88,12 +91,9 @@ fn compare_accepts_controller_checkpoint_for_long_markdown_extension() {
     use steerbox::tool_executor::{ReadOnlyToolExecutor, WorkspaceToolExecutor};
     use steerbox::tool_registry::ToolRegistry;
 
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let relative = "README.markdown";
     let target = root.join(relative);
     let log = root.join("checkpoints.jsonl");
-    fs::write(&target, "before").unwrap();
+    fs::write(&target, BEFORE).unwrap();
     let mut controller = ReadOnlyLoopController::start(
         EventLog::open(root.join("events.jsonl")).unwrap(),
         GoalContract::new(
@@ -112,11 +112,14 @@ fn compare_accepts_controller_checkpoint_for_long_markdown_extension() {
     .with_tool_call_store(ToolCallRecordStore::open(root.join("tool-calls.jsonl")).unwrap())
     .with_checkpoint_store(&log)
     .with_audit_stores(root.join("traces.jsonl"), root.join("side-effects.jsonl"));
+    if let Some(snapshots) = snapshot_root {
+        controller = controller.with_snapshot_store(snapshots);
+    }
     let action = ModelActionEnvelope {
         schema_version: steerbox::model_contracts::MODEL_ACTION_SCHEMA_VERSION,
         action_id: "edit".into(),
         tool_id: "edit_markdown".into(),
-        parameters: json!({"path": relative, "expected": "before", "replacement": "after"}),
+        parameters: json!({"path": relative, "expected": BEFORE, "replacement": AFTER}),
         path_scope: ActionPathScope {
             root: root.display().to_string(),
             allowed_paths: vec![relative.into()],
@@ -138,22 +141,172 @@ fn compare_accepts_controller_checkpoint_for_long_markdown_extension() {
             true,
         )
         .unwrap();
-    assert_eq!(fs::read(&target).unwrap(), b"after");
-    let history = fs::read(&log).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+    assert_eq!(fs::read(&target).unwrap(), AFTER.as_bytes());
+}
+
+fn compare_command(root: &Path, relative: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+    command
         .env_clear()
         .args(["recovery", "compare-markdown"])
-        .arg(&log)
+        .arg(root.join("checkpoints.jsonl"))
         .args(["loop", "step"])
         .arg(root)
-        .arg(relative)
-        .output()
-        .unwrap();
+        .arg(relative);
+    command
+}
+
+#[test]
+fn compare_accepts_controller_checkpoint_for_long_markdown_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    controller_edit(root, None, RELATIVE);
+    let log = root.join("checkpoints.jsonl");
+    let history = fs::read(&log).unwrap();
+    let output = compare_command(root, RELATIVE).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
         json!({"content_match": "matches_expected_unverified", "resume_authorized": false})
     );
     assert_eq!(fs::read(&log).unwrap(), history);
-    assert_eq!(fs::read(&target).unwrap(), b"after");
+    assert_eq!(fs::read(root.join(RELATIVE)).unwrap(), AFTER.as_bytes());
+}
+
+#[test]
+fn compare_verifies_only_explicit_checkpoint_snapshot_without_mutation_or_disclosure() {
+    const FORGED: &str = "private-tampered-body";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    let snapshots = dir.path().join("snapshots");
+    fs::create_dir(&root).unwrap();
+    controller_edit(&root, Some(&snapshots), RELATIVE);
+    let log = root.join("checkpoints.jsonl");
+    let history = fs::read(&log).unwrap();
+    let checkpoint = steerbox::audit_store::CheckpointStore::open(&log)
+        .read_all()
+        .unwrap()
+        .into_iter()
+        .find(|cp| cp.loop_run_id == "loop" && cp.checkpoint_id == "step:checkpoint:before-write")
+        .unwrap();
+    let id = checkpoint
+        .side_effect_refs
+        .iter()
+        .find_map(|r| r.strip_prefix("snapshot:"))
+        .unwrap();
+    let snapshot = snapshots.join(format!("{id}.json"));
+    let original = fs::read(&snapshot).unwrap();
+    let run = |options: &[&str]| {
+        let prior = fs::read(&snapshot).ok();
+        let output = compare_command(&root, RELATIVE)
+            .args(options)
+            .output()
+            .unwrap();
+        assert_eq!(fs::read(&log).unwrap(), history);
+        assert_eq!(fs::read(root.join(RELATIVE)).unwrap(), AFTER.as_bytes());
+        assert_eq!(fs::read(&snapshot).ok(), prior);
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for body in [BEFORE, AFTER, FORGED] {
+                assert!(!text.contains(body), "CLI disclosed Markdown content");
+            }
+        }
+        output
+    };
+    let reject = |options: &[&str]| {
+        let output = run(options);
+        assert!(
+            output.status.code().is_some_and(|code| code != 0),
+            "{options:?}"
+        );
+        assert!(output.stdout.is_empty(), "{options:?}");
+    };
+    let path = snapshots.to_str().unwrap();
+    let options = ["--snapshot-root", path, "--project-id", "project"];
+    let mut expected = json!({
+        "content_match": "matches_expected_unverified",
+        "resume_authorized": false
+    });
+    for args in [&[][..], &options[..]] {
+        if !args.is_empty() {
+            expected["snapshot_verified"] = true.into();
+        }
+        let output = run(args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
+        );
+    }
+
+    reject(&["--snapshot-root", path, "--project-id", "other"]);
+    reject(&["--snapshot-root", path]);
+    reject(&["--project-id", "project"]);
+    reject(&["--snapshot-root", "relative", "--project-id", "project"]);
+    reject(&["--snapshot-root", path, "--project-id", ""]);
+    reject(&["--snapshot-root", path, "--project-id", "--unknown"]);
+    reject(&["--snapshot-root", path, "--project-id", "project", "extra"]);
+
+    let detached = dir.path().join("detached.json");
+    fs::rename(&snapshot, &detached).unwrap();
+    reject(&options);
+    assert!(!snapshot.try_exists().unwrap());
+    fs::rename(&detached, &snapshot).unwrap();
+
+    let mut record: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(record["contents"], BEFORE);
+    for (field, wrong) in [("goal_id", "another-goal"), ("relative_path", "another.md")] {
+        let mut mismatched = record.clone();
+        mismatched["metadata"][field] = wrong.into();
+        fs::write(&snapshot, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+        reject(&options);
+    }
+    let mut moved = record.clone();
+    moved["workspace_binding"] = json!(dir.path());
+    fs::write(&snapshot, serde_json::to_vec(&moved).unwrap()).unwrap();
+    reject(&options);
+    let mut duplicate = String::from_utf8(original.clone()).unwrap();
+    duplicate.insert_str(1, r#""contents":"private-original-body","#);
+    fs::write(&snapshot, duplicate).unwrap();
+    reject(&options);
+
+    assert_eq!(FORGED.len(), BEFORE.len());
+    record["contents"] = FORGED.into();
+    fs::write(&snapshot, serde_json::to_vec(&record).unwrap()).unwrap();
+    reject(&options);
+
+    // The internal digest now agrees, but the checkpoint still binds the original bytes.
+    record["metadata"]["before_hash"] =
+        format!("sha256:{:x}", Sha256::digest(FORGED.as_bytes())).into();
+    fs::write(&snapshot, serde_json::to_vec(&record).unwrap()).unwrap();
+    reject(&options);
+}
+
+fn compare_snapshot_path(relative: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    let snapshots = dir.path().join("snapshots");
+    fs::create_dir_all(root.join("docs")).unwrap();
+    controller_edit(&root, Some(&snapshots), relative);
+    let output = compare_command(&root, relative)
+        .arg("--snapshot-root")
+        .arg(&snapshots)
+        .args(["--project-id", "project"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"content_match": "matches_expected_unverified", "snapshot_verified": true, "resume_authorized": false})
+    );
+}
+
+#[test]
+fn snapshot_hash_preserves_the_checkpoint_path_spelling() {
+    compare_snapshot_path("docs/./README.md");
+}
+
+#[test]
+fn snapshot_accepts_controller_markdown_dotfile() {
+    compare_snapshot_path(".md");
 }

@@ -26,6 +26,39 @@ pub fn compare(
     workspace: &Path,
     relative: &str,
 ) -> Result<ContentMatch, RecoveryInputError> {
+    compare_inner(checkpoints, loop_id, step_id, workspace, relative, None)
+}
+
+pub fn compare_with_snapshot(
+    checkpoints: &Path,
+    loop_id: &str,
+    step_id: &str,
+    workspace: &Path,
+    relative: &str,
+    root: &Path,
+    project: &str,
+) -> Result<ContentMatch, RecoveryInputError> {
+    if !root.is_absolute() || project.trim().is_empty() {
+        return Err(RecoveryInputError::InvalidRecord);
+    }
+    compare_inner(
+        checkpoints,
+        loop_id,
+        step_id,
+        workspace,
+        relative,
+        Some((root, project)),
+    )
+}
+
+fn compare_inner(
+    checkpoints: &Path,
+    loop_id: &str,
+    step_id: &str,
+    workspace: &Path,
+    relative: &str,
+    snapshot: Option<(&Path, &str)>,
+) -> Result<ContentMatch, RecoveryInputError> {
     let invalid = RecoveryInputError::InvalidRecord;
     let target = Path::new(relative);
     if loop_id.trim().is_empty()
@@ -34,9 +67,11 @@ pub fn compare(
         || !target
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
-        || !target
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext == "markdown")
+        || !(relative.ends_with(".md")
+            || relative.ends_with(".markdown")
+            || target
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md")))
     {
         return Err(invalid);
     }
@@ -63,17 +98,30 @@ pub fn compare(
     {
         return Err(invalid);
     }
-    let Some(expected) = record.expected_after_hash else {
+    if snapshot.is_none() && record.expected_after_hash.is_none() {
         return Ok(ContentMatch::ManualIntervention);
-    };
+    }
     let before = cp
         .diff_boundary
         .strip_prefix("before=")
         .and_then(|value| value.strip_suffix(";after=pending"))
         .ok_or(RecoveryInputError::InvalidRecord)?;
-    for hash in [before, &expected] {
-        validate_content_hash(hash).map_err(|_| RecoveryInputError::InvalidRecord)?;
+    validate_content_hash(before).map_err(|_| RecoveryInputError::InvalidRecord)?;
+    if let Some((root, project)) = snapshot {
+        let [_, reference] = cp.side_effect_refs.as_slice() else {
+            return Err(invalid);
+        };
+        let id = reference
+            .strip_prefix("snapshot:")
+            .ok_or(RecoveryInputError::InvalidRecord)?;
+        crate::workspace_snapshot::WorkspaceSnapshotStore::open(root)
+            .verify_checkpoint(workspace, project, &cp.goal_id, id, relative, before)
+            .map_err(|_| RecoveryInputError::UnsafeOrUnavailable)?;
     }
+    let Some(expected) = record.expected_after_hash else {
+        return Ok(ContentMatch::ManualIntervention);
+    };
+    validate_content_hash(&expected).map_err(|_| RecoveryInputError::InvalidRecord)?;
     let Ok(actual) = workspace_file_hash(workspace, relative) else {
         return Ok(ContentMatch::Uncertain);
     };

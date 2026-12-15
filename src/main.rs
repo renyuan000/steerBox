@@ -1116,7 +1116,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  steerbox recovery rebuild-state <config> --apply");
     eprintln!("  steerbox recovery inspect <events.jsonl> [--state <state.json>] [--tools <tools.jsonl>] [--side-effects <side-effects.jsonl>]");
-    eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative-path>");
+    eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative-path> [--snapshot-root <absolute-directory> --project-id <id>]");
     eprintln!("  steerbox init <project_ref> [--template <config.json>]");
     eprintln!(
         "  steerbox config import-profile <config.json> --template <template.json> --model <id>"

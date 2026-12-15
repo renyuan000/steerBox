@@ -19,18 +19,36 @@ impl fmt::Display for FindingsReported {
 impl Error for FindingsReported {}
 
 pub(super) fn compare_markdown(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
-    let args: Vec<_> = args.take(6).collect();
-    let [checkpoints, loop_id, step_id, workspace, relative] = args.as_slice() else {
+    use steerbox::recovery_input::markdown::{compare, compare_with_snapshot};
+    let args: Vec<_> = args.take(10).collect();
+    let [checkpoints, loop_id, step_id, workspace, relative, options @ ..] = args.as_slice() else {
         return Err("invalid recovery compare-markdown arguments".into());
     };
-    let status = steerbox::recovery_input::markdown::compare(
-        Path::new(checkpoints),
-        loop_id,
-        step_id,
-        Path::new(workspace),
-        relative,
-    )?;
-    let report = serde_json::json!({"content_match": status, "resume_authorized": false});
+    let checkpoints = Path::new(checkpoints);
+    let workspace = Path::new(workspace);
+    let status = match options {
+        [] => compare(checkpoints, loop_id, step_id, workspace, relative)?,
+        [flag, root, project_flag, project]
+            if flag == "--snapshot-root"
+                && project_flag == "--project-id"
+                && !project.starts_with("--") =>
+        {
+            compare_with_snapshot(
+                checkpoints,
+                loop_id,
+                step_id,
+                workspace,
+                relative,
+                Path::new(root),
+                project,
+            )?
+        }
+        _ => return Err("invalid recovery compare-markdown arguments".into()),
+    };
+    let mut report = serde_json::json!({"content_match": status, "resume_authorized": false});
+    if !options.is_empty() {
+        report["snapshot_verified"] = true.into();
+    }
     writeln!(io::stdout().lock(), "{report}")?;
     Ok(())
 }
