@@ -2953,6 +2953,10 @@ fn resolved_model_loop_runs_only_after_verified_action_and_stops_on_completion()
     );
     assert_eq!(outcome.iterations, 2);
     assert_eq!(sends.lock().expect("sequence send capture lock").len(), 2);
+    assert_eq!(
+        controller.task_run().attempts[0].verification_status,
+        "passed"
+    );
     let records = ModelCallStore::open(directory.model_calls())
         .expect("model call store reopens")
         .read_all()
@@ -4900,6 +4904,11 @@ fn resolved_action_verification_failure_is_recorded_before_step_failure() {
     assert!(!events
         .iter()
         .any(|event| event.event_type == "model_call_verification_failed"));
+    controller.complete().unwrap();
+    assert_eq!(
+        controller.task_run().attempts[0].verification_status,
+        "failed"
+    );
     assert!(!events
         .iter()
         .any(|event| event.event_type == "model_call_completed"));

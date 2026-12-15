@@ -276,6 +276,8 @@ pub struct ReadOnlyLoopController {
     goal_revision: GoalRevision,
     plan_binding: Option<PlanRevisionBinding>,
     plan_execution: Option<PlanExecutionState>,
+    // A summary may follow a check. Child attempts cannot inherit its verdict.
+    last_verification: Option<(String, &'static str)>,
     markdown_plan_target: Option<(std::path::PathBuf, String)>,
     markdown_plan_hash: Option<String>,
     last_recorded_stop_condition: Option<String>,
@@ -523,6 +525,7 @@ impl ReadOnlyLoopController {
             progress_sink: None,
             command_inbox: None,
             plan_execution: None,
+            last_verification: None,
             markdown_plan_target: None,
             markdown_plan_hash: None,
             last_recorded_stop_condition: None,
@@ -1161,7 +1164,10 @@ impl ReadOnlyLoopController {
                     request_id: approval.approval_request_id.clone(),
                 })?;
         let result = match store.consume(&record.request) {
-            Ok(true) => snapshot_store.restore_prepared(&self.goal, prepared),
+            Ok(true) => {
+                self.last_verification = None;
+                snapshot_store.restore_prepared(&self.goal, prepared)
+            }
             Ok(false) => {
                 append_restore_ledger(
                     &ledger,
@@ -1506,6 +1512,14 @@ impl ReadOnlyLoopController {
         Ok(step)
     }
 
+    fn record_attempt_verification(&mut self, status: &'static str) {
+        self.last_verification = self
+            .task_run
+            .current_attempt_id
+            .clone()
+            .map(|id| (id, status));
+    }
+
     pub fn complete(&mut self) -> Result<LoopRun, LoopControllerError> {
         self.prepare_action()?;
         if let Some(plan) = &self.plan_execution {
@@ -1522,11 +1536,16 @@ impl ReadOnlyLoopController {
             .attempt(&attempt_id)
             .map(|attempt| attempt.evidence_refs.clone())
             .unwrap_or_default();
+        let verification_status = self
+            .last_verification
+            .as_ref()
+            .filter(|(id, _)| id == &attempt_id)
+            .map_or("not_run", |(_, status)| *status);
         self.finish_task_run(
             &attempt_id,
             AttemptStatus::Succeeded,
             TaskRunStatus::Succeeded,
-            "passed",
+            verification_status,
             Vec::new(),
             evidence_refs,
         )?;
@@ -4356,6 +4375,9 @@ impl ReadOnlyLoopController {
         ) {
             Ok(output) => output,
             Err(error) => {
+                if progress.is_some() {
+                    self.record_attempt_verification("failed");
+                }
                 let failure_event_id = format!("{step_id}:tool_failed");
                 let evidence_id = self
                     .event_log
@@ -4495,6 +4517,7 @@ impl ReadOnlyLoopController {
         progress: &mut WorkspaceActionProgress,
     ) -> Result<ToolCallOutput, LoopControllerError> {
         self.prepare_action()?;
+        self.last_verification = None;
         action.validate()?;
         let recipe_ref = tool_recipe_ref(registry, &action.tool_id);
         workspace_executor
@@ -4946,6 +4969,7 @@ impl ReadOnlyLoopController {
             }
         };
         if let Err(failure) = check_markdown_links(&verification_output.result) {
+            self.record_attempt_verification("failed");
             // Keep the original verification error and recovery evidence even
             // when the failure allowance is exhausted.
             if enforce_budget && self.budget.consume_verification_failure().is_ok() {
@@ -5040,6 +5064,7 @@ impl ReadOnlyLoopController {
                 "verification_sequence": progress.verification_sequence,
             }),
         )?;
+        self.record_attempt_verification("passed");
         Ok(ToolCallOutput {
             summary: format!(
                 "workspace edit completed; verification: {}",
@@ -5058,6 +5083,7 @@ impl ReadOnlyLoopController {
         action: &ModelActionEnvelope,
         step_id: impl Into<String>,
     ) -> Result<ModelActionExecution, ModelActionFailure> {
+        self.last_verification = None;
         if let Err(error) = action.validate() {
             return Err(ModelActionFailure {
                 error: error.into(),
@@ -5123,7 +5149,8 @@ impl ReadOnlyLoopController {
                 verification_started: false,
             });
         }
-        let verification_output = match self.execute_read_only_tool(
+        let mut progress = WorkspaceActionProgress::default();
+        let verification_output = match self.execute_read_only_tool_recorded(
             registry,
             gate,
             executor,
@@ -5133,13 +5160,15 @@ impl ReadOnlyLoopController {
                 arguments: verification_action.parameters.clone(),
             },
             format!("{step_id}:verification"),
+            Some((&mut progress, false)),
+            None,
         ) {
             Ok(output) => output,
             Err(error) => {
                 return Err(ModelActionFailure {
                     error,
                     attempted_tool_calls: 2,
-                    verification_started: true,
+                    verification_started: progress.verification_started,
                 })
             }
         };
@@ -5147,6 +5176,7 @@ impl ReadOnlyLoopController {
             .get(&verification_action.tool_id)
             .and_then(|profile| profile.recipe_ref.as_deref());
         if !read_only_verification_passed(verifier_recipe, &verification_output.result) {
+            self.record_attempt_verification("failed");
             return Err(ModelActionFailure {
                 error: LoopControllerError::ReadOnlyVerificationFailed,
                 attempted_tool_calls: 2,
@@ -5168,6 +5198,7 @@ impl ReadOnlyLoopController {
                 verification_started: true,
             });
         }
+        self.record_attempt_verification("passed");
         Ok(ModelActionExecution {
             action_id: action.action_id.clone(),
             tool_id: action.tool_id.clone(),
@@ -5526,6 +5557,7 @@ impl ReadOnlyLoopController {
             }),
         )?;
         self.plan_binding = Some(binding);
+        self.last_verification = None;
         self.plan_execution = Some(execution);
         self.plan_execution
             .as_ref()
@@ -5602,6 +5634,7 @@ impl ReadOnlyLoopController {
         )?;
         self.goal = goal;
         self.goal_revision = revision;
+        self.last_verification = None;
         self.plan_binding = Some(binding);
         self.markdown_plan_hash = None;
         self.budget = budget;
@@ -5733,6 +5766,9 @@ impl ReadOnlyLoopController {
         )?;
         if expected_hash.is_some() {
             self.markdown_plan_hash = expected_hash;
+        }
+        if next_stage == PlanExecutionStage::Completed && verification_sequence.is_some() {
+            self.record_attempt_verification("passed");
         }
         self.plan_execution = Some(execution_snapshot);
         self.plan_execution

@@ -807,6 +807,112 @@ fn retryable_routed_failure_uses_declared_fallback_and_records_switch() {
 }
 
 #[test]
+fn summary_only_fallback_does_not_inherit_parent_verification() {
+    use steerbox::model_contracts::{
+        ActionPathScope, ModelActionEnvelope, VerificationContract, MODEL_ACTION_SCHEMA_VERSION,
+    };
+    use steerbox::policy_gate::PolicyGate;
+    use steerbox::tool_executor::ReadOnlyToolExecutor;
+    use steerbox::tool_registry::ToolRegistry;
+
+    let directory = TestDirectory::new();
+    let events_path = directory.join("events.jsonl");
+    let workspace = directory.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("README.md"), "[self](README.md)\n").unwrap();
+    let mut controller = fallback_controller(&events_path, LoopBudget::new(4, 2, 2, 2, 0, 4, 2, 2));
+    let action = ModelActionEnvelope {
+        schema_version: MODEL_ACTION_SCHEMA_VERSION,
+        action_id: "check-readme".into(),
+        tool_id: "read_file".into(),
+        parameters: json!({"path": "README.md"}),
+        path_scope: ActionPathScope {
+            root: workspace.display().to_string(),
+            allowed_paths: vec!["README.md".into()],
+        },
+        verification: VerificationContract {
+            verifier_tool_id: "markdown_link_check".into(),
+            parameters: json!({"path": "README.md"}),
+        },
+    };
+    controller
+        .execute_model_action(
+            &ToolRegistry::baseline().unwrap(),
+            &PolicyGate::new(),
+            &ReadOnlyToolExecutor,
+            &workspace,
+            &action,
+            "step-check",
+        )
+        .expect("parent reads and verifies the local Markdown file");
+
+    let registry = fallback_registry();
+    let router = ModelRouter::new(&registry, fallback_profiles()).unwrap();
+    let mut adapters = ModelAdapterRegistry::default();
+    adapters
+        .register(
+            "fixture-model",
+            Box::new(RetryableAdapter {
+                calls: Arc::new(AtomicUsize::new(0)),
+                class: ProviderErrorClass::RateLimit,
+            }),
+        )
+        .unwrap();
+    adapters
+        .register(
+            "backup-model",
+            Box::new(LocalFixtureModelAdapter::new(
+                ModelDecision::CompleteLoop,
+                "summary only",
+            )),
+        )
+        .unwrap();
+    assert_eq!(
+        controller
+            .run_routed_model_step(&router, &adapters, route_request(), "step-routing", "ready")
+            .unwrap(),
+        ModelDecision::CompleteLoop
+    );
+
+    let run = controller.task_run();
+    assert_eq!(run.status, TaskRunStatus::Succeeded);
+    let [parent, child] = run.attempts.as_slice() else {
+        panic!("expected exactly one fallback");
+    };
+    assert_eq!(parent.status, AttemptStatus::Failed);
+    assert_eq!(child.parent_attempt_id.as_ref(), Some(&parent.attempt_id));
+    assert_eq!(child.reason, AttemptReason::Fallback);
+    assert_eq!(child.status, AttemptStatus::Succeeded);
+
+    let events = read_events(&events_path);
+    let mut parent_events = events
+        .iter()
+        .filter(|event| event.attempt_id.as_ref() == Some(&parent.attempt_id));
+    assert!(parent_events.any(|event| {
+        event.event_type == "model_action_verified"
+            && event.payload["verifier_tool_id"] == "markdown_link_check"
+    }));
+    assert!(parent_events.any(|event| event.event_type == "model_call_failed"));
+    let child_events = events
+        .iter()
+        .filter(|event| event.attempt_id.as_ref() == Some(&child.attempt_id));
+    assert!(child_events.clone().any(|event| {
+        event.event_type == "model_route_fallback"
+            && event.payload["from_model"] == "fixture-model"
+            && event.payload["to_model"] == "backup-model"
+            && event.payload["reason"] == "retryable_model_failure"
+    }));
+    assert!(child_events.clone().any(|event| {
+        event.event_type == "model_call_completed" && event.payload["summary"] == "summary only"
+    }));
+    for event in child_events {
+        assert!(!event.event_type.starts_with("model_action_"));
+        assert!(!event.event_type.starts_with("tool_call_"));
+    }
+    assert_eq!(child.verification_status, "not_run");
+}
+
+#[test]
 fn retryable_fallback_chain_is_finite_and_next_loop_step_hits_no_progress_guard() {
     let directory = TestDirectory::new();
     let events_path = directory.join("events.jsonl");

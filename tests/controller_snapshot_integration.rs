@@ -483,6 +483,16 @@ fn opt_in_controller_edit_captures_snapshot_before_mutation_and_explicit_restore
     );
 }
 
+#[test]
+fn restored_workspace_cannot_claim_verification_of_the_replaced_edit() {
+    let (_fixture, mut controller) = completed_restore_for_recovery();
+    controller.complete().unwrap();
+    assert_eq!(
+        controller.task_run().attempts[0].verification_status,
+        "not_run"
+    );
+}
+
 fn completed_restore_for_recovery() -> (Fixture, ReadOnlyLoopController) {
     let fixture = Fixture::new();
     let mut controller = fixture.controller();

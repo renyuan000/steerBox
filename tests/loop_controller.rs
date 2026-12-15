@@ -299,6 +299,10 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
         .iter()
         .any(|reference| reference.contains("plan_execution")));
     controller.complete().expect("verified plan can finish");
+    assert_eq!(
+        controller.task_run().attempts[0].verification_status,
+        "passed"
+    );
 }
 
 #[test]
@@ -1370,6 +1374,25 @@ fn controller_executes_model_action_through_policy_and_verification() {
     assert!(events
         .iter()
         .any(|event| event.event_type == "model_action_verified"));
+
+    let mut invalid = action;
+    invalid.verification.parameters = serde_json::json!({"invalid": "shape"});
+    assert!(matches!(
+        controller.execute_model_action(
+            &ToolRegistry::baseline().unwrap(),
+            &PolicyGate::new(),
+            &ReadOnlyToolExecutor,
+            &workspace,
+            &invalid,
+            "step-invalid",
+        ),
+        Err(LoopControllerError::ToolExecution(_))
+    ));
+    controller.complete().unwrap();
+    assert_eq!(
+        controller.task_run().attempts[0].verification_status,
+        "not_run"
+    );
 }
 
 fn check_read_only_verifier(verifier: &str, parameters: serde_json::Value, should_pass: bool) {
@@ -1439,6 +1462,11 @@ fn check_read_only_verifier(verifier: &str, parameters: serde_json::Value, shoul
             Err(LoopControllerError::ReadOnlyVerificationFailed)
         ));
     }
+    controller.complete().unwrap();
+    assert_eq!(
+        controller.task_run().attempts[0].verification_status,
+        if should_pass { "passed" } else { "failed" }
+    );
 }
 
 #[test]
@@ -1602,6 +1630,11 @@ fn controller_executes_approved_workspace_edit_and_verifies_it() {
     assert_eq!(tool_calls[2].tool_call_id, tool_calls[3].tool_call_id);
     assert_ne!(tool_calls[0].tool_call_id, tool_calls[2].tool_call_id);
     assert!(tool_calls[0].tool_call_id.starts_with("loop-write:tool:"));
+    controller.complete().unwrap();
+    assert_eq!(
+        controller.task_run().attempts[0].verification_status,
+        "passed"
+    );
     let _ = fs::remove_dir_all(directory);
 }
 
@@ -2261,6 +2294,10 @@ fn controller_binds_initial_attempt_and_finishes_task_run_without_resetting_budg
     assert_eq!(
         controller.task_run().attempts[0].status,
         AttemptStatus::Succeeded
+    );
+    assert_eq!(
+        controller.task_run().attempts[0].verification_status,
+        "not_run"
     );
     assert_eq!(controller.budget().steps_used, steps_used);
 }
