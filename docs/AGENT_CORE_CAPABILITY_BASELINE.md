@@ -68,3 +68,10 @@
 | 日期 | 提交 | 编号 | 任务、检查层级与证据 | 相比上次的变化 | 余项 |
 |---|---|---|---|---|---|
 | 2026-12-15 | cfb7725 | 1.0 至 2.0 | 截图逐项对照、源码核查及[历史交付记录](PHASE_1_DELIVERY_STATUS.md) | 建立首次基线，未重新请求收费模型 | 按上表逐项复测，优先打通 1.2、1.3、1.6 的同一任务。 |
+| 2026-12-15 | a14190b、d187793、81a0154 | 1.6 | 离线复测[模型调用](../tests/model_call_controller_audit.rs)、[父子尝试隔离](../tests/loop_model_routing.rs)和[快照恢复](../tests/controller_snapshot_integration.rs)。全量 1,951 项通过，0 失败，0 忽略。 | 接受响应、验证未运行、验证失败和验证通过已分开记录。正常收尾可保留同次尝试的验证结果，切换到子尝试或恢复文件后旧通过结论失效。 | 仍需独立验证最终源码产物、测试失败后自主修正和跨进程恢复。运行成功状态本身不足以计入成功任务数。 |
+
+复测上述三个场景可在仓库根目录运行以下命令，使用本机合成数据。
+
+```sh
+cargo test --offline --locked --test model_call_controller_audit --test loop_model_routing --test controller_snapshot_integration -- --test-threads=1
+```
