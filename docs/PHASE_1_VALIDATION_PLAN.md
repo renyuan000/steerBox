@@ -1,5 +1,26 @@
 # Phase 1 Validation Plan
 
+## 受控源码发布与对账
+
+仅验收[本地单文件发布](../README.md#本地批准一次源码写入)，不授权模型读取源码、执行候选或自动续跑。
+
+```sh
+cargo test --offline --locked --jobs 2 --test source_patch_preview_cli --test source_patch_apply_cli
+cargo test --offline --locked --jobs 2 --lib -- source_patch workspace_edit
+cargo test --offline --locked --jobs 2 --test tool_call_store --test tool_call_store_paths --test tool_call_store_runtime
+cargo test --offline --locked --jobs 2 --test recovery_input --test recovery_tool_calls --test controller_snapshot_integration
+bash scripts/verify_local_install.sh --committed
+```
+
+- 预览只读。写入须绑定工作区、目标及原文与候选摘要；核对策略、一次性审批消费、前后检查点、工具与副作用账本。
+  成功时逐字节核对文件，标准输出及历史中不含补丁正文。`tests_run=false`，不得替代功能验证。
+- 预置暂停或取消，核对命令已应用且未改文件。错误摘要或恢复原文后重放同一运行键，安装版应按指定原因拒绝，
+  标准输出为空，工作区与运行目录不变。另测工作区重叠、孤立工具记录、损坏记录及末行未封行的旧账本。
+- 令临时文件名冲突，检查未覆盖已有文件，步骤和运行均记录失败。分别在文件变更、步骤完成和运行完成事件
+  耗尽序号，验证文件已改变但进程失败、提示核对现场及审计不完整，未再次启动发布。
+- 用两次实际本机发布的事件与账本，配合测试构造的完成态，检查跨运行隔离。证据齐全仍需审计对账；
+  缺验证终态或账本终态为待核对，重复终态、乱序或摘要冲突为不一致。均不得授权恢复。
+
 ## 写后断链与调用对账
 
 ```sh
