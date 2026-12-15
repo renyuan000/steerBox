@@ -369,7 +369,7 @@ fn markdown_history(
             e.event_type.as_str(),
             "markdown_feedback_authorized" | "markdown_feedback_ready"
         ) || matches!(
-            e.event_id.as_str(),
+            e.local_event_id(),
             "step-1:feedback_authorized"
                 | "step-1:feedback_ready"
                 | "step-2:model_started"
@@ -408,7 +408,7 @@ fn markdown_history(
         })
         .filter_map(|e| {
             let run = e.loop_run_id.as_deref()?;
-            let step = e.event_id.strip_suffix(":model_started")?;
+            let step = e.local_event_id().strip_suffix(":model_started")?;
             let id = e.payload["model_call_id"].as_str()?;
             let route = e.payload["route_decision_id"].as_str()?;
             (run != loop_run_id
@@ -441,10 +441,15 @@ fn markdown_history(
                     && event.payload["model_id"] == call.model_id
             });
             let start = starts.next()?;
-            let step = start.event_id.strip_suffix(":model_started")?;
+            let step = start.local_event_id().strip_suffix(":model_started")?;
             let call_id = format!("call-{loop_run_id}-{step}");
-            (starts.next().is_none() && call.model_call_id == call_id)
-                .then_some((step, start, call))
+            (starts.next().is_none()
+                && call.model_call_id == call_id
+                && start
+                    .payload
+                    .get("model_call_id")
+                    .is_none_or(|id| id == &call_id))
+            .then_some((step, start, call))
         })
         .collect();
     let mut edit_calls = bound_calls
@@ -655,7 +660,7 @@ fn markdown_history(
     let event = |kind: &str, id: &str| {
         let mut matches = events
             .iter()
-            .filter(|e| e.event_type == kind && e.event_id == id);
+            .filter(|e| e.event_type == kind && e.local_event_id() == id);
         let row = matches.next()?;
         let sequence = row.sequence_no?;
         (matches.next().is_none()
@@ -837,8 +842,10 @@ fn markdown_history(
             e.event_type == "model_action_failed" && e.payload["phase"] == "verification"
         });
         let failure = failures.next()?;
-        let step = failure.event_id.strip_suffix(":verification_failed")?;
-        let (_, failed) = event("model_action_failed", &failure.event_id)?;
+        let step = failure
+            .local_event_id()
+            .strip_suffix(":verification_failed")?;
+        let (_, failed) = event("model_action_failed", failure.local_event_id())?;
         let (write, started) = event("model_action_started", &format!("{step}:action_started"))?;
         let (check, checked) = event(
             "tool_call_completed",
@@ -895,7 +902,7 @@ fn markdown_history(
     let draft_terminals = history
         .iter()
         .filter(|e| {
-            (e.event_type == draft_terminal || e.event_id == draft_terminal_id)
+            (e.event_type == draft_terminal || e.local_event_id() == draft_terminal_id)
                 && (e.loop_run_id.as_deref() == Some(loop_run_id)
                     || e.aggregate_id == loop_run_id
                     || e.correlation_id == loop_run_id
@@ -1134,7 +1141,10 @@ fn markdown_history(
                 LoopStatus::Paused | LoopStatus::Running => Feedback::Pending,
                 LoopStatus::Completed => Feedback::Unconfirmed,
                 LoopStatus::Failed | LoopStatus::Cancelled => {
-                    if events.iter().any(|e| e.event_id == "step-2:model_started") {
+                    if events
+                        .iter()
+                        .any(|e| e.local_event_id() == "step-2:model_started")
+                    {
                         Feedback::Failed
                     } else if feedback_calls.is_empty() {
                         Feedback::Skipped

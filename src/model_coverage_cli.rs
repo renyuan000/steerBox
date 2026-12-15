@@ -68,7 +68,7 @@ fn step(event: &EventEnvelope) -> Option<&str> {
         _ => return None,
     };
     event
-        .event_id
+        .local_event_id()
         .strip_suffix(suffix)
         .filter(|id| !id.is_empty())
 }
@@ -122,7 +122,7 @@ pub(super) fn reconcile<'a>(
         if kind == "markdown_draft_rejected" {
             if let (Some(run), Some(id)) = (
                 event.loop_run_id.as_deref(),
-                event.event_id.strip_suffix(":draft_rejected"),
+                event.local_event_id().strip_suffix(":draft_rejected"),
             ) {
                 // A second rejection for this step makes the reference ambiguous.
                 rejections

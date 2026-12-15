@@ -596,6 +596,13 @@ fn distinct_foreground_runs_share_history_and_rebuild_loop_scoped_steps() {
             .unwrap()
             .read_all()
             .unwrap();
+        let mut ids = std::collections::HashSet::new();
+        let duplicates: Vec<_> = events
+            .iter()
+            .filter(|e| !ids.insert(&e.event_id))
+            .map(|e| &e.event_id)
+            .collect();
+        assert!(duplicates.is_empty(), "{duplicates:?}");
         let state = steerbox::state_store::StateStore::rebuild(&events).unwrap();
         assert_eq!(state.steps().count(), 2);
         let query = steerbox::execution_query::ExecutionQuery::from_events(&events).unwrap();

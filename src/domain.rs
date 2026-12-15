@@ -91,6 +91,18 @@ pub enum EventEnvelopeError {
 }
 
 impl EventEnvelope {
+    /// Only for matching a controller step within its own loop. Evidence uses event_id.
+    pub fn local_event_id(&self) -> &str {
+        let Some(run) = self.loop_run_id.as_deref() else {
+            return &self.event_id;
+        };
+        self.event_id
+            .strip_prefix("@loop:")
+            .and_then(|rest| rest.strip_prefix(run))
+            .and_then(|rest| rest.strip_prefix(':'))
+            .unwrap_or(&self.event_id)
+    }
+
     pub fn new(
         aggregate_type: impl Into<String>,
         event_id: impl Into<String>,

@@ -45,6 +45,35 @@ fn rewrite_record(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
 }
 
 #[test]
+fn shared_history_allows_reused_step_names_but_not_duplicate_event_ids() {
+    let dir = private_dir();
+    let (mut first, paths) = controller(dir.path());
+    first.run_observation("step-1", "first").unwrap();
+    drop(first);
+    let events = dir.path().join("events.jsonl");
+    let mut second = ReadOnlyLoopController::start(
+        EventLog::open(&events).unwrap(),
+        GoalContract::new("goal", "project", "second", vec![], vec![], vec![]),
+        "loop-2",
+        "task-2",
+        LoopBudget::new(8, 5, 4, 3, 2, 2, 2, 2),
+    )
+    .unwrap();
+    second.run_observation("step-1", "second").unwrap();
+    let input = second.capture_recovery_input(&paths).unwrap();
+    let result = input.assess(&paths);
+    assert_eq!(result.verdict, RecoveryVerdict::InputsMatchOnly);
+    assert!(!result.resume_authorized);
+    let mut log = EventLog::open(&events).unwrap();
+    let duplicate = log.read_all().unwrap().pop().unwrap();
+    log.append(duplicate).unwrap();
+    assert!(matches!(
+        second.capture_recovery_input(&paths),
+        Err(RecoveryInputError::InvalidRecord)
+    ));
+}
+
+#[test]
 fn private_round_trip_preserves_state_without_granting_resume() {
     let dir = private_dir();
     let events = dir.path().join("events.jsonl");

@@ -251,7 +251,7 @@ fn terminal_matches(
     row: Option<&Usage>,
 ) -> bool {
     let Some(step) = start
-        .event_id
+        .local_event_id()
         .strip_suffix(":model_started")
         .filter(|s| !s.trim().is_empty())
     else {
@@ -271,7 +271,7 @@ fn terminal_matches(
             }
             let rejection = &history[seq as usize - 1];
             if rejection.event_type != "markdown_draft_rejected"
-                || rejection.event_id.strip_suffix(":draft_rejected") != Some(step)
+                || rejection.local_event_id().strip_suffix(":draft_rejected") != Some(step)
                 || !same_call_context(rejection, end)
                 || !matches!(rejection.payload["missing_local_links"].as_u64(), Some(1..))
             {
@@ -281,7 +281,7 @@ fn terminal_matches(
         }
         _ => return false,
     };
-    if end.event_id.strip_suffix(suffix) != Some(step)
+    if end.local_event_id().strip_suffix(suffix) != Some(step)
         || !same_call_context(start, end)
         || [start, end]
             .iter()

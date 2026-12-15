@@ -1049,7 +1049,10 @@ impl ReadOnlyLoopController {
             });
         }
         let request = PolicyRequest {
-            policy_event_id: format!("{}:restore:policy", approval.step_id),
+            policy_event_id: self.event_log.invocation_id(
+                &self.loop_run.loop_run_id,
+                &format!("{}:restore:policy", approval.step_id),
+            )?,
             tool_id: "restore_workspace_snapshot".into(),
             project_id: approval.project_id.clone(),
             goal_id: approval.goal_id.clone(),
@@ -3087,7 +3090,7 @@ impl ReadOnlyLoopController {
                         &self.loop_run,
                         &step,
                         "step_failed",
-                        &format!("{step_id}:audit_failed"),
+                        &format!("{step_id}:step_audit_failed"),
                         json!({
                             "summary": redact_audit_text(&store_error.to_string()),
                             "audit_failure": true,
@@ -3328,7 +3331,7 @@ impl ReadOnlyLoopController {
                 &self.loop_run,
                 &step,
                 "step_failed",
-                &format!("{step_id}:audit_failed"),
+                &format!("{step_id}:step_audit_failed"),
                 json!({"summary": redact_audit_text(&error.to_string()), "audit_failure": true}),
                 self.task_run.current_attempt_id.clone(),
             )?;
@@ -3407,13 +3410,18 @@ impl ReadOnlyLoopController {
                 )?;
                 json!({"summary": redact_audit_text(&error.to_string())})
             };
+            let step_failure_id = if draft_rejected {
+                format!("{step_id}:action_failed")
+            } else {
+                format!("{step_id}:step_action_failed")
+            };
             append_step_event(
                 &mut self.event_log,
                 &self.goal,
                 &self.loop_run,
                 &step,
                 "step_failed",
-                &format!("{step_id}:action_failed"),
+                &step_failure_id,
                 failure_payload,
                 self.task_run.current_attempt_id.clone(),
             )?;
@@ -3723,7 +3731,7 @@ impl ReadOnlyLoopController {
                     &self.loop_run,
                     &step,
                     "step_failed",
-                    &format!("{step_id}:action_failed"),
+                    &format!("{step_id}:step_action_failed"),
                     json!({"summary": redact_audit_text(&error.to_string())}),
                     self.task_run.current_attempt_id.clone(),
                 )?;
@@ -4121,7 +4129,9 @@ impl ReadOnlyLoopController {
         let step_id = step_id.into();
         validate_tool_call_identity_inputs(&self.loop_run.loop_run_id, &step_id, &tool_id)?;
         let request = PolicyRequest {
-            policy_event_id: format!("{step_id}:policy"),
+            policy_event_id: self
+                .event_log
+                .invocation_id(&self.loop_run.loop_run_id, &format!("{step_id}:policy"))?,
             tool_id: tool_id.clone(),
             project_id: self.goal.project_id.clone(),
             goal_id: self.goal.goal_id.clone(),
@@ -4251,6 +4261,9 @@ impl ReadOnlyLoopController {
             Ok(output) => output,
             Err(error) => {
                 let failure_event_id = format!("{step_id}:tool_failed");
+                let evidence_id = self
+                    .event_log
+                    .invocation_id(&self.loop_run.loop_run_id, &failure_event_id)?;
                 self.record_tool_call_record(
                     registry,
                     &input.tool_id,
@@ -4263,7 +4276,7 @@ impl ReadOnlyLoopController {
                     "tool_call_failed",
                     &failure_event_id,
                     tool_failure_payload(
-                        &failure_event_id,
+                        &evidence_id,
                         &tool_call_id,
                         &input.tool_id,
                         recipe_ref.as_deref(),
@@ -4402,7 +4415,9 @@ impl ReadOnlyLoopController {
         let step_id = step_id.into();
         validate_tool_call_identity_inputs(&self.loop_run.loop_run_id, &step_id, &action.tool_id)?;
         let request = PolicyRequest {
-            policy_event_id: format!("{step_id}:policy"),
+            policy_event_id: self
+                .event_log
+                .invocation_id(&self.loop_run.loop_run_id, &format!("{step_id}:policy"))?,
             tool_id: action.tool_id.clone(),
             project_id: self.goal.project_id.clone(),
             goal_id: self.goal.goal_id.clone(),
@@ -5236,6 +5251,18 @@ impl ReadOnlyLoopController {
         event_id: &str,
         payload: serde_json::Value,
     ) -> Result<u64, LoopControllerError> {
+        let stored_id = match event_type {
+            "tool_call_requested"
+            | "tool_call_completed"
+            | "tool_call_failed"
+            | "model_action_failed" => self
+                .event_log
+                .invocation_id(&self.loop_run.loop_run_id, event_id)?,
+            _ => self
+                .event_log
+                .controller_id(&self.loop_run.loop_run_id, event_id)?,
+        };
+        let event_id = stored_id.as_str();
         let event = self.model_event(event_type, event_id, payload)?;
         let route_decision_id = (event_type == "model_route_decided")
             .then(|| {
@@ -6640,7 +6667,7 @@ fn append_step_event(
 ) -> Result<u64, LoopControllerError> {
     let mut event = EventEnvelope::new(
         "loop_step",
-        event_id,
+        event_log.controller_id(&loop_run.loop_run_id, event_id)?,
         event_type,
         &step.step_id,
         &loop_run.loop_run_id,

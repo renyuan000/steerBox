@@ -140,6 +140,12 @@ fn repeated_same_step_tool_calls_get_distinct_call_ids() {
     assert_eq!(records[0].tool_call_id, records[1].tool_call_id);
     assert_eq!(records[2].tool_call_id, records[3].tool_call_id);
     assert_ne!(records[0].tool_call_id, records[2].tool_call_id);
+    let history = EventLog::open(root.path().join("loop-tool-record-repeat-events.jsonl"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let mut ids = std::collections::HashSet::new();
+    assert!(history.iter().all(|event| ids.insert(&event.event_id)));
 }
 
 #[test]

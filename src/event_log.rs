@@ -8,6 +8,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum EventLogError {
+    #[error("duplicate controller event ID")]
+    DuplicateId,
     #[error("runtime writer busy")]
     WriterBusy,
     #[error("event log I/O failed: {0}")]
@@ -23,6 +25,7 @@ pub enum EventLogError {
 #[derive(Debug)]
 pub struct EventLog {
     path: PathBuf,
+    owners: std::collections::HashMap<String, Option<String>>,
     next_sequence: u64,
     uncertain_append: bool,
     writer: Option<RunWriter>,
@@ -36,6 +39,28 @@ pub struct RunWriter {
 }
 
 impl EventLog {
+    // A fresh tool invocation can legitimately reuse a step in the same loop.
+    pub(crate) fn invocation_id(&self, run: &str, local: &str) -> Result<String, EventLogError> {
+        match self.controller_id(run, local) {
+            Err(EventLogError::DuplicateId) => {
+                self.controller_id(run, &format!("invocation:{}:{local}", self.next_sequence))
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn controller_id(&self, run: &str, local: &str) -> Result<String, EventLogError> {
+        let id = match self.owners.get(local) {
+            None if !local.starts_with("@loop:") => return Ok(local.to_owned()),
+            Some(owner) if owner.as_deref() == Some(run) => return Err(EventLogError::DuplicateId),
+            _ => format!("@loop:{run}:{local}"),
+        };
+        if self.owners.contains_key(&id) {
+            return Err(EventLogError::DuplicateId);
+        }
+        Ok(id)
+    }
+
     pub fn try_run_writer(&mut self) -> Result<RunWriter, EventLogError> {
         if let Some(writer) = &self.writer {
             return Ok(writer.clone());
@@ -56,6 +81,7 @@ impl EventLog {
             _file: std::sync::Arc::new(file),
         };
         self.next_sequence = fresh.next_sequence;
+        self.owners = fresh.owners;
         self.writer = Some(writer.clone());
         Ok(writer)
     }
@@ -98,6 +124,7 @@ impl EventLog {
                     .ok_or_else(|| event_io_error("history open", io::ErrorKind::NotFound.into()))?
             }
         };
+        let mut owners = std::collections::HashMap::new();
         let next_sequence = {
             let mut reader = BufReader::new(file);
             let mut last_sequence = 0;
@@ -129,6 +156,7 @@ impl EventLog {
                     }
                 })?;
                 visit(&event);
+                owners.insert(event.event_id, event.loop_run_id);
                 if let Some(sequence) = event.sequence_no {
                     last_sequence = last_sequence.max(sequence);
                 }
@@ -139,6 +167,7 @@ impl EventLog {
         };
         Ok(Self {
             path,
+            owners,
             next_sequence,
             uncertain_append: false,
             writer: None,
@@ -183,6 +212,7 @@ impl EventLog {
             parent.sync_directory()?;
         }
         self.next_sequence = log.next_sequence;
+        self.owners = log.owners;
         self.uncertain_append = false;
         if !found {
             self.append(event)?;
@@ -199,6 +229,7 @@ impl EventLog {
                 );
             }
             self.next_sequence = reopened.next_sequence;
+            self.owners = reopened.owners;
         }
         let parent = AuditParent::open(&self.path, true)?
             .ok_or_else(|| event_io_error("parent open", io::ErrorKind::NotFound.into()))?;
@@ -227,6 +258,7 @@ impl EventLog {
             .checked_add(1)
             .ok_or(EventLogError::SequenceOverflow)?;
         self.uncertain_append = false;
+        self.owners.insert(event.event_id, event.loop_run_id);
         Ok(sequence)
     }
 
@@ -530,6 +562,7 @@ mod tests {
     #[test]
     fn append_ack_and_sequence_follow_complete_record_file_sync_and_directory_sync() {
         let mut log = EventLog {
+            owners: Default::default(),
             path: PathBuf::new(),
             next_sequence: 7,
             uncertain_append: false,
@@ -563,6 +596,7 @@ mod tests {
     fn append_write_and_file_sync_failures_short_circuit_without_sequence_advance() {
         for write_failure in [true, false] {
             let mut log = EventLog {
+                owners: Default::default(),
                 path: PathBuf::new(),
                 next_sequence: 7,
                 uncertain_append: false,
@@ -597,6 +631,7 @@ mod tests {
     #[test]
     fn append_directory_sync_failure_keeps_uncertain_record_and_does_not_advance_sequence() {
         let mut log = EventLog {
+            owners: Default::default(),
             path: PathBuf::new(),
             next_sequence: 7,
             uncertain_append: false,
