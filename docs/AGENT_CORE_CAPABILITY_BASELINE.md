@@ -69,9 +69,11 @@
 |---|---|---|---|---|---|
 | 2026-12-15 | cfb7725 | 1.0 至 2.0 | 截图逐项对照、源码核查及[历史交付记录](PHASE_1_DELIVERY_STATUS.md) | 建立首次基线，未重新请求收费模型 | 按上表逐项复测，优先打通 1.2、1.3、1.6 的同一任务。 |
 | 2026-12-15 | a14190b、d187793、81a0154 | 1.6 | 离线复测[模型调用](../tests/model_call_controller_audit.rs)、[父子尝试隔离](../tests/loop_model_routing.rs)和[快照恢复](../tests/controller_snapshot_integration.rs)。全量 1,951 项通过，0 失败，0 忽略。 | 接受响应、验证未运行、验证失败和验证通过已分开记录。正常收尾可保留同次尝试的验证结果，切换到子尝试或恢复文件后旧通过结论失效。 | 仍需独立验证最终源码产物、测试失败后自主修正和跨进程恢复。运行成功状态本身不足以计入成功任务数。 |
+| 2026-12-15 | e03cf2f | 1.3 | 本地[工具执行器测试](../tests/tool_executor.rs) 19 项通过。新增用例 `versioned_read_preserves_digest_and_rejects_changed_or_incomplete_content` 使用临时合成文件。 | 结构化读取动作保留版本摘要，执行时核对完整字节。换行变化、无效 UTF-8、NUL 和超过 16 KiB 的文件均被拒绝。 | 仅验证本地按版本读取。模型自主选择源码、修改、运行测试和按失败纠错仍需联合验收。 |
 
-复测上述三个场景可在仓库根目录运行以下命令，使用本机合成数据。
+在仓库根目录分别复测 1.6 的三个场景和 1.3 的本地读取，使用本机合成数据。
 
 ```sh
 cargo test --offline --locked --test model_call_controller_audit --test loop_model_routing --test controller_snapshot_integration -- --test-threads=1
+cargo test --offline --locked --test tool_executor
 ```
