@@ -657,10 +657,21 @@ fn draft_correction_with_budget_stops_on_incomplete_usage() {
             let calls = store.read_all().unwrap();
             let failures = store.read_failures().unwrap();
             if protocol == OPENAI_RESPONSES_PROTOCOL && omitted.is_some() {
-                // A present Responses usage object requires both counters.
+                // Actions require both counters even when the total is known.
                 assert!(!rejected);
                 assert!(calls.is_empty());
                 assert_eq!(failures.len(), 1);
+                let failure = &failures[0];
+                assert_eq!(failure.failure_class, "response_parse");
+                assert_eq!(failure.reported_total_tokens, Some(5));
+                assert_eq!(
+                    failure.input_tokens,
+                    (omitted == Some(fields[1])).then_some(3)
+                );
+                assert_eq!(
+                    failure.output_tokens,
+                    (omitted == Some(fields[0])).then_some(2)
+                );
                 assert!(events.iter().any(|e| e.event_type == "model_call_failed"));
                 continue;
             }

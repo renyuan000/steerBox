@@ -194,7 +194,8 @@ STEERBOX_TEST_INSTALLED_BIN="$(command -v steerbox)" cargo test --offline --lock
   受影响任务的 `complete_estimate_usd` 为空。未报告总量的历史无法事后核对总量。
   Chat 返回空 `choices` 或普通结束时缺少消息正文，已解析的用量随
   `provider_invocation / response_parse` 写入失败账本。
-  Responses 提供有效总量时允许省略输入或输出分项，显式空值和错误类型仍拒绝。
+  Responses 观察结果提供有效总量时允许省略输入或输出分项，分项显式空值和错误类型仍拒绝。
+  受控执行收到动作提案且用量对象缺分项时，拒绝动作并将已知计量写入失败账本。
   总量单独保存，不反推缺失分项。严格预算以 `UnknownUsage` 阻止后续发送，
   缺输入分项的调用不参与缓存命中率计算。
   Messages 的总输入包含普通输入、缓存读取和缓存写入。非空畸形分项或加总溢出使总输入未知。

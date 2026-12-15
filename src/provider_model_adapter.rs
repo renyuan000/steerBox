@@ -397,6 +397,23 @@ impl<T: ProviderTransport> ProviderModelAdapter<T> {
         let response = parse_decision_with_action(&provider_response.text).map_err(|cause| {
             ResolvedCallFailure::after_response(cause, &input_context_hash, &provider_response)
         })?;
+        // Partial Responses counts are useful for observation, but cannot
+        // authorize an action that previously required a complete usage object.
+        if response.action.is_some()
+            && self.provider.wire_protocol()
+                == crate::provider_adapter::OpenAiWireProtocol::Responses
+            && provider_response.usage.as_ref().is_some_and(|usage| {
+                usage.prompt_tokens.is_none() || usage.completion_tokens.is_none()
+            })
+        {
+            return Err(ResolvedCallFailure::after_response(
+                ModelAdapterError::Provider {
+                    class: crate::provider_adapter::ProviderErrorClass::ResponseParse,
+                },
+                &input_context_hash,
+                &provider_response,
+            ));
+        }
         Ok(ResolvedModelResponseWithAction {
             response,
             provider_response,
