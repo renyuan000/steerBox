@@ -2,7 +2,7 @@ use crate::audit_store::AuditParent;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -527,17 +527,12 @@ impl UserCommandInbox {
         project_id: &str,
         loop_run_id: &str,
     ) -> Result<Vec<UserCommandEntry>, UserCommandInboxError> {
-        let records = self.read_records()?;
-        let mut seen = HashSet::new();
-        let mut latest_records = Vec::new();
-        for record in records.into_iter().rev() {
-            if seen.insert(record.command.command_id.clone()) {
-                latest_records.push(record);
-            }
-        }
-        latest_records.reverse();
-        let mut commands = Vec::new();
-        for record in latest_records {
+        let Some((_parent, lock)) = self.locked_history(false)? else {
+            return Ok(Vec::new());
+        };
+        let mut pending = HashMap::new();
+        for (position, row) in Self::history_rows(&lock).enumerate() {
+            let record = row?;
             if record.command.project_id == project_id
                 && record.command.loop_run_id == loop_run_id
                 && matches!(
@@ -545,10 +540,16 @@ impl UserCommandInbox {
                     CommandStatus::Pending | CommandStatus::Classified
                 )
             {
-                commands.push(record);
+                pending.insert(record.command.command_id.clone(), (position, record));
+            } else {
+                // The latest row wins globally, even if its target differs.
+                pending.remove(&record.command.command_id);
             }
         }
-        Ok(commands)
+        drop(lock);
+        let mut ordered: Vec<_> = pending.into_values().collect();
+        ordered.sort_unstable_by_key(|(position, _)| *position);
+        Ok(ordered.into_iter().map(|(_, record)| record).collect())
     }
 
     fn read_records(&self) -> Result<Vec<UserCommandEntry>, UserCommandInboxError> {
@@ -583,8 +584,13 @@ impl UserCommandInbox {
     }
 
     fn read_history(file: &File) -> Result<Vec<UserCommandEntry>, UserCommandInboxError> {
-        let reader = BufReader::new(file);
-        reader
+        Self::history_rows(file).collect()
+    }
+
+    fn history_rows(
+        file: &File,
+    ) -> impl Iterator<Item = Result<UserCommandEntry, UserCommandInboxError>> + '_ {
+        BufReader::new(file)
             .lines()
             .enumerate()
             .filter_map(|(index, line)| {
@@ -600,7 +606,6 @@ impl UserCommandInbox {
                     }
                 }))
             })
-            .collect()
     }
 
     #[cfg(all(test, unix))]

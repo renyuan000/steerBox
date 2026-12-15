@@ -152,6 +152,109 @@ fn submit_is_idempotent_and_status_updates_append_latest_record() {
     fs::remove_file(path).expect("temporary inbox removes");
 }
 
+// STEERBOX_INBOX_PERF=1 cargo test --release --test user_command_inbox pending_for_loop_scan -- --nocapture
+#[test]
+fn pending_for_loop_scan() {
+    use std::time::Instant;
+    use steerbox::user_command_inbox::UserCommandEntry;
+
+    fn pending(id: &str, loop_id: &str) -> UserCommandEntry {
+        let mut command = command(id, serde_json::json!({}));
+        command.loop_run_id = loop_id.into();
+        command.requested_at = "2026-01-01T00:00:00Z".into();
+        UserCommandEntry {
+            updated_at: command.requested_at.clone(),
+            command,
+            status: CommandStatus::Pending,
+        }
+    }
+
+    let sizes: &[usize] = if std::env::var("STEERBOX_INBOX_PERF").as_deref() == Ok("1") {
+        &[100, 1_000, 10_000]
+    } else {
+        &[100]
+    };
+    for &rows in sizes {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.jsonl");
+        // Build JSONL once: submit/update_status would rescan every preceding row.
+        let mut history = Vec::new();
+        let mut append = |entry: &UserCommandEntry| {
+            history.extend(serde_json::to_vec(entry).unwrap());
+            history.push(b'\n');
+        };
+        let mut classified = pending("target-a", "loop-1");
+        let mut applied = pending("target-b", "loop-1");
+        let first = pending("target-c", "loop-1");
+        let last = pending("target-d", "loop-1");
+        let mut foreign = pending("foreign", "loop-1");
+        foreign.command.project_id = "project-2".into();
+        append(&classified);
+        append(&applied);
+        append(&first);
+        append(&foreign);
+
+        // Seven fixed rows plus one settled and one open command per three noise rows.
+        for i in 0..(rows - 7) / 3 {
+            let mut closed = pending(&format!("closed-{i}"), &format!("closed-loop-{i}"));
+            append(&closed);
+            closed.status = CommandStatus::Applied;
+            append(&closed);
+            append(&pending(&format!("open-{i}"), &format!("open-loop-{i}")));
+        }
+        applied.status = CommandStatus::Applied;
+        classified.status = CommandStatus::Classified;
+        append(&applied);
+        append(&classified);
+        append(&last);
+        fs::write(&path, history).unwrap();
+
+        let inbox = UserCommandInbox::open(&path);
+        assert_eq!(inbox.read_all().unwrap().len(), rows);
+        let expected = vec![first, classified, last];
+        let scan = || inbox.pending_for_loop("project-1", "loop-1").unwrap();
+        assert_eq!(scan(), expected);
+        let mut samples = [std::time::Duration::ZERO; 7];
+        for sample in &mut samples {
+            let start = Instant::now();
+            let actual = scan();
+            *sample = start.elapsed();
+            assert_eq!(actual, expected);
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "pending_for_loop rows={rows} pending={} samples={} median={:?}",
+            expected.len(),
+            samples.len(),
+            samples[samples.len() / 2]
+        );
+    }
+}
+
+#[test]
+fn pending_scan_uses_latest_global_id_and_rejects_malformed_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    let mut entry = inbox.submit(command("id", serde_json::json!({}))).unwrap();
+    entry.command.loop_run_id = "loop-2".into();
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{}", serde_json::to_string(&entry).unwrap()).unwrap();
+    assert!(inbox
+        .pending_for_loop("project-1", "loop-1")
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        inbox.pending_for_loop("project-1", "loop-2").unwrap(),
+        vec![entry]
+    );
+    writeln!(file, "\nnot-json").unwrap();
+    assert!(matches!(
+        inbox.pending_for_loop("project-1", "loop-2"),
+        Err(UserCommandInboxError::InvalidJson { line: 4, .. })
+    ));
+}
+
 #[test]
 fn duplicate_command_id_with_different_payload_is_rejected() {
     let path = std::env::temp_dir().join(format!(

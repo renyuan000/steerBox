@@ -1,5 +1,26 @@
 # Phase 1 Validation Plan
 
+## 2026-12-15 命令收件箱扫描（D294）
+
+复测：
+
+```sh
+STEERBOX_INBOX_PERF=1 cargo test --offline --locked --jobs 2 --release --test user_command_inbox pending_for_loop_scan -- --nocapture
+```
+
+本机外置 target、合成 JSONL、无并发写入。混合其他项目和 Loop、已结和未结命令，
+目标查询固定返回 3 条，按最后一条记录的位置排序。预热后每档 7 次取中位数。
+
+| 历史行数 | 原全量加载 | 逐行保留目标待办 |
+|---:|---:|---:|
+| 100 | 0.122 ms | 0.065 ms |
+| 1,000 | 0.928 ms | 0.619 ms |
+| 10,000 | 9.869 ms | 6.334 ms |
+
+仅测 `pending_for_loop`，非 CI 时间门禁。全历史仍需解析，扫描时仍持锁；没有测量
+并发写入等待、内存峰值、所有命令都待处理的排序开销或恢复事件匹配。默认测试只用 100 行，
+另测同 ID 后一行改变目标时旧记录不复活、坏尾行仍返回原始物理行号。
+
 ## 中转计量与历史报价验收
 
 2026-12-13 最终组合工作树使用 `CARGO_TARGET_DIR=/tmp/steerbox-r02-target cargo test --locked --offline --jobs 2 --quiet`，
