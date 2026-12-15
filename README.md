@@ -25,6 +25,11 @@ cargo install --locked --path . --root "$HOME/.local"
 脚本使用 Git 和 tar 提取本地提交，校验归档提交 ID，从同一快照读取源码和示例模板。
 输出的 `install_source=committed sha=...` 标明验收版本。该模式仍使用离线调试构建。
 
+要验证本地发布包，运行 `bash scripts/verify_local_install.sh --release-package`，不与 `--committed` 同用。
+此模式需要 GNU tar、sha256sum、install 和 cmp，从同一 HEAD 离线构建 Release 程序并打包中转模板。
+脚本检查包内清单、文件类型和解包前后的摘要，再仅使用解包目录里的程序和模板执行上述检查。
+成功时输出 `release_package=passed`、提交号和三项 SHA-256。临时包退出即清理，不发布，也不替换已安装版本。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回

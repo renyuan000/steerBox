@@ -2,6 +2,24 @@
 
 ## 定位与证据边界
 
+### 2026-12-15 本地 Release 包验收
+
+源码与模板基线 `ca90d0765bed8e39ba423a269cf872b055a63f36`。该版 Rust 代码通过
+1,853 项离线测试（无失败或忽略）、格式检查及库、二进制、测试目标的严格 Clippy。
+使用本轮工作区验证脚本分别执行 `bash scripts/verify_local_install.sh --committed` 与
+`bash scripts/verify_local_install.sh --release-package`，均返回 `local_install=passed`。
+两种模式都验证了模板导入、重复配置保护、预检、普通和跨协议草案预取消零调用，
+以及禁用凭据时仅一条失败记录、工作区不变。Release 模式另核对解包清单与文件摘要。
+
+| 本次临时产物 | SHA-256 |
+|---|---|
+| tar 包 | c9d62235c9a6c9c8aa5cad20ad35d54917a5e9441cc675c1130687e3969ce550 |
+| bin/steerbox | 91dc4de0937f668b4dd013ac5062bcd6e6d3be31438de52c1349d0ccebebadb7 |
+| examples/relay-profile.json | 35b6cc14a826e32ebe01cc7e2533ba1974ae6aea8db59cdfa82b298797851ea9 |
+
+摘要只描述这次构建，未证明可重复构建、远程安装或发行签名。未发布、未接入收费模型。
+独立测试团队的长期职责与交接门禁见[团队设计](HARNESS_DELIVERY_TEAMS.md)，不计为已运行的后台测试服务。
+
 ### 2026-12-15 状态投影恢复
 
 在可信运行目录内，先用 `recovery inspect` 核对日志与状态。明确需要重建时执行：

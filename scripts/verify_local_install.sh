@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --committed ) ]]; then
-    printf 'usage: %s [--committed]\n' "${0##*/}" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --committed && $1 != --release-package ) ]]; then
+    printf 'usage: %s [--committed | --release-package]\n' "${0##*/}" >&2
     exit 2
+fi
+mode=${1-}
+if [[ $mode == --release-package ]]; then
+    unset TAR_OPTIONS
 fi
 command -v jq >/dev/null || { printf 'jq required\n' >&2; exit 1; }
 
@@ -53,12 +57,48 @@ fi
 cache=${CARGO_HOME:-$HOME/.cargo}
 ln -s -- "$(cd "$cache/registry" && pwd -P)" "$tmp/cargo/registry"
 cd "$tmp"
-env -i PATH="$PATH" HOME="$tmp/home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
-    CARGO_HOME="$tmp/cargo" CARGO_TARGET_DIR="$tmp/target" \
-    cargo install --offline --locked --debug --path "$repo" --root "$tmp/install" --bin steerbox
+isolated_cargo() {
+    env -i PATH="$PATH" HOME="$tmp/home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+        CARGO_HOME="$tmp/cargo" CARGO_TARGET_DIR="$tmp/target" cargo "$@"
+}
+
+if [[ $mode == --release-package ]]; then
+    package="$tmp/steerbox.tar"
+    stage="$tmp/stage"
+    unpacked="$tmp/unpacked"
+    mkdir -p "$stage/bin" "$stage/examples" "$unpacked"
+    source_template="$repo/examples/relay-profile.json"
+    [[ ! -L $repo/examples && -f $source_template && ! -L $source_template ]] || fail 'invalid committed template'
+    template_hash=$(sha256sum <"$source_template")
+    install -m 600 -- "$source_template" "$stage/examples/relay-profile.json"
+
+    isolated_cargo build --offline --locked --release --jobs 2 --bin steerbox --manifest-path "$repo/Cargo.toml"
+    built="$tmp/target/release/steerbox"
+    [[ -f $built && ! -L $built && -x $built ]] || fail 'invalid release binary'
+    binary_hash=$(sha256sum <"$built")
+    install -m 700 -- "$built" "$stage/bin/steerbox"
+
+    # Only these two regular members may be extracted. Keep the reference hashes outside the package.
+    tar -cf "$package" -C "$stage" bin/steerbox examples/relay-profile.json
+    tar -tf "$package" --absolute-names --quoting-style=escape >"$tmp/members"
+    printf '%s\n' bin/steerbox examples/relay-profile.json | cmp -s - "$tmp/members" || fail 'unexpected release package members'
+    types=$(LC_ALL=C tar -tvf "$package" | cut -c 1)
+    [[ $types == $'-\n-' ]] || fail 'non-regular release package member'
+    package_hash=$(sha256sum <"$package")
+    tar -xf "$package" -C "$unpacked"
+    binary="$unpacked/bin/steerbox"
+    template="$unpacked/examples/relay-profile.json"
+    [[ -f $binary && ! -L $binary && -x $binary && -f $template && ! -L $template ]] || fail 'invalid unpacked files'
+    [[ $(sha256sum <"$binary") == "$binary_hash" ]] || fail 'release binary SHA-256 mismatch'
+    [[ $(sha256sum <"$template") == "$template_hash" ]] || fail 'release template SHA-256 mismatch'
+else
+    isolated_cargo install --offline --locked --debug --path "$repo" --root "$tmp/install" --bin steerbox
+    binary="$tmp/install/bin/steerbox"
+    template="$repo/examples/relay-profile.json"
+fi
 
 cli() {
-    env -i HOME="$tmp/home" "$tmp/install/bin/steerbox" "$@"
+    env -i HOME="$tmp/home" "$binary" "$@"
 }
 
 # The CLI requires the runtime to be a direct child of /temp/steerbox.
@@ -66,7 +106,6 @@ mkdir -p /temp/steerbox
 runtime=$(mktemp -d /temp/steerbox/install-check-XXXXXXXX)
 project=${runtime##*/}
 config="$runtime/config.json"
-template="$repo/examples/relay-profile.json"
 touch "$tmp/workspace/README.md"
 
 status=0
@@ -283,4 +322,8 @@ cli model-call usage "$config" --by-task | jq -e '
     and (.[0].usage | has("estimated_usd") and .estimated_usd == null)
 ' >/dev/null || fail 'unexpected failure usage'
 diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'failed execution changed workspace'
+if [[ $mode == --release-package ]]; then
+    printf 'release_package=passed sha=%s package_sha256=%s binary_sha256=%s template_sha256=%s published=false\n' \
+        "$sha" "${package_hash%% *}" "${binary_hash%% *}" "${template_hash%% *}"
+fi
 printf 'credentials_disabled=failed recorded_failures=1 workspace=unchanged\nlocal_install=passed\n'
