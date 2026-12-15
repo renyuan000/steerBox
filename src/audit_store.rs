@@ -509,6 +509,23 @@ pub fn read_jsonl<T: for<'de> Deserialize<'de>>(
 
 fn for_each_jsonl<T: for<'de> Deserialize<'de>>(
     path: impl AsRef<Path>,
+    visit: impl FnMut(T),
+) -> Result<(), AuditStoreError> {
+    visit_jsonl(path, true, visit)
+}
+
+/// External statements require one record per line, unlike legacy audit logs.
+pub fn read_strict_jsonl<T: for<'de> Deserialize<'de>>(
+    path: impl AsRef<Path>,
+) -> Result<Vec<T>, AuditStoreError> {
+    let mut records = Vec::new();
+    visit_jsonl(path, false, |record| records.push(record))?;
+    Ok(records)
+}
+
+fn visit_jsonl<T: for<'de> Deserialize<'de>>(
+    path: impl AsRef<Path>,
+    skip_blank_lines: bool,
     mut visit: impl FnMut(T),
 ) -> Result<(), AuditStoreError> {
     let Some(parent) = AuditParent::open(path.as_ref(), false).map_err(io_error)? else {
@@ -522,7 +539,7 @@ fn for_each_jsonl<T: for<'de> Deserialize<'de>>(
         .lines()
         .enumerate()
         .filter_map(|(index, line)| match line {
-            Ok(line) if line.trim().is_empty() => None,
+            Ok(line) if skip_blank_lines && line.trim().is_empty() => None,
             Ok(line) => {
                 Some(
                     serde_json::from_str(&line).map_err(|error| AuditStoreError::InvalidJson {

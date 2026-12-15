@@ -673,4 +673,377 @@ mod reconcile {
             assert!(output.stdout.is_empty(), "{args:?}");
         }
     }
+
+    mod bills {
+        use super::*;
+
+        fn bill(id: &str, run: &str, model: &str, nanos: u64) -> Value {
+            json!({
+                "schema_version":1, "bill_line_id":format!("PRIVATE_FIXTURE-{id}"),
+                "model_call_id":id, "task_run_id":run, "identity":identity(model),
+                "amount_usd_nanos":nanos
+            })
+        }
+
+        fn billing(
+            billed: u64,
+            missing: u64,
+            subtotal: Option<u64>,
+            complete: Option<u64>,
+        ) -> Value {
+            json!({
+                "billed_calls":billed, "unbilled_calls":missing,
+                "subtotal_usd_nanos":subtotal, "complete_usd_nanos":complete
+            })
+        }
+
+        fn covered() -> Fixture {
+            let fixture = Fixture::new("a-fail");
+            for (id, run, model, failed) in [
+                ("a-ok", "run-a", "backup", false),
+                ("a-fail", "run-a", "primary", true),
+                ("b-ok", "run-b", "backup", false),
+            ] {
+                let row = call(id, run, model, failed);
+                let terminal = if failed {
+                    "model_call_failed"
+                } else {
+                    "model_call_completed"
+                };
+                event(&fixture, &row, "model_call_started");
+                event(&fixture, &row, terminal);
+            }
+            fixture
+        }
+
+        fn query(fixture: &Fixture, args: &[&str]) -> Output {
+            let output = invoke(fixture, "usage", args);
+            for bytes in [&output.stdout, &output.stderr] {
+                let text = String::from_utf8_lossy(bytes);
+                let dir = fixture.dir.path().to_str().unwrap();
+                for private in ["PRIVATE_FIXTURE", dir, "a-fail", "a-ok", "b-ok"] {
+                    assert!(!text.contains(private), "billing query leaked input");
+                }
+            }
+            output
+        }
+
+        fn report(fixture: &Fixture, bills: &[Value], prices: &[Value]) -> Vec<Value> {
+            let path = fixture.dir.path().join("PRIVATE_FIXTURE.jsonl");
+            fs::write(&path, jsonl(bills)).unwrap();
+            let path = path.to_str().unwrap();
+            let mut args = vec!["--by-task", "--reconcile", "--bills", path];
+            let price_path = fixture.dir.path().join("prices.jsonl");
+            if !prices.is_empty() {
+                fs::write(&price_path, jsonl(prices)).unwrap();
+                args.extend(["--prices", price_path.to_str().unwrap()]);
+            }
+            let output = query(fixture, &args);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice(&output.stdout).unwrap()
+        }
+
+        fn model(task: &Value, name: &str) -> Value {
+            let models = task["models"].as_array().unwrap();
+            let expected = identity(name);
+            let row = models
+                .iter()
+                .find(|row| row["identity"] == expected)
+                .unwrap();
+            row["billing"].clone()
+        }
+
+        #[test]
+        fn bills_join_both_ledgers_by_run_and_model_without_changing_estimates() {
+            let fixture = covered();
+            let bills = [
+                bill("b-ok", "run-b", "backup", 0),
+                bill("a-fail", "run-a", "primary", 37),
+                bill("a-ok", "run-a", "backup", 123),
+            ];
+            let prices = [price("a-ok", "backup", 2), price("a-fail", "primary", 3)];
+            let actual = report(&fixture, &bills, &prices);
+            let path = fixture.dir.path().join("prices.jsonl");
+            let path = path.to_str().unwrap();
+            let mut legacy = rows(
+                &fixture,
+                "usage",
+                &["--by-task", "--reconcile", "--prices", path],
+            );
+            assert_coverage(&fixture, &legacy);
+            assert_eq!(legacy.len(), 2);
+            assert_eq!(legacy[0]["task_run_id"], "run-a");
+            assert_eq!(legacy[0]["usage"], usage(1, 1, 2, Some(5.0)));
+            assert_eq!(legacy[0]["complete_estimate_usd"], 5.0);
+            assert_eq!(legacy[1]["task_run_id"], "run-b");
+            assert_eq!(legacy[1].get("complete_estimate_usd"), Some(&Value::Null));
+            for task in &legacy {
+                assert!(task.get("billing").is_none());
+                for row in task["models"].as_array().unwrap() {
+                    assert!(row.get("billing").is_none());
+                }
+            }
+            legacy[0]["billing"] = billing(2, 0, Some(160), Some(160));
+            legacy[1]["billing"] = billing(1, 0, Some(0), Some(0));
+            for row in legacy[0]["models"].as_array_mut().unwrap() {
+                let nanos = match row["identity"]["model_id"].as_str().unwrap() {
+                    "backup" => 123,
+                    "primary" => 37,
+                    _ => panic!("unexpected model"),
+                };
+                row["billing"] = billing(1, 0, Some(nanos), Some(nanos));
+            }
+            legacy[1]["models"][0]["billing"] = billing(1, 0, Some(0), Some(0));
+            assert_eq!(actual, legacy);
+        }
+
+        #[test]
+        fn token_conflict_blocks_estimation_but_not_reconciled_billing() {
+            let fixture = covered();
+            let [_, failed, ..] =
+                ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+            let mut row = call("a-fail", "run-a", "primary", true);
+            row["reported_total_tokens"] = json!(1_000_001);
+            fs::write(failed, jsonl(&[row])).unwrap();
+            let bills = [
+                bill("a-ok", "run-a", "backup", 123),
+                bill("a-fail", "run-a", "primary", 37),
+            ];
+            let prices = [price("a-ok", "backup", 2), price("a-fail", "primary", 3)];
+            let actual = report(&fixture, &bills, &prices);
+            let task = &actual[0];
+            let mut expected = usage(1, 1, 1, Some(2.0));
+            expected["token_conflict_calls"] = json!(1);
+            assert_eq!(task["task_run_id"], "run-a");
+            assert_eq!(task["usage"], expected);
+            assert_eq!(task["unpriced_calls"], 1);
+            assert_eq!(task.get("complete_estimate_usd"), Some(&Value::Null));
+            assert_eq!(task["billing"], billing(2, 0, Some(160), Some(160)));
+            assert_eq!(model(task, "primary"), billing(1, 0, Some(37), Some(37)));
+        }
+
+        #[test]
+        fn missing_bills_preserve_known_subtotals_and_never_imply_zero() {
+            let fixture = covered();
+            let actual = report(&fixture, &[bill("a-fail", "run-a", "primary", 37)], &[]);
+            assert_eq!(actual.len(), 2);
+            assert_eq!(actual[0]["billing"], billing(1, 1, Some(37), None));
+            assert_eq!(
+                model(&actual[0], "primary"),
+                billing(1, 0, Some(37), Some(37))
+            );
+            assert_eq!(model(&actual[0], "backup"), billing(0, 1, None, None));
+            assert_eq!(actual[1]["billing"], billing(0, 1, None, None));
+            assert_eq!(model(&actual[1], "backup"), billing(0, 1, None, None));
+        }
+
+        #[test]
+        fn orphan_events_block_task_and_model_totals_but_are_not_unbilled_calls() {
+            let fixture = covered();
+            for run in ["run-a", "run-only"] {
+                let orphan = call(&format!("pending-{run}"), run, "backup", false);
+                event(&fixture, &orphan, "model_call_started");
+            }
+            let bills = [
+                bill("a-ok", "run-a", "backup", 123),
+                bill("a-fail", "run-a", "primary", 37),
+                bill("b-ok", "run-b", "backup", 7),
+            ];
+            let actual = report(&fixture, &bills, &[]);
+            assert_coverage(&fixture, &actual);
+            assert_eq!(actual.len(), 3);
+            assert_eq!(actual[0]["coverage"]["started_without_record"], 1);
+            assert_eq!(actual[0]["billing"], billing(2, 0, Some(160), None));
+            assert_eq!(model(&actual[0], "backup"), billing(1, 0, Some(123), None));
+            assert_eq!(model(&actual[0], "primary"), billing(1, 0, Some(37), None));
+            assert_eq!(actual[1]["billing"], billing(1, 0, Some(7), Some(7)));
+            assert_eq!(model(&actual[1], "backup"), billing(1, 0, Some(7), Some(7)));
+            assert_eq!(actual[2]["task_run_id"], "run-only");
+            assert_eq!(actual[2]["billing"], billing(0, 0, None, None));
+            assert_eq!(actual[2]["models"], json!([]));
+        }
+
+        #[test]
+        fn unattributed_event_blocks_all_complete_amounts_but_keeps_subtotals() {
+            let fixture = covered();
+            let legacy = EventEnvelope::new(
+                "loop_run",
+                "legacy",
+                "model_call_started",
+                "old",
+                "old",
+                json!({}),
+            )
+            .unwrap();
+            EventLog::open(fixture.config.events_path())
+                .unwrap()
+                .append(legacy)
+                .unwrap();
+            let bills = [
+                bill("a-ok", "run-a", "backup", 123),
+                bill("a-fail", "run-a", "primary", 37),
+                bill("b-ok", "run-b", "backup", 0),
+            ];
+            let actual = report(&fixture, &bills, &[price("b-ok", "backup", 7)]);
+            assert_coverage(&fixture, &actual);
+            assert_eq!(actual.len(), 3);
+            assert_eq!(actual[0].get("task_run_id"), Some(&Value::Null));
+            assert_eq!(actual[0]["coverage"]["unclassified_legacy_events"], 1);
+            assert_eq!(actual[0]["billing"], billing(0, 0, None, None));
+            assert_eq!(actual[1]["billing"], billing(2, 0, Some(160), None));
+            assert_eq!(model(&actual[1], "backup"), billing(1, 0, Some(123), None));
+            assert_eq!(model(&actual[1], "primary"), billing(1, 0, Some(37), None));
+            assert_eq!(actual[2]["billing"], billing(1, 0, Some(0), None));
+            assert_eq!(model(&actual[2], "backup"), billing(1, 0, Some(0), None));
+            assert_eq!(actual[2]["usage"]["estimated_usd"], 7.0);
+            assert_eq!(actual[2].get("complete_estimate_usd"), Some(&Value::Null));
+        }
+
+        #[track_caller]
+        fn reject(fixture: &Fixture, args: &[&str]) {
+            let output = query(fixture, args);
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8_lossy(&output.stderr);
+            // The static usage footer itself lists the unrelated 'loop fixture' command.
+            let (diagnostic, help) = error.split_once("\n\n").unwrap();
+            let reference = invoke(fixture, "usage", &["--reconcile"]);
+            let reference = String::from_utf8_lossy(&reference.stderr);
+            assert_eq!(help, reference.split_once("\n\n").unwrap().1);
+            for value in [
+                "run-a",
+                "run-b",
+                "relay",
+                "fixture",
+                "primary",
+                "backup",
+                "987654321",
+                "18446744073709551615",
+            ] {
+                assert!(
+                    !diagnostic.contains(value),
+                    "billing error exposed row data"
+                );
+            }
+        }
+
+        #[track_caller]
+        fn reject_file(fixture: &Fixture, contents: &str) {
+            let path = fixture.dir.path().join("PRIVATE_FIXTURE.jsonl");
+            fs::write(&path, contents).unwrap();
+            let path = path.to_str().unwrap();
+            reject(fixture, &["--by-task", "--reconcile", "--bills", path]);
+        }
+
+        #[test]
+        fn unknown_calls_and_mismatched_task_or_identity_reject_the_entire_file() {
+            let fixture = covered();
+            let ok = bill("a-ok", "run-a", "backup", 123);
+            let failed = bill("a-fail", "run-a", "primary", 987654321);
+            let mut invalid = vec![
+                bill("PRIVATE_FIXTURE-unknown", "run-a", "primary", 987654321),
+                bill("a-fail", "run-b", "primary", 987654321),
+            ];
+            for key in ["provider_id", "endpoint_id", "model_id"] {
+                let mut row = failed.clone();
+                row["identity"][key] = json!("PRIVATE_FIXTURE-other");
+                invalid.push(row);
+            }
+            for row in invalid {
+                reject_file(&fixture, &jsonl(&[ok.clone(), row]));
+            }
+        }
+
+        #[test]
+        fn call_and_line_ids_must_each_be_globally_unique() {
+            let fixture = covered();
+            let ok = bill("a-ok", "run-a", "backup", 123);
+            let mut same_call = ok.clone();
+            same_call["bill_line_id"] = json!("PRIVATE_FIXTURE-other");
+            let mut same_line = bill("b-ok", "run-b", "backup", 7);
+            same_line["bill_line_id"] = ok["bill_line_id"].clone();
+            for duplicate in [ok.clone(), same_call, same_line] {
+                reject_file(&fixture, &jsonl(&[ok.clone(), duplicate]));
+            }
+            let duplicate_history = Fixture::new("b-ok");
+            reject_file(&duplicate_history, &jsonl(&[ok]));
+        }
+
+        #[test]
+        fn invalid_jsonl_schema_ids_and_amounts_are_rejected_without_echo() {
+            let fixture = covered();
+            let valid = bill("a-ok", "run-a", "backup", 987654321);
+            reject_file(&fixture, "");
+            reject_file(&fixture, &format!("{valid}\n{{PRIVATE_FIXTURE\n"));
+            for key in valid.as_object().unwrap().keys() {
+                let mut row = valid.clone();
+                row.as_object_mut().unwrap().remove(key);
+                reject_file(&fixture, &jsonl(&[row]));
+            }
+            for (key, value) in [
+                ("schema_version", json!(2)),
+                ("bill_line_id", json!(" ")),
+                ("bill_line_id", json!("PRIVATE_FIXTURE\tline")),
+                ("model_call_id", json!("")),
+                ("task_run_id", json!("")),
+                ("amount_usd_nanos", json!(-1)),
+                ("amount_usd_nanos", json!(0.5)),
+                ("amount_usd_nanos", json!("987654321")),
+                ("amount_usd_nanos", Value::Null),
+                ("PRIVATE_FIXTURE-extra", json!(true)),
+            ] {
+                let mut row = valid.clone();
+                row[key] = value;
+                reject_file(&fixture, &jsonl(&[row]));
+            }
+            let mut extra = valid;
+            extra["identity"]["PRIVATE_FIXTURE-extra"] = json!(true);
+            reject_file(&fixture, &jsonl(&[extra]));
+        }
+
+        #[test]
+        fn task_sum_overflow_across_models_rejects_the_entire_report() {
+            let fixture = covered();
+            let mut bills = [
+                bill("a-ok", "run-a", "backup", u64::MAX),
+                bill("a-fail", "run-a", "primary", 0),
+            ];
+            let actual = report(&fixture, &bills, &[]);
+            assert_eq!(
+                actual[0]["billing"],
+                billing(2, 0, Some(u64::MAX), Some(u64::MAX))
+            );
+            bills[1]["amount_usd_nanos"] = json!(1);
+            reject_file(&fixture, &jsonl(&bills));
+        }
+
+        #[test]
+        fn bills_require_both_flags_and_exactly_one_readable_file() {
+            let fixture = covered();
+            let path = fixture.dir.path().join("PRIVATE_FIXTURE.jsonl");
+            let path = path.to_str().unwrap();
+            reject(&fixture, &["--by-task", "--reconcile", "--bills", path]);
+            fs::write(path, jsonl(&[bill("a-ok", "run-a", "backup", 123)])).unwrap();
+            for args in [
+                &["--bills", path][..],
+                &["--by-task", "--bills", path],
+                &["--reconcile", "--bills", path],
+                &["--by-task", "--reconcile", "--bills"],
+                &["--by-task", "--reconcile", "--bills", path, "--bills", path],
+                &[
+                    "--by-task",
+                    "--reconcile",
+                    "--bills",
+                    path,
+                    "PRIVATE_FIXTURE",
+                ],
+            ] {
+                reject(&fixture, args);
+            }
+        }
+    }
 }

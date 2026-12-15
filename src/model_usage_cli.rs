@@ -3,7 +3,7 @@ use crate::profile_cli::{private_fields, safe_id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use steerbox::audit_store::read_jsonl;
+use steerbox::audit_store::{read_jsonl, read_strict_jsonl};
 use steerbox::model_call_store::ModelCallStore;
 use steerbox::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use steerbox::model_economics::{
@@ -18,11 +18,155 @@ struct CallPrice {
     price: ModelPrice,
 }
 
+// Require named fields on both levels without losing duplicate keys in a Value.
+struct BillObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for BillObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = BillObject<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a billing object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(BillObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BillLine {
+    schema_version: u32,
+    bill_line_id: String,
+    model_call_id: String,
+    task_run_id: String,
+    identity: BillObject<ModelIdentity>,
+    amount_usd_nanos: u64,
+}
+
+#[derive(Default, Serialize)]
+struct Billing {
+    billed_calls: u64,
+    unbilled_calls: u64,
+    subtotal_usd_nanos: Option<u64>,
+    complete_usd_nanos: Option<u64>,
+}
+
+impl Billing {
+    fn add(&mut self, amount: u64) -> Result<(), &'static str> {
+        self.subtotal_usd_nanos = Some(
+            self.subtotal_usd_nanos
+                .unwrap_or_default()
+                .checked_add(amount)
+                .ok_or("billing subtotal overflow")?,
+        );
+        self.billed_calls += 1;
+        Ok(())
+    }
+
+    fn finish(mut self, usage: &UsageTotals, complete: bool) -> Self {
+        self.unbilled_calls = usage.successful_calls + usage.failed_calls - self.billed_calls;
+        self.complete_usd_nanos = self
+            .subtotal_usd_nanos
+            .filter(|_| complete && self.unbilled_calls == 0);
+        self
+    }
+}
+
+#[derive(Default)]
+struct TaskBills {
+    total: Billing,
+    models: BTreeMap<ModelIdentity, Billing>,
+}
+
+// A statement is a caller-normalized set of final charges, not a price list.
+// Match every supplied line once, including charges for unsuccessful attempts.
+fn match_bills(
+    path: &str,
+    calls: &[ModelCallRecord],
+    failures: &[ModelCallFailureRecord],
+) -> Result<BTreeMap<String, TaskBills>, &'static str> {
+    let rows: Vec<BillObject<BillLine>> =
+        read_strict_jsonl(path).map_err(|_| "invalid billing history")?;
+    if rows.is_empty() {
+        return Err("billing history has no records");
+    }
+    let mut ids = BTreeSet::new();
+    let mut unmatched = BTreeMap::new();
+    for BillObject(row) in rows {
+        if row.schema_version != 1
+            || [&row.bill_line_id, &row.model_call_id].iter().any(|id| {
+                id.is_empty() || id.trim() != id.as_str() || id.chars().any(char::is_control)
+            })
+            || !ids.insert(row.bill_line_id)
+            || unmatched
+                .insert(
+                    row.model_call_id,
+                    (row.task_run_id, row.identity.0, row.amount_usd_nanos),
+                )
+                .is_some()
+        {
+            return Err("invalid or duplicate billing record");
+        }
+    }
+    let mut tasks = BTreeMap::<String, TaskBills>::new();
+    let success = calls.iter().map(|c| {
+        (
+            &c.model_call_id,
+            &c.task_run_id,
+            &c.provider_id,
+            &c.endpoint_id,
+            &c.model_id,
+        )
+    });
+    let failed = failures.iter().map(|c| {
+        (
+            &c.model_call_id,
+            &c.task_run_id,
+            &c.provider_id,
+            &c.endpoint_id,
+            &c.model_id,
+        )
+    });
+    for (id, task, provider, endpoint, model) in success.chain(failed) {
+        let Some((owner, identity, amount)) = unmatched.remove(id) else {
+            continue;
+        };
+        if owner != *task
+            || identity.provider_id != *provider
+            || identity.endpoint_id != *endpoint
+            || identity.model_id != *model
+        {
+            return Err("billing record does not match call identity");
+        }
+        let group = tasks.entry(owner).or_default();
+        group.total.add(amount)?;
+        group.models.entry(identity).or_default().add(amount)?;
+    }
+    if !unmatched.is_empty() {
+        return Err("billing history contains unmatched calls");
+    }
+    Ok(tasks)
+}
+
 #[derive(Serialize)]
 struct ModelUsage {
     identity: ModelIdentity,
     usage: UsageTotals,
     unpriced_calls: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    billing: Option<Billing>,
 }
 
 #[derive(Serialize)]
@@ -33,6 +177,8 @@ struct TaskReport {
     usage: UsageTotals,
     unpriced_calls: u64,
     complete_estimate_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    billing: Option<Billing>,
     models: Vec<ModelUsage>,
 }
 
@@ -142,7 +288,12 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     let mut prices = BTreeMap::new();
     let mut by_task = false;
     let mut reconcile_events = false;
+    let mut bills_path = None;
     while let Some(flag) = args.next() {
+        if flag == "--bills" && bills_path.is_none() {
+            bills_path = Some(args.next().ok_or("missing billing history path")?);
+            continue;
+        }
         if flag == "--reconcile" && !reconcile_events {
             reconcile_events = true;
             continue;
@@ -170,6 +321,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     if reconcile_events && !by_task {
         return Err("--reconcile requires --by-task".into());
     }
+    if bills_path.is_some() && !reconcile_events {
+        return Err("--bills requires --by-task --reconcile".into());
+    }
     let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
     let (calls, failures) = read_history(&config)?;
     let private = private_fields(&config);
@@ -188,6 +342,10 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
             BTreeMap::new()
         };
         let unattributed = coverage.contains_key(&None);
+        let mut statements = bills_path
+            .as_deref()
+            .map(|path| match_bills(path, &calls, &failures))
+            .transpose()?;
         let mut tasks = Vec::new();
         for (task_run_id, report) in usage_by_task(&calls, &failures, &prices)? {
             if private.contains(task_run_id.as_str()) || !safe_id(&task_run_id, false) {
@@ -195,10 +353,21 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
             }
             let usage = report.usage;
             let unpriced_calls = usage.successful_calls + usage.failed_calls - usage.priced_calls;
+            let bills = statements
+                .as_mut()
+                .map(|s| s.remove(&task_run_id).unwrap_or_default());
             let task_run_id = Some(task_run_id);
             let evidence = coverage.remove(&task_run_id);
             let complete = !reconcile_events
                 || (!unattributed && evidence.as_ref().is_some_and(Coverage::complete));
+            let mut models = model_rows(report.models, &private)?;
+            let billing = bills.map(|mut group| {
+                for model in &mut models {
+                    let billed = group.models.remove(&model.identity).unwrap_or_default();
+                    model.billing = Some(billed.finish(&model.usage, complete));
+                }
+                group.total.finish(&usage, complete)
+            });
             tasks.push(TaskReport {
                 task_run_id,
                 coverage: evidence,
@@ -207,7 +376,8 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
                     .filter(|_| complete && unpriced_calls == 0),
                 usage,
                 unpriced_calls,
-                models: model_rows(report.models, &private)?,
+                billing,
+                models,
             });
         }
         // A crash can leave only an event, with no usage row to join it to.
@@ -222,6 +392,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
                 task_run_id: id,
                 coverage: Some(evidence),
                 complete_estimate_usd: None,
+                billing: bills_path.as_ref().map(|_| Billing::default()),
                 usage: UsageTotals::default(),
                 unpriced_calls: 0,
                 models: Vec::new(),
@@ -257,6 +428,7 @@ fn model_rows(
         }
         models.push(ModelUsage {
             identity,
+            billing: None,
             unpriced_calls: usage.successful_calls + usage.failed_calls - usage.priced_calls,
             usage,
         });
@@ -278,6 +450,30 @@ mod tests {
             "failure_stage":"provider_invocation", "failure_class":"timeout"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn bills_reject_blank_lines_and_positional_arrays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statement.jsonl");
+        let failed = [failure("failed", "run", "relay")];
+        let identity =
+            json!({"provider_id":"relay","endpoint_id":"foreground:model","model_id":"model"});
+        let mut line = json!({"schema_version":1,"bill_line_id":"item","model_call_id":"failed",
+            "task_run_id":"run","identity":identity,"amount_usd_nanos":0});
+        let check = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            match_bills(path.to_str().unwrap(), &[], &failed).is_ok()
+        };
+        assert!(check(format!("{line}\r\n")));
+        let blank = check(format!("{line}\n  \n"));
+        let mut duplicate = line.to_string();
+        duplicate.insert_str(1, r#""amount_usd_nanos":42,"#);
+        assert!(!check(duplicate));
+        let positional = check(json!([1, "item", "failed", "run", identity, 0]).to_string());
+        line["identity"] = json!(["relay", "foreground:model", "model"]);
+        let positional_identity = check(line.to_string());
+        assert_eq!([blank, positional, positional_identity], [false; 3]);
     }
 
     #[test]

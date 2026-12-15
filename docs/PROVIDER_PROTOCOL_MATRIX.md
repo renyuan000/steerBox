@@ -167,6 +167,34 @@ steerbox model-call usage "$config" --by-task --reconcile --prices call-prices.j
 例如首笔估价 2 美元，备用模型仅有开始事件，已知小计仍为 2 美元，完整估价未知。
 三个日志分开读取，运行中出现缺口应在任务停止写入后复查。证据冲突时命令拒绝输出。
 
+### 按调用核对结算明细
+
+在已停止写入的项目上，可将已核实的中转商结算明细与上述估价并排查看：
+
+```bash
+steerbox model-call usage "$config" --by-task --reconcile --bills call-bills.jsonl --prices call-prices.jsonl
+```
+
+`--prices` 可省略。`--bills` 要求同时指定 `--by-task --reconcile`。命令不联网、不导入数据库，
+也不验证账单来源。调用者须先将本项目的最终费用按调用归并成非空 JSONL，每次调用一行，例如：
+
+```json
+{"schema_version":1,"bill_line_id":"relay-a:line-72","model_call_id":"call-loop-preview-step-1","task_run_id":"task-preview","identity":{"provider_id":"synthetic-relay","endpoint_id":"foreground:relay-chat","model_id":"relay-chat"},"amount_usd_nanos":1250000}
+```
+
+每行及其 `identity` 必须为具名 JSON 对象；拒绝空白行、位置数组、重复字段及额外字段。
+金额和分组小计为非负 64 位整数纳美元，例中为 0.00125 美元。只接受已归并的美元净费用，不做汇率换算或按
+Token 猜测费用。供应商未确认是否收费时，**不要填零**，应省略该行。费用为零也要有明确依据。
+明细 ID 和本地调用 ID 在该文件中分别唯一；任务、供应商、端点和模型须与本项目成功或失败
+账本匹配。不得仅凭模型名或时间猜测调用关系。未知调用、重复、矛盾、金额越界或累计溢出时
+拒绝整份报告。输入仅用脱敏的关联标识和金额，不要附带原始发票、凭据或对话正文。
+
+不传 `--bills` 时不输出 `billing`。任务和各模型行的 `billing` 与 `usage.estimated_usd` 独立。`billed_calls` 和 `unbilled_calls`
+只统计已有调用记录；只有事件的缺口见 `coverage`。`subtotal_usd_nanos` 是已匹配金额的小计，
+无明细为 `null`。`complete_usd_nanos` 还要求本行所有记录均有明细、所在任务事件对账完整，
+且没有无法归属任务的事件。即使金额完整，也只覆盖所提供的模型调用证据，不表示根任务成功，
+不包含人工、CI 等非模型开销。不得把任务行与下属模型行重复相加。
+
 写入前发现 Markdown 草案含断链时，`markdown_draft_rejected` 记录断链数。
 成功调用账本写入后，`model_call_draft_rejected` 通过 `draft_rejection_sequence`
 引用该证据，随后记录 `step_failed`。此调用计入 `matched_success_calls` 和费用，
