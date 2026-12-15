@@ -14,6 +14,7 @@ use steerbox::event_log::EventLog;
 use steerbox::loop_controller::ReadOnlyLoopController;
 use steerbox::model_contracts::{ActionPathScope, ModelActionEnvelope, VerificationContract};
 use steerbox::policy_gate::PolicyGate;
+use steerbox::recovery_input::{RecoveryInputPaths, RecoverySource, RecoveryVerdict};
 use steerbox::stream_reporter::{ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject};
 use steerbox::tool_call_store::ToolCallRecordStore;
 use steerbox::tool_executor::{ReadOnlyToolExecutor, WorkspaceToolExecutor};
@@ -259,6 +260,140 @@ fn restore_capability(snapshot_id: &str, relative_path: &str, expected_after_has
     )
 }
 
+#[track_caller]
+fn check_write_recovery(terminal_copies: usize, expected: RecoveryVerdict) {
+    check_write_evidence(terminal_copies, |_| {}, expected);
+}
+
+#[track_caller]
+fn check_write_evidence(
+    terminal_copies: usize,
+    edit: impl FnOnce(&Path),
+    expected: RecoveryVerdict,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fs::set_permissions(&fixture.workspace, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut controller = fixture.controller();
+    fixture
+        .run_edit(&mut controller, &fixture.action("after\n"), "step-recovery")
+        .expect("approved Markdown edit succeeds");
+    assert_eq!(
+        fs::read(fixture.workspace.join("README.md")).unwrap(),
+        b"after\n"
+    );
+
+    let rows = SideEffectLedger::open(&fixture.side_effects)
+        .read_all()
+        .unwrap();
+    let writes: Vec<_> = rows
+        .iter()
+        .filter(|r| r.tool_id == "edit_markdown")
+        .collect();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].status, "started");
+    assert_eq!(writes[1].status, "completed");
+    assert_eq!(writes[0].side_effect_id, writes[1].side_effect_id);
+
+    let mut effects = fixture.side_effects.clone();
+    if terminal_copies != 1 {
+        // Change only the write terminal, preserving the verifier's ledger entry.
+        effects = fixture.workspace.join("recovery-effects.jsonl");
+        let ledger = SideEffectLedger::open(&effects);
+        for row in &rows {
+            let copies = if row.tool_id == "edit_markdown" && row.status == "completed" {
+                terminal_copies
+            } else {
+                1
+            };
+            for _ in 0..copies {
+                ledger.append(row).unwrap();
+            }
+        }
+    }
+    for path in [
+        &fixture.events,
+        &effects,
+        &fixture.checkpoints,
+        &fixture.tool_calls,
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    edit(&fixture.checkpoints);
+    let paths = RecoveryInputPaths::events_only(&fixture.events)
+        .with_source(RecoverySource::SideEffects, effects)
+        .with_source(RecoverySource::Checkpoints, &fixture.checkpoints)
+        .with_source(RecoverySource::ToolCalls, &fixture.tool_calls);
+    let input = controller.capture_recovery_input(&paths).unwrap();
+    let result = input.assess(&paths);
+    assert!(!result.resume_authorized);
+    assert!(!result.complete_recovery_coverage);
+    assert_eq!(result.verdict, expected);
+}
+
+#[test]
+fn markdown_write_recovery_completed_requires_reconciliation() {
+    check_write_recovery(1, RecoveryVerdict::AuditReconciliationRequired);
+}
+
+#[test]
+fn markdown_write_recovery_missing_terminal_is_pending() {
+    check_write_recovery(0, RecoveryVerdict::PendingAudit);
+}
+
+#[test]
+fn markdown_write_recovery_duplicate_terminal_is_inconsistent() {
+    check_write_recovery(2, RecoveryVerdict::InconsistentState);
+}
+
+#[test]
+fn uncertain_checkpoint_cannot_hide_conflicting_write_identity() {
+    check_write_evidence(
+        1,
+        |path| {
+            let mut rows: Vec<serde_json::Value> = fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 2);
+            rows[1]["recoverability"] =
+                serde_json::json!("write_uncertain_local_workspace_escalate");
+            rows[1]["checkpoint_id"] = serde_json::json!("other:checkpoint:write-failed");
+            fs::write(path, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+        },
+        RecoveryVerdict::InconsistentState,
+    );
+}
+
+#[test]
+fn write_recovery_rejects_wrong_snapshot_or_intended_hash() {
+    for snapshot in [true, false] {
+        check_write_evidence(
+            1,
+            |path| {
+                let mut rows: Vec<serde_json::Value> = fs::read_to_string(path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(rows.len(), 2);
+                if snapshot {
+                    for row in &mut rows {
+                        row["side_effect_refs"][1] = serde_json::json!("snapshot:wrong");
+                    }
+                } else {
+                    rows[0]["expected_after_hash"] =
+                        serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+                }
+                fs::write(path, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+            },
+            RecoveryVerdict::InconsistentState,
+        );
+    }
+}
+
 #[test]
 fn opt_in_controller_edit_captures_snapshot_before_mutation_and_explicit_restore_works() {
     let fixture = Fixture::new();
@@ -335,6 +470,13 @@ fn opt_in_controller_edit_captures_snapshot_before_mutation_and_explicit_restore
             &sha256(b"after\n"),
         )
         .expect("authorized restore succeeds");
+    let paths = RecoveryInputPaths::events_only(&fixture.events)
+        .with_source(RecoverySource::SideEffects, &fixture.side_effects)
+        .with_source(RecoverySource::Checkpoints, &fixture.checkpoints);
+    let input = controller.capture_recovery_input(&paths).unwrap();
+    let result = input.assess(&paths);
+    assert_eq!(result.verdict, RecoveryVerdict::AuditReconciliationRequired);
+    assert!(!result.resume_authorized);
     assert_eq!(
         fs::read(fixture.workspace.join("README.md")).unwrap(),
         b"before\n"
@@ -354,7 +496,6 @@ fn verification_failure_records_restore_required_without_automatic_restore() {
         "step-snapshot-verify-failed",
     );
     assert!(result.is_err(), "semantic verification must fail");
-    use steerbox::recovery_input::{RecoveryInputPaths, RecoverySource, RecoveryVerdict};
     let paths = RecoveryInputPaths::events_only(&fixture.events)
         .with_source(RecoverySource::ToolCalls, &fixture.tool_calls);
     let input = controller.capture_recovery_input(&paths).unwrap();
@@ -363,6 +504,15 @@ fn verification_failure_records_restore_required_without_automatic_restore() {
         assessment.verdict,
         RecoveryVerdict::AuditReconciliationRequired
     );
+    assert!(!assessment.resume_authorized);
+    let paths = paths
+        .with_source(RecoverySource::SideEffects, &fixture.side_effects)
+        .with_source(RecoverySource::Checkpoints, &fixture.checkpoints);
+    let assessment = controller
+        .capture_recovery_input(&paths)
+        .unwrap()
+        .assess(&paths);
+    assert_eq!(assessment.verdict, RecoveryVerdict::PendingAudit);
     assert!(!assessment.resume_authorized);
     assert_eq!(
         fs::read(fixture.workspace.join("README.md")).unwrap(),

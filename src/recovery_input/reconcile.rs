@@ -2,9 +2,7 @@ use super::{
     io, validation, RecoveryInputError, RecoveryInputPaths, RecoverySource, RecoveryState,
     RecoveryVerdict, SourceBoundary, SourceContent, AUDIT_CAP, EVENT_CAP, SOURCES,
 };
-use crate::audit_store::{
-    CheckpointWithIntent, SideEffectAuditStatus, SideEffectRecord, TraceRecord,
-};
+use crate::audit_store::TraceRecord;
 use crate::domain::{EventEnvelope, ToolCallRecord};
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use crate::state_store::StateStore;
@@ -35,6 +33,8 @@ pub(super) fn scan(
     let mut missing = false;
     let mut consistent = true;
     let mut history = Vec::new();
+    let mut effects = None;
+    let mut checkpoints = None;
     let mut calls = HashMap::new();
     for (index, kind) in SOURCES.into_iter().enumerate() {
         let content = if let Some(path) = &paths.paths[index] {
@@ -162,15 +162,12 @@ pub(super) fn scan(
                         audit_records |= !lines.is_empty();
                     }
                     RecoverySource::SideEffects => {
-                        for line in &lines {
-                            let record: SideEffectRecord = validation::decode(line)?;
-                            pending |= !matches!(
-                                record.audit_status(),
-                                SideEffectAuditStatus::Completed
-                                    | SideEffectAuditStatus::Failed
-                                    | SideEffectAuditStatus::Blocked
-                            );
-                        }
+                        effects = Some(
+                            lines
+                                .iter()
+                                .map(|line| validation::decode(line))
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
                         audit_records |= !lines.is_empty();
                     }
                     RecoverySource::Traces => {
@@ -180,9 +177,12 @@ pub(super) fn scan(
                         audit_records |= !lines.is_empty();
                     }
                     RecoverySource::Checkpoints => {
-                        for line in &lines {
-                            let _: CheckpointWithIntent = validation::decode(line)?;
-                        }
+                        checkpoints = Some(
+                            lines
+                                .iter()
+                                .map(|line| validation::decode(line))
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
                         audit_records |= !lines.is_empty();
                     }
                 }
@@ -204,6 +204,13 @@ pub(super) fn scan(
         result.sources.push(SourceBoundary { kind, content });
     }
     consistent &= reconcile_budget(state, &history, &calls, &mut pending);
+    consistent &= super::effects::reconcile(
+        state,
+        &history,
+        effects.as_deref(),
+        checkpoints.as_deref(),
+        &mut pending,
+    );
     result.verdict = if !consistent {
         RecoveryVerdict::InconsistentState
     } else if missing {

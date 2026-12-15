@@ -44,6 +44,16 @@ Markdown mutation starts at the write action and completes at the recorded file
 change. Its read-only verifier is a separate invocation. A failed link check
 does not undo the write. Tool reconciliation alone never grants resume.
 
+For Markdown writes, group supplied side effects by loop and effect ID. A
+completed mutation can be followed by a verification failure, which remains
+pending for recovery. Repeated write terminals conflict. Compare supplied
+checkpoint pairs against the step, mutation reference, snapshot capture (when
+present), file and intended hash. Snapshot hashes cover bytes, not the path-bound
+checkpoint hash. This checks references, not snapshot contents or current files.
+An uncertain result does not waive identity checks. Explicit restore requests
+and completion events are checked against the restore ledger; no approval is
+consumed and no workspace action is invoked by assessment.
+
 For each configured source retain raw byte count and SHA-256 of the same bounded
 bytes that were parsed. Require complete UTF-8 JSONL, a final LF, no blank lines,
 known typed records, at most 10,000 records and lines below 1 MiB. Events require
