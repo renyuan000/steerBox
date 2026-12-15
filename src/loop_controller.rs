@@ -1374,7 +1374,13 @@ impl ReadOnlyLoopController {
     ) -> Result<crate::recovery_input::RecoveryInput, crate::recovery_input::RecoveryInputError>
     {
         use crate::recovery_input::{RecoveryInput, RecoveryInputError, RecoveryState};
-        if !paths.matches_events(self.event_log.path()) {
+        if !paths.matches_events(self.event_log.path())
+            || paths.commands().is_some_and(|path| {
+                self.command_inbox
+                    .as_ref()
+                    .is_none_or(|inbox| inbox.path() != path)
+            })
+        {
             return Err(RecoveryInputError::InvalidRecord);
         }
         let mut task_run = self.task_run.clone();
@@ -5936,13 +5942,10 @@ impl ReadOnlyLoopController {
                 counts.rejected_count += 1;
                 continue;
             }
-            let transition_allowed = match command.command_kind {
-                CommandKind::Pause => self.loop_run.status == LoopStatus::Running,
-                CommandKind::Resume => self.loop_run.status == LoopStatus::Paused,
-                CommandKind::Cancel => !self.loop_run.is_terminal(),
-                _ => true,
-            };
-            if !transition_allowed {
+            if !command
+                .command_kind
+                .transition_allowed(self.loop_run.status)
+            {
                 inbox.update_status(&command.command_id, CommandStatus::Rejected)?;
                 self.append_model_event(
                     "user_command_rejected",

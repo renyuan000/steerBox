@@ -20,6 +20,18 @@ pub enum CommandKind {
     NewTask,
 }
 
+impl CommandKind {
+    pub(crate) fn transition_allowed(self, status: crate::domain::LoopStatus) -> bool {
+        use crate::domain::LoopStatus::{Paused, Running};
+        match self {
+            Self::Pause => status == Running,
+            Self::Resume => status == Paused,
+            Self::Cancel => matches!(status, Running | Paused),
+            _ => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandStatus {
@@ -86,7 +98,7 @@ impl UserCommand {
         Ok(command)
     }
 
-    fn validate(&self) -> Result<(), UserCommandInboxError> {
+    pub(crate) fn validate(&self) -> Result<(), UserCommandInboxError> {
         for (field, value) in [
             ("command_id", &self.command_id),
             ("actor_ref", &self.actor_ref),
@@ -449,6 +461,10 @@ pub struct UserCommandInbox {
 impl UserCommandInbox {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
     }
 
     pub fn submit(&self, command: UserCommand) -> Result<UserCommandEntry, UserCommandInboxError> {

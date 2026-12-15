@@ -12,7 +12,7 @@ use steerbox::recovery_input::{
     RecoveryInput, RecoveryInputError, RecoveryInputPaths, RecoverySource, RecoveryVerdict,
 };
 use steerbox::user_command_inbox::{
-    CommandKind, CommandPoller, ReadCommandReader, UserCommand, UserCommandInbox,
+    CommandKind, CommandPoller, CommandStatus, ReadCommandReader, UserCommand, UserCommandInbox,
 };
 
 fn private_dir() -> tempfile::TempDir {
@@ -49,6 +49,21 @@ fn rewrite_record(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
     fs::write(path, bytes).unwrap();
 }
 
+fn control_command(id: &str, kind: CommandKind) -> UserCommand {
+    UserCommand::new(
+        id,
+        "operator",
+        "project",
+        "goal",
+        "task-run",
+        "loop",
+        kind,
+        format!("corr-{id}"),
+        serde_json::json!({}),
+    )
+    .unwrap()
+}
+
 fn check_control_receipts(
     expected: RecoveryVerdict,
     edit: impl Fn(&mut Vec<EventEnvelope>, usize),
@@ -66,18 +81,7 @@ fn check_control_receipts(
         let mut c = c.with_command_inbox(inbox);
         let mut input = Vec::new();
         for (command_id, command_kind, _) in controls[..=index].iter().copied() {
-            let command = UserCommand::new(
-                command_id,
-                "operator",
-                "project",
-                "goal",
-                "task-run",
-                "loop",
-                command_kind,
-                format!("corr-{command_id}"),
-                serde_json::json!({}),
-            )
-            .unwrap();
+            let command = control_command(command_id, command_kind);
             serde_json::to_writer(&mut input, &command).unwrap();
             input.push(b'\n');
         }
@@ -118,6 +122,266 @@ fn check_control_receipts(
 #[test]
 fn paired_control_receipts_match_without_authorizing_resume() {
     check_control_receipts(RecoveryVerdict::InputsMatchOnly, |_, _| {});
+}
+
+fn check_command_inbox(
+    case: &str,
+    expected: RecoveryVerdict,
+    prepare: impl FnOnce(&mut ReadOnlyLoopController, &UserCommandInbox, &Path),
+) {
+    let dir = private_dir();
+    let (c, paths) = controller(dir.path());
+    let inbox_path = dir.path().join("commands.jsonl");
+    let inbox = UserCommandInbox::open(&inbox_path);
+    let paths = paths.with_source(RecoverySource::Commands, &inbox_path);
+    let mut c = c.with_command_inbox(inbox.clone());
+    prepare(&mut c, &inbox, &inbox_path);
+
+    let input = c.capture_recovery_input(&paths).unwrap();
+    assert_verdict(case, &input, &paths, expected);
+}
+
+fn assert_verdict(
+    case: &str,
+    input: &RecoveryInput,
+    paths: &RecoveryInputPaths,
+    expected: RecoveryVerdict,
+) {
+    let result = input.assess(paths);
+    assert!(!result.resume_authorized, "{case}");
+    assert_eq!(result.verdict, expected, "{case}");
+}
+
+fn apply_pending(c: &mut ReadOnlyLoopController) {
+    let mut poller = CommandPoller::new(ReadCommandReader::new(&b""[..]));
+    c.poll_and_apply_commands(&mut poller, 1).unwrap();
+}
+
+#[test]
+fn controller_receipts_match_latest_inbox_status_and_ignore_other_loop_pending() {
+    let expected = RecoveryVerdict::InputsMatchOnly;
+    check_command_inbox("controller receipts", expected, |c, inbox, _| {
+        let mut other = control_command("other", CommandKind::Pause);
+        other.loop_run_id = "other-loop".into();
+        inbox.submit(other).unwrap();
+        inbox
+            .submit(control_command("resume", CommandKind::Resume))
+            .unwrap();
+        let mut conflict = control_command("conflict", CommandKind::Pause);
+        conflict.expected_object_version = Some(u64::MAX);
+        inbox.submit(conflict).unwrap();
+        inbox
+            .submit(control_command("pause", CommandKind::Pause))
+            .unwrap();
+        apply_pending(c);
+
+        for (id, status) in [
+            ("other", CommandStatus::Pending),
+            ("resume", CommandStatus::Rejected),
+            ("conflict", CommandStatus::Conflict),
+            ("pause", CommandStatus::Applied),
+        ] {
+            assert_eq!(inbox.latest(id).unwrap().status, status, "{id}");
+        }
+    });
+}
+
+#[test]
+fn inbox_without_command_events_requires_a_pending_audit() {
+    for (case, applied) in [("pending only", false), ("applied without receipt", true)] {
+        check_command_inbox(case, RecoveryVerdict::PendingAudit, |_, inbox, _| {
+            inbox
+                .submit(control_command("pause", CommandKind::Pause))
+                .unwrap();
+            if applied {
+                inbox
+                    .update_status("pause", CommandStatus::Applied)
+                    .unwrap();
+            }
+        });
+    }
+}
+
+#[test]
+fn applied_receipt_requires_matching_inbox_command_status_and_actor() {
+    for (case, counterpart) in [
+        ("missing command", None),
+        ("wrong status", Some(("operator", CommandStatus::Rejected))),
+        ("wrong actor", Some(("other", CommandStatus::Applied))),
+    ] {
+        let expected = RecoveryVerdict::InconsistentState;
+        check_command_inbox(case, expected, |c, inbox, path| {
+            let mut command = control_command("pause", CommandKind::Pause);
+            inbox.submit(command.clone()).unwrap();
+            apply_pending(c);
+            assert_eq!(
+                inbox.latest("pause").unwrap().status,
+                CommandStatus::Applied
+            );
+
+            // Keep the real event stream intact and rebuild only the synthetic inbox.
+            fs::write(path, b"").unwrap();
+            if let Some((actor, status)) = counterpart {
+                command.actor_ref = actor.into();
+                inbox.submit(command).unwrap();
+                inbox.update_status("pause", status).unwrap();
+            } else {
+                let mut other = control_command("other", CommandKind::Pause);
+                other.loop_run_id = "other-loop".into();
+                inbox.submit(other).unwrap();
+            }
+        });
+    }
+}
+
+#[test]
+fn command_source_round_trip_preserves_legacy_schema_and_excludes_command_body() {
+    let dir = private_dir();
+    let (c, legacy) = controller(dir.path());
+    let inbox_path = dir.path().join("commands.jsonl");
+    let configured = legacy
+        .clone()
+        .with_source(RecoverySource::Commands, &inbox_path);
+    let inbox = UserCommandInbox::open(&inbox_path);
+    let mut command = control_command("pause", CommandKind::Pause);
+    let body = "synthetic-command-body-only-in-inbox";
+    command.payload = serde_json::json!({"text": body});
+    inbox.submit(command).unwrap();
+    assert!(fs::read_to_string(&inbox_path).unwrap().contains(body));
+    let mut c = c.with_command_inbox(inbox);
+
+    for (version, paths, changed, verdict) in [
+        (1, &legacy, &configured, RecoveryVerdict::InputsMatchOnly),
+        (2, &configured, &legacy, RecoveryVerdict::PendingAudit),
+    ] {
+        let saved = dir.path().join(format!("v{version}.json"));
+        let copy = dir.path().join(format!("v{version}-copy.json"));
+        let input = c.capture_recovery_input(paths).unwrap();
+        input.persist_new(&saved, paths).unwrap();
+        let raw = fs::read_to_string(&saved).unwrap();
+        assert!(!raw.contains(body));
+        let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(record["schema_version"], version);
+        let sources = record["sources"].as_array().unwrap();
+        if version == 1 {
+            assert_eq!(sources.len(), 7);
+            assert!(sources.iter().all(|source| source["kind"] != "commands"));
+        } else {
+            assert_eq!(sources.len(), 8);
+            assert_eq!(sources[7]["kind"], "commands");
+            assert_eq!(sources[7]["content"]["presence"], "present");
+            assert_eq!(sources[7]["content"]["records"], 1);
+        }
+
+        let loaded = RecoveryInput::load(&saved).unwrap();
+        assert_verdict(
+            "changed configuration",
+            &loaded,
+            changed,
+            RecoveryVerdict::SourcesChanged,
+        );
+        assert_eq!(
+            loaded.persist_new(&copy, changed),
+            Err(RecoveryInputError::SourcesChanged)
+        );
+        assert!(!copy.exists());
+        loaded.persist_new(&copy, paths).unwrap();
+        let copied: serde_json::Value = serde_json::from_slice(&fs::read(&copy).unwrap()).unwrap();
+        assert_eq!(copied, record);
+        let reloaded = RecoveryInput::load(&copy).unwrap();
+        assert_verdict("same configuration", &reloaded, paths, verdict);
+    }
+}
+
+#[test]
+fn configured_command_source_requires_the_bound_inbox_and_distinguishes_missing_from_empty() {
+    let dir = private_dir();
+    let (mut c, paths) = controller(dir.path());
+    let inbox_path = dir.path().join("commands.jsonl");
+    let paths = paths.with_source(RecoverySource::Commands, &inbox_path);
+    assert_eq!(
+        c.capture_recovery_input(&paths).unwrap_err(),
+        RecoveryInputError::InvalidRecord
+    );
+    let mut c = c.with_command_inbox(UserCommandInbox::open(&inbox_path));
+    let wrong = paths
+        .clone()
+        .with_source(RecoverySource::Commands, dir.path().join("other.jsonl"));
+    assert_eq!(
+        c.capture_recovery_input(&wrong).unwrap_err(),
+        RecoveryInputError::InvalidRecord
+    );
+
+    let missing = c.capture_recovery_input(&paths).unwrap();
+    assert_eq!(
+        missing.persist_new(&inbox_path, &paths),
+        Err(RecoveryInputError::UnsafeOrUnavailable)
+    );
+    assert!(!inbox_path.exists());
+    let saved = dir.path().join("missing.json");
+    missing.persist_new(&saved, &paths).unwrap();
+    let loaded = RecoveryInput::load(&saved).unwrap();
+    assert_verdict(
+        "missing",
+        &loaded,
+        &paths,
+        RecoveryVerdict::SourcesUnavailable,
+    );
+    fs::write(&inbox_path, []).unwrap();
+    assert_verdict("created", &loaded, &paths, RecoveryVerdict::SourcesChanged);
+    let empty = c.capture_recovery_input(&paths).unwrap();
+    assert_verdict("empty", &empty, &paths, RecoveryVerdict::InputsMatchOnly);
+}
+
+#[test]
+fn repeated_inbox_status_does_not_duplicate_the_transition() {
+    for (status, expected) in [
+        (CommandStatus::Classified, RecoveryVerdict::PendingAudit),
+        (CommandStatus::Applied, RecoveryVerdict::InputsMatchOnly),
+    ] {
+        let case = format!("duplicate {status:?}");
+        check_command_inbox(&case, expected, |c, inbox, _| {
+            inbox
+                .submit(control_command("pause", CommandKind::Pause))
+                .unwrap();
+            if status == CommandStatus::Applied {
+                apply_pending(c);
+            } else {
+                inbox.update_status("pause", status).unwrap();
+            }
+            assert_eq!(inbox.latest("pause").unwrap().status, status);
+            inbox.update_status("pause", status).unwrap();
+        });
+    }
+}
+
+#[test]
+fn receipts_must_fit_the_prior_loop_status_and_version() {
+    for (case, kind) in [
+        ("rejection", CommandKind::Resume),
+        ("version", CommandKind::Pause),
+    ] {
+        check_command_inbox(
+            case,
+            RecoveryVerdict::InconsistentState,
+            |c, inbox, path| {
+                let mut command = control_command("control", kind);
+                inbox.submit(command.clone()).unwrap();
+                apply_pending(c);
+                let status = inbox.latest("control").unwrap().status;
+                if kind == CommandKind::Resume {
+                    assert_eq!(status, CommandStatus::Rejected);
+                    command.command_kind = CommandKind::Pause;
+                } else {
+                    assert_eq!(status, CommandStatus::Applied);
+                    command.expected_object_version = Some(99);
+                }
+                fs::write(path, []).unwrap();
+                inbox.submit(command).unwrap();
+                inbox.update_status("control", status).unwrap();
+            },
+        );
+    }
 }
 
 #[test]

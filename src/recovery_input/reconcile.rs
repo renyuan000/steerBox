@@ -3,9 +3,10 @@ use super::{
     RecoveryVerdict, SourceBoundary, SourceContent, AUDIT_CAP, EVENT_CAP, SOURCES,
 };
 use crate::audit_store::TraceRecord;
-use crate::domain::{EventEnvelope, ToolCallRecord};
+use crate::domain::{EventEnvelope, LoopStatus, ToolCallRecord};
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use crate::state_store::StateStore;
+use crate::user_command_inbox::{CommandKind, CommandStatus, UserCommandEntry};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -24,7 +25,7 @@ pub(super) fn scan(
 ) -> Result<Scan, RecoveryInputError> {
     paths.validate()?;
     let mut result = Scan {
-        sources: Vec::with_capacity(7),
+        sources: Vec::with_capacity(SOURCES.len()),
         event_sequence: 0,
         verdict: RecoveryVerdict::InputsMatchOnly,
     };
@@ -36,7 +37,11 @@ pub(super) fn scan(
     let mut effects = None;
     let mut checkpoints = None;
     let mut calls = HashMap::new();
+    let mut commands = None;
     for (index, kind) in SOURCES.into_iter().enumerate() {
+        if kind == RecoverySource::Commands && paths.commands().is_none() {
+            continue;
+        }
         let content = if let Some(path) = &paths.paths[index] {
             let cap = if kind == RecoverySource::Events {
                 EVENT_CAP
@@ -185,6 +190,28 @@ pub(super) fn scan(
                         );
                         audit_records |= !lines.is_empty();
                     }
+                    RecoverySource::Commands => {
+                        let mut inbox: HashMap<String, UserCommandEntry> = HashMap::new();
+                        for line in &lines {
+                            let row: UserCommandEntry = validation::decode(line)?;
+                            row.command
+                                .validate()
+                                .map_err(|_| RecoveryInputError::InvalidRecord)?;
+                            let status = row.status;
+                            consistent &= match inbox.get(&row.command.command_id) {
+                                None => status == CommandStatus::Pending,
+                                Some(prior) => {
+                                    prior.command == row.command
+                                        && (status == prior.status
+                                            || prior.status == CommandStatus::Pending
+                                            || (prior.status == CommandStatus::Classified
+                                                && status != CommandStatus::Pending))
+                                }
+                            };
+                            inbox.insert(row.command.command_id.clone(), row);
+                        }
+                        commands = Some(inbox);
+                    }
                 }
                 SourceContent::Present {
                     bytes: bytes.len() as u64,
@@ -204,7 +231,7 @@ pub(super) fn scan(
         result.sources.push(SourceBoundary { kind, content });
     }
     consistent &= reconcile_budget(state, &history, &calls, &mut pending);
-    consistent &= reconcile_commands(&history, &state.loop_run.loop_run_id, &mut pending);
+    consistent &= reconcile_commands(&history, state, commands, &mut pending);
     consistent &= super::effects::reconcile(
         state,
         &history,
@@ -226,15 +253,40 @@ pub(super) fn scan(
     Ok(result)
 }
 
-fn reconcile_commands(events: &[EventEnvelope], loop_id: &str, pending: &mut bool) -> bool {
+fn reconcile_commands(
+    events: &[EventEnvelope],
+    state: &RecoveryState,
+    mut inbox: Option<HashMap<String, UserCommandEntry>>,
+    pending: &mut bool,
+) -> bool {
+    let loop_id = state.loop_run.loop_run_id.as_str();
+    let mut status = None;
+    let mut version = 0;
     // The controller finishes a command's receipt before applying the next command.
     let mut open = None;
     let mut settled = HashSet::new();
     for event in events {
+        if event.aggregate_id != loop_id && !belongs_to_loop(event, loop_id) {
+            continue;
+        }
+        // Only lifecycle changes advance LoopRun.object_version, not steps or receipts.
+        let prior_status = status;
+        let prior_version = version;
+        if lifecycle_event(event) {
+            status = match event.event_type.as_str() {
+                "loop_started" | "loop_resumed" => Some(LoopStatus::Running),
+                "loop_paused" => Some(LoopStatus::Paused),
+                "loop_cancelled" => Some(LoopStatus::Cancelled),
+                "loop_completed" => Some(LoopStatus::Completed),
+                "loop_failed" => Some(LoopStatus::Failed),
+                _ => return false,
+            };
+            version += 1;
+        }
         let (transition, suffix) = match event.event_type.as_str() {
-            "loop_paused" => (Some("pause"), ":paused"),
-            "loop_resumed" => (Some("resume"), ":resumed"),
-            "loop_cancelled" => (Some("cancel"), ":cancelled"),
+            "loop_paused" => (Some(CommandKind::Pause), ":paused"),
+            "loop_resumed" => (Some(CommandKind::Resume), ":resumed"),
+            "loop_cancelled" => (Some(CommandKind::Cancel), ":cancelled"),
             "user_command_applied" => (None, ":applied"),
             "user_command_rejected" if event.local_event_id().ends_with(":conflict") => {
                 (None, ":conflict")
@@ -242,12 +294,10 @@ fn reconcile_commands(events: &[EventEnvelope], loop_id: &str, pending: &mut boo
             "user_command_rejected" => (None, ":rejected"),
             _ => continue,
         };
-        if event.aggregate_id != loop_id && !belongs_to_loop(event, loop_id) {
-            continue;
-        }
         if event.aggregate_type != "loop_run"
             || event.aggregate_id != loop_id
             || event.loop_run_id.as_deref() != Some(loop_id)
+            || prior_status.is_none()
         {
             return false;
         }
@@ -261,12 +311,38 @@ fn reconcile_commands(events: &[EventEnvelope], loop_id: &str, pending: &mut boo
             return false;
         }
         if let Some(kind) = transition {
+            if let Some(rows) = &inbox {
+                let Some(row) = rows.get(id) else {
+                    return false;
+                };
+                if !command_target_matches(row, state)
+                    || row.command.command_kind != kind
+                    || row
+                        .command
+                        .expected_object_version
+                        .is_some_and(|v| v != prior_version)
+                    || !matches!(
+                        row.status,
+                        CommandStatus::Pending | CommandStatus::Classified | CommandStatus::Applied
+                    )
+                {
+                    return false;
+                }
+            }
             if open.replace((id, kind, event)).is_some() {
                 return false;
             }
             continue;
         }
         settled.insert(id);
+        if let Some(rows) = &mut inbox {
+            let Some(row) = rows.remove(id) else {
+                return false;
+            };
+            if !receipt_matches(&row, event, suffix, state, prior_status, prior_version) {
+                return false;
+            }
+        }
         // A rejection has no state transition. An applied receipt must follow one.
         if event.event_type == "user_command_rejected" {
             if open.is_some() {
@@ -277,7 +353,7 @@ fn reconcile_commands(events: &[EventEnvelope], loop_id: &str, pending: &mut boo
                 return false;
             };
             if command != id
-                || event.payload["command_kind"] != kind
+                || event.payload["command_kind"] != serde_json::json!(kind)
                 || !same_call_context(start, event)
             {
                 return false;
@@ -285,7 +361,75 @@ fn reconcile_commands(events: &[EventEnvelope], loop_id: &str, pending: &mut boo
         }
     }
     *pending |= open.is_some();
-    true
+    if let Some(rows) = inbox {
+        *pending |= rows.values().any(|row| {
+            row.command.project_id == state.goal.project_id && row.command.loop_run_id == loop_id
+        });
+    }
+    version == state.loop_run.object_version
+}
+
+fn command_target_matches(row: &UserCommandEntry, state: &RecoveryState) -> bool {
+    row.command.project_id == state.goal.project_id
+        && row.command.loop_run_id == state.loop_run.loop_run_id
+        && row.command.goal_id == state.goal.goal_id
+        && row.command.task_run_id == state.task_run.task_run_id
+}
+
+fn receipt_matches(
+    row: &UserCommandEntry,
+    event: &EventEnvelope,
+    suffix: &str,
+    state: &RecoveryState,
+    status: Option<LoopStatus>,
+    version: u64,
+) -> bool {
+    let command = &row.command;
+    if command.project_id != state.goal.project_id
+        || command.loop_run_id != state.loop_run.loop_run_id
+    {
+        return false;
+    }
+    let target = command_target_matches(row, state);
+    match row.status {
+        CommandStatus::Applied => {
+            suffix == ":applied"
+                && target
+                && event.payload["actor_ref"].as_str() == Some(command.actor_ref.as_str())
+        }
+        CommandStatus::Conflict => {
+            suffix == ":conflict"
+                && target
+                && event.payload["reason"] == "version conflict"
+                && command.expected_object_version.is_some_and(|expected| {
+                    event.payload["expected_object_version"].as_u64() == Some(expected)
+                        && event.payload["object_version"]
+                            .as_u64()
+                            .is_some_and(|actual| actual == version && actual != expected)
+                })
+        }
+        CommandStatus::Rejected => {
+            let reason = if !target {
+                "runtime target mismatch"
+            } else if command
+                .expected_object_version
+                .is_some_and(|v| v != version)
+            {
+                return false;
+            } else if status.is_some_and(|s| !command.command_kind.transition_allowed(s)) {
+                "invalid loop transition"
+            } else if matches!(
+                command.command_kind,
+                CommandKind::Pause | CommandKind::Resume | CommandKind::Cancel
+            ) {
+                return false;
+            } else {
+                "command kind is not implemented at this safe boundary"
+            };
+            suffix == ":rejected" && event.payload["reason"] == reason
+        }
+        _ => false,
+    }
 }
 
 fn reconcile_tools(

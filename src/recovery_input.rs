@@ -86,8 +86,10 @@ pub enum RecoverySource {
     SideEffects,
     Traces,
     Checkpoints,
+    Commands,
 }
-const SOURCES: [RecoverySource; 7] = [
+const V1_SOURCE_COUNT: usize = 7;
+const SOURCES: [RecoverySource; 8] = [
     RecoverySource::Events,
     RecoverySource::ModelCalls,
     RecoverySource::ModelFailures,
@@ -95,12 +97,13 @@ const SOURCES: [RecoverySource; 7] = [
     RecoverySource::SideEffects,
     RecoverySource::Traces,
     RecoverySource::Checkpoints,
+    RecoverySource::Commands,
 ];
 
 /// Paths supplied by the trusted host, never from the saved record or a model action.
 #[derive(Clone)]
 pub struct RecoveryInputPaths {
-    paths: [Option<PathBuf>; 7],
+    paths: [Option<PathBuf>; SOURCES.len()],
 }
 
 impl fmt::Debug for RecoveryInputPaths {
@@ -112,9 +115,9 @@ impl fmt::Debug for RecoveryInputPaths {
 impl RecoveryInputPaths {
     /// All other sources are explicitly unconfigured, not implicitly audited.
     pub fn events_only(events: impl Into<PathBuf>) -> Self {
-        Self {
-            paths: [Some(events.into()), None, None, None, None, None, None],
-        }
+        let mut paths = [const { None }; SOURCES.len()];
+        paths[0] = Some(events.into());
+        Self { paths }
     }
     /// Pure path calculation: does not load configuration or credential contents.
     pub fn from_config(config: &RuntimeConfig) -> Self {
@@ -128,6 +131,7 @@ impl RecoveryInputPaths {
                 Some(config.side_effects_path()),
                 Some(config.traces_path()),
                 Some(config.checkpoints_path()),
+                Some(config.commands_path()),
             ],
         }
     }
@@ -143,6 +147,9 @@ impl RecoveryInputPaths {
         self.paths[0]
             .as_deref()
             .is_some_and(|events| same_path(events, path))
+    }
+    pub(crate) fn commands(&self) -> Option<&Path> {
+        self.paths[V1_SOURCE_COUNT].as_deref()
     }
     fn validate(&self) -> Result<(), RecoveryInputError> {
         if self.paths[0].is_none() {
@@ -237,7 +244,7 @@ impl RecoveryInput {
         validation::validate(&state)?;
         let scan = reconcile::scan(paths, &state)?;
         let record = Self {
-            schema_version: 1,
+            schema_version: if paths.commands().is_some() { 2 } else { 1 },
             state,
             sources: scan.sources,
             event_sequence: scan.event_sequence,
@@ -288,10 +295,17 @@ impl RecoveryInput {
         Ok(record)
     }
     fn validate(&self) -> Result<(), RecoveryInputError> {
-        if self.schema_version != 1
-            || self.sources.len() != SOURCES.len()
-            || self.event_sequence == 0
-        {
+        let expected = match self.schema_version {
+            1 => V1_SOURCE_COUNT,
+            2 if self.sources.last().is_some_and(|boundary| {
+                !matches!(boundary.content, SourceContent::Unconfigured)
+            }) =>
+            {
+                SOURCES.len()
+            }
+            _ => return Err(RecoveryInputError::InvalidRecord),
+        };
+        if self.sources.len() != expected || self.event_sequence == 0 {
             return Err(RecoveryInputError::InvalidRecord);
         }
         for (boundary, kind) in self.sources.iter().zip(SOURCES) {

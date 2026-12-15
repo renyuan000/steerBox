@@ -26,11 +26,12 @@ Existing runs do not begin saving private inputs by default.
 ## Source boundaries
 
 Trusted callers supply source paths; records never supply filesystem read paths.
-EventLog is required. Six explicitly optional sources are model successes, model
-failures, tool calls, side effects, traces and checkpoint metadata. RuntimeConfig
+EventLog is required. Optional sources are model successes, model failures,
+tool calls, side effects, traces, checkpoint metadata and the command inbox. RuntimeConfig
 can calculate these paths without reading config or credential files. Unconfigured,
 missing and present-empty sources are distinct. Paths are not serialized.
 Capture checks the supplied EventLog path against the controller's actual path.
+When Commands is supplied it also requires a controller inbox at that path.
 It does not prove bindings to the controller's other stores: the trusted host must
 supply those paths correctly. Configured sources are scanned globally, not filtered
 to the current task; unrelated pending audits can conservatively block a verdict.
@@ -40,8 +41,20 @@ For the selected loop, pair each pause, resume or cancellation with a later
 Check the loop-local event ID and require settlement before the next command.
 A missing receipt leaves a pending audit. An orphan, duplicate, mismatched or
 contradictory receipt is inconsistent. Rejections alone do not change loop state.
-These checks use the event log only: they neither consume inbox entries nor
-validate outstanding approvals or authorize restarting a paused loop.
+With `events_only` these checks use only the event log. To also check the inbox
+use `with_source(RecoverySource::Commands, path)` or `from_config` (which includes
+`commands_path()` even when absent). Schema 1 retains exactly the original seven
+boundaries. Schema 2 adds the configured inbox as the eighth. Switching source
+sets requires a fresh capture: a schema 1 record cannot vouch for an inbox.
+
+The inbox scan checks complete typed rows and immutable command data from
+initial Pending through status updates. Match target-loop receipts to the
+recorded command, status, actor for applied commands and version pair for
+conflicts. A target mismatch rejection may refer to another goal or task.
+Unsettled entries for the selected project and loop block correspondence;
+pending commands for other loops do not. Only the source boundary is saved,
+not command payloads. These checks never consume commands, validate outstanding
+approvals or authorize restarting a paused loop.
 
 The tool ledger pairs each start with at most one later terminal by tool call ID,
 not by step name. Reused steps can represent separate calls. Duplicate starts,
@@ -93,7 +106,7 @@ Do not overwrite or automatically delete/retry an unconfirmed write. Source and
 record destinations must not alias, including a configured missing source.
 Non-Unix protected I/O fails closed in this slice.
 
-Loading requires complete bounded JSON plus LF, schema 1, no duplicate or unknown
+Loading requires complete bounded JSON plus LF, schema 1 or 2, no duplicate or unknown
 nested fields, coherent identities and Attempt parent chain. Preserve legitimate
 over-budget and zero-limit states, blocked token accounting, exhausted trackers,
 and individually valid Paused/Cancelled loop vs Running TaskRun states. Never
@@ -115,7 +128,7 @@ assessment reports `inconsistent_state`. Persistence success means a confirmed
 private save, not a successful recovery assessment. Nonempty auxiliary audits,
 even completed ones, report `audit_reconciliation_required` until joins exist.
 
-Absent capabilities in assessment include snapshot body checks, command/approval cursor
+Absent capabilities in assessment include snapshot body checks, approval cursor
 reconciliation, scheduler recovery and a consistent multi-store commit protocol.
 Matching inputs alone cannot prove that repeating an external effect is safe.
 
