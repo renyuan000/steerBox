@@ -2959,6 +2959,9 @@ fn resolved_model_loop_runs_only_after_verified_action_and_stops_on_completion()
         .find(|event| event.event_type == "resolved_loop_stopped")
         .expect("resolved loop stop event exists");
     assert_eq!(stopped.payload["reason"], "complete_loop");
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "human_intervention_required"));
 }
 
 #[test]
@@ -3007,17 +3010,46 @@ fn resolved_model_loop_reports_request_human_stop_without_spinning() {
         outcome.stop_reason,
         ResolvedModelLoopStopReason::RequestHuman
     );
+    assert_eq!(controller.status(), steerbox::domain::LoopStatus::Running);
     assert_eq!(sends.lock().expect("send capture lock").len(), 1);
     let events = EventLog::open(directory.events())
         .expect("event log reopens")
         .read_all()
         .expect("events read");
+    let unique = |kind: &str| {
+        let mut matching = events.iter().filter(|event| event.event_type == kind);
+        let event = matching.next().unwrap_or_else(|| panic!("missing {kind}"));
+        assert!(matching.next().is_none(), "duplicate {kind}");
+        event
+    };
+    let call = unique("model_call_completed");
+    let human = unique("human_intervention_required");
+    let step = unique("step_completed");
+    assert!(call.sequence_no < human.sequence_no);
+    assert!(human.sequence_no < step.sequence_no);
+    let task = controller.task_run();
+    let attempt = task.current_attempt_id.as_ref().expect("active attempt");
+    for event in [call, human, step] {
+        assert_eq!(event.loop_run_id.as_deref(), Some("loop-model-audit"));
+        assert_eq!(event.task_run_id.as_ref(), Some(&task.task_run_id));
+        assert_eq!(event.attempt_id.as_ref(), Some(attempt));
+    }
+    let call_id = call.payload["model_call_id"]
+        .as_str()
+        .expect("completed model call has an id");
+    assert!(!call_id.is_empty());
+    assert_eq!(step.payload["model_call_id"], call_id);
+    assert_eq!(
+        human.payload,
+        json!({"reason":"model_requested_human","model_call_id":call_id})
+    );
     let stops: Vec<_> = events
         .iter()
         .filter(|event| event.event_type == "loop_stop_condition")
         .collect();
     assert_eq!(stops.len(), 1);
     assert_eq!(stops[0].payload["condition"], "human_required");
+    assert!(step.sequence_no < stops[0].sequence_no);
     let stopped = events.last().unwrap();
     assert_eq!(stopped.event_type, "resolved_loop_stopped");
     assert_eq!(stopped.payload["reason"], "request_human");
@@ -3072,11 +3104,15 @@ fn resolved_model_loop_reports_no_action_stop_without_spinning() {
         outcome.stop_reason,
         ResolvedModelLoopStopReason::ContinueObservationWithoutAction
     );
+    assert_eq!(controller.status(), steerbox::domain::LoopStatus::Running);
     assert_eq!(sends.lock().expect("send capture lock").len(), 1);
     let events = EventLog::open(directory.events())
         .expect("event log reopens")
         .read_all()
         .expect("events read");
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "human_intervention_required"));
     assert!(events.iter().any(|event| {
         event.event_type == "resolved_loop_stopped"
             && event.payload["reason"] == "continue_observation_without_action"

@@ -414,6 +414,9 @@ mod tests {
                 .unwrap();
             let event = events.last().unwrap();
             assert_eq!(event.loop_run_id, Some(format!("approval-review:{suffix}")));
+            assert!(!events
+                .iter()
+                .any(|e| e.event_type == "human_intervention_required"));
             assert_eq!(event.goal_id.as_deref(), Some("approval:local-request"));
             if let Some(risk) = risk {
                 assert_eq!(event.event_type, "approval_review_completed");

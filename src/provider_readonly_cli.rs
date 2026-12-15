@@ -478,6 +478,20 @@ mod tests {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].task_run_id, "task");
                 assert_eq!(calls[0].model_id, "fixture-model");
+                let coverage =
+                    crate::model_coverage_cli::report_json(&fixture.config, false).unwrap();
+                let counts: Value = serde_json::from_str(&coverage).unwrap();
+                assert_eq!(counts["resolved_started_calls"], 1);
+                assert_eq!(counts["matched_success_calls"], 1);
+                assert_eq!(counts["terminal_without_start"], 0);
+                assert_eq!(counts["matched_failure_calls"], 0);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e.event_type == "human_intervention_required")
+                        .count(),
+                    usize::from(decision == "request_human")
+                );
                 assert!(events
                     .iter()
                     .any(|event| event.event_type == "model_call_completed"

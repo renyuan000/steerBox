@@ -504,7 +504,8 @@ pub(super) fn tool_summary() -> Value {
         "allowed":["git_status","markdown_link_check"],
         "parameters":{"git_status":{"scope":"workspace"},"markdown_link_check":{"path":"an explicitly authorized relative .md or .markdown path"}},
         "action_schema":{"schema_version":1,"action_id":"unique identifier","tool_id":"one allowed tool","parameters":"exact parameters for tool_id","path_scope":{"root":"authorized workspace","allowed_paths":"nonempty subset of caller paths"},"verification":{"verifier_tool_id":"one allowed tool","parameters":"exact parameters for verifier_tool_id"}},
-        "decisions":["continue_observation","complete_loop","request_human"]
+        "decisions":["continue_observation","complete_loop","request_human"],
+        "human_handoff":"For request_human omit action. No tool can run with this decision."
     })
 }
 

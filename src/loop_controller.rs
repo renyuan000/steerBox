@@ -34,7 +34,7 @@ use crate::model_router::{
 };
 use crate::policy_gate::{PolicyDecision, PolicyGate, PolicyGateError, PolicyRequest};
 use crate::provider_adapter::ProviderErrorClass;
-use crate::provider_model_adapter::ResolvedModelAdapter;
+use crate::provider_model_adapter::{ResolvedCallFailure, ResolvedModelAdapter};
 use crate::redaction::{RedactionError, Redactor, FAIL_CLOSED_MARKER};
 use crate::reported_token_budget::{ReportedTokenBudget, ReportedTokenBudgetError};
 use crate::resolved_prompt::{PromptResolutionError, ResolvedPromptPack};
@@ -3035,7 +3035,25 @@ impl ReadOnlyLoopController {
             }),
         )?;
         let started_at = chrono::Utc::now().to_rfc3339();
-        let resolved = match adapter.complete_resolved_with_action(request, pack) {
+        // A request for human input must not also dispatch a tool. Keep the
+        // response evidence so a rejected action still consumes its usage.
+        let tool_run = action_runtime.is_some();
+        let proposal = adapter
+            .complete_resolved_with_action(request, pack)
+            .and_then(|reply| {
+                if tool_run
+                    && reply.response.decision == ModelDecision::RequestHuman
+                    && reply.response.action.is_some()
+                {
+                    return Err(ResolvedCallFailure::after_response(
+                        ModelAdapterError::ProviderTextUnmappable,
+                        &reply.input_context_hash,
+                        &reply.provider_response,
+                    ));
+                }
+                Ok(reply)
+            });
+        let resolved = match proposal {
             Ok(response) => {
                 if let Some(budget) = self.task_run.reported_token_budget.as_mut() {
                     let usage = response.provider_response.usage.as_ref();
@@ -3489,6 +3507,15 @@ impl ReadOnlyLoopController {
                 "summary": resolved.response.summary,
             }),
         )?;
+        // Pure observation also carries advisory review responses; those have
+        // their own handoff policy and must not generate a second notification.
+        if tool_run && decision == ModelDecision::RequestHuman {
+            self.append_model_event(
+                "human_intervention_required",
+                &format!("{step_id}:human_required"),
+                json!({"reason":"model_requested_human", "model_call_id":model_call_id}),
+            )?;
+        }
         self.report_progress(
             ProgressSubject::Model,
             model_progress_id,

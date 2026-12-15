@@ -794,6 +794,9 @@ mod markdown_source {
 mod markdown_append {
     use super::*;
     use serde_json::Value;
+    use steerbox::execution_query::{ExecutionEventSurface, ExecutionQuery};
+
+    const HUMAN_EVENT: &str = "human_intervention_required";
 
     const ORIGINAL: &str = "# private-731\r\ntail-492";
     const CHANGED: &str = "# private-731\r\ntail-493";
@@ -890,6 +893,15 @@ mod markdown_append {
         let expected_sends = usize::from(!matches!(expected, BeforeSend));
         assert_eq!(transport.sends.get(), expected_sends);
         assert_eq!(fs::read(root.join("other.md")).unwrap(), b"untouched");
+        let history = root.join("events.jsonl");
+        let log = EventLog::open(&history).unwrap();
+        let events = log.read_all().unwrap();
+        let mut interventions = events
+            .iter()
+            .filter(|event| event.event_type == HUMAN_EVENT);
+        if !matches!(expected, HumanRequired) {
+            assert!(interventions.next().is_none());
+        }
         let retained = match expected {
             Verified(content) | BrokenLink(content) => {
                 let records = calls.read_all().unwrap();
@@ -923,12 +935,73 @@ mod markdown_append {
                 assert_eq!(records.len(), 1);
                 assert_eq!(records[0].verification_status, "not_run");
                 assert_eq!(records[0].output_tokens, Some(2));
-                let history = root.join("events.jsonl");
-                let events = EventLog::open(&history).unwrap().read_all().unwrap();
-                assert!(events
+                let call_id = records[0].model_call_id.as_str();
+                let completed = events
                     .iter()
-                    .any(|event| event.event_type == "model_call_completed"
-                        && event.payload["decision"] == "request_human"));
+                    .find(|event| event.event_type == "model_call_completed")
+                    .unwrap();
+                assert_eq!(completed.payload["decision"], "request_human");
+                assert_eq!(completed.payload["model_call_id"], call_id);
+                let step = events
+                    .iter()
+                    .find(|event| event.event_type == "step_completed")
+                    .unwrap();
+                assert_eq!(step.step_id.as_deref(), Some("step-1"));
+                assert_eq!(step.payload["model_call_id"], call_id);
+                let human = interventions
+                    .next()
+                    .expect("missing human intervention event");
+                assert!(interventions.next().is_none());
+                assert_eq!(human.project_id.as_deref(), Some("project"));
+                assert_eq!(human.goal_id.as_deref(), Some("goal"));
+                assert_eq!(human.loop_run_id.as_deref(), Some("loop"));
+                assert_eq!(human.task_run_id.as_deref(), Some("task"));
+                assert!(human.attempt_id.is_some());
+                assert_eq!(human.attempt_id, completed.attempt_id);
+                assert_eq!(human.attempt_id, step.attempt_id);
+                assert_eq!(
+                    human.payload,
+                    json!({"reason":"model_requested_human", "model_call_id":call_id})
+                );
+                let sequence = human.sequence_no.unwrap();
+                assert!(completed.sequence_no.unwrap() < sequence);
+                assert!(sequence < step.sequence_no.unwrap());
+
+                let snapshot = ExecutionQuery::from_event_log(&log)
+                    .unwrap()
+                    .surface_snapshot("loop")
+                    .unwrap();
+                let visible: Vec<_> = snapshot
+                    .events
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e.event_type.as_str(),
+                            "model_call_completed" | HUMAN_EVENT | "step_completed"
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    visible
+                        .iter()
+                        .map(|e| e.event_type.as_str())
+                        .collect::<Vec<_>>(),
+                    ["model_call_completed", HUMAN_EVENT, "step_completed"]
+                );
+                assert_eq!(visible[0].event_id, completed.event_id);
+                assert_eq!(visible[2].event_id, step.event_id);
+                let public = visible[1];
+                assert_eq!(public.surface, ExecutionEventSurface::Current);
+                assert_eq!(public.loop_run_id, "loop");
+                assert_eq!(public.event_id, human.event_id);
+                assert_eq!(public.sequence_no, Some(sequence));
+                assert!(serde_json::to_value(public)
+                    .unwrap()
+                    .get("payload")
+                    .is_none());
+                assert!(!serde_json::to_string(&snapshot)
+                    .unwrap()
+                    .contains("private-reason"));
                 assert!(events.iter().any(|event| event.event_type == "loop_failed"));
                 assert!(!events
                     .iter()

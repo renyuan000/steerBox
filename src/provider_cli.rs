@@ -640,6 +640,10 @@ mod tests {
                 assert!(!fixture
                     .events()
                     .iter()
+                    .any(|event| event.event_type == "human_intervention_required"));
+                assert!(!fixture
+                    .events()
+                    .iter()
                     .any(|event| event.event_type == "loop_completed"));
             }
         }

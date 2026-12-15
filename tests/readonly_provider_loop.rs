@@ -541,6 +541,7 @@ fn both_protocols_execute_verified_action_then_complete_with_shared_audit() {
         let wires = script.wires.borrow();
         assert_eq!(calls[0].agent_role, "readonly_inspector");
         assert!(wires[0].contains("action_schema"));
+        assert!(wires[0].contains("For request_human omit action"));
         assert!(wires[0].contains("max_iterations"));
         assert!(!wires[0].contains("secret-ref:"));
         assert!(!wires[0].contains("fixture.example.test"));
@@ -614,7 +615,7 @@ fn explicit_human_and_no_action_stops_do_not_spin_or_pretend_complete() {
 #[test]
 fn invalid_action_and_verifier_matrix_preserves_response_evidence_without_tools() {
     for provider in ["openai-compatible", "anthropic"] {
-        for case in 0..17 {
+        for case in 0..18 {
             let fixture = Fixture::new();
             let mut response = action(&fixture.workspace);
             match case {
@@ -649,6 +650,7 @@ fn invalid_action_and_verifier_matrix_preserves_response_evidence_without_tools(
                     response["action"]["tool_id"] = json!("markdown_link_check");
                     response["action"]["parameters"] = json!({"path":"other.md"});
                 }
+                17 => response["decision"] = json!("request_human"),
                 _ => unreachable!(),
             }
             let script = Script::new(vec![response, decision("complete_loop")]);
@@ -1210,6 +1212,42 @@ impl ProgressSink for SelectedProgressFailure {
         }
         Ok(())
     }
+}
+
+#[test]
+fn human_handoff_survives_failed_model_completion_progress() {
+    let fixture = Fixture::new();
+    let script = Script::new(vec![decision("request_human")]);
+    let result = fixture
+        .prepared("openai-compatible", 2, Some(100))
+        .run_with_transport(
+            &script,
+            fixture.events(),
+            fixture.calls(),
+            SelectedProgressFailure {
+                subject: ProgressSubject::Model,
+                status: ProgressStatus::Completed,
+            },
+        );
+    assert!(matches!(
+        result,
+        Err(ProviderRunError::Controller(
+            LoopControllerError::ProgressReport(_)
+        ))
+    ));
+    let events = fixture.events().read_all().unwrap();
+    let mut notices = events
+        .iter()
+        .filter(|e| e.event_type == "human_intervention_required");
+    let notice = notices.next().expect("handoff persisted before progress");
+    assert!(notices.next().is_none());
+    let calls = fixture.calls().read_all().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(notice.payload["model_call_id"], calls[0].model_call_id);
+    assert_eq!(script.calls.get(), 1);
+    assert!(fixture.tools().is_empty());
+    fixture.assert_failed();
+    fixture.assert_unchanged();
 }
 
 #[test]
