@@ -34,6 +34,12 @@ It does not prove bindings to the controller's other stores: the trusted host mu
 supply those paths correctly. Configured sources are scanned globally, not filtered
 to the current task; unrelated pending audits can conservatively block a verdict.
 
+The tool ledger pairs each start with at most one later terminal by tool call ID,
+not by step name. Reused steps can represent separate calls. Duplicate starts,
+orphan or duplicate terminals, and conflicting identities are inconsistent.
+Open calls and unknown statuses remain pending. A completed pair still requires
+independent event and side-effect reconciliation; it never grants resume.
+
 For each configured source retain raw byte count and SHA-256 of the same bounded
 bytes that were parsed. Require complete UTF-8 JSONL, a final LF, no blank lines,
 known typed records, at most 10,000 records and lines below 1 MiB. Events require

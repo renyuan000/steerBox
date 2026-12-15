@@ -158,13 +158,7 @@ pub(super) fn scan(
                         audit_records |= !lines.is_empty();
                     }
                     RecoverySource::ToolCalls => {
-                        for line in &lines {
-                            let record: ToolCallRecord = validation::decode(line)?;
-                            pending |= !matches!(
-                                record.status.as_str(),
-                                "completed" | "failed" | "blocked"
-                            );
-                        }
+                        consistent &= reconcile_tools(&lines, state, &mut pending)?;
                         audit_records |= !lines.is_empty();
                     }
                     RecoverySource::SideEffects => {
@@ -222,6 +216,50 @@ pub(super) fn scan(
         RecoveryVerdict::InputsMatchOnly
     };
     Ok(result)
+}
+
+fn reconcile_tools(
+    lines: &[&[u8]],
+    state: &RecoveryState,
+    pending: &mut bool,
+) -> Result<bool, RecoveryInputError> {
+    let mut open = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut consistent = true;
+    for line in lines {
+        let row: ToolCallRecord = validation::decode(line)?;
+        if row.tool_call_id.trim().is_empty()
+            || row.step_id.trim().is_empty()
+            || row.tool_id.trim().is_empty()
+        {
+            return Err(RecoveryInputError::InvalidRecord);
+        }
+        if row.loop_run_id == state.loop_run.loop_run_id {
+            consistent &= row.task_run_id == state.task_run.task_run_id
+                && row.goal_id == state.goal.goal_id
+                && row.project_id == state.goal.project_id;
+        }
+        match row.status.as_str() {
+            "started" => {
+                consistent &= seen.insert(row.tool_call_id.clone());
+                open.insert(row.tool_call_id.clone(), row);
+            }
+            "completed" | "failed" | "blocked" => {
+                consistent &= open.remove(&row.tool_call_id).is_some_and(|start| {
+                    start.tool_id == row.tool_id
+                        && start.step_id == row.step_id
+                        && start.loop_run_id == row.loop_run_id
+                        && start.task_run_id == row.task_run_id
+                        && start.goal_id == row.goal_id
+                        && start.project_id == row.project_id
+                        && start.side_effect_class == row.side_effect_class
+                });
+            }
+            _ => *pending = true,
+        }
+    }
+    *pending |= !open.is_empty();
+    Ok(consistent)
 }
 
 struct Usage {
