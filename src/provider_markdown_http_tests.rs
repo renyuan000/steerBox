@@ -1124,7 +1124,13 @@ fn run_cross_protocol_drafts(
             .unwrap();
             assert!(artifact.verified);
             if let Some(bin) = std::env::var_os("STEERBOX_TEST_INSTALLED_BIN") {
-                verify_installed_report(&fixture, &calls, &bin);
+                verify_installed_report(
+                    &fixture,
+                    &calls,
+                    &bin,
+                    artifact.verification_sequence.unwrap(),
+                );
+                println!("installed_draft_delivery=passed");
             }
         }
     }
@@ -1134,6 +1140,7 @@ fn verify_installed_report(
     fixture: &Fixture,
     calls: &[steerbox::model_contracts::ModelCallRecord],
     bin: &std::ffi::OsStr,
+    verification_sequence: u64,
 ) {
     use std::process::Command;
     assert!(std::path::Path::new(bin).is_absolute());
@@ -1154,6 +1161,7 @@ fn verify_installed_report(
         rows.push('\n');
     }
     fs::write(&prices, rows).unwrap();
+    let before = snapshot(&fixture.config.data_root);
     let output = Command::new(bin)
         .env_clear()
         .args(["execution", "verify-markdown"])
@@ -1166,12 +1174,15 @@ fn verify_installed_report(
     assert!(output.status.success(), "{output:?}");
     let artifact: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(artifact["verified"], true);
+    assert_eq!(artifact["verification_sequence"], verification_sequence);
+    assert_eq!(artifact["artifact_status"], "matches_checkpoint");
+    assert_eq!(artifact["missing_local_links"], 0);
     let output = Command::new(bin)
         .env_clear()
         .args(["model-call", "usage"])
         .arg(&config)
         .args(["--by-task", "--reconcile", "--prices"])
-        .arg(prices)
+        .arg(&prices)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -1187,6 +1198,77 @@ fn verify_installed_report(
         "{report}"
     );
     assert!((report["complete_estimate_usd"].as_f64().unwrap() - 0.000017).abs() < 1e-12);
+    assert_eq!(snapshot(&fixture.config.data_root), before);
+
+    // The caller accepts the delivery only after checking the installed verifier.
+    let deliveries = config.with_file_name("deliveries.jsonl");
+    let delivery = json!({
+        "schema_version":1, "delivery_id":"readme", "task_run_ids":["task"],
+        "outcome":"accepted", "evidence_ref":format!("loop-check-{verification_sequence}")
+    });
+    fs::write(&deliveries, format!("{delivery}\n")).unwrap();
+    let bills = config.with_file_name("bills.jsonl");
+    let charge = |index: usize, amount: u64| {
+        let call = &calls[index];
+        let line = json!({
+            "schema_version":1, "bill_line_id":format!("charge-{index}"),
+            "model_call_id":call.model_call_id, "task_run_id":call.task_run_id,
+            "identity":{"provider_id":call.provider_id,"endpoint_id":call.endpoint_id,"model_id":call.model_id},
+            "amount_usd_nanos":amount
+        });
+        format!("{line}\n")
+    };
+    // A rejected first draft still costs money. Its missing bill is not zero.
+    let correction = charge(1, 9800);
+    for complete in [false, true] {
+        let mut lines = correction.clone();
+        if complete {
+            lines.push_str(&charge(0, 6700));
+        }
+        fs::write(&bills, lines).unwrap();
+        let before = snapshot(&fixture.config.data_root);
+        let output = Command::new(bin)
+            .env_clear()
+            .args(["model-call", "usage"])
+            .arg(&config)
+            .args(["--by-task", "--reconcile", "--prices"])
+            .arg(&prices)
+            .arg("--bills")
+            .arg(&bills)
+            .arg("--deliveries")
+            .arg(&deliveries)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(snapshot(&fixture.config.data_root), before);
+        let combined: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let tasks = combined["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["task_run_id"], "task");
+        assert_eq!(
+            tasks[0]["complete_estimate_usd"],
+            report["complete_estimate_usd"]
+        );
+        let billing = &tasks[0]["billing"];
+        assert_eq!(billing["unbilled_calls"], if complete { 0 } else { 1 });
+        assert_eq!(
+            billing["subtotal_usd_nanos"],
+            if complete { 16500 } else { 9800 }
+        );
+        let cost = &combined["delivery_cost"];
+        assert_eq!(cost["deliveries"], 1);
+        assert_eq!(cost["accepted"], 1);
+        if complete {
+            assert_eq!(cost["complete_usd_nanos"], 16500);
+            assert_eq!(
+                cost["per_accepted_delivery"],
+                json!({"usd_nanos":16500,"divisor":1})
+            );
+        } else {
+            assert_eq!(cost.get("complete_usd_nanos"), Some(&Value::Null));
+            assert_eq!(cost.get("per_accepted_delivery"), Some(&Value::Null));
+        }
+    }
 }
 
 #[test]
