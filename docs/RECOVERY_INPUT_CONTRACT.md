@@ -35,6 +35,14 @@ It does not prove bindings to the controller's other stores: the trusted host mu
 supply those paths correctly. Configured sources are scanned globally, not filtered
 to the current task; unrelated pending audits can conservatively block a verdict.
 
+For the selected loop, pair each pause, resume or cancellation with a later
+`user_command_applied` receipt by command ID, kind and execution context.
+Check the loop-local event ID and require settlement before the next command.
+A missing receipt leaves a pending audit. An orphan, duplicate, mismatched or
+contradictory receipt is inconsistent. Rejections alone do not change loop state.
+These checks use the event log only: they neither consume inbox entries nor
+validate outstanding approvals or authorize restarting a paused loop.
+
 The tool ledger pairs each start with at most one later terminal by tool call ID,
 not by step name. Reused steps can represent separate calls. Duplicate starts,
 orphan or duplicate terminals, and conflicting identities are inconsistent.

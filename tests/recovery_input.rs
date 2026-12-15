@@ -3,11 +3,16 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use steerbox::domain::{AttemptReason, AttemptStatus, GoalContract, LoopBudget, TaskRun};
+use steerbox::domain::{
+    AttemptReason, AttemptStatus, EventEnvelope, GoalContract, LoopBudget, TaskRun,
+};
 use steerbox::event_log::EventLog;
 use steerbox::loop_controller::ReadOnlyLoopController;
 use steerbox::recovery_input::{
     RecoveryInput, RecoveryInputError, RecoveryInputPaths, RecoverySource, RecoveryVerdict,
+};
+use steerbox::user_command_inbox::{
+    CommandKind, CommandPoller, ReadCommandReader, UserCommand, UserCommandInbox,
 };
 
 fn private_dir() -> tempfile::TempDir {
@@ -42,6 +47,184 @@ fn rewrite_record(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
     let mut bytes = serde_json::to_vec(&value).unwrap();
     bytes.push(b'\n');
     fs::write(path, bytes).unwrap();
+}
+
+fn check_control_receipts(
+    expected: RecoveryVerdict,
+    edit: impl Fn(&mut Vec<EventEnvelope>, usize),
+) {
+    let controls = [
+        ("cmd-1", CommandKind::Pause, "loop_paused"),
+        ("cmd-2", CommandKind::Resume, "loop_resumed"),
+        ("cmd-3", CommandKind::Cancel, "loop_cancelled"),
+    ];
+    let mut verdicts = Vec::new();
+    for (index, (id, kind, transition)) in controls.into_iter().enumerate() {
+        let dir = private_dir();
+        let (c, paths) = controller(dir.path());
+        let inbox = UserCommandInbox::open(dir.path().join("commands.jsonl"));
+        let mut c = c.with_command_inbox(inbox);
+        let mut input = Vec::new();
+        for (command_id, command_kind, _) in controls[..=index].iter().copied() {
+            let command = UserCommand::new(
+                command_id,
+                "operator",
+                "project",
+                "goal",
+                "task-run",
+                "loop",
+                command_kind,
+                format!("corr-{command_id}"),
+                serde_json::json!({}),
+            )
+            .unwrap();
+            serde_json::to_writer(&mut input, &command).unwrap();
+            input.push(b'\n');
+        }
+        let mut poller = CommandPoller::new(ReadCommandReader::new(input.as_slice()));
+        let tick = c.poll_and_apply_commands(&mut poller, index + 1).unwrap();
+        assert_eq!(tick.applied_count, index + 1);
+
+        let path = dir.path().join("events.jsonl");
+        let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
+        let receipt = events
+            .iter()
+            .position(|e| e.event_type == "user_command_applied" && e.payload["command_id"] == id)
+            .unwrap();
+        assert!(events[..receipt]
+            .iter()
+            .any(|e| e.event_type == transition && e.payload["command_id"] == id));
+        assert_eq!(
+            events[receipt].payload["command_kind"],
+            serde_json::json!(kind)
+        );
+        edit(&mut events, receipt);
+
+        // Keep the JSONL boundary valid so only receipt reconciliation is under test.
+        let mut bytes = Vec::new();
+        for (offset, event) in events.iter_mut().enumerate() {
+            event.sequence_no = Some(offset as u64 + 1);
+            serde_json::to_writer(&mut bytes, event).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(&path, bytes).unwrap();
+        let result = c.capture_recovery_input(&paths).unwrap().assess(&paths);
+        assert!(!result.resume_authorized, "{kind:?}");
+        verdicts.push((kind, result.verdict));
+    }
+    assert_eq!(verdicts, controls.map(|(_, kind, _)| (kind, expected)));
+}
+
+#[test]
+fn paired_control_receipts_match_without_authorizing_resume() {
+    check_control_receipts(RecoveryVerdict::InputsMatchOnly, |_, _| {});
+}
+
+#[test]
+fn missing_control_receipt_leaves_a_pending_audit() {
+    check_control_receipts(RecoveryVerdict::PendingAudit, |events, receipt| {
+        events.remove(receipt);
+    });
+}
+
+#[test]
+fn another_loops_receipt_cannot_settle_a_missing_control_receipt() {
+    check_control_receipts(RecoveryVerdict::PendingAudit, |events, receipt| {
+        let other = &mut events[receipt];
+        other.loop_run_id = Some("other-loop".into());
+        other.aggregate_id = "other-loop".into();
+        other.correlation_id = "other-loop".into();
+    });
+}
+
+#[test]
+fn command_payload_must_match_local_event_identity() {
+    check_control_receipts(RecoveryVerdict::InconsistentState, |events, receipt| {
+        let id = events[receipt].payload["command_id"].clone();
+        for event in events
+            .iter_mut()
+            .filter(|event| event.payload["command_id"] == id)
+        {
+            event.payload["command_id"] = "renamed".into();
+        }
+    });
+}
+
+#[test]
+fn command_receipts_cannot_cross_the_next_transition() {
+    check_control_receipts(RecoveryVerdict::InconsistentState, |events, receipt| {
+        let first = events
+            .iter()
+            .position(|event| event.event_type == "user_command_applied")
+            .unwrap();
+        if first == receipt {
+            let transition = events
+                .iter()
+                .position(|event| event.event_type == "loop_paused")
+                .unwrap();
+            events.swap(transition, receipt);
+        } else {
+            events.swap(first, receipt);
+        }
+    });
+}
+
+#[test]
+fn namespaced_control_events_and_unrelated_rejections_are_valid() {
+    check_control_receipts(RecoveryVerdict::InputsMatchOnly, |events, receipt| {
+        let mut rejected = events[receipt].clone();
+        rejected.event_id = "other:conflict".into();
+        rejected.event_type = "user_command_rejected".into();
+        rejected.payload = serde_json::json!({"command_id": "other", "reason": "version conflict"});
+        events.push(rejected);
+        for event in events
+            .iter_mut()
+            .filter(|event| event.payload.get("command_id").is_some())
+        {
+            event.event_id = format!("@loop:loop:{}", event.event_id);
+        }
+    });
+}
+
+#[test]
+fn orphan_control_receipt_is_inconsistent() {
+    check_control_receipts(RecoveryVerdict::InconsistentState, |events, receipt| {
+        let mut orphan = events[receipt].clone();
+        orphan.event_id = "orphan:applied".into();
+        orphan.payload["command_id"] = "orphan".into();
+        events.push(orphan);
+    });
+}
+
+#[test]
+fn duplicate_control_receipt_with_distinct_event_id_is_inconsistent() {
+    check_control_receipts(RecoveryVerdict::InconsistentState, |events, receipt| {
+        let mut duplicate = events[receipt].clone();
+        duplicate.event_id = "duplicate:applied".into();
+        events.push(duplicate);
+    });
+}
+
+#[test]
+fn mismatched_control_receipt_kind_is_inconsistent() {
+    check_control_receipts(RecoveryVerdict::InconsistentState, |events, receipt| {
+        let kind = &mut events[receipt].payload["command_kind"];
+        *kind = if *kind == "pause" { "resume" } else { "pause" }.into();
+    });
+}
+
+#[test]
+fn rejected_and_applied_control_receipts_are_inconsistent() {
+    check_control_receipts(RecoveryVerdict::InconsistentState, |events, receipt| {
+        let mut rejected = events[receipt].clone();
+        let id = rejected.payload["command_id"].as_str().unwrap();
+        rejected.event_id = format!("{id}:rejected");
+        rejected.event_type = "user_command_rejected".into();
+        rejected.payload = serde_json::json!({
+            "command_id": id, "reason": "invalid loop transition"
+        });
+        events.push(rejected);
+    });
 }
 
 #[test]

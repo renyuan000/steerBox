@@ -204,6 +204,7 @@ pub(super) fn scan(
         result.sources.push(SourceBoundary { kind, content });
     }
     consistent &= reconcile_budget(state, &history, &calls, &mut pending);
+    consistent &= reconcile_commands(&history, &state.loop_run.loop_run_id, &mut pending);
     consistent &= super::effects::reconcile(
         state,
         &history,
@@ -223,6 +224,68 @@ pub(super) fn scan(
         RecoveryVerdict::InputsMatchOnly
     };
     Ok(result)
+}
+
+fn reconcile_commands(events: &[EventEnvelope], loop_id: &str, pending: &mut bool) -> bool {
+    // The controller finishes a command's receipt before applying the next command.
+    let mut open = None;
+    let mut settled = HashSet::new();
+    for event in events {
+        let (transition, suffix) = match event.event_type.as_str() {
+            "loop_paused" => (Some("pause"), ":paused"),
+            "loop_resumed" => (Some("resume"), ":resumed"),
+            "loop_cancelled" => (Some("cancel"), ":cancelled"),
+            "user_command_applied" => (None, ":applied"),
+            "user_command_rejected" if event.local_event_id().ends_with(":conflict") => {
+                (None, ":conflict")
+            }
+            "user_command_rejected" => (None, ":rejected"),
+            _ => continue,
+        };
+        if event.aggregate_id != loop_id && !belongs_to_loop(event, loop_id) {
+            continue;
+        }
+        if event.aggregate_type != "loop_run"
+            || event.aggregate_id != loop_id
+            || event.loop_run_id.as_deref() != Some(loop_id)
+        {
+            return false;
+        }
+        let Some(id) = event.payload["command_id"].as_str() else {
+            return false;
+        };
+        if id.trim().is_empty()
+            || event.local_event_id().strip_suffix(suffix) != Some(id)
+            || settled.contains(id)
+        {
+            return false;
+        }
+        if let Some(kind) = transition {
+            if open.replace((id, kind, event)).is_some() {
+                return false;
+            }
+            continue;
+        }
+        settled.insert(id);
+        // A rejection has no state transition. An applied receipt must follow one.
+        if event.event_type == "user_command_rejected" {
+            if open.is_some() {
+                return false;
+            }
+        } else {
+            let Some((command, kind, start)) = open.take() else {
+                return false;
+            };
+            if command != id
+                || event.payload["command_kind"] != kind
+                || !same_call_context(start, event)
+            {
+                return false;
+            }
+        }
+    }
+    *pending |= open.is_some();
+    true
 }
 
 fn reconcile_tools(
