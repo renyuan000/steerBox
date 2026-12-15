@@ -24,7 +24,26 @@ Main 负责复核。12 月 13 至 15 日同一父会话的 32 个具名子会话
 | D268 15日02:33:42 | 共享日志事件身份与恢复预算父链 | tests/recovery_input.rs、tests/loop_controller.rs | 已验证跨 Loop 同名双向顺序、重复预算拒绝、重开不等于可恢复。未结：父 Goal、写后失败资格及重复领取 |
 | D279 15日03:24:33 | 快照 CLI 子进程回归 | 0e9f5ba、tests/recovery_compare_markdown_cli.rs | 8 项复跑通过，未授权自动恢复 |
 
-还需逐项核对 27 个多指令轮次及父侧派单失败、线程上限和后续接手记录，不能以非空回报代替验收。
+### 多指令轮次对账
+
+按委托摘要对照当前代码和测试，以下 26 轮加上表中 D268 共 27 轮。编号表示历史工作来源，
+不是独立验收项。代码存在不证明当时每条指令都已答复或签收；尤其不能用最后一条回复覆盖前面的审核委托。
+
+| 轮次 | 当前可复核的工作 | 证据入口 |
+|---|---|---|
+| D3、D92 | 只读运行停止原因及收尾错误，Markdown 运行与关闭双错误 | tests/readonly_provider_loop.rs、tests/provider_markdown_runner.rs |
+| D14、D17、D60 | 写前预期哈希、独立结果摘要与实际阶段、CLI 产物核对和输出边界 | src/recovery_input/markdown.rs、tests/execution_query.rs |
+| D18、D19、D88 | 中转配置元数据、模板初始化、请求动作结构与首次使用示例 | src/profile_cli.rs、tests/init_cli.rs、tests/provider_markdown_runner.rs、README.md |
+| D31、D63、D101 | 单次草案授权、写前拒稿、三种协议本地回环 | src/provider_markdown_cli_tests.rs、src/provider_markdown_http_tests.rs 的 check_drafts；安装另见 D294 |
+| D47、D48、D84、D85 | 状态校验、领取后暂停或取消、监管设计、重启及 CLI 报告 | src/agent_watch.rs、src/agent_wakeup.rs、docs/AGENT_SUPERVISION.md、tests/agent_watch_store.rs。D85 按更正指令测试原子替换失败，不依赖暂存文件名 |
+| D121、D202 | 显式多级备用模型、跨协议预检及用量未知时禁止后续调用 | src/provider_runner/routed.rs、tests/provider_fallback_cli.rs、tests/provider_fallback_run.rs |
+| D126、D173 | 孤立终态计数、拒稿终态与先前拒稿关联 | src/model_coverage_cli.rs、tests/model_coverage_cli.rs |
+| D139、D217 | 写后修正参数、旧运行重放拒绝及父级限额 | src/provider_markdown_cli.rs、src/provider_markdown_http_tests.rs 的 post_write_repair |
+| D187、D243 | 历史超额后再次发送、限额不一致、同一请求重开后过期 | tests/model_call_controller_audit.rs 的 historical 系列、tests/loop_approval.rs 的 check_expired_retry |
+| D265、D291、D294 | 状态投影重建、恢复记录格式、交付与验证方向、预算父链及安装包 | tests/recovery_rebuild_cli.rs、src/recovery_input/validation.rs、docs/TRACKS_AND_CAPABILITIES.md、scripts/verify_local_install.sh |
+
+未结：父侧派单失败与线程上限需按接手关系核实；旧版审查报告和逐条收件仍待核对。
+尤其保留 D88 不发送原文时的追加方案、D121 路由复审和 D294 性能实测，不能仅据现有实现销项。
 审批过期测试已改用先批准后过期的历史回放（d24a866），核对持久化 Expired 和工作区未变。
 D294 固定提交的调试安装和 Release 包内二进制与模板已离线验证，见[交付记录](PHASE_1_DELIVERY_STATUS.md)。
 保留待办：审批来源与消费对账、Inbox 全历史解析和事件匹配性能核验、远程安装与正式发布。
