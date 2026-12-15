@@ -758,6 +758,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             let interaction_mode = args
                 .next()
                 .ok_or("missing interaction mode (auto|ask|approved)")?;
+            if args.next().is_some() {
+                return Err("unexpected dev markdown argument".into());
+            }
             let (human_steering_mode, approved) = match interaction_mode.as_str() {
                 "auto" => (HumanSteeringMode::AutonomousLoop, true),
                 "approved" => (HumanSteeringMode::HumanSteerableLoop, true),

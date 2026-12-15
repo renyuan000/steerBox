@@ -848,6 +848,57 @@ fn dev_markdown_cli_explains_that_ask_mode_needs_a_resolver() {
 }
 
 #[test]
+fn dev_markdown_cli_rejects_trailing_argument_without_changing_runtime() {
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    for mode in ["auto", "approved"] {
+        let dir = tempfile::Builder::new()
+            .prefix("dev-trailing-")
+            .tempdir_in("/temp/steerbox")
+            .unwrap();
+        let project = dir.path().file_name().unwrap().to_str().unwrap();
+        let config = RuntimeConfig::default_for_project(project).unwrap();
+        config.write_json(config.config_path()).unwrap();
+        let target = dir.path().join("README.md");
+        fs::write(&target, "before").unwrap();
+        let config_before = fs::read(config.config_path()).unwrap();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["dev", "markdown"])
+            .arg(config.config_path())
+            .args([
+                project,
+                "goal",
+                "loop",
+                "task",
+                "step",
+                "README.md",
+                "before",
+                "after",
+                mode,
+                "synthetic-extra",
+            ])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{mode}");
+        assert!(output.stdout.is_empty(), "{mode}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).lines().next(),
+            Some("steerbox: unexpected dev markdown argument"),
+            "{mode}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"before", "{mode}");
+        assert_eq!(
+            fs::read(config.config_path()).unwrap(),
+            config_before,
+            "{mode}"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "{mode}");
+    }
+}
+
+#[test]
 fn markdown_stale_input_fails_the_plan_before_writing() {
     fs::create_dir_all("/temp/steerbox").unwrap();
     let dir = tempfile::Builder::new()
