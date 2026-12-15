@@ -2943,6 +2943,18 @@ fn readonly_loop_stops_when_step_budget_is_exhausted() {
         .expect("events read");
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].event_type, "loop_budget_exhausted");
+
+    assert!(matches!(
+        controller.run_observation("step-2", "still not run"),
+        Err(LoopControllerError::BudgetExhausted(BudgetKind::Steps))
+    ));
+    let repeated = EventLog::open(directory.join("events.jsonl"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(repeated.len(), 3);
+    assert_eq!(repeated[2].event_type, "loop_budget_exhausted");
+    assert_ne!(repeated[1].event_id, repeated[2].event_id);
 }
 
 #[test]

@@ -80,6 +80,12 @@ For each configured source retain raw byte count and SHA-256 of the same bounded
 bytes that were parsed. Require complete UTF-8 JSONL, a final LF, no blank lines,
 known typed records, at most 10,000 records and lines below 1 MiB. Events require
 schema 1, unique IDs and contiguous global sequence numbers beginning at 1.
+Controller Loop and Step events share that ID space. A name collision across
+loops must not depend on which ran first. Use the original event ID for evidence
+and the loop-local ID for matching. Repeated step-budget denials retain separate
+IDs. Reopening the low-level controller can also record a distinct second start;
+this is not resume. Two starts for one loop still fail StateStore reconstruction
+and recovery assessment, even when both IDs are unique.
 Cross-check the current loop identity, lifecycle and allocated step positions
 against the StateStore projection rebuilt from these exact events. Budgets cannot
 be reconstructed from step numbers: a failed action can consume budget first.

@@ -6425,9 +6425,16 @@ fn append_loop_event(
     payload: serde_json::Value,
     attempt_id: Option<String>,
 ) -> Result<u64, LoopControllerError> {
+    // Low-level callers can reopen a controller or hit an exhausted budget
+    // again. Keep distinct evidence; projection still rejects two starts.
+    let id = if matches!(event_type, "loop_started" | "loop_budget_exhausted") {
+        event_log.invocation_id(&loop_run.loop_run_id, event_id)?
+    } else {
+        event_log.controller_id(&loop_run.loop_run_id, event_id)?
+    };
     let mut event = EventEnvelope::new(
         "loop_run",
-        event_id,
+        id,
         event_type,
         &loop_run.loop_run_id,
         &loop_run.loop_run_id,

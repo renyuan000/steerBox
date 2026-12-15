@@ -914,15 +914,16 @@ fn restore_rejects_paused_and_terminal_controller_states() {
 
     let mut terminal_controller = fixture.controller_without_snapshot();
     terminal_controller.complete().unwrap();
-    assert!(fixture
-        .restore_authorized(
+    assert!(matches!(
+        fixture.restore_authorized(
             &mut terminal_controller,
             "terminal-restore",
             "missing-step",
             "missing",
             &sha256(b"after\n"),
-        )
-        .is_err());
+        ),
+        Err(steerbox::loop_controller::LoopControllerError::Terminal)
+    ));
 }
 
 #[test]

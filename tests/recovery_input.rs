@@ -520,6 +520,93 @@ fn shared_history_allows_reused_step_names_but_not_duplicate_event_ids() {
     ));
 }
 
+fn check_step_and_loop_id_collision(step_first: bool) {
+    use std::collections::HashSet;
+    use steerbox::domain::{LoopStatus, LoopStepStatus};
+    use steerbox::state_store::StateStore;
+
+    let dir = private_dir();
+    let events = dir.path().join("events.jsonl");
+    let run_step = || {
+        let (mut c, paths) = controller(dir.path());
+        c.run_observation("step-1", "observation").unwrap();
+        c.complete().unwrap();
+        (c, paths)
+    };
+    let run_loop = || {
+        let mut c = ReadOnlyLoopController::start(
+            EventLog::open(&events).unwrap(),
+            GoalContract::new("goal", "project", "second", vec![], vec![], vec![]),
+            "step-1",
+            "task-2",
+            LoopBudget::new(8, 5, 4, 3, 2, 2, 2, 2),
+        )
+        .unwrap();
+        c.run_observation("step-2", "other observation").unwrap();
+        c.complete().unwrap();
+        c
+    };
+    let ((mut first, paths), mut second) = if step_first {
+        (run_step(), run_loop())
+    } else {
+        let named_loop = run_loop();
+        (run_step(), named_loop)
+    };
+
+    let history = EventLog::open(&events).unwrap().read_all().unwrap();
+    let mut ids = HashSet::new();
+    for event in &history {
+        assert!(
+            ids.insert(&event.event_id),
+            "duplicate ID: {}",
+            event.event_id
+        );
+    }
+    let state = StateStore::rebuild(&history).unwrap();
+    assert_eq!(state.loops().count(), 2);
+    assert_eq!(state.steps().count(), 2);
+    for (run, step, c) in [
+        ("loop", "step-1", &mut first),
+        ("step-1", "step-2", &mut second),
+    ] {
+        let projected = state.loop_run(run).unwrap();
+        assert_eq!(projected.status, LoopStatus::Completed);
+        assert_eq!(projected.current_step_id.as_deref(), Some(step));
+        let projected_step = state.step(run, step).unwrap();
+        assert_eq!(projected_step.loop_run_id, run);
+        assert_eq!(projected_step.status, LoopStepStatus::Completed);
+        let input = c.capture_recovery_input(&paths).unwrap();
+        assert_verdict(run, &input, &paths, RecoveryVerdict::InputsMatchOnly);
+    }
+}
+
+#[test]
+fn reopening_a_controller_keeps_distinct_ids_but_not_a_replayable_lifecycle() {
+    let dir = private_dir();
+    drop(controller(dir.path()));
+    let (mut reopened, paths) = controller(dir.path());
+    let history = EventLog::open(dir.path().join("events.jsonl"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|e| e.event_type == "loop_started"));
+    assert_ne!(history[0].event_id, history[1].event_id);
+    assert!(steerbox::state_store::StateStore::rebuild(&history).is_err());
+    let input = reopened.capture_recovery_input(&paths).unwrap();
+    assert_verdict("loop", &input, &paths, RecoveryVerdict::InconsistentState);
+}
+
+#[test]
+fn step_name_before_matching_loop_id_preserves_recoverable_history() {
+    check_step_and_loop_id_collision(true);
+}
+
+#[test]
+fn loop_id_before_matching_step_name_preserves_recoverable_history() {
+    check_step_and_loop_id_collision(false);
+}
+
 #[test]
 fn private_round_trip_preserves_state_without_granting_resume() {
     let dir = private_dir();
