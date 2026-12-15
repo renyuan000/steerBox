@@ -66,8 +66,12 @@ cache=${CARGO_HOME:-$HOME/.cargo}
 ln -s -- "$(cd "$cache/registry" && pwd -P)" "$tmp/cargo/registry"
 cd "$tmp"
 isolated_cargo() {
+    local -a test_env=()
+    if [[ $1 == test ]]; then
+        test_env=(STEERBOX_TEST_INSTALLED_BIN="$binary" GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file)
+    fi
     env -i PATH="$PATH" HOME="$tmp/home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
-        CARGO_HOME="$tmp/cargo" CARGO_TARGET_DIR="$tmp/target" cargo "$@"
+        CARGO_HOME="$tmp/cargo" CARGO_TARGET_DIR="$tmp/target" "${test_env[@]}" cargo "$@"
 }
 
 if [[ $mode == --release-package ]]; then
@@ -400,6 +404,22 @@ jq -e '
     and .file_changes == ["README.md"]
 ' "$dev_runtime/.steerbox/runs/loop-dev/summary.json" >/dev/null || fail 'unexpected dev markdown summary'
 printf 'dev_markdown_dry_run=rejected runtime=unchanged dev_markdown=completed verification=passed\n'
+
+if [[ $mode == --committed || $mode == --release-package ]]; then
+    # Run the fixture from the same archive as the installed binary, not the working tree.
+    command -v git >/dev/null || fail 'git required for installed draft verification'
+    [[ $binary == /* && -x $binary ]] || fail 'expected an absolute installed binary path'
+    draft_test=provider_markdown_cli::tests::http_tests::cross_protocol_draft_correction_writes_once_and_preserves_attempts
+    draft_log="$tmp/installed-draft.out"
+    isolated_cargo test --offline --locked --jobs 2 --manifest-path "$repo/Cargo.toml" --bin steerbox \
+        -- --exact "$draft_test" --nocapture --test-threads=1 --color never --format pretty | tee "$draft_log"
+    # A missing test filter match or an unset binary hook can otherwise exit successfully.
+    grep -Fxq 'running 1 test' "$draft_log" || fail 'expected exactly one draft test'
+    grep -Fq "test $draft_test ..." "$draft_log" || fail 'missing installed draft test'
+    grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$draft_log" || fail 'draft test did not pass'
+    [[ $(grep -Fo 'installed_draft_delivery=passed' "$draft_log" | wc -l) -eq 6 ]] || \
+        fail 'expected exactly six installed draft delivery checks'
+fi
 
 if [[ $mode == --release-package ]]; then
     printf 'release_package=passed sha=%s package_sha256=%s binary_sha256=%s template_sha256=%s published=false\n' \

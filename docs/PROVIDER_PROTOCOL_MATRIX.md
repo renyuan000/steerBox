@@ -290,12 +290,17 @@ Token 猜测费用。供应商未确认是否收费时，**不要填零**，应�
 不表示产物合格；修正时原调用的用量和费用不能抹掉。工具出错或验证结果无效不生成此终态。
 旧历史无此事件时保留缺口，不修改旧账本，不凭费用完整性授予重试或恢复权限。
 
-可用以下命令复验六种跨协议修正组合。请求由测试进程在本机回环发送，
-同版本安装程序只读核对产物与账本。两次调用使用合成报价，预期合计 0.000017 美元。
+`bash scripts/verify_local_install.sh --committed` 和 `--release-package` 两种模式均从同一提交提取程序、
+模板和测试，要求指定测试恰好通过一次并输出六个安装复验标记。也可用以下命令单独复测。
+请求由测试进程在本机回环发送，同版本安装程序只读核对产物与账本，不验证远端接入。
+每种方向首稿断链、备用模型修正，写入一次。安装版核对产物检查点、验证事件序号和零断链后，
+测试方才将此任务列为一份合格交付。两次调用的合成估价为 0.000017 美元。
+只给修正调用的 9,800 纳美元账单时，有小计但无完整费用与交付单价。再给首稿 6,700 纳美元账单后，
+两次调用的合成结算额为 16,500 纳美元，分母为 1。每次对账后核对项目文件未变。
 
 ```bash
 STEERBOX_TEST_INSTALLED_BIN="$(command -v steerbox)" cargo test --offline --locked \
-  --bin steerbox cross_protocol_draft_correction_writes_once
+  --bin steerbox cross_protocol_draft_correction_writes_once -- --nocapture
 ```
 
 - `model_economics::usage_by_model` 按 `(provider_id, endpoint_id, model_id)` 汇总成功和失败调用，

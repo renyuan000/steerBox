@@ -32,6 +32,10 @@ cargo install --locked --path . --root "$HOME/.local"
 脚本检查包内清单、文件类型和解包前后的摘要，再仅使用解包目录里的程序和模板执行上述检查。
 成功时输出 `release_package=passed`、提交号和三项 SHA-256。临时包退出即清理，不发布，也不替换已安装版本。
 
+两种提交快照模式还需缓存测试依赖并允许本机回环连接。测试进程用合成响应模拟三种协议间的六种切换，
+安装程序独立复验 README、估价和[交付费用](./docs/PROVIDER_PROTOCOL_MATRIX.md#每份验收合格交付的模型成本)。
+每种方向通过后输出一次 `installed_draft_delivery=passed`。该检查不连接真实中转，也不产生模型费用。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回
