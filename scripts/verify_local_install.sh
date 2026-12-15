@@ -129,6 +129,39 @@ jq -es --arg before "$source_before" --arg after "$source_after" '
 diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail 'source preview changed workspace'
 printf 'source_preview=passed workspace=unchanged tests_run=false\n'
 
+# Review a synthetic response offline. Approval below still uses the independent patch.
+jq '{
+    decision:"complete_loop", summary:"private-review-summary",
+    action:{
+        schema_version:1, action_id:"fix", tool_id:"propose_source_patch",
+        parameters:(. + {path:"src/value.rs"}),
+        path_scope:{root:"/workspace", allowed_paths:["src/value.rs"]},
+        verification:{verifier_tool_id:"preview_source", parameters:{path:"src/value.rs"}}
+    }
+}' "$tmp/source-patch.json" >"$tmp/source-response.json"
+review_args=(dev review-source "$tmp/preview" src/value.rs "$source_before")
+cli "${review_args[@]}" <"$tmp/source-response.json" >"$tmp/proposal.json" 2>"$tmp/review.err"
+[[ ! -s $tmp/review.err ]] || fail 'unexpected source review diagnostics'
+jq -es --arg before "$source_before" --arg after "$source_after" --slurpfile patch "$tmp/source-patch.json" '
+    . == [{status:"proposed",written:false,tests_run:false,before_sha256:$before,
+           after_sha256:$after,start_line:1,patch:$patch[0]}]
+' "$tmp/proposal.json" >/dev/null || fail 'unexpected source proposal'
+diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail 'source review changed workspace'
+
+jq '.action.tool_id = "edit_source"' "$tmp/source-response.json" >"$tmp/direct-edit.json"
+status=0
+cli "${review_args[@]}" <"$tmp/direct-edit.json" >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 && ! -s $tmp/out && -s $tmp/err ]] || fail 'source review did not reject edit_source'
+[[ $(head -n 1 "$tmp/err") == 'steerbox: invalid source patch input' ]] || fail 'wrong source rejection reason'
+if grep -Fq -e '{ 1 }' -e '{ 2 }' "$tmp/err"; then
+    fail 'source review exposed patch in diagnostics'
+fi
+if grep -Fq 'private-review-summary' "$tmp/proposal.json" "$tmp/review.err" "$tmp/out" "$tmp/err"; then
+    fail 'source review exposed response summary'
+fi
+diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail 'rejected source review changed workspace'
+printf 'source_review=proposed edit_source=rejected workspace=unchanged tests_run=false\n'
+
 # The CLI requires the runtime to be a direct child of /temp/steerbox.
 mkdir -p /temp/steerbox
 runtime=$(mktemp -d /temp/steerbox/install-check-XXXXXXXX)

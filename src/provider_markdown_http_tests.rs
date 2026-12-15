@@ -166,7 +166,10 @@ fn response(fixture: &Fixture, protocol: &str, replacement: &str, incomplete: bo
 }
 
 fn wire_response(protocol: &str, decision: Value, incomplete: bool) -> String {
-    let content = decision.to_string();
+    wire_text_response(protocol, &decision.to_string(), incomplete)
+}
+
+fn wire_text_response(protocol: &str, content: &str, incomplete: bool) -> String {
     match protocol {
         OPENAI_COMPATIBLE_CHAT_PROTOCOL => json!({
             "id":"local-response","model":WIRE_MODEL,
@@ -190,6 +193,140 @@ fn wire_response(protocol: &str, decision: Value, incomplete: bool) -> String {
         }),
         _ => unreachable!(),
     }.to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn real_http_source_proposal_reviews_only_complete_strict_readonly_actions() {
+    use std::os::unix::fs::PermissionsExt;
+    use steerbox::anthropic_adapter::AnthropicAdapter;
+    use steerbox::model_adapter::DecisionOutputRejection;
+    use steerbox::provider_adapter::{
+        OpenAiCompatibleAdapter, OpenAiWireProtocol, ProviderAdapterError, ProviderMessage,
+        ProviderRequest,
+    };
+    use steerbox::tool_executor::source_patch::review_provider_response;
+
+    const TARGET: &str = "src/value.rs";
+    const SOURCE: &str = "fn value() -> i32 { 1 }\n";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join(TARGET), SOURCE).unwrap();
+    fs::set_permissions(root.join(TARGET), fs::Permissions::from_mode(0o600)).unwrap();
+    let original = snapshot(&root);
+    let before = format!("sha256:{}", source_sha256(SOURCE.as_bytes()));
+    let after = format!("sha256:{}", source_sha256(b"fn value() -> i32 { 2 }\n"));
+
+    for protocol in PROTOCOLS {
+        for case in ["valid", "truncated", "edit_source", "duplicate"] {
+            let tool = if case == "edit_source" {
+                "edit_source"
+            } else {
+                "propose_source_patch"
+            };
+            // Preserve the duplicate inside parameters until strict review.
+            let duplicate = if case == "duplicate" {
+                r#""expected":"{ 1 }","#
+            } else {
+                ""
+            };
+            let text = format!(
+                r#"{{"decision":"complete_loop","summary":"private-summary","action":{{
+                    "schema_version":1,"action_id":"fix","tool_id":"{tool}",
+                    "parameters":{{"path":"{TARGET}",{duplicate}"expected":"{{ 1 }}","replacement":"{{ 2 }}"}},
+                    "path_scope":{{"root":"/workspace","allowed_paths":["{TARGET}"]}},
+                    "verification":{{"verifier_tool_id":"preview_source","parameters":{{"path":"{TARGET}"}}}}
+                }}}}"#
+            );
+            let server = LocalServer::new(
+                wire_text_response(protocol, &text, case == "truncated"),
+                false,
+            );
+            let request = ProviderRequest {
+                model: WIRE_MODEL.into(),
+                messages: vec![ProviderMessage::user("synthetic review fixture")],
+                auth_ref: Some("env:SYNTHETIC_MARKDOWN_CLI_NOT_CONFIGURED".into()),
+                timeout_ms: 5_000,
+                stream: false,
+            };
+            let response = if protocol == ANTHROPIC_MESSAGES_PROTOCOL {
+                let transport = HttpAnthropicTransport::new(SyntheticCredential)
+                    .unwrap()
+                    .allow_loopback_http_for_tests();
+                Ok(
+                    AnthropicAdapter::new("fixture", &server.endpoint, transport, None)
+                        .complete(request)
+                        .unwrap(),
+                )
+            } else {
+                let transport = HttpProviderTransport::new(SyntheticCredential)
+                    .unwrap()
+                    .allow_loopback_http_for_tests();
+                let wire = match protocol {
+                    OPENAI_RESPONSES_PROTOCOL => OpenAiWireProtocol::Responses,
+                    OPENAI_COMPATIBLE_CHAT_PROTOCOL => OpenAiWireProtocol::ChatCompletions,
+                    _ => unreachable!(),
+                };
+                OpenAiCompatibleAdapter::new("fixture", &server.endpoint, transport)
+                    .with_wire_protocol(wire)
+                    .complete(request)
+            };
+            if protocol == OPENAI_RESPONSES_PROTOCOL && case == "truncated" {
+                // Responses rejects incomplete output before returning any text.
+                assert!(
+                    matches!(response, Err(ProviderAdapterError::GenerationRejected(e))
+                    if e.reason == DecisionOutputRejection::OutputTruncated)
+                );
+            } else {
+                let response = response.unwrap();
+                assert_eq!(response.text, text);
+                let reviewed =
+                    review_provider_response(&root, TARGET, &before, protocol, &response);
+                if case == "valid" {
+                    assert_eq!(
+                        serde_json::to_value(reviewed.unwrap()).unwrap(),
+                        json!({
+                            "status":"proposed","written":false,"tests_run":false,
+                            "before_sha256":before,"after_sha256":after,"start_line":1,
+                            "patch":{"expected":"{ 1 }","replacement":"{ 2 }"}
+                        })
+                    );
+                    let other = if protocol == ANTHROPIC_MESSAGES_PROTOCOL {
+                        OPENAI_COMPATIBLE_CHAT_PROTOCOL
+                    } else {
+                        ANTHROPIC_MESSAGES_PROTOCOL
+                    };
+                    assert!(
+                        review_provider_response(&root, TARGET, &before, other, &response).is_err()
+                    );
+                    let mut partial = response;
+                    partial.usage.as_mut().unwrap().completion_tokens = None;
+                    assert!(
+                        review_provider_response(&root, TARGET, &before, protocol, &partial)
+                            .is_err()
+                    );
+                    partial.usage = None;
+                    assert!(
+                        review_provider_response(&root, TARGET, &before, protocol, &partial)
+                            .is_err()
+                    );
+                } else {
+                    assert!(reviewed.is_err(), "{protocol} accepted {case}");
+                }
+            }
+            assert_eq!(server.request_count(), 1);
+            let requests = server.finish();
+            assert_eq!(requests.len(), 1);
+            assert_wire_request(&requests[0], protocol);
+            let body = requests[0].1.to_string();
+            assert!(body.contains("synthetic review fixture"));
+            for private in [TARGET, "fn value", "{ 1 }", "{ 2 }", "private-summary"] {
+                assert!(!body.contains(private));
+            }
+            assert_eq!(snapshot(&root), original);
+        }
+    }
 }
 
 fn prepare_fixture(protocol: &str) -> Fixture {

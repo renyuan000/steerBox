@@ -19,7 +19,7 @@ pub enum PreviewError {
     Result,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
     expected: String,
@@ -34,6 +34,118 @@ pub struct SourcePreview {
     start_line: usize,
     written: bool,
     tests_run: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Proposal {
+    decision: String,
+    summary: String,
+    action: crate::model_contracts::ModelActionEnvelope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedChange {
+    path: String,
+    expected: String,
+    replacement: String,
+}
+
+/// Contains source text for private review. Do not persist in the audit log.
+#[derive(Serialize)]
+pub struct SourceProposal {
+    #[serde(flatten)]
+    preview: SourcePreview,
+    patch: Patch,
+}
+
+fn reviewable(text: &str) -> bool {
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) || text.split("\r\n").any(|line| line.contains('\r')) {
+        return false;
+    }
+    let Ok(clean) = crate::redaction::redact_text(text) else {
+        return false;
+    };
+    // Redaction also normalizes complete JSON fragments. Compare their values,
+    // rejecting duplicate keys and retaining the original bytes for the patch.
+    clean == text
+        || crate::recovery_input::decode_strict::<serde_json::Value>(text.as_bytes()).is_ok_and(
+            |value| {
+                serde_json::from_str::<serde_json::Value>(&clean)
+                    .is_ok_and(|redacted| redacted == value)
+            },
+        )
+}
+
+/// The host selects the protocol. A complete JSON document alone is not
+/// evidence of a finished generation. Usage accounting remains with the host.
+pub fn review_provider_response(
+    workspace: &Path,
+    relative: &str,
+    digest: &str,
+    protocol: &str,
+    response: &crate::provider_adapter::ProviderResponse,
+) -> Result<SourceProposal, PreviewError> {
+    use crate::runtime_config::{
+        ANTHROPIC_MESSAGES_PROTOCOL, OPENAI_COMPATIBLE_CHAT_PROTOCOL, OPENAI_RESPONSES_PROTOCOL,
+    };
+    let messages = match protocol {
+        ANTHROPIC_MESSAGES_PROTOCOL => true,
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL | OPENAI_RESPONSES_PROTOCOL => false,
+        _ => return Err(PreviewError::Input),
+    };
+    crate::provider_recovery::validate_generation(response, messages)
+        .map_err(|_| PreviewError::Input)?;
+    if !response
+        .usage
+        .as_ref()
+        .is_some_and(|usage| usage.prompt_tokens.is_some() && usage.completion_tokens.is_some())
+    {
+        return Err(PreviewError::Input);
+    }
+    review(workspace, relative, digest, response.text.as_bytes())
+}
+
+/// Validate the original response before duplicate keys can be lost in a JSON value.
+pub fn review(
+    workspace: &Path,
+    relative: &str,
+    digest: &str,
+    input: impl Read,
+) -> Result<SourceProposal, PreviewError> {
+    let proposal: Proposal = crate::recovery_input::decode_strict(&read_input(input)?)
+        .map_err(|_| PreviewError::Input)?;
+    let action = proposal.action;
+    if proposal.decision != "complete_loop"
+        || proposal.summary.trim().is_empty()
+        || !reviewable(&proposal.summary)
+        || action.validate().is_err()
+        || action.tool_id != "propose_source_patch"
+        || action.path_scope.root != "/workspace"
+        || action.path_scope.allowed_paths != [relative]
+        || action.verification.verifier_tool_id != "preview_source"
+        || action.verification.parameters != serde_json::json!({"path": relative})
+    {
+        return Err(PreviewError::Input);
+    }
+    let change: ProposedChange =
+        serde_json::from_value(action.parameters).map_err(|_| PreviewError::Input)?;
+    if change.path != relative || !reviewable(&change.expected) || !reviewable(&change.replacement)
+    {
+        return Err(PreviewError::Input);
+    }
+    let patch = Patch {
+        expected: change.expected,
+        replacement: change.replacement,
+    };
+    let bytes = serde_json::to_vec(&patch).map_err(|_| PreviewError::Input)?;
+    let mut preview = preview(workspace, relative, digest, bytes.as_slice())?;
+    preview.status = "proposed";
+    Ok(SourceProposal { preview, patch })
 }
 
 /// The caller supplies the target and digest separately. Patch input cannot
@@ -96,15 +208,7 @@ pub(crate) fn prepare(
     if !valid_target(workspace, relative) {
         return Err(PreviewError::Source);
     }
-    const MAX_INPUT: usize = 64 * 1024;
-    let mut bytes = Vec::new();
-    input
-        .take(MAX_INPUT as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| PreviewError::Input)?;
-    if bytes.len() > MAX_INPUT || !bytes.trim_ascii_start().starts_with(b"{") {
-        return Err(PreviewError::Input);
-    }
+    let bytes = read_input(input)?;
     let patch: Patch = serde_json::from_slice(&bytes).map_err(|_| PreviewError::Input)?;
     let source = read_authorized_source(&workspace.join(relative), digest)
         .map_err(|_| PreviewError::Source)?;
@@ -115,6 +219,19 @@ pub(crate) fn prepare(
         candidate,
         start_line,
     })
+}
+
+fn read_input(input: impl Read) -> Result<Vec<u8>, PreviewError> {
+    const MAX_INPUT: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_INPUT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| PreviewError::Input)?;
+    if bytes.len() > MAX_INPUT || !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(PreviewError::Input);
+    }
+    Ok(bytes)
 }
 
 fn splice(
@@ -153,6 +270,15 @@ fn splice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_distinguishes_formatting_from_redaction() {
+        assert!(reviewable("[1, 2]"));
+        assert!(reviewable("a\r\n\tb"));
+        assert!(!reviewable("a\rb"));
+        assert!(!reviewable(r#"{"password": "private-fake"}"#));
+        assert!(!reviewable(r#"{"x":"password=private-fake","x":"safe"}"#));
+    }
 
     #[test]
     fn ambiguous_even_when_occurrences_overlap() {
