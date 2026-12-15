@@ -2,6 +2,8 @@
 
 [简体中文](#简体中文) | [English](#english) | [README_CN.md](./README_CN.md) | [README_EN.md](./README_EN.md)
 
+[八项智能体能力对照与复审基线](./docs/AGENT_CORE_CAPABILITY_BASELINE.md) · [Phase 1 交付状态](./docs/PHASE_1_DELIVERY_STATUS.md)
+
 ## 本地安装与初始化
 
 在仓库根目录执行。需要 Rust、Cargo 和对 `/temp/steerbox` 的写入权限。
