@@ -38,7 +38,13 @@ cargo test --offline --locked --jobs 2 --bin steerbox --test provider_markdown_c
 合成任务发送前取消后，使用同一命令 ID、关联 ID 和操作者执行 `command cancel`，
 返回 `applied`。改用新命令 ID 时退出码为 1，标准输出为空，错误说明运行已终止。
 两次操作前后 `commands.jsonl` 逐字节相同，`execution show` 保持 `cancelled`，
-没有模型调用记录，工作区不变。网络请求进行中的取消和恢复仍待验证。
+没有模型调用记录，工作区不变。
+
+另用 `cargo test --offline --locked --bin steerbox real_http_cancel_during_first_request`
+复验 `6ed9b52` 的首轮 Markdown 编辑。Chat、Responses 和 Messages 各用本机回环服务器，
+读完请求后、返回有效编辑响应前提交取消。命令先为 pending，响应后为 applied；
+每项保留一次调用和合成用量，工具零次，验证未运行，工作区快照不变，投影为 cancelled。
+这不证明立即断开 HTTP、停止上游计费、真实中转干预时延或跨进程恢复。
 
 ## 2026-12-15 快照恢复审批对账
 

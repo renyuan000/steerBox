@@ -71,6 +71,7 @@
 | 2026-12-15 | a14190b、d187793、81a0154 | 1.6 | 离线复测[模型调用](../tests/model_call_controller_audit.rs)、[父子尝试隔离](../tests/loop_model_routing.rs)和[快照恢复](../tests/controller_snapshot_integration.rs)。全量 1,951 项通过，0 失败，0 忽略。 | 接受响应、验证未运行、验证失败和验证通过已分开记录。正常收尾可保留同次尝试的验证结果，切换到子尝试或恢复文件后旧通过结论失效。 | 仍需独立验证最终源码产物、测试失败后自主修正和跨进程恢复。运行成功状态本身不足以计入成功任务数。 |
 | 2026-12-15 | e03cf2f | 1.3 | 本地[工具执行器测试](../tests/tool_executor.rs) 19 项通过。新增用例 `versioned_read_preserves_digest_and_rejects_changed_or_incomplete_content` 使用临时合成文件。 | 结构化读取动作保留版本摘要，执行时核对完整字节。换行变化、无效 UTF-8、NUL 和超过 16 KiB 的文件均被拒绝。 | 仅验证本地按版本读取。模型自主选择源码、修改、运行测试和按失败纠错仍需联合验收。 |
 | 2026-12-15 | fb8a879（程序）、5b783e2（脚本） | 1.5 | [隔离安装验收](../scripts/verify_local_install.sh)通过。合成任务在模型发送前取消，调用记录为零，工作区不变。 | 同一取消命令重放返回 `applied`，终态收到新取消时退出码为 1。两次检查命令历史均逐字节不变。 | 尚需实测网络请求进行中的干预、并行任务隔离及跨进程恢复。 |
+| 2026-12-15 | 6ed9b52 | 1.5 | [三协议本机 HTTP 测试](../src/provider_markdown_http_tests.rs)：服务端读完首个请求、发回响应前提交取消。 | 响应返回后取消从 `Pending` 变为 `Applied`。每个协议各保留一次用量记录，工具调用为零，未写入工作区。 | 证明响应后的安全边界生效，未证明立即中断请求、免计费或真实中转的干预延迟。 |
 
 在仓库根目录依次复测 1.6 的三个场景、1.3 的本地读取和 1.5 的安装版取消。安装脚本从当前提交构建临时安装版。
 
@@ -78,4 +79,5 @@
 cargo test --offline --locked --test model_call_controller_audit --test loop_model_routing --test controller_snapshot_integration -- --test-threads=1
 cargo test --offline --locked --test tool_executor
 bash scripts/verify_local_install.sh --committed
+cargo test --offline --locked --bin steerbox real_http_cancel_during_first_request
 ```
