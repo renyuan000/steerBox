@@ -272,6 +272,34 @@ fn pending_scan_uses_latest_global_id_and_rejects_malformed_tail() {
 }
 
 #[test]
+fn single_command_operations_reject_malformed_tail_without_appending() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    let original = command("id", serde_json::json!({"reason": "review"}));
+    inbox.submit(original.clone()).unwrap();
+    let classified = inbox
+        .update_status("id", CommandStatus::Classified)
+        .unwrap();
+    assert_eq!(inbox.latest("id").unwrap(), classified);
+
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "\nnot-json").unwrap();
+    drop(file);
+    let before = fs::read(&path).unwrap();
+    let check = |result| {
+        assert!(matches!(
+            result,
+            Err(UserCommandInboxError::InvalidJson { line: 4, .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    };
+    check(inbox.latest("id"));
+    check(inbox.submit(original));
+    check(inbox.update_status("id", CommandStatus::Applied));
+}
+
+#[test]
 fn duplicate_command_id_with_different_payload_is_rejected() {
     let path = std::env::temp_dir().join(format!(
         "steerbox-user-command-conflict-{}.jsonl",

@@ -472,14 +472,13 @@ impl UserCommandInbox {
         let (parent, lock) = self
             .locked_history(true)?
             .ok_or_else(|| inbox_io_error("append open", std::io::ErrorKind::NotFound.into()))?;
-        let records = Self::read_history(&lock)?;
-        if let Some(existing) = latest_record(&records, &command.command_id) {
+        if let Some(existing) = Self::latest_locked(&lock, &command.command_id)? {
             if !existing.command.same_intent(&command) {
                 return Err(UserCommandInboxError::CommandIdConflict {
                     command_id: command.command_id,
                 });
             }
-            return Ok(existing.clone());
+            return Ok(existing);
         }
         let entry = UserCommandEntry {
             command,
@@ -499,10 +498,9 @@ impl UserCommandInbox {
             command_id: command_id.into(),
         };
         let (parent, lock) = self.locked_history(false)?.ok_or_else(missing)?;
-        let records = Self::read_history(&lock)?;
-        let existing = latest_record(&records, command_id).ok_or_else(missing)?;
+        let existing = Self::latest_locked(&lock, command_id)?.ok_or_else(missing)?;
         let entry = UserCommandEntry {
-            command: existing.command.clone(),
+            command: existing.command,
             status,
             updated_at: Utc::now().to_rfc3339(),
         };
@@ -511,15 +509,18 @@ impl UserCommandInbox {
     }
 
     pub fn latest(&self, command_id: &str) -> Result<UserCommandEntry, UserCommandInboxError> {
-        latest_record(&self.read_records()?, command_id)
-            .cloned()
-            .ok_or_else(|| UserCommandInboxError::CommandNotFound {
-                command_id: command_id.into(),
-            })
+        let missing = || UserCommandInboxError::CommandNotFound {
+            command_id: command_id.into(),
+        };
+        let (_parent, lock) = self.locked_history(false)?.ok_or_else(missing)?;
+        Self::latest_locked(&lock, command_id)?.ok_or_else(missing)
     }
 
     pub fn read_all(&self) -> Result<Vec<UserCommandEntry>, UserCommandInboxError> {
-        Ok(self.read_records()?.into_iter().collect())
+        let Some((_parent, lock)) = self.locked_history(false)? else {
+            return Ok(Vec::new());
+        };
+        Self::history_rows(&lock).collect()
     }
 
     pub fn pending_for_loop(
@@ -552,11 +553,19 @@ impl UserCommandInbox {
         Ok(ordered.into_iter().map(|(_, record)| record).collect())
     }
 
-    fn read_records(&self) -> Result<Vec<UserCommandEntry>, UserCommandInboxError> {
-        let Some((_parent, lock)) = self.locked_history(false)? else {
-            return Ok(Vec::new());
-        };
-        Self::read_history(&lock)
+    fn latest_locked(
+        file: &File,
+        command_id: &str,
+    ) -> Result<Option<UserCommandEntry>, UserCommandInboxError> {
+        // A later row can supersede the match or make the history unreadable.
+        let mut latest = None;
+        for row in Self::history_rows(file) {
+            let entry = row?;
+            if entry.command.command_id == command_id {
+                latest = Some(entry);
+            }
+        }
+        Ok(latest)
     }
 
     // Lock the history itself: existing read-only retries need no writable sidecar.
@@ -581,10 +590,6 @@ impl UserCommandInbox {
         };
         file.lock().map_err(|error| inbox_io_error("lock", error))?;
         Ok(Some((parent, file)))
-    }
-
-    fn read_history(file: &File) -> Result<Vec<UserCommandEntry>, UserCommandInboxError> {
-        Self::history_rows(file).collect()
     }
 
     fn history_rows(
@@ -698,16 +703,6 @@ fn inbox_io_error(stage: &str, error: std::io::Error) -> UserCommandInboxError {
 
 #[cfg(all(test, unix))]
 mod io_tests;
-
-fn latest_record<'a>(
-    records: &'a [UserCommandEntry],
-    command_id: &str,
-) -> Option<&'a UserCommandEntry> {
-    records
-        .iter()
-        .rev()
-        .find(|record| record.command.command_id == command_id)
-}
 
 fn sensitive_payload_field(value: &Value) -> Option<String> {
     match value {
