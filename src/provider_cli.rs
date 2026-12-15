@@ -1,7 +1,10 @@
 //! Explicit pure-observation CLI. No tools, implicit retries or credential lookup in preflight.
 use super::CliCredentialResolver;
 use std::error::Error;
+use std::fmt;
 use steerbox::event_log::EventLog;
+use steerbox::loop_controller::LoopControllerError;
+use steerbox::model_adapter::ModelAdapterError;
 use steerbox::model_call_store::ModelCallStore;
 use steerbox::provider_runner::{
     ForegroundProviderRun, ForegroundRecoveryProviderRun, ForegroundRoutedProviderRun,
@@ -166,6 +169,90 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>>
     )
 }
 
+struct ExecutionAndProjectionFailed {
+    original: ProviderRunError,
+    projection: Box<dyn Error>,
+    stage: &'static str,
+}
+
+impl ExecutionAndProjectionFailed {
+    fn original(&self) -> &ProviderRunError {
+        &self.original
+    }
+
+    fn projection(&self) -> (&'static str, &(dyn Error + 'static)) {
+        (self.stage, self.projection.as_ref())
+    }
+
+    fn write_categories(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut cause = match self.original() {
+            ProviderRunError::Controller(error) => error,
+            ProviderRunError::StopAuditAndCloseFailed { stop_error, .. } => {
+                f.write_str(": StopAuditAndCloseFailed")?;
+                stop_error.as_ref()
+            }
+            ProviderRunError::DuplicateRunIdentity => return f.write_str(": DuplicateRunIdentity"),
+            ProviderRunError::RecoveryDeadlineExceeded => {
+                return f.write_str(": RecoveryDeadlineExceeded")
+            }
+            ProviderRunError::Cancelled => return f.write_str(": Cancelled"),
+            _ => return Ok(()),
+        };
+        while let LoopControllerError::StopConditionAuditFailed { original_error, .. } = cause {
+            f.write_str(": StopConditionAuditFailed")?;
+            cause = original_error.as_ref();
+        }
+        let adapter = match cause {
+            LoopControllerError::InitialProgressAndCloseFailed { .. } => {
+                return f.write_str(": InitialProgressAndCloseFailed")
+            }
+            LoopControllerError::RouteDeadlineExceeded => {
+                return f.write_str(": RouteDeadlineExceeded")
+            }
+            LoopControllerError::Paused => return f.write_str(": Paused"),
+            LoopControllerError::Terminal => return f.write_str(": Terminal"),
+            LoopControllerError::BudgetExhausted(kind) => {
+                return write!(f, ": BudgetExhausted: {kind:?}")
+            }
+            LoopControllerError::ReportedTokenBudget(_) => {
+                return f.write_str(": ReportedTokenBudget")
+            }
+            LoopControllerError::ModelAdapter(error) => error,
+            LoopControllerError::ModelCallAndProgressFailed { original_error, .. } => {
+                f.write_str(": ModelCallAndProgressFailed")?;
+                original_error.as_ref()
+            }
+            _ => return Ok(()),
+        };
+        if let ModelAdapterError::Provider { class } = adapter {
+            write!(f, ": {class:?}")?;
+        }
+        Ok(())
+    }
+}
+
+// Display only fixed categories and stages, never the underlying diagnostics.
+impl fmt::Display for ExecutionAndProjectionFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (stage, _) = self.projection();
+        f.write_str("provider execution failed")?;
+        self.write_categories(f)?;
+        write!(f, "; state projection failed at {stage}")
+    }
+}
+
+impl fmt::Debug for ExecutionAndProjectionFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl Error for ExecutionAndProjectionFailed {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.original())
+    }
+}
+
 // Same private test seam as the bounded read-only CLI; production has no fixture bypass.
 fn run_with(
     args: impl Iterator<Item = String>,
@@ -183,13 +270,24 @@ fn run_with(
     let _writer = events.try_run_writer()?;
     let calls = ModelCallStore::open(config.model_calls_path())?;
     let result = execute(prepared, args.credentials, events, calls);
+    let mut stage = "history read";
     let projection = (|| -> Result<(), Box<dyn Error>> {
         let events = EventLog::open(config.events_path())?.read_all()?;
-        StateStore::rebuild(&events)?.persist(config.state_path())?;
+        stage = "state rebuild";
+        let state = StateStore::rebuild(&events)?;
+        stage = "state persist";
+        state.persist(config.state_path())?;
         Ok(())
     })();
     let outcome = match (result, projection) {
-        (Err(original), _) => return Err(original.into()),
+        (Err(original), Err(projection)) => {
+            return Err(Box::new(ExecutionAndProjectionFailed {
+                original,
+                projection,
+                stage,
+            }))
+        }
+        (Err(original), Ok(())) => return Err(original.into()),
         (Ok(_), Err(projection)) => return Err(projection),
         (Ok(outcome), Ok(())) => outcome,
     };
@@ -212,6 +310,7 @@ mod tests {
     use steerbox::anthropic_adapter::{
         AnthropicHeaders, AnthropicTransport, AnthropicTransportError,
     };
+    use steerbox::provider_adapter::ProviderErrorClass;
     use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
 
     const PROTOCOLS: [&str; 3] = [
@@ -564,29 +663,198 @@ mod tests {
 
     #[test]
     fn projection_failure_neither_masks_original_error_nor_reports_success() {
-        for failure in [false, true] {
+        use steerbox::state_store::StateStoreError;
+
+        for (execution_fails, projection_fails) in [(true, false), (false, true), (true, true)] {
             let fixture = Fixture::new(PROTOCOLS[0]);
-            fs::create_dir(fixture.config.state_path()).unwrap();
-            let replies = if failure {
-                vec![Err(TransportError::Timeout)]
+            if projection_fails {
+                fs::create_dir(fixture.config.state_path()).unwrap();
+            }
+            let reply = if execution_fails {
+                Err(TransportError::Timeout)
             } else {
-                vec![answer(fixture.protocol, "complete_loop")]
+                answer(fixture.protocol, "complete_loop")
             };
-            let (transport, _) = Transport::new(replies);
-            let original = RefCell::new(None);
-            let error = run_with(fixture.args(false), |prepared, _, events, calls| {
-                let result = execute(prepared, fixture.protocol, transport, events, calls);
-                *original.borrow_mut() = result.as_ref().err().map(ToString::to_string);
-                result
+            let (transport, sends) = Transport::new(vec![reply]);
+            let error = fixture.execute(false, transport).unwrap_err();
+            assert_eq!(sends.get(), 1);
+            assert_eq!(fixture.config.state_path().is_dir(), projection_fails);
+            assert!(!error.to_string().contains("loop_status=Completed"));
+            if !execution_fails {
+                assert!(matches!(
+                    error.downcast_ref::<StateStoreError>(),
+                    Some(StateStoreError::Io { .. })
+                ));
+                continue;
+            }
+            let original = if projection_fails {
+                let both = error
+                    .downcast_ref::<ExecutionAndProjectionFailed>()
+                    .unwrap();
+                let (stage, diagnostic) = both.projection();
+                assert_eq!(stage, "state persist");
+                assert_eq!(
+                    error.to_string(),
+                    "provider execution failed: Timeout; state projection failed at state persist"
+                );
+                assert!(matches!(
+                    diagnostic.downcast_ref::<StateStoreError>(),
+                    Some(StateStoreError::Io { .. })
+                ));
+                assert!(both.source().unwrap().is::<ProviderRunError>());
+                both.original()
+            } else {
+                assert!(fixture.config.state_path().is_file());
+                error.downcast_ref::<ProviderRunError>().unwrap()
+            };
+            assert!(matches!(
+                original,
+                ProviderRunError::Controller(LoopControllerError::ModelAdapter(
+                    ModelAdapterError::Provider {
+                        class: ProviderErrorClass::Timeout
+                    }
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn bad_history_preserves_execution_category_without_printing_diagnostics() {
+        use steerbox::domain::EventEnvelope;
+        use steerbox::event_log::EventLogError;
+        use steerbox::state_store::StateStoreError;
+
+        for recovering in [false, true] {
+            let fixture = Fixture::new(PROTOCOLS[0]);
+            let error = run_with(fixture.args(recovering), |_, _, mut events, _| {
+                if recovering {
+                    let orphan = EventEnvelope::new(
+                        "loop_run",
+                        "private-event-marker",
+                        "loop_failed",
+                        "loop",
+                        "loop",
+                        serde_json::json!({"summary": "private-body-marker"}),
+                    )
+                    .unwrap();
+                    events.append(orphan).unwrap();
+                    Err(ProviderRunError::RecoveryDeadlineExceeded)
+                } else {
+                    fs::write(
+                        events.path(),
+                        b"{\"schema_version\":\"private-body-marker\"}\n",
+                    )
+                    .unwrap();
+                    Err(ProviderRunError::DuplicateRunIdentity)
+                }
             })
             .unwrap_err();
-            if failure {
-                assert_eq!(Some(error.to_string()), *original.borrow());
+            let both = error
+                .downcast_ref::<ExecutionAndProjectionFailed>()
+                .unwrap();
+            let (stage, diagnostic) = both.projection();
+            let expected = if recovering {
+                assert_eq!(stage, "state rebuild");
+                assert!(matches!(
+                    diagnostic.downcast_ref::<StateStoreError>(),
+                    Some(StateStoreError::InvalidTransition { .. })
+                ));
+                "provider execution failed: RecoveryDeadlineExceeded; state projection failed at state rebuild"
             } else {
-                assert!(original.borrow().is_none());
-                assert!(!error.to_string().contains("loop_status=Completed"));
-            }
-            assert!(fixture.config.state_path().is_dir());
+                assert_eq!(stage, "history read");
+                assert!(matches!(
+                    diagnostic.downcast_ref::<EventLogError>(),
+                    Some(EventLogError::InvalidEvent { line: 1, .. })
+                ));
+                "provider execution failed: DuplicateRunIdentity; state projection failed at history read"
+            };
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(format!("{error:?}"), expected);
+        }
+    }
+
+    #[test]
+    fn combined_failure_does_not_format_private_diagnostics() {
+        use steerbox::state_store::StateStoreError;
+
+        let error = ExecutionAndProjectionFailed {
+            original: ProviderRunError::Controller(LoopControllerError::ModelAdapterNotFound(
+                "private-model-marker".into(),
+            )),
+            projection: Box::new(StateStoreError::InvalidTransition {
+                event_id: "private-event-marker".into(),
+                reason: "private-reason-marker".into(),
+            }),
+            stage: "state rebuild",
+        };
+        let expected = "provider execution failed; state projection failed at state rebuild";
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(format!("{error:?}"), expected);
+
+        let wrapped = ExecutionAndProjectionFailed {
+            original: ProviderRunError::Controller(LoopControllerError::StopConditionAuditFailed {
+                original_error: Box::new(LoopControllerError::ModelAdapter(
+                    ModelAdapterError::Provider {
+                        class: ProviderErrorClass::RateLimit,
+                    },
+                )),
+                audit_error: Box::new(LoopControllerError::ProgressReport(
+                    "private-audit-marker".into(),
+                )),
+            }),
+            ..error
+        };
+        let expected = "provider execution failed: StopConditionAuditFailed: RateLimit; state projection failed at state rebuild";
+        assert_eq!(wrapped.to_string(), expected);
+        assert_eq!(format!("{wrapped:?}"), expected);
+    }
+
+    #[test]
+    fn projection_preserves_nested_stop_and_close_categories() {
+        use LoopControllerError as Controller;
+        let private = || Box::new(Controller::ProgressReport("private-diagnostic".into()));
+        for (original, category) in [
+            (
+                ProviderRunError::Controller(Controller::RouteDeadlineExceeded),
+                "RouteDeadlineExceeded",
+            ),
+            (
+                ProviderRunError::Controller(Controller::InitialProgressAndCloseFailed {
+                    original_error: private(),
+                    close_error: private(),
+                }),
+                "InitialProgressAndCloseFailed",
+            ),
+            (
+                ProviderRunError::StopAuditAndCloseFailed {
+                    stop_error: Box::new(Controller::StopConditionAuditFailed {
+                        original_error: Box::new(Controller::Paused),
+                        audit_error: private(),
+                    }),
+                    close_error: private(),
+                },
+                "StopAuditAndCloseFailed: StopConditionAuditFailed: Paused",
+            ),
+            (
+                ProviderRunError::Controller(Controller::ModelCallAndProgressFailed {
+                    original_error: Box::new(ModelAdapterError::Provider {
+                        class: ProviderErrorClass::Timeout,
+                    }),
+                    progress_error: private(),
+                }),
+                "ModelCallAndProgressFailed: Timeout",
+            ),
+        ] {
+            let error = ExecutionAndProjectionFailed {
+                original,
+                projection: private(),
+                stage: "state persist",
+            };
+            let expected = format!(
+                "provider execution failed: {category}; state projection failed at state persist"
+            );
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(format!("{error:?}"), expected);
         }
     }
 }
