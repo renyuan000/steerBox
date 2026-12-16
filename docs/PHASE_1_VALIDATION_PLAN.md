@@ -4,14 +4,17 @@
 
 ```sh
 cargo test --offline --locked --jobs 2 --test source_proposal_cli
+cargo test --offline --locked --jobs 2 --test source_proposal_runner --test source_proposal_set_cli
 cargo test --offline --locked --jobs 2 --bin steerbox real_http_source_proposal
 bash scripts/verify_local_install.sh --committed
 ```
 
 - CLI：以合成原始决策审查固定样例，返回的补丁重新预览后摘要一致。错误目标、过期摘要、重复字段、扩权和无效输入须拒绝，标准输出为空，诊断不含正文。
+- 整组版本：同一清单分别选中两份源文件，核对路径、单个补丁和前后摘要。拒绝重复路径、摘要交叉绑定、未选文件缺失或过期；验证 8/9 个文件和 32 KiB/多 1 字节的边界。
 - 回环：Chat、Responses、Messages 各测合法、截断、直接写入与重复字段。每例仅一次无源码请求，工作区不变。
   另将 Messages 与 Chat 或 Responses 的结束标记交叉验证，或删除部分、全部用量，检查库入口拒绝。此检查无法区分 Chat 与 Responses。
 - 安装版：核对 `source_review=proposed edit_source=rejected workspace=unchanged tests_run=false`。后续写入使用独立准备的补丁与批准摘要，不直接消费提案。
+- 安装版整组检查：核对 `source_review_set=proposed stale_unselected=rejected workspace=unchanged tests_run=false`。两次输入决策相同，只变更未选文件。拒绝时退出 1、标准输出为空且报版本不可用。
 
 ## 受控源码发布与对账
 
