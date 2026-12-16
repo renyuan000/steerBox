@@ -214,7 +214,7 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 - [x] RunSummary R1（基线 `d78fa6f`）：普通JSON安全原位覆盖/读取限定切片已验收，79个harness/1097项及严格Clippy/build/fmt/diff通过；保留inode/owner/mode、pretty无LF、缺失Io与InvalidJson line0，不做UID/owner-only拒绝；验证fd后才截断，file/parent同步后ACK。非atomic/无锁/重试/恢复，parent可读与整链同步成本边界已记录；提交/合入及后续复验状态见交付收据
 - [x] UserCommandInbox I1（基线 `d271f7c`）：安全读取/完整JSON+LF追加、同fd与pinned parent ACK；独立审核及全量1122项、严格Clippy/build/fmt/diff通过，提交/合入见交付收据；不新增锁/并发原子判重/尾修，同intent公开重试不重新sync，不保证Applied事务或完整恢复
 - [ ] 补齐其余实际 runtime I/O：审批 A1 仅完成限定实现/验证范围，扩展特殊路径、FIFO 与真实降权权限专项仍未验收；其余真实锁及 State/workspace 替换端仍须独立验收，各已交付切片不能单独解除 live 写 CLI 的安全阻断
-- [ ] 只读崩溃恢复检查、持久 TaskRun/Attempt/预算/授权输入与对账式受控续跑；不以 inbox Resume、顺序 reopen 或显式单文件 restore 冒充进程重启恢复
+- [ ] 只读崩溃恢复检查、持久 TaskRun/Attempt/预算/授权输入与对账式受控续跑；按[无预警停机要求](CRASH_RECOVERY_BOUNDARIES.md)核对子任务、人工暂停、未决费用和审批。不能以 inbox Resume、顺序 reopen 或显式单文件 restore 冒充进程重启恢复
 - [x] 实现从 EventLog 重建 loop/step current state 的最小 StateStore fixture
 - [x] 实现 StateStore JSON 持久化与 reopen 恢复测试
 - [x] 从 EventLog 重建 BoardProjection 的最小 fixture（只读 CLI 输出；完整依赖/Attempt 投影仍待实现）
@@ -495,7 +495,8 @@ Phase 1 不实现跨任务在线学习、并行 quorum、自动修改全局路�
 部分进展：[合成传输测试](../tests/readonly_provider_loop.rs) 已覆盖从授权清单选择文件、读取验证和返回同文件提案。
 [发布测试](../tests/source_patch_apply_cli.rs) 将原始提案交给独立审批流程。仍缺真实模型自主搜索定位和功能验证。
 [只读复验](../README.md#只读复验已发布的源码) 核对选定发布的事件、已消费审批和当前字节，不计入功能测试通过。
-[固定样例](PHASE_1_VALIDATION_PLAN.md#固定源码隔离校准) 已有进程外数值核对，尚未接入产品内独立授权的验证运行。
+[固定样例](PHASE_1_VALIDATION_PLAN.md#产品内固定测试) 已接入独立构建和测试审批、数值核对及异常防重放。
+仅限两份固定手写补丁及校准环境，未证明通用源码任务或模型自主交付。
 
 - [x] 本地预览和一次性批准单文件补丁，写后核对完整字节，见[专项验证](PHASE_1_VALIDATION_PLAN.md#受控源码发布与对账)。
 - [ ] 模型在明确授权范围内自主搜索、读取、定位和提出可审查补丁，越界内容不进入请求。
