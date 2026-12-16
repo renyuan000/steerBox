@@ -11,7 +11,14 @@
 
 ## 当前能委托到哪一步
 
-2026-12-16，代码核对至 `91abd89`。截图的[八项原始对照](#八项能力对照)保留不改。
+2026-12-16，源码校准见 `a30d721`，看板重放见 `c89da02`。截图转录及首次判定见[八项原始对照](#八项能力对照)。
+
+| 复审入口 | 先看什么 | 如何判断进展 |
+|---|---|---|
+| [同事路线图与首次对照](#八项能力对照) | 1.0 至 1.6 的单体能力、2.0 的专业协作 | 保留截图自报状态，比较 steerBox 自身前后变化。 |
+| [逐项复测](#下一次怎样复审) | 同一目标、权限、样例版本与预算下的八组场景 | 记录谁决定下一步、谁给补丁、谁验证；局部通过只更新对应场景。 |
+| [历次证据](#复审记录) | 日期、提交、复测层级和余项 | 用[记录模板](#复审记录模板)追加，保留上轮可比结果和回归。 |
+
 **衡量基础能力的办法：只给目标和权限，逐步撤掉人提供的定位、补丁和测试结论，看哪一步仍能独立完成。**
 下表只看[普通源码任务](PHASE_1_DELIVERY_STATUS.md#普通源码任务还差什么)，不把 Markdown 的成绩移到源码上。
 
@@ -20,8 +27,8 @@
 | 找到缺陷（1.1、1.3） | 调用者指定 1 至 8 份源码及版本。外部提案可从中选择一个目标，程序核对整组版本。 | 只给任务目标，模型在授权范围内找到相关源码和测试，留下选择依据。 |
 | 提出修改（1.2、1.3） | 能审查外部决策、核对替换片段和候选摘要。回环中的修改由测试预设。 | 能追溯到模型根据本次观察提出的补丁；人工只审查，不代写。 |
 | 发布修改（1.3、1.5） | 相比预览，已可在人工批准候选摘要后本地写一次。预先暂停或取消不写，重放同一运行键被拒。 | 同一委托中把模型提案、人工批准和实际写入绑定到同一版本，拒绝过期批准。 |
-| 判断是否修好（1.6） | 回读字节一致，`bytes_verified=true`、`tests_run=false`。功能结果仍未知。 | 隔离环境中同一组测试修前复现、修后通过，独立核对最终产物；误报完成不能计成功。 |
-| 首次失败再修（1.2、1.6） | 缺少根据源码测试失败自行调整的证据。 | 保留首次失败、计划变化、后续动作与剩余预算，能复验或如实报阻塞。 |
+| 判断是否修好（1.6） | 写入回执记录 `bytes_verified=true`、`tests_run=false`。独立校准脚本验证三份固定版本：原始版和仅注释版均为 4 过 1 败，人工参考修复 5 项全过。 | 在同一委托中，将功能测试与实际产物绑定，失败时拒绝计成功，最终复验通过后只计一次，并纳入此前尝试费用。 |
+| 首次失败再修（1.2、1.6） | 校准分别从原始样例创建工作区，注释与修复由脚本预设，记录 `autonomous_deliveries=0`。 | 保留同一委托的首次失败、失败依据、计划变化、后续尝试与剩余预算，通过独立复验或报告阻塞。 |
 
 **复审顺序**：先核对上述步骤能否连在同一委托中，再用[八项复测场景](#下一次怎样复审)分别检查换中转、续谈、
 跨任务经验、并行恢复与专业协作。一次求和修复不能证明这些能力，也不能替代正式验收。
@@ -117,6 +124,7 @@ rustc --edition=2021 --test checks.rs -o "$OUT/checks"
 
 每次委托一份，重试和换模型保留同一委托标识，逐次列出尝试。将结论和脱敏证据引用追加到[复审记录](#复审记录)。
 只有实际执行且不满足条件才记失败；缺权限或隔离环境记阻塞，未安排记未测，未走到条件分支记未触发。
+每轮只更新已检查的编号，并记录上一次可比判定。只检查了实现或测试入口的编号保留产品复测状态。
 
 ```text
 日期 / 产品提交 / 样例修订 / 委托标识：
@@ -172,6 +180,7 @@ rustc --edition=2021 --test checks.rs -o "$OUT/checks"
 | 2026-12-16 | 466c45f | 1.5 | [控制器故障测试](../tests/loop_controller.rs) `applied_commands_survive_loop_progress_failure_without_replay`。 | 暂停、恢复和取消生效后，通知失败仍返回错误，回执为 `Applied`。重复提交同一命令未新增状态转换或预算消耗。 | 回执仅说明命令已应用。恢复后的任务仍可能失败。收件箱与事件日志之间的崩溃恢复仍待验收。 |
 | 2026-12-16 | 91abd89 | 1.5、1.6 | [安装与恢复对账](PHASE_1_VALIDATION_PLAN.md#受控源码发布与对账) | CLI 和事件里的回读结果一致。恢复时可识别任务、尝试、验证器、时间或摘要错配。 | 只验证字节。新旧兼容允许同时缺少要求和结果的旧记录继续对账，不能识别两者同时被删除。 |
 | 2026-12-16 | a30d721 | 1.3、1.6 | [固定样例隔离校准](PHASE_1_VALIDATION_PLAN.md#固定源码隔离校准) | 安装版发布两个指定补丁。原版和注释版均为 4 过 1 败，参考修复 5 项通过。 | 补丁由脚本提供。未验证自主定位、纠错或对账，不计自主交付。 |
+| 2026-12-16 | c89da02 | 1.5、1.6 | [看板重放](../tests/board_projection.rs)和[任务快照](../tests/domain_contracts.rs)离线回归。 | 重排保留历史，但旧验证、旧证据和结束标记不能直接证明新尝试成功。带编号的人工等待恢复要求同一运行、新尝试，拒绝前次迟到的验证、证据和结束事件。 | 无编号历史无法识别迟到事件的真实归属。看板校验不证明跨进程续跑、功能正确或费用对账通过。 |
 
 在仓库根目录复测本地源码预览与发布、验证结果、本地读取、安装版取消、在途取消、交付成本和断链诊断。
 Cargo 测试使用工作树，安装脚本从当前提交构建临时安装版。两者版本不同时分开记录。
@@ -183,7 +192,16 @@ cargo test --offline --locked --test tool_executor
 bash scripts/verify_local_install.sh --committed
 bash scripts/verify_local_install.sh --release-package
 cargo test --offline --locked --test execution_query --test runtime_cli
+cargo test --offline --locked --test domain_contracts --test board_projection
 cargo test --offline --locked --bin steerbox real_http_cancel_during_first_request
 cargo test --offline --locked --test task_usage_cli --test model_coverage_cli --test cache_usage_protocols
 cargo test --offline --locked --bin steerbox -- real_http_failed_markdown_verification repair_completes_with_cumulative_usage
+```
+
+普通安装检查会跳过固定源码校准。复验 1.3、1.6 的固定源码校准时，使用下列命令并核对三组功能结果和
+`empty_sum_calibration=passed autonomous_deliveries=0`。两个 `once` 参数仅覆盖本次三份固定源码，详见[隔离校准步骤](PHASE_1_VALIDATION_PLAN.md#固定源码隔离校准)。
+
+```sh
+bash scripts/test_empty_sum_results.sh
+bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once
 ```
