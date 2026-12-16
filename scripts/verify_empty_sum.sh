@@ -119,6 +119,18 @@ run_case() {
         "$label" "$expected" "$artifact" "$rc" "$observed" "$report"
     paste -sd ' ' "$tmp/outcomes"
     [[ $observed == "$mode" ]] || fail test_expectation failed
+    if [[ $label != original ]]; then
+        # Price the external test verdict, never the successful publication receipt.
+        jq -ec --arg run "task-$label" --arg attempt "loop-$label:attempt:1" \
+            --arg result "$observed" --arg report "sha256:$report" '
+            select(.task_run_id == $run and .verification_result.task_run_id == $run
+                and .verification_result.attempt_id == $attempt)
+            | {schema_version:1, delivery_id:"empty-sum-v1",
+               task_run_ids:(if $run == "task-comment" then [$run] else ["task-comment", $run] end),
+               outcome:(if $result == "fixed" then "accepted" else "failed" end),
+               evidence_ref:$report}
+        ' "$tmp/$label.receipt" || fail delivery_snapshot
+    fi
 }
 
 printf '%s\n' '{"expected":"pub fn sum","replacement":"// comment only\npub fn sum"}' >"$tmp/comment.json"

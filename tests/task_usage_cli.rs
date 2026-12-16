@@ -941,6 +941,132 @@ mod reconcile {
         }
 
         #[test]
+        fn installed_empty_sum_delivery_cost() {
+            use std::path::{Path, PathBuf};
+
+            let manifest_entry = |runs: &[&str], outcome: &str, digit: &str| {
+                let mut row = delivery("empty-sum-v1", runs, outcome);
+                row["delivery_id"] = json!("empty-sum-v1");
+                row["evidence_ref"] = json!(format!("sha256:{}", digit.repeat(64)));
+                row
+            };
+            let snapshots = [
+                manifest_entry(&["task-comment"], "failed", "a"),
+                manifest_entry(&["task-comment", "task-fixed"], "accepted", "b"),
+            ];
+            let (binary, manifest, installed) = match (
+                std::env::var_os("STEERBOX_TEST_INSTALLED_BIN"),
+                std::env::var_os("STEERBOX_TEST_SUM_MANIFEST"),
+            ) {
+                (Some(binary), Some(manifest)) => {
+                    assert!(Path::new(&binary).is_absolute());
+                    assert!(Path::new(&manifest).is_absolute());
+                    let contents = fs::read_to_string(manifest).unwrap();
+                    (PathBuf::from(binary), contents, true)
+                }
+                (None, None) => (
+                    PathBuf::from(env!("CARGO_BIN_EXE_steerbox")),
+                    jsonl(&snapshots),
+                    false,
+                ),
+                _ => panic!("installed sum check requires both binary and manifest"),
+            };
+            let lines: Vec<_> = manifest.lines().collect();
+            let [comment, fixed] = lines.as_slice() else {
+                panic!("expected two delivery snapshots");
+            };
+            let mut previous = None;
+            for (line, mut expected) in lines.iter().zip(snapshots) {
+                let row: Value = serde_json::from_str(line).unwrap();
+                let evidence = row["evidence_ref"].as_str().unwrap();
+                let hash = evidence.strip_prefix("sha256:").unwrap();
+                assert_eq!(hash.len(), 64);
+                assert!(hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+                assert_ne!(previous.as_deref(), Some(evidence));
+                previous = Some(evidence.to_owned());
+                expected["evidence_ref"] = json!(evidence);
+                assert_eq!(row, expected);
+            }
+
+            let fixture = Fixture::new("unused");
+            let [ok, failed, ..] =
+                ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+            fs::write(failed, "").unwrap();
+            // Both calls completed. Only the independent delivery outcome changes.
+            let calls = [
+                call("sum-comment", "task-comment", "primary", false),
+                call("sum-fixed", "task-fixed", "primary", false),
+            ];
+            let bills = [
+                bill("sum-comment", "task-comment", "primary", 37),
+                bill("sum-fixed", "task-fixed", "primary", 123),
+            ];
+            let record_events = |row: &Value| {
+                event(&fixture, row, "model_call_started");
+                event(&fixture, row, "model_call_completed");
+            };
+            let bills_path = fixture.dir.path().join("bills.jsonl");
+            let delivery_path = fixture.dir.path().join("delivery.jsonl");
+            let query_cost = |line: &str, bills: &[Value]| {
+                fs::write(&delivery_path, format!("{line}\n")).unwrap();
+                fs::write(&bills_path, jsonl(bills)).unwrap();
+                let output = Command::new(&binary)
+                    .env_clear()
+                    .current_dir(fixture.dir.path())
+                    .args(["model-call", "usage"])
+                    .arg(fixture.config.config_path())
+                    .args(["--by-task", "--reconcile", "--bills"])
+                    .arg(&bills_path)
+                    .arg("--deliveries")
+                    .arg(&delivery_path)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{:?}", output.stderr);
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                report["delivery_cost"].clone()
+            };
+
+            fs::write(&ok, jsonl(&calls[..1])).unwrap();
+            record_events(&calls[0]);
+            assert_eq!(
+                query_cost(comment, &bills[..1]),
+                json!({
+                    "outcome_source":"external", "deliveries":1, "accepted":0, "failed":1,
+                    "cancelled":0, "pending":0, "complete_usd_nanos":37,
+                    "per_accepted_delivery":null
+                })
+            );
+
+            fs::write(&ok, jsonl(&calls)).unwrap();
+            record_events(&calls[1]);
+            let mut accepted = json!({
+                "outcome_source":"external", "deliveries":1, "accepted":1, "failed":0,
+                "cancelled":0, "pending":0, "complete_usd_nanos":160,
+                "per_accepted_delivery":{"usd_nanos":160, "divisor":1}
+            });
+            assert_eq!(query_cost(fixed, &bills), accepted);
+            // Keep both calls and bills unchanged so call count cannot stand in for acceptance.
+            let mut rejected: Value = serde_json::from_str(fixed).unwrap();
+            rejected["outcome"] = json!("failed");
+            assert_eq!(
+                query_cost(&rejected.to_string(), &bills),
+                json!({
+                    "outcome_source":"external", "deliveries":1, "accepted":0, "failed":1,
+                    "cancelled":0, "pending":0, "complete_usd_nanos":160,
+                    "per_accepted_delivery":null
+                })
+            );
+            accepted["complete_usd_nanos"] = Value::Null;
+            accepted["per_accepted_delivery"] = Value::Null;
+            assert_eq!(query_cost(fixed, &bills[1..]), accepted);
+            if installed {
+                println!("installed_sum_delivery=passed billing=synthetic");
+            }
+        }
+
+        #[test]
         fn complete_bills_cannot_replace_missing_or_unattributed_events() {
             let missing = Fixture::new("a-fail");
             let unattributed = covered();

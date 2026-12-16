@@ -73,6 +73,9 @@ isolated_cargo() {
     local -a test_env=()
     if [[ $1 == test ]]; then
         test_env=(STEERBOX_TEST_INSTALLED_BIN="$binary" GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file)
+        if [[ $calibrate == true && -n ${sum_manifest-} ]]; then
+            test_env+=(STEERBOX_TEST_SUM_MANIFEST="$sum_manifest")
+        fi
     fi
     env -i PATH="$PATH" HOME="$tmp/home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
         CARGO_HOME="$tmp/cargo" CARGO_TARGET_DIR="$tmp/target" "${test_env[@]}" cargo "$@"
@@ -532,7 +535,29 @@ printf 'source_apply=passed wrong_approval=rejected replay=rejected bytes_verifi
 
 if [[ $calibrate == true ]]; then
     env -i PATH=/usr/bin:/bin bash "$repo/scripts/test_empty_sum_results.sh"
-    env -i PATH=/usr/bin:/bin bash "$repo/scripts/verify_empty_sum.sh" "$binary" "${@:2}"
+    sum_log="$tmp/empty-sum.out"
+    env -i PATH=/usr/bin:/bin bash "$repo/scripts/verify_empty_sum.sh" "$binary" "${@:2}" | tee "$sum_log"
+    sum_manifest="$tmp/empty-sum-deliveries.jsonl"
+    awk '/^\{/ {print}' "$sum_log" >"$sum_manifest"
+    for label in comment fixed; do
+        report=$(awk -v target="case=$label" '$1 == target {
+            for (i=2; i<=NF; i++) if ($i ~ /^report=/) print substr($i, 8)
+        }' "$sum_log")
+        [[ $report =~ ^[a-f0-9]{64}$ ]] || fail 'missing or duplicate sum report'
+        jq -es --arg run "task-$label" --arg ref "sha256:$report" '
+            length == 2 and ([.[] | select(.task_run_ids[-1] == $run) | .evidence_ref] == [$ref])
+        ' "$sum_manifest" >/dev/null || fail 'sum delivery does not match test report'
+    done
+    sum_test=reconcile::bills::installed_empty_sum_delivery_cost
+    sum_test_log="$tmp/installed-sum-delivery.out"
+    isolated_cargo test --offline --locked --jobs 2 --manifest-path "$repo/Cargo.toml" --test task_usage_cli \
+        -- --exact "$sum_test" --nocapture --test-threads=1 --color never --format pretty | tee "$sum_test_log"
+    grep -Fxq 'running 1 test' "$sum_test_log" || fail 'expected exactly one sum delivery test'
+    grep -Fq "test $sum_test ..." "$sum_test_log" || fail 'missing installed sum delivery test'
+    grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$sum_test_log" || fail 'sum delivery test did not pass'
+    [[ $(grep -Fo 'installed_sum_delivery=passed billing=synthetic' "$sum_test_log" | wc -l) -eq 1 ]] ||
+        fail 'expected exactly one installed sum delivery check'
+    unset sum_manifest
 fi
 
 if [[ $mode == --committed || $mode == --release-package ]]; then
