@@ -381,6 +381,15 @@ fn execute(
     tokens: Option<u64>,
 ) -> Result<steerbox::provider_runner::BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
     let prepared = fixture.prepared(provider, iterations, tokens);
+    execute_prepared(fixture, provider, script, prepared)
+}
+
+fn execute_prepared(
+    fixture: &Fixture,
+    provider: &str,
+    script: &Script,
+    prepared: BoundedReadOnlyProviderRun,
+) -> Result<steerbox::provider_runner::BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
     if provider == "anthropic" {
         prepared.run_with_anthropic_transport(
             script,
@@ -574,6 +583,15 @@ fn prepare_sum_source_readonly(
     provider: &str,
     iterations: u32,
 ) -> (BoundedReadOnlyProviderRun, Script) {
+    prepare_sum_source(fixture, provider, iterations, false)
+}
+
+fn prepare_sum_source(
+    fixture: &Fixture,
+    provider: &str,
+    iterations: u32,
+    proposal: bool,
+) -> (BoundedReadOnlyProviderRun, Script) {
     fs::create_dir(fixture.workspace.join("src")).unwrap();
     fs::write(
         fixture.workspace.join(SUM_UNSELECTED_PATH),
@@ -591,7 +609,12 @@ fn prepare_sum_source_readonly(
     run.allowed_paths = vec![SUM_UNSELECTED_PATH.into(), SUM_TARGET.into()];
     let mut task = request();
     task.objective = "Inspect the sum function for empty input".into();
-    let prepared = ForegroundProviderRun::prepare_source_readonly(
+    let prepare = if proposal {
+        ForegroundProviderRun::prepare_source_proposal
+    } else {
+        ForegroundProviderRun::prepare_source_readonly
+    };
+    let prepared = prepare(
         &fixture.config(provider, Some(100)),
         task,
         run,
@@ -599,16 +622,20 @@ fn prepare_sum_source_readonly(
         vec![source_digest(SUM_UNSELECTED_SOURCE), version.clone()],
     )
     .unwrap();
-    let read = json!({
+    let read = source_read(fixture, SUM_TARGET, &version);
+    (prepared, Script::new(vec![read, decision("complete_loop")]))
+}
+
+fn source_read(fixture: &Fixture, path: &str, version: &str) -> Value {
+    json!({
         "decision":"continue_observation", "summary":"Inspect sum", "action":{
             "schema_version":1, "action_id":"inspect-sum", "tool_id":"read_file",
-            "parameters":{"path":SUM_TARGET},
-            "path_scope":{"root":fixture.workspace, "allowed_paths":[SUM_TARGET]},
+            "parameters":{"path":path},
+            "path_scope":{"root":fixture.workspace, "allowed_paths":[path]},
             "verification":{"verifier_tool_id":"file_write_verification",
-                "parameters":{"path":SUM_TARGET, "expected_sha256":version}}
+                "parameters":{"path":path, "expected_sha256":version}}
         }
-    });
-    (prepared, Script::new(vec![read, decision("complete_loop")]))
+    })
 }
 
 #[test]
@@ -617,14 +644,9 @@ fn source_readonly_sends_only_the_selected_version_after_verified_read() {
     for provider in ["openai-compatible", "anthropic"] {
         let fixture = Fixture::new();
         let (prepared, script) = prepare_sum_source_readonly(&fixture, provider, 2);
-        let sink = StreamReporter::new(Vec::new());
-        let outcome = if provider == "anthropic" {
-            prepared.run_with_anthropic_transport(&script, fixture.events(), fixture.calls(), sink)
-        } else {
-            prepared.run_with_transport(&script, fixture.events(), fixture.calls(), sink)
-        }
-        .unwrap();
+        let outcome = execute_prepared(&fixture, provider, &script, prepared).unwrap();
         assert_eq!(outcome.loop_status, LoopStatus::Completed);
+        assert_eq!(outcome.source_proposal_decision(), None);
         assert_eq!(outcome.budget().tool_calls_used, 2);
         let calls = fixture.calls().read_all().unwrap();
         assert_eq!(calls.len(), 2);
@@ -673,6 +695,370 @@ fn source_readonly_sends_only_the_selected_version_after_verified_read() {
             SUM_SOURCE.as_bytes()
         );
     }
+}
+
+fn sum_proposal(path: &str) -> Value {
+    let (expected, replacement) = match path {
+        SUM_TARGET => (
+            "i64::from(values[0])",
+            "values.iter().copied().map(i64::from).sum()",
+        ),
+        SUM_UNSELECTED_PATH => ("UNSELECTED_SCALE: i32 = 7", "UNSELECTED_SCALE: i32 = 8"),
+        _ => unreachable!(),
+    };
+    json!({
+        "decision":"complete_loop", "summary":"private-sum-proposal", "action":{
+            "schema_version":1, "action_id":"fix-sum", "tool_id":"propose_source_patch",
+            "parameters":{"path":path, "expected":expected, "replacement":replacement},
+            "path_scope":{"root":"/workspace", "allowed_paths":[path]},
+            "verification":{"verifier_tool_id":"preview_source","parameters":{"path":path}}
+        }
+    })
+}
+
+fn assert_private_sum_run(fixture: &Fixture, debug: &str, reads: usize) {
+    for (path, source) in [
+        (SUM_TARGET, SUM_SOURCE),
+        (SUM_UNSELECTED_PATH, SUM_UNSELECTED_SOURCE),
+        ("src/excluded.rs", SUM_EXCLUDED_SOURCE),
+    ] {
+        assert_eq!(
+            fs::read(fixture.workspace.join(path)).unwrap(),
+            source.as_bytes()
+        );
+    }
+    fixture.assert_unchanged();
+    assert_private_sum_audit(fixture, debug, reads);
+}
+
+fn assert_private_sum_audit(fixture: &Fixture, debug: &str, reads: usize) {
+    let events = fixture.events().read_all().unwrap();
+    let tools: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "tool_call_requested")
+        .map(|event| event.payload["tool_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tools,
+        ["read_file", "file_write_verification"].repeat(reads)
+    );
+
+    let check = |text: &str| {
+        for marker in [
+            "private-sum-proposal",
+            "pub fn sum",
+            "values[0]",
+            "values.iter().copied()",
+            "UNSELECTED_SCALE",
+            "EXCLUDED_MARKER",
+        ] {
+            assert!(!text.contains(marker), "private proposal or source leaked");
+        }
+    };
+    check(debug);
+    for entry in fs::read_dir(fixture.directory.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
+            check(&fs::read_to_string(path).unwrap());
+        }
+    }
+}
+
+#[test]
+fn source_proposal_prepare_enforces_iteration_scope_size_and_provider_limits() {
+    let fixture = Fixture::new();
+    let provider = "openai-compatible";
+    let config = fixture.config(provider, Some(100));
+    fs::create_dir(fixture.workspace.join("src")).unwrap();
+    let paths: Vec<_> = (0..9).map(|i| format!("src/part{i}.rs")).collect();
+    for path in &paths {
+        fs::write(fixture.workspace.join(path), SUM_SOURCE).unwrap();
+    }
+    let prepare = |iterations, files: &[String], share: &str| {
+        let mut run = fixture.run(iterations);
+        run.allowed_paths = files.to_vec();
+        let hashes = files
+            .iter()
+            .map(|path| source_digest(&fs::read_to_string(fixture.workspace.join(path)).unwrap()))
+            .collect();
+        ForegroundProviderRun::prepare_source_proposal(&config, request(), run, share, hashes)
+    };
+    let allowed = &paths[..8];
+    assert!(prepare(2, allowed, provider).is_ok());
+    fs::write(fixture.workspace.join("outside.rs"), SUM_SOURCE).unwrap();
+    let mut outside = allowed.to_vec();
+    outside[7] = "outside.rs".into();
+    for (case, result) in [
+        ("one iteration", prepare(1, allowed, provider)),
+        ("nine files", prepare(2, &paths, provider)),
+        ("outside src", prepare(2, &outside, provider)),
+        ("no authorization", prepare(2, allowed, "")),
+        ("different provider", prepare(2, allowed, "anthropic")),
+    ] {
+        assert!(
+            matches!(result, Err(ProviderRunError::InvalidRequest)),
+            "{case}"
+        );
+    }
+
+    // Keep each file small and recompute its digest after changing the total.
+    let block = "//x\n".repeat(1024);
+    for path in allowed {
+        fs::write(fixture.workspace.join(path), &block).unwrap();
+    }
+    assert!(prepare(2, allowed, provider).is_ok());
+    fs::write(fixture.workspace.join(&allowed[7]), block + "\n").unwrap();
+    assert!(matches!(
+        prepare(2, allowed, provider),
+        Err(ProviderRunError::InvalidRequest)
+    ));
+    assert!(!fixture.events_path().exists());
+}
+
+#[test]
+fn source_proposal_request_human_stops_once_with_or_without_verified_read() {
+    for provider in ["openai-compatible", "anthropic"] {
+        for reads in [0, 1] {
+            let fixture = Fixture::new();
+            let (prepared, mut script) = prepare_sum_source(&fixture, provider, 3, true);
+            script.responses.truncate(reads);
+            script.responses.push(decision("request_human"));
+            let outcome = execute_prepared(&fixture, provider, &script, prepared).unwrap();
+            assert_eq!(outcome.source_proposal_decision(), None);
+            assert_eq!(outcome.loop_status, LoopStatus::Running);
+            assert_eq!(
+                outcome.outcome.stop_reason,
+                ResolvedModelLoopStopReason::RequestHuman
+            );
+            let count = reads + 1;
+            assert_eq!(script.calls.get(), count);
+            assert_eq!(outcome.budget().model_calls_used, count as u32);
+            assert_eq!(outcome.budget().tool_calls_used, (2 * reads) as u32);
+            let budget = outcome.reported_token_budget().unwrap();
+            assert_eq!(budget.records().len(), count);
+            assert_eq!(budget.known_total_tokens(), 5 * count as u64);
+
+            let calls = fixture.calls().read_all().unwrap();
+            assert_eq!(calls.len(), count);
+            assert!(fixture.calls().read_failures().unwrap().is_empty());
+            for call in &calls {
+                assert!(call.error_class.is_none());
+                assert_eq!((call.input_tokens, call.output_tokens), (Some(3), Some(2)));
+            }
+            if reads == 1 {
+                assert_eq!(calls[0].verification_status, "passed");
+            }
+            let events = fixture.events().read_all().unwrap();
+            let mut notices = events
+                .iter()
+                .filter(|event| event.event_type == "human_intervention_required");
+            let notice = notices.next().expect("missing handoff");
+            assert!(notices.next().is_none());
+            assert_eq!(notice.payload["model_call_id"], calls[reads].model_call_id);
+            let steps = [
+                ("step-1", LoopStepStatus::Completed),
+                ("step-1:loop:2", LoopStepStatus::Completed),
+            ];
+            fixture.assert_projection(LoopStatus::Running, &steps[..count]);
+            assert_private_sum_run(&fixture, &format!("{outcome:?}"), reads);
+        }
+    }
+}
+
+#[test]
+fn source_proposal_rejects_request_human_with_proposal_action() {
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let (prepared, mut script) = prepare_sum_source(&fixture, provider, 3, true);
+        script.responses[1] = sum_proposal(SUM_TARGET);
+        script.responses[1]["decision"] = json!("request_human");
+        let result = execute_prepared(&fixture, provider, &script, prepared);
+        assert!(result.is_err());
+        assert_eq!(script.calls.get(), 2);
+        let calls = fixture.calls().read_all().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].verification_status, "passed");
+        assert_eq!(
+            (calls[0].input_tokens, calls[0].output_tokens),
+            (Some(3), Some(2))
+        );
+        let failures = fixture.calls().read_failures().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].input_tokens, Some(3));
+        assert_eq!(failures[0].output_tokens, Some(2));
+        let events = fixture.events().read_all().unwrap();
+        assert!(!events.iter().any(|event| matches!(
+            event.event_type.as_str(),
+            "human_intervention_required" | "loop_completed"
+        )));
+        fixture.assert_projection(
+            LoopStatus::Failed,
+            &[
+                ("step-1", LoopStepStatus::Completed),
+                ("step-1:loop:2", LoopStepStatus::Failed),
+            ],
+        );
+        assert_private_sum_run(&fixture, &format!("{result:?}"), 1);
+    }
+}
+
+#[test]
+fn source_proposal_returns_only_the_private_decision_after_verified_read_on_both_protocols() {
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let (prepared, mut script) = prepare_sum_source(&fixture, provider, 3, true);
+        script.responses[1] = sum_proposal(SUM_TARGET);
+        let raw = script.responses[1].to_string();
+        let outcome = execute_prepared(&fixture, provider, &script, prepared).unwrap();
+        assert_eq!(outcome.loop_status, LoopStatus::Completed);
+        assert_eq!(outcome.source_proposal_decision(), Some(raw.as_str()));
+        assert_eq!(outcome.budget().model_calls_used, 2);
+        assert_eq!(outcome.budget().tool_calls_used, 2);
+        let budget = outcome.reported_token_budget().unwrap();
+        assert_eq!(budget.known_total_tokens(), 10);
+        assert_eq!(script.calls.get(), 2);
+        let wires = script.wires.borrow();
+        assert!(!wires[0].contains("values[0]"));
+        assert!(wires[1].contains("values[0]"));
+        assert!(wires.iter().all(|wire| !wire.contains("UNSELECTED_SCALE")));
+        assert!(wires.iter().all(|wire| !wire.contains("EXCLUDED_MARKER")));
+        let calls = fixture.calls().read_all().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].verification_status, "passed");
+        assert_eq!((calls[0].tool_call_count, calls[1].tool_call_count), (2, 0));
+        fixture.assert_projection(
+            LoopStatus::Completed,
+            &[
+                ("step-1", LoopStepStatus::Completed),
+                ("step-1:loop:2", LoopStepStatus::Completed),
+            ],
+        );
+        assert_private_sum_run(&fixture, &format!("{outcome:?}"), 1);
+    }
+}
+
+#[test]
+fn source_proposal_rejects_unbound_decisions_and_preserves_billed_usage() {
+    for provider in ["openai-compatible", "anthropic"] {
+        for (case, reads) in [
+            ("no read", 0),
+            ("different file", 1),
+            ("earlier read", 2),
+            ("readonly mode", 1),
+            ("completion only", 1),
+            ("physical root", 1),
+        ] {
+            let fixture = Fixture::new();
+            let (prepared, mut script) =
+                prepare_sum_source(&fixture, provider, 4, case != "readonly mode");
+            script.responses.truncate(reads.min(1));
+            if reads == 2 {
+                script.responses.push(source_read(
+                    &fixture,
+                    SUM_UNSELECTED_PATH,
+                    &source_digest(SUM_UNSELECTED_SOURCE),
+                ));
+            }
+            let mut proposal = match case {
+                "different file" => sum_proposal(SUM_UNSELECTED_PATH),
+                "completion only" => decision("complete_loop"),
+                _ => sum_proposal(SUM_TARGET),
+            };
+            if case == "physical root" {
+                proposal["action"]["path_scope"]["root"] = json!(fixture.workspace);
+            }
+            script.responses.push(proposal);
+            let result = execute_prepared(&fixture, provider, &script, prepared);
+            assert!(result.is_err(), "{provider}: {case}");
+            assert_eq!(script.calls.get(), reads + 1, "{provider}: {case}");
+            let calls = fixture.calls().read_all().unwrap();
+            assert_eq!(calls.len(), reads, "{provider}: {case}");
+            for call in calls {
+                assert_eq!(call.verification_status, "passed");
+                assert_eq!((call.input_tokens, call.output_tokens), (Some(3), Some(2)));
+            }
+            let failures = fixture.calls().read_failures().unwrap();
+            assert_eq!(failures.len(), 1, "{provider}: {case}");
+            assert_eq!(failures[0].input_tokens, Some(3));
+            assert_eq!(failures[0].output_tokens, Some(2));
+            fixture.assert_failed();
+            assert!(!fixture
+                .events()
+                .read_all()
+                .unwrap()
+                .iter()
+                .any(|event| event.event_type == "loop_completed"));
+            assert_private_sum_run(&fixture, &format!("{result:?}"), reads);
+        }
+    }
+}
+
+fn assert_stale_proposal_withheld_after_completion(path: &str) {
+    const CHANGED: &[u8] = b"// changed after loop_completed\n";
+    struct ChangeAfterCompletion(PathBuf);
+
+    impl ProgressSink for ChangeAfterCompletion {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Loop && event.status == ProgressStatus::Completed {
+                fs::write(&self.0, CHANGED).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let (prepared, mut script) = prepare_sum_source(&fixture, provider, 3, true);
+        script.responses[1] = sum_proposal(SUM_TARGET);
+        let sink = ChangeAfterCompletion(fixture.workspace.join(path));
+        let result = if provider == "anthropic" {
+            prepared.run_with_anthropic_transport(&script, fixture.events(), fixture.calls(), sink)
+        } else {
+            prepared.run_with_transport(&script, fixture.events(), fixture.calls(), sink)
+        };
+        assert_eq!(fs::read(fixture.workspace.join(path)).unwrap(), CHANGED);
+        assert_eq!(script.calls.get(), 2);
+        let calls = fixture.calls().read_all().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(fixture.calls().read_failures().unwrap().is_empty());
+        assert_eq!(calls[0].verification_status, "passed");
+        assert_eq!((calls[0].tool_call_count, calls[1].tool_call_count), (2, 0));
+        for call in calls {
+            assert!(call.error_class.is_none());
+            assert_eq!((call.input_tokens, call.output_tokens), (Some(3), Some(2)));
+        }
+
+        // The controller already committed completion before notifying the sink.
+        let events = fixture.events().read_all().unwrap();
+        let terminals: Vec<_> = events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .filter(|kind| matches!(*kind, "loop_completed" | "loop_failed" | "loop_cancelled"))
+            .collect();
+        assert_eq!(terminals, ["loop_completed"]);
+        fixture.assert_projection(
+            LoopStatus::Completed,
+            &[
+                ("step-1", LoopStepStatus::Completed),
+                ("step-1:loop:2", LoopStepStatus::Completed),
+            ],
+        );
+        assert_private_sum_audit(&fixture, &format!("{result:?}"), 1);
+        if let Ok(outcome) = &result {
+            assert!(outcome.source_proposal_decision().is_none());
+            panic!("{provider}: stale scope accepted for {path}");
+        }
+    }
+}
+
+#[test]
+fn source_proposal_rejects_selected_change_after_loop_completed() {
+    assert_stale_proposal_withheld_after_completion(SUM_TARGET);
+}
+
+#[test]
+fn source_proposal_rejects_unselected_change_after_loop_completed() {
+    assert_stale_proposal_withheld_after_completion(SUM_UNSELECTED_PATH);
 }
 
 fn assert_final_source_change_rejected(path: &str, subject: ProgressSubject) {

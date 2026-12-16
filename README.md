@@ -74,6 +74,12 @@ steerbox loop preflight-readonly "$config" "$project" goal-check loop-check task
 库调用方使用 `prepare_source_readonly` 并注入传输实现时，传输方可见工作区绝对路径、授权路径及摘要，
 后续请求可含模型所选文件的正文。注入真实传输前须另行确认接收方、外发范围和费用。
 
+需要生成补丁时，宿主可显式调用 `ForegroundProviderRun::prepare_source_proposal`，传入同一供应商标识和原文摘要，
+限定 1 至 8 个 `src/` 下的文件，单文件最多 16 KiB，合计最多 32 KiB。成功提案至少需要两次模型请求：
+先读取并验证，再为上一次读取的文件提案。`request_human` 不返回补丁。
+宿主从 `outcome.source_proposal_decision()` 取得含源码的原始决策，私下交给下方 `review-source-set` 审查，
+沿用请求前的完整清单。不要记录正文。此入口仅支持注入传输，提案不授予写入或测试权限。
+
 ### 离线审查源码提案
 
 沿用上例的 `workspace` 和 `before`。将**未经重新序列化**的决策 JSON 作为标准输入，不能先经过会合并重复键的工具。

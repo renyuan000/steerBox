@@ -166,11 +166,10 @@ pub fn review_scoped(
     prepare_scoped(workspace, versions, input).map(|(proposal, _)| proposal)
 }
 
-pub(crate) fn prepare_scoped(
+pub(crate) fn validate_proposal_scope(
     workspace: &Path,
     versions: &BTreeMap<String, String>,
-    input: impl Read,
-) -> Result<(ScopedProposal, PreparedPatch), PreviewError> {
+) -> Result<(), PreviewError> {
     if !(1..=8).contains(&versions.len())
         || versions
             .keys()
@@ -178,6 +177,15 @@ pub(crate) fn prepare_scoped(
     {
         return Err(PreviewError::Source);
     }
+    Ok(())
+}
+
+pub(crate) fn prepare_scoped(
+    workspace: &Path,
+    versions: &BTreeMap<String, String>,
+    input: impl Read,
+) -> Result<(ScopedProposal, PreparedPatch), PreviewError> {
+    validate_proposal_scope(workspace, versions)?;
     let change = parse_change(input)?;
     let (path, digest) = versions
         .get_key_value(&change.path)

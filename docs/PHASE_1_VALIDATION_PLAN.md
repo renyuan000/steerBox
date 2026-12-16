@@ -4,12 +4,17 @@
 
 ```sh
 cargo test --offline --locked --jobs 2 --test readonly_preflight_cli --test readonly_provider_loop
+cargo test --offline --locked --jobs 2 --test source_patch_apply_cli
 cargo test --offline --locked --jobs 2 --bin steerbox provider_readonly_cli
 ```
 
 预检应保持历史和工作区不变，拒绝错误的供应商、路径或版本，正式 CLI 不得连接。
 注入合成传输检查只有选定文件的正文进入后续请求。末次模型或步骤进度回调改变授权文件时，
 检查唯一失败终态、重建结果和两次调用用量，不得追加请求。
+
+显式提案模式：核对先读验后提案，两次请求的用量分别入账。拒绝未读即提案、切换目标、扩权和直接宣告完成。
+成功时原始决策可用于整组审批，调试输出和日志不含正文；独立批准前工作区不变，批准后只写入目标，重放被拒绝。
+若 `loop_completed` 通知期间任一授权文件变化，拒绝返回提案，保留唯一已落盘的完成终态，不追加失败终态。
 
 ## 源码提案审查
 

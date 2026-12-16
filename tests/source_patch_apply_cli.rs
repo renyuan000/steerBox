@@ -3,19 +3,28 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs,
     io::{ErrorKind, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    time::Duration,
 };
 use steerbox::{
     approval_contract::{ApprovalScope, ApprovalStatus, ApprovalStore},
     audit_store::CheckpointStore,
     domain::EventEnvelope,
     event_log::EventLog,
-    runtime_config::RuntimeConfig,
+    model_call_store::ModelCallStore,
+    provider_adapter::{ProviderTransport, TransportError, TransportResponse},
+    provider_runner::{
+        BoundedReadOnlyProviderRunOutcome, BoundedReadOnlyRunConfig, ForegroundProviderRun,
+        ProviderRunError, ProviderRunRequest,
+    },
+    runtime_config::{RuntimeConfig, OPENAI_COMPATIBLE_CHAT_PROTOCOL, OPENAI_RESPONSES_PROTOCOL},
+    stream_reporter::StreamReporter,
     user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox},
 };
 
@@ -594,15 +603,20 @@ impl Fixture {
 
     fn reviewed_set() -> (Self, String, String) {
         let fixture = Self::new();
-        let root = fixture.workspace.path();
-        seed_units(root);
-        let original = snapshot(root);
-        let history = snapshot(fixture.project.path());
+        seed_units(fixture.workspace.path());
         let decision = source_decision(REPLACEMENT);
-        let output = fixture.run_set(root, SET_RUN_KEY, None, SOURCES, &decision);
+        let approval = fixture.bind_set_approval(&decision);
+        (fixture, decision, approval)
+    }
+
+    fn bind_set_approval(&self, decision: &str) -> String {
+        let root = self.workspace.path();
+        let original = snapshot(root);
+        let history = snapshot(self.project.path());
+        let output = self.run_set(root, SET_RUN_KEY, None, SOURCES, decision);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(snapshot(root), original);
-        assert_eq!(snapshot(fixture.project.path()), history);
+        assert_eq!(snapshot(self.project.path()), history);
         let review: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(review["status"], "proposed");
         assert_eq!(review["written"], false);
@@ -618,7 +632,7 @@ impl Fixture {
         assert_eq!(hex.len(), 64);
         assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(approval, digest(CANDIDATE));
-        (fixture, decision, approval.to_owned())
+        approval.to_owned()
     }
 
     fn assert_set_rejected(
@@ -635,6 +649,248 @@ impl Fixture {
         assert_eq!(snapshot(workspace), original);
         assert_eq!(snapshot(self.project.path()), history);
     }
+}
+
+fn run_source_proposal(
+    fixture: &Fixture,
+    protocol: &str,
+    proposal: &str,
+) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
+    struct Script<'a> {
+        root: &'a Path,
+        protocol: &'a str,
+        proposal: &'a str,
+        turn: Cell<u8>,
+    }
+
+    impl ProviderTransport for Script<'_> {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            body: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert!(!streaming);
+            assert!(!body.contains("pub const SCALE"));
+            let turn = self.turn.get();
+            self.turn.set(turn + 1);
+            let content = match turn {
+                0 => {
+                    assert!(!body.contains("values[0]"));
+                    json!({
+                        "decision":"continue_observation", "summary":"Inspect sum",
+                        "action":{
+                            "schema_version":1, "action_id":"inspect-sum", "tool_id":"read_file",
+                            "parameters":{"path":TARGET},
+                            "path_scope":{"root":self.root, "allowed_paths":[TARGET]},
+                            "verification":{"verifier_tool_id":"file_write_verification",
+                                "parameters":{"path":TARGET, "expected_sha256":digest(SOURCE)}}
+                        }
+                    })
+                    .to_string()
+                }
+                1 => {
+                    assert!(body.contains("values[0]"));
+                    self.proposal.to_owned()
+                }
+                _ => panic!("unexpected extra provider request"),
+            };
+            let response = match self.protocol {
+                OPENAI_COMPATIBLE_CHAT_PROTOCOL => json!({
+                    "id":format!("response-{turn}"), "model":"fixture-model",
+                    "choices":[{"message":{"content":content},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}
+                }),
+                OPENAI_RESPONSES_PROTOCOL => {
+                    let request: Value = serde_json::from_str(body).unwrap();
+                    assert!(request.get("input").is_some());
+                    assert!(request.get("messages").is_none());
+                    json!({
+                        "object":"response", "id":format!("response-{turn}"),
+                        "model":"fixture-model", "status":"completed",
+                        "output":[{"type":"message","role":"assistant","status":"completed",
+                            "content":[{"type":"output_text","text":content}]}],
+                        "usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}
+                    })
+                }
+                _ => panic!("unexpected protocol"),
+            };
+            Ok(TransportResponse::body(200, response.to_string()))
+        }
+    }
+
+    let root = fixture.workspace.path();
+    let original = snapshot(root);
+    let config = RuntimeConfig::from_json_str(
+        &json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{"model_id":"fixture-model","provider":"openai-compatible",
+                "endpoint_protocol":protocol,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"secret-ref:synthetic-readonly","capabilities":["text"]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let prepared = ForegroundProviderRun::prepare_source_proposal(
+        &config,
+        ProviderRunRequest {
+            project_id: config.project_ref.clone(),
+            goal_id: "goal-propose".into(),
+            loop_run_id: "loop-propose".into(),
+            task_run_id: "task-propose".into(),
+            model_id: "fixture-model".into(),
+            objective: "Propose a fix for empty input".into(),
+            observation: "Inspect the sum function".into(),
+        },
+        BoundedReadOnlyRunConfig {
+            workspace: root.to_owned(),
+            allowed_paths: SOURCES.iter().map(|&(path, _)| path.to_owned()).collect(),
+            max_iterations: 2,
+        },
+        "openai-compatible",
+        SOURCES.iter().map(|&(_, text)| digest(text)).collect(),
+    )
+    .unwrap();
+    let result = prepared.run_with_transport(
+        Script {
+            root,
+            protocol,
+            proposal,
+            turn: Cell::new(0),
+        },
+        EventLog::open(config.events_path()).unwrap(),
+        ModelCallStore::open(config.model_calls_path()).unwrap(),
+        StreamReporter::new(Vec::new()),
+    );
+    assert_eq!(snapshot(root), original);
+    assert!(ApprovalStore::inspect(config.approvals_path())
+        .unwrap()
+        .is_empty());
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let tools: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "tool_call_requested")
+        .map(|event| event.payload["tool_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["read_file", "file_write_verification"]);
+    for bytes in snapshot(fixture.project.path()).values().flatten() {
+        assert_no_body(bytes);
+    }
+    result
+}
+
+#[test]
+fn responses_proposal_returns_raw_decision_after_verified_read() {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let raw = source_decision(REPLACEMENT);
+    let outcome = run_source_proposal(&fixture, OPENAI_RESPONSES_PROTOCOL, &raw).unwrap();
+    assert_eq!(outcome.source_proposal_decision(), Some(raw.as_str()));
+    assert_eq!(outcome.budget().model_calls_used, 2);
+    assert_eq!(outcome.budget().tool_calls_used, 2);
+    let budget = outcome.reported_token_budget().unwrap();
+    assert_eq!(budget.known_total_tokens(), 10);
+    let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+    let calls = store.read_all().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].verification_status, "passed");
+    assert_eq!((calls[0].tool_call_count, calls[1].tool_call_count), (2, 0));
+    for call in calls {
+        assert_eq!((call.input_tokens, call.output_tokens), (Some(3), Some(2)));
+    }
+    assert!(store.read_failures().unwrap().is_empty());
+}
+
+#[test]
+fn responses_proposal_rejects_raw_duplicate_key_and_preserves_usage() {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let valid = source_decision(REPLACEMENT);
+    let mut raw = valid.clone();
+    // Keep both spellings on the wire: parsing into Value would hide the duplicate.
+    let path = raw.find(r#""path":"#).unwrap();
+    raw.insert_str(path, r#""\u0070ath":"src/totals.rs","#);
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap(),
+        serde_json::from_str::<Value>(&valid).unwrap()
+    );
+    let result = run_source_proposal(&fixture, OPENAI_RESPONSES_PROTOCOL, &raw);
+    assert!(result.is_err());
+    let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+    let calls = store.read_all().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].verification_status, "passed");
+    assert_eq!(calls[0].input_tokens, Some(3));
+    assert_eq!(calls[0].output_tokens, Some(2));
+    let failures = store.read_failures().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].input_tokens, Some(3));
+    assert_eq!(failures[0].output_tokens, Some(2));
+}
+
+#[test]
+fn verified_chat_proposal_requires_separate_approval_to_publish() {
+    let fixture = Fixture::new();
+    let root = fixture.workspace.path();
+    seed_units(root);
+    let mut expected = snapshot(root);
+    let config = &fixture.config;
+    let raw = source_decision(REPLACEMENT);
+    let outcome = run_source_proposal(&fixture, OPENAI_COMPATIBLE_CHAT_PROTOCOL, &raw).unwrap();
+    assert_eq!(outcome.budget().model_calls_used, 2);
+    assert_eq!(outcome.budget().tool_calls_used, 2);
+    let decision = outcome.source_proposal_decision().unwrap();
+    assert!(decision == raw);
+    let approval = fixture.bind_set_approval(decision);
+    assert!(ApprovalStore::inspect(config.approvals_path())
+        .unwrap()
+        .is_empty());
+
+    let output = fixture.run_set(root, SET_RUN_KEY, Some(&approval), SOURCES, decision);
+    assert!(output.status.success(), "{output:?}");
+    expected.insert(root.join(TARGET), Some(CANDIDATE.as_bytes().to_vec()));
+    assert_eq!(snapshot(root), expected);
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["status"], "applied");
+    assert_eq!(receipt["written"], true);
+    assert_eq!(receipt["bytes_verified"], true);
+    assert_eq!(receipt["tests_run"], false);
+    assert_eq!(receipt["approval_sha256"], approval);
+    assert_eq!(receipt["after_sha256"], digest(CANDIDATE));
+    assert_eq!(receipt["loop_run_id"], "loop-sum-fix");
+    let approvals = ApprovalStore::inspect(config.approvals_path()).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].scope, Some(ApprovalScope::Once));
+    assert_eq!(approvals[0].status, ApprovalStatus::Consumed);
+    assert_eq!(approvals[0].request.session_id, "loop-sum-fix");
+
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let mut verified = events
+        .iter()
+        .filter(|event| event.event_type == "source_bytes_verified");
+    let event = verified.next().unwrap();
+    assert!(verified.next().is_none());
+    assert_eq!(event.loop_run_id.as_deref(), Some("loop-sum-fix"));
+    assert_eq!(receipt["verification_event_id"], event.event_id);
+    assert_eq!(receipt["verification_sequence"], event.sequence_no.unwrap());
+    assert_eq!(event.payload["tests_run"], false);
+    assert_eq!(
+        event.payload["verification_result"],
+        receipt["verification_result"]
+    );
+    assert_eq!(receipt["verification_result"]["status"], "passed");
+    fixture.assert_set_rejected(root, SET_RUN_KEY, &approval, SOURCES, decision);
 }
 
 #[test]

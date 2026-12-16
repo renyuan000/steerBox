@@ -4,8 +4,11 @@ use crate::http_transport::HttpAnthropicTransport;
 use crate::loop_controller::{ModelActionRuntime, ResolvedModelLoopOutcome};
 use crate::model_contracts::ModelActionEnvelope;
 use crate::task_features::{BlastRadius, ProfessionalDomain, TaskFeatures};
+use crate::tool_executor::source_patch;
 use crate::user_command_inbox::UserCommandInbox;
 use serde_json::{json, Value};
+use std::cell::{Cell, OnceCell};
+use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,25 +23,29 @@ pub struct BoundedReadOnlyProviderRun {
     run: BoundedReadOnlyRunConfig,
     workspace_identity: WorkspaceIdentity,
     source_hashes: Option<Vec<String>>,
+    proposal_versions: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Inspection<'a> {
     Markdown(&'a BoundedReadOnlyRunConfig),
     Source(&'a BoundedReadOnlyRunConfig, &'a [String]),
+    Proposal(&'a BoundedReadOnlyRunConfig, &'a [String]),
 }
 
 impl Inspection<'_> {
     pub(super) fn context(self) -> Value {
         let (run, example) = match self {
             Self::Markdown(run) => (run, action_example(run)),
-            Self::Source(run, hashes) => (run, source_example(run, hashes)),
+            Self::Source(run, hashes) | Self::Proposal(run, hashes) => {
+                (run, source_example(run, hashes))
+            }
         };
         let mut context = json!({
             "workspace":run.workspace,"allowed_paths":run.allowed_paths,"max_iterations":run.max_iterations,
             "action_example":example
         });
-        if let Self::Source(_, hashes) = self {
+        if let Self::Source(_, hashes) | Self::Proposal(_, hashes) = self {
             context["source_files"] = json!(run
                 .allowed_paths
                 .iter()
@@ -46,7 +53,27 @@ impl Inspection<'_> {
                 .map(|(path, digest)| json!({"path":path,"expected_sha256":digest}))
                 .collect::<Vec<_>>());
         }
+        if let Self::Proposal(_, _) = self {
+            let path = &run.allowed_paths[0];
+            context["proposal_example"] = json!({
+                "decision":"complete_loop","summary":"Propose one replacement","action":{
+                    "schema_version":1,"action_id":"proposal-1","tool_id":"propose_source_patch",
+                    "parameters":{"path":path,"expected":"unique original fragment","replacement":"new fragment"},
+                    "path_scope":{"root":"/workspace","allowed_paths":[path]},
+                    "verification":{"verifier_tool_id":"preview_source","parameters":{"path":path}}
+                }
+            });
+        }
         context
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct PrivateDecision(String);
+
+impl std::fmt::Debug for PrivateDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted source proposal]")
     }
 }
 
@@ -58,9 +85,15 @@ pub struct BoundedReadOnlyProviderRunOutcome {
     pub loop_status: LoopStatus,
     budget: LoopBudget,
     reported_token_budget: Option<ReportedTokenBudget>,
+    proposal: Option<PrivateDecision>,
 }
 
 impl BoundedReadOnlyProviderRunOutcome {
+    /// Original decision for private review only. Contains source, never log it.
+    pub fn source_proposal_decision(&self) -> Option<&str> {
+        self.proposal.as_ref().map(|p| p.0.as_str())
+    }
+
     /// Snapshot of this synchronous run's TaskRun budget, not resumable state.
     pub fn budget(&self) -> &LoopBudget {
         &self.budget
@@ -125,6 +158,7 @@ impl ForegroundProviderRun {
             run,
             workspace_identity,
             source_hashes: None,
+            proposal_versions: None,
         })
     }
 
@@ -137,6 +171,28 @@ impl ForegroundProviderRun {
         share_with_provider: &str,
         sha256: Vec<String>,
     ) -> Result<BoundedReadOnlyProviderRun, ProviderRunError> {
+        Self::prepare_source(config, request, run, share_with_provider, sha256, false)
+    }
+
+    /// Allow one terminal proposal for the most recently verified read, never a write.
+    pub fn prepare_source_proposal(
+        config: &RuntimeConfig,
+        request: ProviderRunRequest,
+        run: BoundedReadOnlyRunConfig,
+        share_with_provider: &str,
+        sha256: Vec<String>,
+    ) -> Result<BoundedReadOnlyProviderRun, ProviderRunError> {
+        Self::prepare_source(config, request, run, share_with_provider, sha256, true)
+    }
+
+    fn prepare_source(
+        config: &RuntimeConfig,
+        request: ProviderRunRequest,
+        run: BoundedReadOnlyRunConfig,
+        share_with_provider: &str,
+        sha256: Vec<String>,
+        propose: bool,
+    ) -> Result<BoundedReadOnlyProviderRun, ProviderRunError> {
         if share_with_provider.trim().is_empty()
             || !config.model_profiles.iter().any(|profile| {
                 profile.model_id == request.model_id && profile.provider == share_with_provider
@@ -144,19 +200,40 @@ impl ForegroundProviderRun {
         {
             return Err(ProviderRunError::InvalidRequest);
         }
+        let proposal_versions = if propose {
+            if run.max_iterations < 2
+                || !(1..=8).contains(&run.allowed_paths.len())
+                || sha256.len() != run.allowed_paths.len()
+            {
+                return Err(ProviderRunError::InvalidRequest);
+            }
+            let versions = run
+                .allowed_paths
+                .iter()
+                .cloned()
+                .zip(sha256.iter().cloned())
+                .collect();
+            source_patch::validate_proposal_scope(&run.workspace, &versions)
+                .map_err(|_| ProviderRunError::InvalidRequest)?;
+            Some(versions)
+        } else {
+            None
+        };
         let workspace_identity = validate_run(&run, Some(&sha256))?;
-        let inner = Self::prepare_internal(
-            config,
-            request,
-            None,
-            None,
-            Some(Inspection::Source(&run, &sha256)),
-        )?;
+        let inspection = if let Some(versions) = &proposal_versions {
+            source_patch::read_version_set(&run.workspace, versions, &run.allowed_paths[0])
+                .map_err(|_| ProviderRunError::InvalidRequest)?;
+            Inspection::Proposal(&run, &sha256)
+        } else {
+            Inspection::Source(&run, &sha256)
+        };
+        let inner = Self::prepare_internal(config, request, None, None, Some(inspection))?;
         Ok(BoundedReadOnlyProviderRun {
             inner,
             run,
             workspace_identity,
             source_hashes: Some(sha256),
+            proposal_versions,
         })
     }
 }
@@ -317,6 +394,9 @@ impl BoundedReadOnlyProviderRun {
                 config: &self.run,
                 workspace_identity: &self.workspace_identity,
                 source_hashes: self.source_hashes.as_deref(),
+                proposal: self.proposal_versions.map(|versions| {
+                    ProposalReview::new(versions, &self.inner.profile.endpoint_protocol)
+                }),
             };
             let outcome = controller.run_resolved_model_loop_with_completion_check(
                 &adapter,
@@ -346,9 +426,12 @@ impl BoundedReadOnlyProviderRun {
                 loop_status: controller.status(),
                 budget: controller.task_run().budget.clone(),
                 reported_token_budget: controller.task_run().reported_token_budget.clone(),
+                proposal: adapter
+                    .proposal
+                    .and_then(|review| review.decision.into_inner()),
             })
         })();
-        result.map_err(|error| match controller.close_failed_foreground_run() {
+        let outcome = result.map_err(|error| match controller.close_failed_foreground_run() {
             Ok(())
                 if controller.status() == LoopStatus::Cancelled
                     && matches!(
@@ -368,7 +451,18 @@ impl BoundedReadOnlyProviderRun {
                 },
                 _ => close_error.into(),
             },
-        })
+        })?;
+        // The final progress callback runs after loop_completed. Release the
+        // sink before handing a private proposal back to the caller.
+        drop(controller);
+        if outcome.proposal.is_some()
+            && (outcome.loop_status != LoopStatus::Completed
+                || validate_run(&self.run, self.source_hashes.as_deref())?
+                    != self.workspace_identity)
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        Ok(outcome)
     }
 }
 
@@ -377,6 +471,69 @@ struct ReadOnlyBoundAdapter<'a, A> {
     config: &'a BoundedReadOnlyRunConfig,
     workspace_identity: &'a WorkspaceIdentity,
     source_hashes: Option<&'a [String]>,
+    proposal: Option<ProposalReview<'a>>,
+}
+
+struct ProposalReview<'a> {
+    protocol: &'a str,
+    versions: BTreeMap<String, String>,
+    last_read: Cell<Option<String>>,
+    decision: OnceCell<PrivateDecision>,
+}
+
+impl<'a> ProposalReview<'a> {
+    fn new(versions: BTreeMap<String, String>, protocol: &'a str) -> Self {
+        Self {
+            protocol,
+            versions,
+            last_read: Cell::new(None),
+            decision: OnceCell::new(),
+        }
+    }
+
+    fn accept(
+        &self,
+        config: &BoundedReadOnlyRunConfig,
+        hashes: &[String],
+        response: &mut ResolvedModelResponseWithAction,
+    ) -> bool {
+        match (
+            response.response.decision,
+            response.response.action.as_ref(),
+        ) {
+            (ModelDecision::RequestHuman, None) => true,
+            (ModelDecision::ContinueObservation, Some(action))
+                if authorized_action(config, action, Some(hashes)) =>
+            {
+                // Only a successful, verified tool execution can advance this loop.
+                self.last_read
+                    .set(action.parameters["path"].as_str().map(str::to_owned));
+                true
+            }
+            (ModelDecision::CompleteLoop, Some(_)) => {
+                let Some(path) = self.last_read.take() else {
+                    return false;
+                };
+                let Ok(proposal) = source_patch::review_scoped_provider_response(
+                    &config.workspace,
+                    &self.versions,
+                    self.protocol,
+                    &response.provider_response,
+                ) else {
+                    return false;
+                };
+                if proposal.path != path {
+                    return false;
+                }
+                // A proposal is private data, never an executable controller action.
+                response.response.action = None;
+                self.decision
+                    .set(PrivateDecision(response.provider_response.text.clone()))
+                    .is_ok()
+            }
+            _ => false,
+        }
+    }
 }
 
 impl<A> ReadOnlyBoundAdapter<'_, A> {
@@ -399,11 +556,16 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for ReadOnlyBoundAdapter<'_, 
         }
         let mut response = self.inner.complete_resolved_with_action(request, pack)?;
         let valid = self.scope_valid()
-            && response.response.action.as_ref().is_none_or(|action| {
-                authorized_action(self.config, action, self.source_hashes)
-                    && (self.source_hashes.is_none()
-                        || response.response.decision == ModelDecision::ContinueObservation)
-            });
+            && if let Some(review) = &self.proposal {
+                self.source_hashes
+                    .is_some_and(|hashes| review.accept(self.config, hashes, &mut response))
+            } else {
+                response.response.action.as_ref().is_none_or(|action| {
+                    authorized_action(self.config, action, self.source_hashes)
+                        && (self.source_hashes.is_none()
+                            || response.response.decision == ModelDecision::ContinueObservation)
+                })
+            };
         if !valid {
             return Err(ResolvedCallFailure::after_response(
                 ModelAdapterError::ProviderTextUnmappable,

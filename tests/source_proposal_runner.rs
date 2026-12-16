@@ -203,6 +203,64 @@ fn scoped_provider_review_rejects_missing_usage_and_truncated_generation() {
 }
 
 #[test]
+fn scoped_provider_review_rejects_unknown_protocol_and_crossed_finish_reasons() {
+    let fixture = Fixture::new();
+    let versions = Fixture::versions();
+    for (protocol, reason) in [
+        ("unknown", "stop"),
+        ("unknown", "end_turn"),
+        (OPENAI_COMPATIBLE_CHAT_PROTOCOL, "end_turn"),
+        (OPENAI_COMPATIBLE_CHAT_PROTOCOL, "stop_sequence"),
+        (ANTHROPIC_MESSAGES_PROTOCOL, "stop"),
+    ] {
+        assert_eq!(
+            fixture.review_provider(&versions, protocol, &sum_response(reason)),
+            Err(PreviewError::Input),
+            "{protocol}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn scoped_provider_review_requires_a_nonempty_finish_reason() {
+    let fixture = Fixture::new();
+    let versions = Fixture::versions();
+    for (protocol, complete, _) in PROTOCOLS {
+        let mut missing = sum_response(complete);
+        missing.finish_reason = None;
+        for response in [missing, sum_response("")] {
+            assert_eq!(
+                fixture.review_provider(&versions, protocol, &response),
+                Err(PreviewError::Input),
+                "{protocol}: finish_reason={:?}",
+                response.finish_reason
+            );
+        }
+    }
+}
+
+#[test]
+fn scoped_provider_review_prioritizes_truncation_over_a_stale_unselected_file() {
+    let fixture = Fixture::new();
+    let versions = Fixture::versions();
+    fixture.write(COMPANION, "pub const SCALE: u32 = 11;\n");
+    for (protocol, complete, truncated) in PROTOCOLS {
+        let mut response = sum_response(truncated);
+        assert_eq!(
+            fixture.review_provider(&versions, protocol, &response),
+            Err(PreviewError::Input),
+            "{protocol}: {truncated}"
+        );
+        response.finish_reason = Some(complete.into());
+        assert_eq!(
+            fixture.review_provider(&versions, protocol, &response),
+            Err(PreviewError::Source),
+            "{protocol}: {complete}"
+        );
+    }
+}
+
+#[test]
 fn scoped_provider_review_rechecks_the_unselected_version() {
     let fixture = Fixture::new();
     let versions = Fixture::versions();
