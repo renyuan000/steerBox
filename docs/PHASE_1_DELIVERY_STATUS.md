@@ -1,5 +1,15 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-16 固定样例构建审批
+
+`3342457` 的[构建审批 CLI](PHASE_1_VALIDATION_PLAN.md#构建审批-cli)支持登记、一次批准或拒绝。登记和决定复用发布复验的锁与账本身份。
+提交前离线专项 9 组共 354 项通过，格式和全目标 Clippy 检查通过。覆盖通用入口绕过、异常时间、账本消失或同内容替换、追加超过复验容量。
+
+从该提交执行 `bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`，退出码 0，
+`local_install=passed`、`installed_sum_delivery=passed billing=synthetic`。原版、注释版和参考修复版的外部测试退出码分别为 101、101、0。
+外部校准结束后，安装版对同一参考修复分别登记两项申请，拒绝一项、一次批准另一项，返回 `empty_sum_build_approval=passed input=synthetic build_run=false tests_run=false`。
+批准仍未消费。产品内构建、独立测试授权和执行、异常中断对账及模型自主修复仍待验收。
+
 ## 2026-12-16 固定样例构建预检
 
 `db434f3` 增加[只读构建预检](PHASE_1_VALIDATION_PLAN.md#固定源码隔离校准)。
