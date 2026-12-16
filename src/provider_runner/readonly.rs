@@ -378,7 +378,11 @@ impl BoundedReadOnlyProviderRun {
             vec!["read_only_verification".into()],
         );
         goal.allowed_tools = if self.source_hashes.is_some() {
-            vec!["read_file".into(), "file_write_verification".into()]
+            vec![
+                "rg_fixed".into(),
+                "read_file".into(),
+                "file_write_verification".into(),
+            ]
         } else {
             vec!["git_status".into(), "markdown_link_check".into()]
         };
@@ -562,8 +566,11 @@ impl<'a> ProposalReview<'a> {
                 if authorized_action(config, action, Some(hashes)) =>
             {
                 // Only a successful, verified tool execution can advance this loop.
-                self.last_read
-                    .set(action.parameters["path"].as_str().map(str::to_owned));
+                self.last_read.set(if action.tool_id == "read_file" {
+                    action.parameters["path"].as_str().map(str::to_owned)
+                } else {
+                    None
+                });
                 true
             }
             (ModelDecision::CompleteLoop, Some(_)) => {
@@ -678,19 +685,34 @@ fn authorized_action(
         let Some(path) = action.parameters["path"].as_str() else {
             return false;
         };
-        return action.tool_id == "read_file"
-            && action.parameters == json!({"path":path})
+        let Some(digest) = run
+            .allowed_paths
+            .iter()
+            .zip(hashes)
+            .find_map(|(allowed, digest)| (path == allowed).then_some(digest))
+        else {
+            return false;
+        };
+        let source_action = match action.tool_id.as_str() {
+            "read_file" => action.parameters == json!({"path":path}),
+            "rg_fixed" => action
+                .parameters
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|query| {
+                    !query.is_empty()
+                        && query.len() <= 256
+                        && !query.chars().any(char::is_control)
+                        && action.parameters
+                            == json!({"path":path,"query":query,"expected_sha256":digest})
+                        && action.path_scope.allowed_paths == [path]
+                }),
+            _ => false,
+        };
+        return source_action
             && action.path_scope.allowed_paths.iter().any(|p| p == path)
             && action.verification.verifier_tool_id == "file_write_verification"
-            && run
-                .allowed_paths
-                .iter()
-                .zip(hashes)
-                .any(|(allowed, digest)| {
-                    path == allowed
-                        && action.verification.parameters
-                            == json!({"path":path,"expected_sha256":digest})
-                });
+            && action.verification.parameters == json!({"path":path,"expected_sha256":digest});
     }
     authorized_parameters(run, action, &action.tool_id, &action.parameters)
         && authorized_parameters(
@@ -900,9 +922,10 @@ fn validate_stores(
 
 pub(super) fn source_tool_summary() -> Value {
     let mut summary = tool_summary();
-    summary["allowed"] = json!(["read_file", "file_write_verification"]);
+    summary["allowed"] = json!(["rg_fixed", "read_file", "file_write_verification"]);
     summary["parameters"] = json!({
         "read_file":{"path":"one authorized source_files path"},
+        "rg_fixed":{"path":"one authorized source_files path","query":"nonempty fixed string, at most 256 UTF-8 bytes","expected_sha256":"exact digest for this path from source_files"},
         "file_write_verification":{"path":"same path","expected_sha256":"copy its exact source_files digest"}
     });
     summary

@@ -646,6 +646,70 @@ fn source_read(fixture: &Fixture, path: &str, version: &str) -> Value {
     })
 }
 
+fn source_search(fixture: &Fixture, path: &str, query: &str, version: &str) -> Value {
+    json!({
+        "decision":"continue_observation", "summary":"Locate the authorized source text", "action":{
+            "schema_version":1, "action_id":"search-sum", "tool_id":"rg_fixed",
+            "parameters":{"path":path, "query":query, "expected_sha256":version},
+            "path_scope":{"root":fixture.workspace, "allowed_paths":[path]},
+            "verification":{"verifier_tool_id":"file_write_verification",
+                "parameters":{"path":path, "expected_sha256":version}}
+        }
+    })
+}
+
+fn provider_user_payload(wire: &str) -> Value {
+    let body: Value = serde_json::from_str(wire).unwrap();
+    let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+    let text = content
+        .as_str()
+        .or_else(|| content[0]["text"].as_str())
+        .unwrap();
+    serde_json::from_str(text).unwrap()
+}
+
+fn assert_sum_source_files_unchanged(fixture: &Fixture) {
+    fixture.assert_unchanged();
+    for (path, source) in [
+        (SUM_TARGET, SUM_SOURCE),
+        (SUM_UNSELECTED_PATH, SUM_UNSELECTED_SOURCE),
+        ("src/excluded.rs", SUM_EXCLUDED_SOURCE),
+    ] {
+        assert_eq!(
+            fs::read(fixture.workspace.join(path)).unwrap(),
+            source.as_bytes(),
+            "source task changed {path}"
+        );
+    }
+}
+
+fn assert_source_markers_absent(fixture: &Fixture, script: &Script, markers: &[&str]) {
+    for (index, wire) in script.wires.borrow().iter().enumerate() {
+        for marker in markers {
+            assert!(
+                !wire.contains(marker),
+                "unselected source marker {marker} reached provider request {index}"
+            );
+        }
+    }
+    for entry in fs::read_dir(fixture.directory.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "jsonl")
+        {
+            let log = fs::read_to_string(&path).unwrap();
+            for marker in markers {
+                assert!(
+                    !log.contains(marker),
+                    "unselected source marker {marker} reached durable log {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn source_readonly_sends_only_the_selected_version_after_verified_read() {
     let version = source_digest(SUM_SOURCE);
@@ -1046,6 +1110,245 @@ fn source_proposal_returns_only_the_private_decision_after_verified_read_on_both
             ],
         );
         assert_private_sum_run(&fixture, &format!("{outcome:?}"), 1);
+    }
+}
+
+#[test]
+fn source_proposal_allows_digest_bound_fixed_search_then_same_file_read_on_both_protocols() {
+    let version = source_digest(SUM_SOURCE);
+    let query = "i64::from(values[0])";
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let (prepared, mut script) = prepare_sum_source(&fixture, provider, 3, true);
+        script.responses = vec![
+            source_search(&fixture, SUM_TARGET, query, &version),
+            source_read(&fixture, SUM_TARGET, &version),
+            sum_proposal(SUM_TARGET),
+        ];
+        let raw_proposal = script.responses[2].to_string();
+
+        let outcome = execute_prepared(&fixture, provider, &script, prepared).unwrap();
+
+        assert_eq!(outcome.loop_status, LoopStatus::Completed, "{provider}");
+        assert_eq!(
+            outcome.source_proposal_decision(),
+            Some(raw_proposal.as_str()),
+            "{provider}"
+        );
+        assert_eq!(outcome.budget().model_calls_used, 3, "{provider}");
+        assert_eq!(outcome.budget().tool_calls_used, 4, "{provider}");
+        assert_eq!(script.calls.get(), 3, "{provider}");
+
+        let calls = fixture.calls().read_all().unwrap();
+        assert_eq!(calls.len(), 3, "{provider}");
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.tool_call_count)
+                .collect::<Vec<_>>(),
+            [2, 2, 0],
+            "{provider}"
+        );
+        let requested_tools = fixture
+            .events()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_type == "tool_call_requested")
+            .map(|event| event.payload["tool_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            requested_tools,
+            [
+                "rg_fixed",
+                "file_write_verification",
+                "read_file",
+                "file_write_verification"
+            ],
+            "{provider}"
+        );
+
+        let wires = script.wires.borrow();
+        assert_eq!(wires.len(), 3, "{provider}");
+        assert!(!wires[0].contains("pub fn sum(values:"), "{provider}");
+        assert!(!wires[1].contains("pub fn sum(values:"), "{provider}");
+        assert!(wires[2].contains("pub fn sum(values:"), "{provider}");
+        assert!(wires.iter().all(|wire| !wire.contains("UNSELECTED_SCALE")));
+        let after_search = provider_user_payload(&wires[1]);
+        let search_observation: Value =
+            serde_json::from_str(after_search["observation"].as_str().unwrap()).unwrap();
+        assert_eq!(search_observation["tool_id"], "rg_fixed", "{provider}");
+        assert_eq!(
+            search_observation["action_output"]["result"]["path"], SUM_TARGET,
+            "{provider}"
+        );
+        assert_eq!(
+            search_observation["action_output"]["result"]["matches"],
+            json!([{"line":2, "text":"    i64::from(values[0])", "line_truncated":false}]),
+            "{provider}"
+        );
+        assert_eq!(
+            search_observation["verification_output"]["result"]["verified"], true,
+            "{provider}"
+        );
+        assert_eq!(
+            search_observation["verification_output"]["result"]["path"], SUM_TARGET,
+            "{provider}"
+        );
+        assert_eq!(
+            search_observation["verification_output"]["result"]["expected_sha256"], version,
+            "{provider}"
+        );
+
+        let after_read = provider_user_payload(&wires[2]);
+        let read_observation: Value =
+            serde_json::from_str(after_read["observation"].as_str().unwrap()).unwrap();
+        assert_eq!(read_observation["tool_id"], "read_file", "{provider}");
+        assert_eq!(
+            read_observation["action_output"]["result"]["path"], SUM_TARGET,
+            "{provider}"
+        );
+        assert_eq!(
+            read_observation["action_output"]["result"]["content"], SUM_SOURCE,
+            "{provider}"
+        );
+        drop(wires);
+
+        assert_source_markers_absent(&fixture, &script, &["EXCLUDED_MARKER", "UNSELECTED_SCALE"]);
+        assert_sum_source_files_unchanged(&fixture);
+    }
+}
+
+#[test]
+fn source_proposal_fixed_search_rejects_unapproved_scope_digest_and_invalid_queries() {
+    let version = source_digest(SUM_SOURCE);
+    for provider in ["openai-compatible", "anthropic"] {
+        for case in [
+            "unapproved path",
+            "scope includes another authorized path",
+            "search digest is not authorized",
+            "verification digest mismatch",
+            "empty query",
+            "control-character query",
+            "non-string query",
+            "overlong query",
+            "extra search parameter",
+        ] {
+            let fixture = Fixture::new();
+            let (prepared, mut script) = prepare_sum_source(&fixture, provider, 3, true);
+            let mut search = match case {
+                "unapproved path" => source_search(
+                    &fixture,
+                    "src/excluded.rs",
+                    "pub const",
+                    &source_digest(SUM_EXCLUDED_SOURCE),
+                ),
+                _ => source_search(&fixture, SUM_TARGET, "i64::from(values[0])", &version),
+            };
+            match case {
+                "scope includes another authorized path" => {
+                    search["action"]["path_scope"]["allowed_paths"] =
+                        json!([SUM_TARGET, SUM_UNSELECTED_PATH]);
+                }
+                "search digest is not authorized" => {
+                    let wrong = source_digest("different source bytes\n");
+                    search["action"]["parameters"]["expected_sha256"] = json!(wrong);
+                    search["action"]["verification"]["parameters"]["expected_sha256"] =
+                        json!(wrong);
+                }
+                "verification digest mismatch" => {
+                    search["action"]["verification"]["parameters"]["expected_sha256"] =
+                        json!(source_digest("different source bytes\n"));
+                }
+                "empty query" => search["action"]["parameters"]["query"] = json!(""),
+                "control-character query" => {
+                    search["action"]["parameters"]["query"] = json!("line\nbreak");
+                }
+                "non-string query" => search["action"]["parameters"]["query"] = json!(7),
+                "overlong query" => {
+                    search["action"]["parameters"]["query"] = json!("x".repeat(257));
+                }
+                "extra search parameter" => {
+                    search["action"]["parameters"]["regex"] = json!(true);
+                }
+                "unapproved path" => {}
+                _ => unreachable!(),
+            }
+            script.responses = vec![search, decision("complete_loop")];
+
+            let result = execute_prepared(&fixture, provider, &script, prepared);
+
+            assert!(result.is_err(), "{provider}: {case}");
+            assert_eq!(script.calls.get(), 1, "{provider}: {case}");
+            assert!(fixture.tools().is_empty(), "{provider}: {case}");
+            assert!(
+                fixture.calls().read_all().unwrap().is_empty(),
+                "{provider}: {case}"
+            );
+            assert_eq!(
+                fixture.calls().read_failures().unwrap().len(),
+                1,
+                "{provider}: {case}"
+            );
+            fixture.assert_failed();
+            assert_source_markers_absent(&fixture, &script, &["EXCLUDED_MARKER"]);
+            assert_sum_source_files_unchanged(&fixture);
+        }
+    }
+}
+
+#[test]
+fn source_proposal_requires_the_immediate_next_turn_to_read_the_searched_file() {
+    let version = source_digest(SUM_SOURCE);
+    for provider in ["openai-compatible", "anthropic"] {
+        for case in ["proposal without read", "read a different file"] {
+            let fixture = Fixture::new();
+            let (prepared, mut script) = prepare_sum_source(&fixture, provider, 3, true);
+            let search = source_search(&fixture, SUM_TARGET, "i64::from(values[0])", &version);
+            script.responses = if case == "proposal without read" {
+                vec![search, sum_proposal(SUM_TARGET)]
+            } else {
+                vec![
+                    search,
+                    source_read(
+                        &fixture,
+                        SUM_UNSELECTED_PATH,
+                        &source_digest(SUM_UNSELECTED_SOURCE),
+                    ),
+                    sum_proposal(SUM_TARGET),
+                ]
+            };
+
+            let result = execute_prepared(&fixture, provider, &script, prepared);
+
+            let expected_calls = if case == "proposal without read" {
+                2
+            } else {
+                3
+            };
+            assert!(result.is_err(), "{provider}: {case}");
+            assert_eq!(script.calls.get(), expected_calls, "{provider}: {case}");
+            assert!(
+                fixture
+                    .events()
+                    .read_all()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.event_type == "loop_failed"),
+                "{provider}: {case}"
+            );
+            assert!(
+                !fixture
+                    .events()
+                    .read_all()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.event_type == "loop_completed"),
+                "{provider}: {case}"
+            );
+            assert_source_markers_absent(&fixture, &script, &["EXCLUDED_MARKER"]);
+            assert_sum_source_files_unchanged(&fixture);
+        }
     }
 }
 

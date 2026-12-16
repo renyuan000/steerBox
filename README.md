@@ -81,7 +81,9 @@ steerbox loop preflight-readonly "$config" "$project" goal-check loop-check task
 
 需要生成补丁时，宿主可显式调用 `ForegroundProviderRun::prepare_source_proposal`，传入同一供应商标识和原文摘要，
 限定 1 至 8 个 `src/` 下的文件，单文件最多 16 KiB，合计最多 32 KiB。成功提案至少需要两次模型请求：
-先读取并验证，再为上一次读取的文件提案。`request_human` 不返回补丁。
+可先对一个已授权文件按摘要做固定字符串搜索（最多 12 条、每条最多 512 字节），随后读取并验证同一文件，
+再为上一次读取的文件提案；搜索不是必需步骤，也不能替代源码读取。搜索结果与读取正文会进入后续模型请求，
+因此只可授权愿意外发给所选传输方的文件。`request_human` 不返回补丁。
 宿主从 `outcome.source_proposal_decision()` 取得含源码的原始决策，私下交给下方 `review-source-set` 审查，
 沿用请求前的完整清单。不要记录正文。此入口仅支持注入传输，提案不授予写入或测试权限。
 

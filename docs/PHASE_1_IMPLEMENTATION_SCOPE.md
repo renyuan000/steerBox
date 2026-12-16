@@ -29,7 +29,7 @@
 
 ### 当前可执行切片
 
-已实现的本地切片包括 Rust/Cargo 骨架、核心领域对象、`RuntimeConfig`、`/temp/steerbox/<project_ref>` 路径约束、JSONL `EventLog`、只读 observation loop、`LocalFixtureModelAdapter`，以及接入 `LoopController` 的 `ToolRegistry` / `PolicyGate`。受控只读执行器支持固定 argv 的 git status、固定字符串搜索、有界文件读取和 Markdown 链接检查；结构化动作不接受任意 shell 字符串。受审批的 Markdown 修改另有 workspace-edit 路径，记录修改前后 hash、验证结果和副作用；开发 CLI 生成 `RunSummary`，验证失败返回非零。
+已实现的本地切片包括 Rust/Cargo 骨架、核心领域对象、`RuntimeConfig`、`/temp/steerbox/<project_ref>` 路径约束、JSONL `EventLog`、只读 observation loop、`LocalFixtureModelAdapter`，以及接入 `LoopController` 的 `ToolRegistry` / `PolicyGate`。受控只读执行器支持固定 argv 的 git status、固定字符串搜索、有界文件读取和 Markdown 链接检查；另有受限源码提案库入口，可对调用者预授权且摘要匹配的单个文件执行有界固定字符串搜索，普通 `provider-readonly` 并未开放源码搜索。结构化动作不接受任意 shell 字符串。受审批的 Markdown 修改另有 workspace-edit 路径，记录修改前后 hash、验证结果和副作用；开发 CLI 生成 `RunSummary`，验证失败返回非零。
 
 controller 的 `execute_workspace_edit_action()` 必须先配置 `with_checkpoint_store(...)` 与 `with_audit_stores(trace_path, side_effect_path)`；policy Allow/显式 approval 不替代审计前置条件。接口先处理生命周期和待处理命令，缺 store、Paused/terminal 或 mutation 前审计错误时不调用写执行器。低风险自主模式仍可不询问人类；bounded Markdown controller 现在可通过 `with_snapshot_store(...)` opt in，在 mutation 前 capture，并由 trusted caller 显式调用 restore；默认路径仍不自动 capture，verification failure 不自动 rollback，也不提供跨进程恢复或对所有 writer/CLI 的统一接线。
 

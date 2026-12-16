@@ -118,6 +118,79 @@ fn baseline_read_only_recipes_execute_without_shell_arguments() {
 
 #[test]
 #[cfg(unix)]
+fn digest_bound_fixed_search_uses_verified_bytes_and_bounds_results() {
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("source.rs");
+    let query = "target(";
+    let mut source = format!("{}{}{}\n", "界".repeat(250), query, " value".repeat(100));
+    for index in 0..12 {
+        source.push_str(&format!("fn item_{index}() {{ target( }}\n"));
+    }
+    let digest = format!("sha256:{:x}", sha2::Sha256::digest(source.as_bytes()));
+    std::fs::write(&path, &source).unwrap();
+    let registry = ToolRegistry::baseline().unwrap();
+
+    let output = ReadOnlyToolExecutor
+        .execute(
+            &registry,
+            workspace.path(),
+            ToolCallInput {
+                tool_id: "rg_fixed".into(),
+                arguments: json!({
+                    "path":"source.rs",
+                    "query":query,
+                    "expected_sha256":digest,
+                }),
+            },
+        )
+        .unwrap();
+
+    let matches = output.result["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 12);
+    assert_eq!(output.result["result_truncated"], true);
+    assert_eq!(matches[0]["line_truncated"], true);
+    let excerpt = matches[0]["text"].as_str().unwrap();
+    assert!(excerpt.len() <= 512);
+    assert!(excerpt.starts_with("..."));
+    assert!(excerpt.ends_with("..."));
+    assert!(excerpt.contains(query));
+    assert!(serde_json::to_vec(&output.result).unwrap().len() < 10_000);
+
+    let no_match = ReadOnlyToolExecutor
+        .execute(
+            &registry,
+            workspace.path(),
+            ToolCallInput {
+                tool_id: "rg_fixed".into(),
+                arguments: json!({
+                    "path":"source.rs",
+                    "query":"not-present",
+                    "expected_sha256":digest,
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(no_match.result["match_count"], 0);
+    assert_eq!(no_match.result["exit_code"], 0);
+
+    std::fs::write(&path, "changed after authorization\n").unwrap();
+    let stale = ReadOnlyToolExecutor.execute(
+        &registry,
+        workspace.path(),
+        ToolCallInput {
+            tool_id: "rg_fixed".into(),
+            arguments: json!({
+                "path":"source.rs",
+                "query":query,
+                "expected_sha256":digest,
+            }),
+        },
+    );
+    assert_eq!(stale.unwrap_err(), ToolExecutionError::InvalidArguments);
+}
+
+#[test]
+#[cfg(unix)]
 fn versioned_read_preserves_digest_and_rejects_changed_or_incomplete_content() {
     let workspace = tempfile::tempdir().unwrap();
     let file = workspace.path().join("lib.rs");

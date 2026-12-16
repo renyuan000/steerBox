@@ -33,6 +33,17 @@ cargo test --offline --locked --jobs 2 --bin steerbox provider_readonly_cli
 在验证工具开始时临时增加硬链接或修改字节，工具返回时恢复原状。两种情况都须由验证工具本身报告失败，
 保留首次模型调用用量和两次工具调用记录，禁止继续发送源码。普通无版本读取与 Markdown 校验单独回归。
 
+源码提案模式中的 `rg_fixed` 仅允许一个调用者预先授权且摘要匹配的源码文件；搜索在校验后的文件字节上
+执行固定字符串匹配，输出限 12 个命中和每条 512 字节片段，查询限 256 UTF-8 字节。
+搜索使用同路径、同摘要的 `file_write_verification`，但搜索本身不满足提案所需的最近一次源码读取；
+模型必须随后读取并验证同一文件。合成回归覆盖双协议成功链、未授权路径/错误摘要/非法查询拒绝、
+搜索后未读或读取其它文件时禁止提案、Unicode 截断和摘要漂移。它只证明本地授权与执行边界，
+不证明递归仓库搜索、真实模型自主定位或源码功能修复。
+
+```sh
+cargo test --offline --locked --test readonly_provider_loop --test tool_executor -- --test-threads=1
+```
+
 显式提案模式：核对先读验后提案，两次请求的用量分别入账。拒绝未读即提案、切换目标、扩权和直接宣告完成。
 成功时原始决策可用于整组审批，调试输出和日志不含正文；独立批准前工作区不变，批准后只写入目标，重放被拒绝。
 若 `loop_completed` 通知期间任一授权文件变化，拒绝返回提案，保留唯一已落盘的完成终态，不追加失败终态。
@@ -866,7 +877,7 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 | V9 GoalAlignmentCheck | 已验证切片 | `tests/drift_guard.rs`；结果写入完整 loop 仍待接线 |
 | V10 DriftGuard | 已验证切片 | `tests/drift_guard.rs` |
 | V11 Human Steering Mode | 已验证最小运行时切片 | `tests/user_command_inbox.rs`、`tests/loop_controller.rs`、`tests/state_store.rs`；已覆盖 Inbox 幂等、pause/resume/cancel 安全边界和状态重建，takeover、后台 worker、控制面仍未实现 |
-| V12 Baseline Tool Recipes | 部分验证 | registry/recipe 边界已有；只读工具以 `tool_call_requested`、bounded workspace-edit 以 `model_action_started` 的 EventLog sequence 派生运行内 `tool_call_id`，同一请求生命周期复用同一 ID，mutation 与 verification identity 分离，同一 step 重复调用产生不同 ID；identity 字段非法或超长时在 policy/checkpoint/request 事件前 fail-closed；`tool_call_failed` 已记录该 ID、failure category 和最小 LessonCandidate；CLI 已通过 `tool-call page` 验证 metadata-only 分页、脱敏字段边界和 1024 limit 上限；Markdown link-check recipe 已注册并接入受控执行（`tests/tool_policy.rs`、`tests/tool_executor.rs`）；recipe candidate、shell quoting 仍未实现 |
+| V12 Baseline Tool Recipes | 部分验证 | registry/recipe 边界已有；只读工具以 `tool_call_requested`、bounded workspace-edit 以 `model_action_started` 的 EventLog sequence 派生运行内 `tool_call_id`，同一请求生命周期复用同一 ID，mutation 与 verification identity 分离，同一 step 重复调用产生不同 ID；identity 字段非法或超长时在 policy/checkpoint/request 事件前 fail-closed；`tool_call_failed` 已记录该 ID、failure category 和最小 LessonCandidate；CLI 已通过 `tool-call page` 验证 metadata-only 分页、脱敏字段边界和 1024 limit 上限；Markdown link-check recipe 已注册并接入受控执行（`tests/tool_policy.rs`、`tests/tool_executor.rs`）；摘要绑定源码搜索新增单文件固定字符串执行路径及有界结果，provider 接入仅限独立源码提案入口并由 `tests/readonly_provider_loop.rs` 覆盖合成动作；不代表普通 provider allowlist、递归搜索或真实模型验收。recipe candidate、shell quoting 仍未实现 |
 | V13 Model Routing | 已验证本地路由、冻结请求、non-stream adapter 与库审计接线切片 | `tests/model_registry.rs`、`tests/model_router.rs`、`tests/model_role_fixtures.rs`、`tests/loop_model_routing.rs`、`tests/model_call_controller_audit.rs`、`tests/model_call_store.rs`、`tests/model_contracts.rs`、`tests/resolved_prompt.rs`、provider/Anthropic 与 localhost HTTP transport 测试；覆盖 binding/approval fail-closed、wire body hash、成功 resolved 调用的 usage/finish_reason 与成功 store、resolved adapter-error 的独立 `ModelCallFailureRecord`/failure JSONL、未知 response facts 为 None、原始 provider error 不落 failure 日志及失败审计错误；routed fixture fallback 有新 Attempt/真实事件/总预算和失败终态。不覆盖所有失败入口、live provider、resolved-provider fallback 或跨进程恢复；fixture 数值不是实测能力/成本/性能，脱敏不是通用 DLP |
 | V13.1 Resolved failure evidence | 已验证安全投影切片 | 两协议 fake transport 验证决策失败的精确 wire hash、逐字段 usage（含完整/缺失/部分/零）与受控 finish reason；OpenAI actionless 和 Markdown 后置门禁保留证据、零工具/原文不变；transport/wire 失败无证据；恶意正文/identity/未知 finish reason 不入错误或持久日志；失败审计写入错误 fail-closed、旧幂等/冲突和 one-shot 限制不变。独立 focused 101项、全量62套/733项、严格 clippy、lib/bin build、fmt/diff 通过。不含 live provider、token/成本预算或自动升级 |
 | V18 StreamReporter | 已验证 CLI 接入切片 | `tests/stream_reporter.rs`、`tests/runtime_cli.rs`；支持 lifecycle/progress/disable/writer error/redaction，readonly/fixture 生命周期输出与事件和状态一致；ContinueObservation/RequestHuman 不伪报 loop completed；尚未接入 LoopController 内部工具/模型 streaming |

@@ -5200,6 +5200,11 @@ impl ReadOnlyLoopController {
             StructuredToolAction::ReadFileVersion {
                 path,
                 expected_sha256,
+            }
+            | StructuredToolAction::RgFixedVersion {
+                path,
+                expected_sha256,
+                ..
             } => Some(VerificationBinding::Source {
                 path,
                 digest: expected_sha256,

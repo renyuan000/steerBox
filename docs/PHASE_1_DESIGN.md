@@ -157,7 +157,7 @@ recipe_ref
 version
 ```
 
-Phase 1 的工具执行必须与注册和策略判断分层。当前只实现一个受控只读执行切片：`git_status` 使用固定 argv `git status --short --branch`，调用方只能提供结构化 arguments，不能传入 shell 字符串；workspace 必须是已存在目录，子进程有固定超时，stdout/stderr 通过有界管道读取并限长。策略通过但执行失败必须记录 `tool_call_failed`；成功才记录 `tool_call_completed`。`rg_fixed` 和 `markdown_link_check` 目前只有 registry/recipe 边界，尚未接入真实执行器。任何写入、网络或外部系统动作仍不得通过该执行器执行。
+Phase 1 的工具执行必须与注册和策略判断分层。受控只读执行器支持 `git_status`、`rg_fixed`、有界 `read_file` 和 `markdown_link_check` 等固定动作；动作仅接受结构化 arguments，不接受任意 shell 字符串。`git_status` 使用固定 argv `git status --short --branch`，子进程有固定超时，stdout/stderr 通过有界管道读取并限长。带源码摘要的 `rg_fixed` 在匹配摘要校验后的单文件字节上执行固定字符串搜索，并限制返回命中和行片段；该动作只由显式源码提案库入口授权，不因此开放普通 `provider-readonly`。策略通过但执行失败必须记录 `tool_call_failed`；成功才记录 `tool_call_completed`。任何写入、网络或外部系统动作仍不得通过该执行器执行。
 
 ### 5. PolicyGate
 

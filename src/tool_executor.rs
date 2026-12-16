@@ -20,6 +20,9 @@ pub mod source_patch;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VERIFICATION_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SOURCE_SEARCH_QUERY_BYTES: usize = 256;
+const MAX_SOURCE_SEARCH_MATCHES: usize = 12;
+const MAX_SOURCE_SEARCH_LINE_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolCallInput {
@@ -67,6 +70,11 @@ pub enum StructuredToolAction {
     RgFixed {
         query: String,
         path: String,
+    },
+    RgFixedVersion {
+        query: String,
+        path: String,
+        expected_sha256: String,
     },
     MarkdownLinkCheck {
         path: String,
@@ -179,10 +187,22 @@ impl ReadOnlyToolExecutor {
                 })
             }
             Some("rg-fixed-search") => {
-                require_exact_keys(&action.parameters, &["path", "query"])?;
                 let path = required_string(&action.parameters, "path")?;
                 let query = required_string(&action.parameters, "query")?;
-                Ok(StructuredToolAction::RgFixed { query, path })
+                if action.parameters.get("expected_sha256").is_some() {
+                    require_exact_keys(&action.parameters, &["expected_sha256", "path", "query"])?;
+                    validate_source_search_query(&query)?;
+                    let expected_sha256 = required_string(&action.parameters, "expected_sha256")?;
+                    validate_source_digest(&expected_sha256)?;
+                    Ok(StructuredToolAction::RgFixedVersion {
+                        query,
+                        path,
+                        expected_sha256,
+                    })
+                } else {
+                    require_exact_keys(&action.parameters, &["path", "query"])?;
+                    Ok(StructuredToolAction::RgFixed { query, path })
+                }
             }
             Some("read-file-readonly") => {
                 let path = required_string(&action.parameters, "path")?;
@@ -325,9 +345,17 @@ impl ReadOnlyToolExecutor {
             });
         }
         if profile.recipe_ref.as_deref() == Some("rg-fixed-search") {
-            require_exact_keys(&input.arguments, &["path", "query"])?;
             let path = required_string(&input.arguments, "path")?;
             let query = required_string(&input.arguments, "query")?;
+            if input.arguments.get("expected_sha256").is_some() {
+                require_exact_keys(&input.arguments, &["expected_sha256", "path", "query"])?;
+                validate_source_search_query(&query)?;
+                let expected_sha256 = required_string(&input.arguments, "expected_sha256")?;
+                validate_source_digest(&expected_sha256)?;
+                let source = read_versioned_source(workspace, &path, &expected_sha256)?;
+                return Ok(search_authorized_source(&path, &query, &source));
+            }
+            require_exact_keys(&input.arguments, &["path", "query"])?;
             let path = resolve_workspace_path(workspace, &path)?;
             let mut command = Command::new("rg");
             command
@@ -666,6 +694,81 @@ fn validate_source_digest(digest: &str) -> Result<(), ToolExecutionError> {
         return Err(ToolExecutionError::InvalidArguments);
     }
     Ok(())
+}
+
+fn validate_source_search_query(query: &str) -> Result<(), ToolExecutionError> {
+    if query.is_empty()
+        || query.len() > MAX_SOURCE_SEARCH_QUERY_BYTES
+        || query.chars().any(char::is_control)
+    {
+        return Err(ToolExecutionError::InvalidArguments);
+    }
+    Ok(())
+}
+
+fn search_authorized_source(path: &str, query: &str, source: &str) -> ToolCallOutput {
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    for (index, line) in source.lines().enumerate() {
+        if !line.contains(query) {
+            continue;
+        }
+        if matches.len() == MAX_SOURCE_SEARCH_MATCHES {
+            truncated = true;
+            break;
+        }
+        let match_start = line
+            .find(query)
+            .expect("matched source line contains query");
+        let desired_start = match_start.saturating_sub(64);
+        let start = line
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .take_while(|offset| *offset <= desired_start)
+            .last()
+            .unwrap_or(0);
+        let prefix = if start > 0 { "..." } else { "" };
+        let end_for_budget = |content_bytes: usize| {
+            let limit = start.saturating_add(content_bytes).min(line.len());
+            if limit == line.len() {
+                line.len()
+            } else {
+                line.char_indices()
+                    .map(|(offset, _)| offset)
+                    .take_while(|offset| *offset <= limit)
+                    .last()
+                    .unwrap_or(start)
+            }
+        };
+        let first_end = end_for_budget(MAX_SOURCE_SEARCH_LINE_BYTES - prefix.len());
+        let suffix = if first_end < line.len() { "..." } else { "" };
+        let end = end_for_budget(MAX_SOURCE_SEARCH_LINE_BYTES - prefix.len() - suffix.len());
+        let line_truncated = start > 0 || end < line.len();
+        truncated |= line_truncated;
+        let excerpt = format!("{prefix}{}{suffix}", &line[start..end]);
+        matches.push(serde_json::json!({
+            "line": index + 1,
+            "text": excerpt,
+            "line_truncated": line_truncated,
+        }));
+    }
+    ToolCallOutput {
+        summary: format!(
+            "fixed-string source search returned {} match(es){}",
+            matches.len(),
+            if truncated { "; result bounded" } else { "" }
+        ),
+        result: serde_json::json!({
+            "tool_id": "rg_fixed",
+            "path": path,
+            "query": query,
+            "match_count": matches.len(),
+            "matches": matches,
+            "result_truncated": truncated,
+            "executed": true,
+            "exit_code": 0,
+        }),
+    }
 }
 
 // Compare the very bytes returned to the model, even if the file changes
