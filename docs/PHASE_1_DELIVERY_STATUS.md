@@ -6,6 +6,9 @@
 4 组专项 80 项通过，格式和 Clippy 检查通过。新增[发布证据核验](../scripts/check_empty_sum_publication.sh)后，
 用本地调试版 CLI 运行[隔离校准](PHASE_1_VALIDATION_PLAN.md#固定源码隔离校准)：原始和仅注释版均仅空输入失败，
 参考修复五项通过。补丁仍由脚本提供，自主交付数为零。
+主代理从提交 `c576fe0` 执行 `bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`，退出码为 0。
+离线合成校准输出 `empty_sum_publication=passed input=synthetic`，原版、仅注释版和参考修复版的测试退出码依次为 `101`、`101`、`0`。
+安装验证另输出 `installed_sum_delivery=passed billing=synthetic`、`installed_draft_delivery=passed` 和 `local_install=passed`。
 
 ## 2026-12-16 受限读取与提案
 
