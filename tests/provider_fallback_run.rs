@@ -12,11 +12,12 @@ use steerbox::reported_token_budget::ReportedTokenBudgetError;
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::StreamReporter;
+use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
 
 type SendOrder = Rc<RefCell<Vec<&'static str>>>;
 const OBSERVATION: &str = "Synthetic observation for all three candidates";
 
-struct OpenAiFixture(SendOrder);
+struct OpenAiFixture(SendOrder, Option<(UserCommandInbox, UserCommand)>);
 
 impl ProviderTransport for OpenAiFixture {
     fn send(
@@ -37,6 +38,10 @@ impl ProviderTransport for OpenAiFixture {
                 assert_eq!(payload["messages"][0]["role"], "system");
                 assert!(payload.get("input").is_none());
                 self.0.borrow_mut().push("chat");
+                if let Some((inbox, cancel)) = &self.1 {
+                    let entry = inbox.submit(cancel.clone()).unwrap();
+                    assert_eq!(entry.status, CommandStatus::Pending);
+                }
             }
             "https://responses.example.test/v1/responses" => {
                 assert_eq!(auth_ref, Some("secret-ref:fixture-responses"));
@@ -141,7 +146,7 @@ fn routed_foreground_falls_back_from_chat_to_responses_to_anthropic() {
     )
     .unwrap()
     .run_with_transports(
-        OpenAiFixture(order.clone()),
+        OpenAiFixture(order.clone(), None),
         AnthropicFixture(order.clone()),
         events,
         calls.clone(),
@@ -187,6 +192,119 @@ fn routed_foreground_falls_back_from_chat_to_responses_to_anthropic() {
 }
 
 #[test]
+fn queued_cancel_blocks_cross_protocol_fallback() {
+    std::fs::create_dir_all("/temp/steerbox").unwrap();
+    let directory = tempfile::Builder::new()
+        .prefix("fallback-cancel-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = directory.path().file_name().unwrap().to_str().unwrap();
+    let (mut config, mut request) = routed_fixture();
+    config.project_ref = project.into();
+    config.data_root = directory.path().to_owned();
+    config.write_json(config.config_path()).unwrap();
+    request.project_id = project.into();
+    let cancel = UserCommand::new(
+        "cancel",
+        "fixture-user",
+        project,
+        &request.goal_id,
+        &request.task_run_id,
+        &request.loop_run_id,
+        CommandKind::Cancel,
+        "cancel",
+        json!({}),
+    )
+    .unwrap();
+    let inbox = UserCommandInbox::open(config.commands_path());
+    let order = SendOrder::default();
+    let result = ForegroundProviderRun::prepare_routed(
+        &config,
+        request,
+        vec!["responses".into(), "anthropic".into()],
+        120_000,
+    )
+    .unwrap()
+    .run_with_transports(
+        OpenAiFixture(order.clone(), Some((inbox, cancel))),
+        AnthropicFixture(order.clone()),
+        EventLog::open(config.events_path()).unwrap(),
+        ModelCallStore::open(config.model_calls_path()).unwrap(),
+        StreamReporter::new(Vec::new()),
+    );
+
+    assert_eq!(*order.borrow(), ["chat"]);
+    assert!(
+        matches!(result, Err(ProviderRunError::Cancelled)),
+        "{result:?}"
+    );
+    let inbox = UserCommandInbox::open(config.commands_path());
+    assert_eq!(
+        inbox.latest("cancel").unwrap().status,
+        CommandStatus::Applied
+    );
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+    assert_eq!(count("user_command_applied"), 1);
+    assert_eq!(count("loop_cancelled"), 1);
+    assert_eq!(count("loop_completed"), 0);
+    assert_eq!(count("loop_failed"), 0);
+    assert_eq!(count("model_call_started"), 1);
+    assert_eq!(count("model_call_failed"), 1);
+    assert_eq!(count("model_call_completed"), 0);
+    let state = StateStore::rebuild(&events).unwrap();
+    assert_eq!(
+        state.loop_run("fixture-loop").unwrap().status,
+        LoopStatus::Cancelled
+    );
+
+    let calls = ModelCallStore::open(config.model_calls_path()).unwrap();
+    assert!(calls.read_all().unwrap().is_empty());
+    let failures = calls.read_failures().unwrap();
+    assert_eq!(failures.len(), 1);
+    let failure = &failures[0];
+    assert_eq!(failure.task_run_id, "fixture-task");
+    assert_eq!(failure.model_id, "chat");
+    assert_eq!(failure.provider_id, "relay-chat");
+    assert_eq!(failure.failure_stage, "provider_invocation");
+    assert_eq!(failure.failure_class, "upstream");
+    assert_eq!((failure.input_tokens, failure.output_tokens), (None, None));
+    let failed = events
+        .iter()
+        .find(|e| e.event_type == "model_call_failed")
+        .unwrap();
+    assert_eq!(failed.payload["model_call_id"], failure.model_call_id);
+
+    // The 503 has no usage. Reconcile the failed call against a separate synthetic charge.
+    let bill = json!({
+        "schema_version": 1, "bill_line_id": "fixture-charge",
+        "task_run_id": "fixture-task", "model_call_id": failure.model_call_id,
+        "identity": {"provider_id": "relay-chat", "model_id": "chat", "endpoint_id": failure.endpoint_id},
+        "amount_usd_nanos": 37
+    });
+    let path = directory.path().join("bills.jsonl");
+    std::fs::write(&path, format!("{bill}\n")).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .args(["model-call", "usage"])
+        .arg(config.config_path())
+        .args(["--by-task", "--reconcile", "--bills"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["task_run_id"], "fixture-task");
+    assert_eq!(rows[0]["usage"]["failed_calls"], 1);
+    assert_eq!(rows[0]["billing"]["billed_calls"], 1);
+    assert_eq!(rows[0]["billing"]["complete_usd_nanos"], 37);
+}
+
+#[test]
 fn strict_reported_token_limit_blocks_both_fallbacks_after_unknown_primary_usage() {
     let directory = tempfile::tempdir().unwrap();
     let (mut config, request) = routed_fixture();
@@ -202,7 +320,7 @@ fn strict_reported_token_limit_blocks_both_fallbacks_after_unknown_primary_usage
     )
     .unwrap()
     .run_with_transports(
-        OpenAiFixture(order.clone()),
+        OpenAiFixture(order.clone(), None),
         AnthropicFixture(order.clone()),
         EventLog::open(&event_path).unwrap(),
         calls.clone(),
