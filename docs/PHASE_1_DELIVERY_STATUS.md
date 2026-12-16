@@ -1,5 +1,14 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-16 固定样例构建预检
+
+`db434f3` 增加[只读构建预检](PHASE_1_VALIDATION_PLAN.md#固定源码隔离校准)。
+提交前库、源码发布及预览测试分别通过 221、40、3 项，全目标 Clippy 及格式检查通过。
+从该提交执行 `bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`，
+退出码 0，`local_install=passed`。安装版的两份发布意图经脚本独立复算，原版、仅注释版及参考修复版
+的测试退出码分别为 101、101、0，`installed_sum_delivery=passed billing=synthetic`。
+预检本身没有授权或启动构建，隔离执行仍由校准脚本承担；模型自主交付数为 0。
+
 ## 2026-12-16 已发布源码只读复验
 
 [单文件与整组复验](../README.md#只读复验已发布的源码)核对选定发布的事件、已消费的一次性审批、工作区身份和当前文件。
