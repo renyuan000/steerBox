@@ -1,5 +1,18 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-16 真实中转追加验收未通过
+
+使用现有中转 profile 和 `deepseek-v4.1-flash-1017`，对 `/tmp/steerbox-live-acceptance-20261216/README.md`
+发起一次 `provider-markdown --append-only once`。离线预检通过；正式调用记录为一笔
+`model_call_started` 后接 `model_call_failed`，安全分类为 `authentication`，TaskRun
+`task-live-20261216-01` 以 `failed` 结束（事件序号 131–137）。未启用重试、备用模型、反馈或修正。
+这证明本次执行未成功，不足以确认请求是否到达上游或是否计费。
+
+调用对账为 0 成功、1 失败、1 笔未定价；输入/输出用量、缓存用量及本地估价均未知。
+中转账单尚未核实，因此实际花费未知。合成 README 的执行后 SHA-256 为
+`b612994e4efa21c4039f8902f2eabaf4bb455803dd583b39383ecc5c38b3ce88`，与已知初始内容一致；
+执行事件中没有工具动作或文件写入。不得将此次失败算作真实 LLM 开发任务验收通过。
+
 ## 2026-12-16 子代理交付冷启动核对
 
 `agent inbox <config.json>` 只读列出已提交但未由 Main 验收的 `result_ready`／`received` 委托；
@@ -40,6 +53,11 @@
 改用可穿越的独立临时 target 目录复跑全量，未改家目录或测试权限要求。严格全目标 Clippy、
 格式检查和本地安装脚本通过。未进行收费调用。模型身份是中转自报，
 不能确认真实上游；真实自主定位、修正和联合交付仍待验收。
+
+源码复审还确认，`recovery compare-proposal` 的日志/私有文件核验目前没有接入
+`review-source-set` / `apply-source-set`；发布审批摘要未绑定已完成模型提案的 TaskRun、Attempt、
+完成事件及原始决策摘要。合成模型提案后手动送入发布审批的测试不能证明这条来源链。
+该缺口须由发布审批和实际发布路径的错配/重放回归关闭；在此之前不能将模型提案认定为已绑定发布。
 
 ## 2026-12-16 无预保存的只读冷启动报告
 

@@ -1,5 +1,14 @@
 # Phase 1 Validation Plan
 
+## 2026-12-16 真实中转认证失败记录
+
+对合成 `/tmp/steerbox-live-acceptance-20261216/README.md` 的单文件追加执行，离线
+`preflight-markdown` 通过；正式 `provider-markdown --append-only once` 仅发起一次。
+`task-live-20261216-01` 记录 `model_call_started` 后为 `model_call_failed`，分类
+`authentication`，无重试、切换、反馈或修正。该分类不能区分本地凭据解析失败与上游认证拒绝，
+也不能证明请求是否到达上游。对账结果为一笔未定价调用，token、缓存及金额均未知；实际账单待查。
+执行后 README 摘要与预置合成内容一致，未发生工具或文件写入。此次为失败证据，不满足真实模型成功任务验收。
+
 ## 非正常退出后的只读核对
 
 ```sh
