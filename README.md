@@ -153,6 +153,29 @@ steerbox dev apply-source-set "$config" fix-002 "$workspace" --approve-once "$ap
 出现 `check workspace`、审计不完整、进程中断或未收到结果时，文件可能已经改变。
 先人工核对实际文件、审批及运行历史，不能更换运行键盲目重试。没有自动回滚或断点续写。
 
+### 只读复验已发布的源码
+
+发布成功后，沿用原项目配置、运行键和同一个绝对工作区。复验不需要补丁、决策或再次批准。
+
+```bash
+# 单文件：按原运行键查找发布目标。
+steerbox dev verify-source "$config" fix-001 "$workspace"
+
+# 整组：沿用 fix-002 发布时的完整 --source 清单，包括目标文件的原始摘要。
+steerbox dev verify-source "$config" fix-002 "$workspace" \
+    --source src/lib.rs "$lib_before_sha256" \
+    --source src/totals.rs "$totals_before_sha256"
+```
+
+`lib_before_sha256` 和 `totals_before_sha256` 是传给 `apply-source-set` 时保留的完整摘要，包含 `sha256:` 前缀。
+复验按发布后的候选摘要检查目标，按原始摘要检查其余成员。不要用当前文件重新生成清单。
+目标被改动、整组成员缺失或版本不符、工作区身份不符或发布证据不完整时应拒绝，不会恢复文件。
+
+成功回执为 `status=verified`、`bytes_verified=true`、`tests_run=false`。`verification_event_id` 和
+`verification_sequence` 应与原发布回执一致。复验只核对当前字节和原发布记录，不编译或运行功能测试。
+文件改动后又恢复到相同字节也可能通过，不能据此判断最后写入者、模型贡献或期间是否发生过修改。
+缺少结构化回读结果的旧记录无法复验。事件日志或审批锁正被占用时，命令会拒绝本次检查。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回

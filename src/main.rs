@@ -766,6 +766,26 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("loop"), Some("preflight-provider")) => {
             println!("{}", provider_cli::preflight(args)?);
         }
+        (Some("dev"), Some("verify-source")) => {
+            const INVALID: &str = "source publication could not be verified";
+            let config = args.next().ok_or(INVALID)?;
+            let key = args.next().ok_or(INVALID)?;
+            let workspace = args.next().ok_or(INVALID)?;
+            let mut args = args.peekable();
+            let versions = args
+                .peek()
+                .is_some()
+                .then(|| source_versions(args, INVALID))
+                .transpose()?;
+            let result = steerbox::loop_controller::source_patch::verify_source(
+                config.as_ref(),
+                &key,
+                workspace.as_ref(),
+                versions.as_ref(),
+            )
+            .ok_or(INVALID)?;
+            println!("{result}");
+        }
         (Some("dev"), Some("apply-source")) => {
             let arguments: Vec<_> = args.take(8).collect();
             let [config, key, workspace, relative, before, marker, after] = arguments.as_slice()
@@ -1342,6 +1362,7 @@ fn print_usage() {
     eprintln!("    Output contains source; keep it out of logs. A proposal is not approval.");
     eprintln!("  steerbox dev preview-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < patch.json");
     eprintln!("  steerbox dev apply-source <config.json> <run-key> <absolute-workspace> <relative-path> <before_sha256> --approve-once <after_sha256> < patch.json");
+    eprintln!("  steerbox dev verify-source <config.json> <run-key> <absolute-workspace> [--source <relative-path> <before_sha256>]...");
     eprintln!("  steerbox dev markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <path> <expected> <replacement> <auto|ask|approved>");
 }
 

@@ -1,5 +1,6 @@
 //! Private, opt-in recovery inputs. Correspondence never grants execution authority.
 mod effects;
+pub(crate) use effects::source_patch::verified_publication;
 mod io;
 pub mod markdown;
 mod reconcile;

@@ -52,30 +52,11 @@ pub(crate) fn read_single_link_regular_bounded(
 ) -> io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-
         let not_found = || io::Error::from(io::ErrorKind::NotFound);
         let parent = AuditParent::open(path, false)?.ok_or_else(not_found)?;
         let file = parent.open_read_candidate()?.ok_or_else(not_found)?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        // SAFETY: geteuid has no arguments and cannot fail.
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7022 != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-
-        let limit = max_bytes as u64;
-        if metadata.len() > limit {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut bytes = Vec::new();
-        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-        if bytes.len() > max_bytes {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(bytes)
+        read_single_link_fd(&file, &metadata, max_bytes)
     }
     #[cfg(not(unix))]
     {
@@ -84,13 +65,210 @@ pub(crate) fn read_single_link_regular_bounded(
     }
 }
 
+#[cfg(unix)]
+fn read_single_link_fd(
+    file: &std::fs::File,
+    metadata: &std::fs::Metadata,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let limit = max_bytes as u64;
+    if metadata.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+/// The caller validates the scope and original manifest. Only the target
+/// changes version; every other member must still match its original digest.
+pub(crate) fn verify_published_files(
+    workspace: &Path,
+    target: &str,
+    after: &str,
+    versions: Option<&std::collections::BTreeMap<String, String>>,
+    expected_root: &str,
+) -> bool {
+    #[cfg(unix)]
+    {
+        verify_published_with(workspace, target, after, versions, expected_root, || {}).is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (workspace, target, after, versions, expected_root);
+        false
+    }
+}
+
+#[cfg(unix)]
+fn open_source(root: &AuditParent, relative: &str) -> Option<std::fs::File> {
+    let mut leaf = root.sibling("src".as_ref()).ok()?;
+    for part in relative.strip_prefix("src/")?.split('/') {
+        if matches!(part, "" | "." | "..") {
+            return None;
+        }
+        leaf = leaf.enter_directory(part.as_ref(), false).ok()??;
+    }
+    leaf.open_read_candidate().ok()?
+}
+
+#[cfg(unix)]
+fn verify_published_with(
+    workspace: &Path,
+    target: &str,
+    after: &str,
+    versions: Option<&std::collections::BTreeMap<String, String>>,
+    expected_root: &str,
+    after_reads: impl FnOnce(),
+) -> Option<()> {
+    use crate::recovery_inspector::metadata_changed;
+    use crate::tool_executor::read_authorized_source_with;
+    use std::os::unix::fs::MetadataExt;
+
+    // The parent of "src" is the workspace FD. Descend from it for every read.
+    let open_root = || {
+        AuditParent::open(&workspace.join("src"), false)
+            .ok()
+            .flatten()
+    };
+    let root = open_root()?;
+    let initial = root.directory_metadata().ok()?;
+    if workspace_root_hash(workspace, initial.dev(), initial.ino()) != expected_root {
+        return None;
+    }
+    let others = versions
+        .into_iter()
+        .flatten()
+        .filter_map(|(path, digest)| (path != target).then_some((path.as_str(), digest.as_str())));
+    let mut held = Vec::new();
+    for (path, digest) in others.chain(std::iter::once((target, after))) {
+        let file = open_source(&root, path)?;
+        let before = file.metadata().ok()?;
+        read_authorized_source_with(digest, |limit| read_single_link_fd(&file, &before, limit))
+            .ok()?;
+        if metadata_changed(&before, &file.metadata().ok()?) {
+            return None;
+        }
+        held.push((path, file, before));
+    }
+
+    after_reads();
+    // Rewalk from the current root, including intermediate directories. A
+    // replaced subtree need not change the original file's own metadata.
+    let current = open_root()?;
+    if metadata_changed(&initial, &current.directory_metadata().ok()?) {
+        return None;
+    }
+    for (path, file, before) in &held {
+        let reopened = open_source(&current, path)?;
+        if metadata_changed(before, &reopened.metadata().ok()?)
+            || metadata_changed(before, &file.metadata().ok()?)
+        {
+            return None;
+        }
+    }
+    if metadata_changed(&initial, &root.directory_metadata().ok()?)
+        || metadata_changed(&initial, &open_root()?.directory_metadata().ok()?)
+    {
+        return None;
+    }
+    Some(())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{
         fs,
-        os::unix::fs::{symlink, PermissionsExt},
+        os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     };
+
+    fn root_hash(workspace: &Path) -> String {
+        let meta = workspace.metadata().unwrap();
+        workspace_root_hash(workspace, meta.dev(), meta.ino())
+    }
+
+    fn digest(bytes: &[u8]) -> String {
+        format!("sha256:{:x}", Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn published_files_bind_the_original_root_even_at_the_same_path() {
+        let base = tempfile::tempdir().unwrap();
+        let workspace = base.path().join("work");
+        let seed = || {
+            fs::create_dir_all(workspace.join("src")).unwrap();
+            fs::write(workspace.join("src/lib.rs"), b"after").unwrap();
+        };
+        seed();
+        let expected = root_hash(&workspace);
+        let verify =
+            || verify_published_files(&workspace, "src/lib.rs", &digest(b"after"), None, &expected);
+        assert!(verify());
+        fs::rename(&workspace, base.path().join("original")).unwrap();
+        seed();
+        assert!(!verify());
+    }
+
+    #[test]
+    fn published_files_recheck_every_read_against_the_current_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = "src/main.rs";
+        let other = "src/nested/lib.rs";
+        let versions = std::collections::BTreeMap::from([
+            (target.to_owned(), digest(b"before")),
+            (other.to_owned(), digest(b"unchanged")),
+        ]);
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::write(root.join(target), b"after").unwrap();
+        fs::write(root.join(other), b"unchanged").unwrap();
+        let expected = root_hash(root);
+        let after = digest(b"after");
+        let check = |change: &dyn Fn()| {
+            verify_published_with(root, target, &after, Some(&versions), &expected, change)
+                .is_some()
+        };
+        assert!(check(&|| {}));
+        // Neither the workspace root nor the original leaf inode changes.
+        assert!(!check(&|| {
+            fs::rename(root.join("src/nested"), root.join("src/old")).unwrap();
+            fs::create_dir(root.join("src/nested")).unwrap();
+            fs::write(root.join(other), b"unchanged").unwrap();
+        }));
+        assert!(check(&|| {}));
+        assert!(!check(&|| fs::write(root.join(target), b"changed").unwrap()));
+    }
+
+    #[test]
+    fn published_files_reject_invalid_bytes_even_with_matching_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("src")).unwrap();
+        let expected = root_hash(root);
+        for bytes in [b"a\0b".as_slice(), b"\xff"] {
+            fs::write(root.join("src/lib.rs"), bytes).unwrap();
+            assert!(!verify_published_files(
+                root,
+                "src/lib.rs",
+                &digest(bytes),
+                None,
+                &expected
+            ));
+        }
+    }
 
     #[test]
     fn single_link_read_enforces_exact_byte_limit() {

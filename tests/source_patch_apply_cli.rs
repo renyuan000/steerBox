@@ -157,6 +157,32 @@ impl Fixture {
     fn apply(&self) -> Output {
         self.run(&digest(SOURCE), &["--approve-once", &digest(CANDIDATE)])
     }
+
+    fn verify_source(&self, key: &str, workspace: &Path) -> Output {
+        self.verify_with_sources(key, workspace, &[])
+    }
+
+    fn verify_with_sources(&self, key: &str, workspace: &Path, sources: &[(&str, &str)]) -> Output {
+        let project = snapshot(self.project.path());
+        let files = snapshot(workspace);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+        command
+            .env_clear()
+            .current_dir(self.project.path())
+            .args(["dev", "verify-source"])
+            .arg(self.config.config_path())
+            .arg(key)
+            .arg(workspace.canonicalize().unwrap());
+        for &(path, contents) in sources {
+            command.args(["--source", path]).arg(digest(contents));
+        }
+        let output = command.output().unwrap();
+        assert_eq!(snapshot(self.project.path()), project);
+        assert_eq!(snapshot(workspace), files);
+        assert_no_body(&output.stdout);
+        assert_no_body(&output.stderr);
+        output
+    }
 }
 
 fn assert_rejected(output: Output) {
@@ -252,6 +278,254 @@ fn apply_source_writes_exact_candidate_and_records_metadata_only() {
             && event.payload["side_effect_class"] == "workspace_write"
             && event.payload["decision"] == "require_human_approval"
     }));
+}
+
+#[test]
+fn verify_source_returns_the_original_verification_without_writing() {
+    let fixture = Fixture::new();
+    let applied = fixture.apply();
+    assert!(applied.status.success(), "{applied:?}");
+    let output = fixture.verify_source("sum-fix", fixture.workspace.path());
+    assert_original_verification(&applied, output);
+}
+
+fn assert_original_verification(applied: &Output, output: Output) {
+    assert!(output.status.success(), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&applied.stdout).unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "verified");
+    assert_eq!(result["bytes_verified"], true);
+    assert_eq!(result["tests_run"], false);
+    assert!(receipt["verification_event_id"].is_string());
+    assert!(receipt["verification_sequence"].is_u64());
+    for key in ["verification_event_id", "verification_sequence"] {
+        assert_eq!(result[key], receipt[key], "{key}");
+    }
+}
+
+fn published_source() -> Fixture {
+    let fixture = Fixture::new();
+    let applied = fixture.apply();
+    assert!(applied.status.success(), "{applied:?}");
+    fixture
+}
+
+fn assert_verify_rejected(output: Output) {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).lines().next(),
+        Some("steerbox: source publication could not be verified")
+    );
+}
+
+#[test]
+fn verify_source_rejects_changed_bytes_without_restoring_them() {
+    let fixture = published_source();
+    let root = fixture.workspace.path();
+    fs::write(root.join(TARGET), SOURCE).unwrap();
+    assert_verify_rejected(fixture.verify_source("sum-fix", root));
+}
+
+#[test]
+fn verify_source_rejects_identical_bytes_in_another_workspace() {
+    let fixture = published_source();
+    let original = snapshot(fixture.workspace.path());
+    let other = tempfile::tempdir().unwrap();
+    seed_workspace(other.path());
+    fs::write(other.path().join(TARGET), CANDIDATE).unwrap();
+    assert_verify_rejected(fixture.verify_source("sum-fix", other.path()));
+    assert_eq!(snapshot(fixture.workspace.path()), original);
+}
+
+#[test]
+fn verify_source_rejects_another_run_key() {
+    let fixture = published_source();
+    assert_verify_rejected(fixture.verify_source("other-sum-fix", fixture.workspace.path()));
+}
+
+#[test]
+fn verify_source_rejects_missing_approval_without_recreating_it() {
+    let fixture = published_source();
+    fs::remove_file(fixture.config.approvals_path()).unwrap();
+    assert_verify_rejected(fixture.verify_source("sum-fix", fixture.workspace.path()));
+}
+
+#[test]
+fn verify_source_rejects_missing_event_log_without_creating_it() {
+    let fixture = published_source();
+    fs::remove_file(fixture.config.events_path()).unwrap();
+    assert_verify_rejected(fixture.verify_source("sum-fix", fixture.workspace.path()));
+}
+
+#[test]
+fn verify_source_rejects_approved_but_unconsumed_request() {
+    let fixture = published_source();
+    let path = fixture.config.approvals_path();
+    let log = fs::read_to_string(&path).unwrap();
+    let (approved, _) = log.strip_suffix('\n').unwrap().rsplit_once('\n').unwrap();
+    fs::write(&path, format!("{approved}\n")).unwrap();
+    let approvals = ApprovalStore::inspect(&path).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].status, ApprovalStatus::Approved);
+    assert_eq!(approvals[0].scope, Some(ApprovalScope::Once));
+    assert_verify_rejected(fixture.verify_source("sum-fix", fixture.workspace.path()));
+}
+
+#[test]
+fn verify_source_rejects_unterminated_event_or_approval_without_repair() {
+    let fixture = published_source();
+    for path in [
+        fixture.config.events_path(),
+        fixture.config.approvals_path(),
+    ] {
+        let log = fs::read_to_string(&path).unwrap();
+        fs::write(&path, log.strip_suffix('\n').unwrap()).unwrap();
+        assert_verify_rejected(fixture.verify_source("sum-fix", fixture.workspace.path()));
+        fs::write(&path, log).unwrap();
+    }
+}
+
+#[test]
+fn verify_source_rejects_held_approval_or_event_lock() {
+    let fixture = Fixture::new();
+    let applied = fixture.apply();
+    assert!(applied.status.success(), "{applied:?}");
+    let mut approval_lock = fixture.config.approvals_path().into_os_string();
+    approval_lock.push(".lock");
+    for path in [fixture.config.events_path(), PathBuf::from(approval_lock)] {
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        held.try_lock().unwrap();
+        let output = fixture.verify_source("sum-fix", fixture.workspace.path());
+        held.unlock().unwrap();
+        assert_verify_rejected(output);
+        assert_original_verification(
+            &applied,
+            fixture.verify_source("sum-fix", fixture.workspace.path()),
+        );
+    }
+}
+
+#[test]
+fn verify_source_rejects_group_or_world_writable_audit_files() {
+    let fixture = published_source();
+    for path in [
+        fixture.config.events_path(),
+        fixture.config.approvals_path(),
+    ] {
+        let original = fs::metadata(&path).unwrap().permissions();
+        for mode in [0o620, 0o602] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_verify_rejected(fixture.verify_source("sum-fix", fixture.workspace.path()));
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+        fs::set_permissions(&path, original).unwrap();
+    }
+}
+
+#[test]
+fn verify_source_rejects_mismatched_event_and_result_identities() {
+    let fixture = published_source();
+    let path = fixture.config.events_path();
+    let log = fs::read_to_string(&path).unwrap();
+    let mut rows: Vec<_> = log.lines().map(str::to_owned).collect();
+    let (index, verified) = rows
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .enumerate()
+        .find(|(_, event)| event["event_type"] == "source_bytes_verified")
+        .unwrap();
+    let mut reject = |event: Value| {
+        rows[index] = event.to_string();
+        fs::write(&path, rows.join("\n") + "\n").unwrap();
+        assert_verify_rejected(fixture.verify_source("sum-fix", fixture.workspace.path()));
+    };
+    for (field, other) in [
+        ("project_id", "other-project"),
+        ("task_run_id", "task-other"),
+        ("attempt_id", "loop-sum-fix:attempt:2"),
+    ] {
+        let mut event = verified.clone();
+        assert_ne!(event[field].as_str().unwrap(), other);
+        event[field] = json!(other);
+        reject(event);
+    }
+    for (field, other) in [
+        ("loop_run_id", "loop-other"),
+        ("task_run_id", "task-other"),
+        ("attempt_id", "loop-sum-fix:attempt:2"),
+    ] {
+        let mut event = verified.clone();
+        assert_ne!(event[field].as_str().unwrap(), other);
+        event["payload"][field] = json!(other);
+        reject(event);
+    }
+    let mut wrong_step = verified.clone();
+    wrong_step["step_id"] = json!("step-2");
+    reject(wrong_step);
+
+    let mut event = verified;
+    event["payload"]["verification_result"]["attempt_id"] = json!("loop-sum-fix:attempt:2");
+    reject(event);
+}
+
+#[test]
+fn verify_source_rejects_invalid_verification_history() {
+    let fixture = published_source();
+    let path = fixture.config.events_path();
+    let log = fs::read_to_string(&path).unwrap();
+    let original: Vec<String> = log.lines().map(str::to_owned).collect();
+    let index = |kind: &str| {
+        original
+            .iter()
+            .position(|line| serde_json::from_str::<Value>(line).unwrap()["event_type"] == kind)
+            .unwrap()
+    };
+    let verified = index("source_bytes_verified");
+    let completed = index("loop_completed");
+    assert!(verified < completed);
+
+    for fault in [
+        "missing-result",
+        "duplicate-key",
+        "out-of-order",
+        "wrong-aggregate",
+    ] {
+        let mut rows = original.clone();
+        match fault {
+            "missing-result" => {
+                let mut event: Value = serde_json::from_str(&rows[verified]).unwrap();
+                event["payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("verification_result")
+                    .unwrap();
+                rows[verified] = event.to_string();
+            }
+            "duplicate-key" => {
+                // Leave the valid result last so a last-key-wins parser would accept it.
+                let at = rows[verified].find(r#""verification_result""#).unwrap();
+                rows[verified].insert_str(at, r#""verification_result":null,"#);
+            }
+            "out-of-order" => rows.swap(verified, completed),
+            "wrong-aggregate" => {
+                let mut event: Value = serde_json::from_str(&rows[completed]).unwrap();
+                assert_eq!(event["aggregate_id"], "loop-sum-fix");
+                event["aggregate_id"] = json!("loop-other");
+                rows[completed] = event.to_string();
+            }
+            _ => unreachable!(),
+        }
+        fs::write(&path, rows.join("\n") + "\n").unwrap();
+        assert_verify_rejected(fixture.verify_source("sum-fix", fixture.workspace.path()));
+    }
 }
 
 #[test]
@@ -937,6 +1211,34 @@ fn source_publication_receipts_match_persisted_verification_events_across_runs()
             verified.sequence_no.unwrap()
         );
     }
+}
+
+#[test]
+fn verify_source_set_requires_the_original_manifest_and_unchanged_non_target() {
+    let (fixture, decision, approval) = Fixture::reviewed_set();
+    let root = fixture.workspace.path();
+    let applied = fixture.run_set(root, SET_RUN_KEY, Some(&approval), SOURCES, &decision);
+    assert!(applied.status.success(), "{applied:?}");
+    let verify = |sources: &[(&str, &str)]| fixture.verify_with_sources(SET_RUN_KEY, root, sources);
+
+    assert_original_verification(&applied, verify(SOURCES));
+    assert_verify_rejected(verify(&[]));
+    assert_verify_rejected(verify(&SOURCES[..1]));
+    assert_verify_rejected(verify(&[(TARGET, CANDIDATE), (UNITS, SCALE)]));
+    assert_verify_rejected(verify(&[(TARGET, SOURCE), (UNITS, UPDATED_SCALE)]));
+
+    fs::write(root.join(UNITS), UPDATED_SCALE).unwrap();
+    assert_verify_rejected(verify(SOURCES));
+}
+
+#[test]
+fn verify_source_rejects_a_manifest_for_a_single_file_publication() {
+    let fixture = Fixture::new();
+    let root = fixture.workspace.path();
+    seed_units(root);
+    let applied = fixture.apply();
+    assert!(applied.status.success(), "{applied:?}");
+    assert_verify_rejected(fixture.verify_with_sources("sum-fix", root, SOURCES));
 }
 
 #[test]

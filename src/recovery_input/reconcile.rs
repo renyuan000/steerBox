@@ -19,6 +19,48 @@ pub(super) struct Scan {
     pub(super) verdict: RecoveryVerdict,
 }
 
+pub(super) fn decode_events(lines: &[&[u8]]) -> Result<Vec<EventEnvelope>, RecoveryInputError> {
+    let mut events = Vec::with_capacity(lines.len());
+    let mut ids = HashSet::new();
+    for (offset, line) in lines.iter().enumerate() {
+        let event: EventEnvelope = validation::decode(line)?;
+        if event.schema_version != 1
+            || event.sequence_no != Some(offset as u64 + 1)
+            || event.event_id.trim().is_empty()
+            || !ids.insert(event.event_id.clone())
+        {
+            return Err(RecoveryInputError::InvalidRecord);
+        }
+        // Deserialize does not itself enforce the sensitive-payload-key gate.
+        EventEnvelope::new(
+            "check",
+            "check",
+            "check",
+            "check",
+            "check",
+            event.payload.clone(),
+        )
+        .map_err(|_| RecoveryInputError::InvalidRecord)?;
+        events.push(event);
+    }
+    Ok(events)
+}
+
+pub(super) fn decode_approvals(
+    lines: &[&[u8]],
+) -> Result<BTreeMap<String, crate::approval_contract::ApprovalRecord>, RecoveryInputError> {
+    let mut grants = BTreeMap::new();
+    for (index, line) in lines.iter().enumerate() {
+        crate::approval_contract::replay_snapshot(
+            &mut grants,
+            validation::decode(line)?,
+            index + 1,
+        )
+        .map_err(|_| RecoveryInputError::InvalidRecord)?;
+    }
+    Ok(grants)
+}
+
 pub(super) fn scan(
     paths: &RecoveryInputPaths,
     state: &RecoveryState,
@@ -51,52 +93,19 @@ pub(super) fn scan(
                 let lines = lines(&bytes)?;
                 match kind {
                     RecoverySource::Events => {
-                        let mut events = Vec::with_capacity(lines.len());
-                        let mut ids = HashSet::new();
-                        for (offset, line) in lines.iter().enumerate() {
-                            let event: EventEnvelope = validation::decode(line)?;
-                            if event.schema_version != 1
-                                || event.sequence_no != Some(offset as u64 + 1)
-                                || event.event_id.trim().is_empty()
-                                || !ids.insert(event.event_id.clone())
-                            {
-                                return Err(RecoveryInputError::InvalidRecord);
-                            }
-                            // Deserialize does not itself enforce the sensitive-payload-key gate.
-                            EventEnvelope::new(
-                                "check",
-                                "check",
-                                "check",
-                                "check",
-                                "check",
-                                event.payload.clone(),
-                            )
-                            .map_err(|_| RecoveryInputError::InvalidRecord)?;
-                            if belongs_to_loop(&event, &state.loop_run.loop_run_id)
-                                && (!loop_identity_matches(&event, &state.loop_run.loop_run_id)
-                                    || !identity_matches(
-                                        &event,
-                                        "goal_id",
-                                        event.goal_id.as_deref(),
-                                        &state.goal.goal_id,
-                                    )
-                                    || !identity_matches(
-                                        &event,
-                                        "task_run_id",
-                                        event.task_run_id.as_deref(),
-                                        &state.task_run.task_run_id,
-                                    )
-                                    || !identity_matches(
-                                        &event,
-                                        "project_id",
-                                        event.project_id.as_deref(),
-                                        &state.goal.project_id,
-                                    )
-                                    || !attempt_matches(&event, state))
+                        let events = decode_events(&lines)?;
+                        for event in &events {
+                            if belongs_to_loop(event, &state.loop_run.loop_run_id)
+                                && (!run_identity_matches(
+                                    event,
+                                    &state.loop_run.loop_run_id,
+                                    &state.goal.project_id,
+                                    &state.goal.goal_id,
+                                    &state.task_run.task_run_id,
+                                ) || !attempt_matches(event, state))
                             {
                                 consistent = false;
                             }
-                            events.push(event);
                         }
                         result.event_sequence = events.len() as u64;
                         consistent &= projected_state_matches(&events, state);
@@ -218,16 +227,7 @@ pub(super) fn scan(
                         commands = Some(inbox);
                     }
                     RecoverySource::Approvals => {
-                        let mut grants = BTreeMap::new();
-                        for (index, line) in lines.iter().enumerate() {
-                            crate::approval_contract::replay_snapshot(
-                                &mut grants,
-                                validation::decode(line)?,
-                                index + 1,
-                            )
-                            .map_err(|_| RecoveryInputError::InvalidRecord)?;
-                        }
-                        approvals = Some(grants);
+                        approvals = Some(decode_approvals(&lines)?);
                         audit_records |= !lines.is_empty();
                     }
                 }
@@ -1157,7 +1157,7 @@ pub(super) fn lines(bytes: &[u8]) -> Result<Vec<&[u8]>, RecoveryInputError> {
     Ok(lines)
 }
 
-fn belongs_to_loop(event: &EventEnvelope, loop_id: &str) -> bool {
+pub(super) fn belongs_to_loop(event: &EventEnvelope, loop_id: &str) -> bool {
     event.loop_run_id.as_deref() == Some(loop_id)
         || event
             .payload
@@ -1187,6 +1187,19 @@ fn loop_identity_matches(event: &EventEnvelope, expected: &str) -> bool {
             .filter(|value| !value.is_null())
             .is_none_or(|value| value.as_str() == Some(expected))
         && (!lifecycle_event(event) || event.aggregate_id == expected)
+}
+
+pub(super) fn run_identity_matches(
+    event: &EventEnvelope,
+    run: &str,
+    project: &str,
+    goal: &str,
+    task_run: &str,
+) -> bool {
+    loop_identity_matches(event, run)
+        && identity_matches(event, "goal_id", event.goal_id.as_deref(), goal)
+        && identity_matches(event, "task_run_id", event.task_run_id.as_deref(), task_run)
+        && identity_matches(event, "project_id", event.project_id.as_deref(), project)
 }
 
 fn identity_matches(

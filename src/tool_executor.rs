@@ -647,9 +647,17 @@ pub(crate) fn read_authorized_source(
     path: &Path,
     digest: &str,
 ) -> Result<String, ToolExecutionError> {
+    read_authorized_source_with(digest, |limit| {
+        crate::workspace_read::read_single_link_regular_bounded(path, limit)
+    })
+}
+
+pub(crate) fn read_authorized_source_with(
+    digest: &str,
+    read: impl FnOnce(usize) -> std::io::Result<Vec<u8>>,
+) -> Result<String, ToolExecutionError> {
     validate_source_digest(digest)?;
-    let bytes = crate::workspace_read::read_single_link_regular_bounded(path, MAX_OUTPUT_BYTES)
-        .map_err(|_| ToolExecutionError::OutputCollectionFailed)?;
+    let bytes = read(MAX_OUTPUT_BYTES).map_err(|_| ToolExecutionError::OutputCollectionFailed)?;
     if format!("sha256:{:x}", Sha256::digest(&bytes)) != digest || bytes.contains(&0) {
         return Err(ToolExecutionError::InvalidArguments);
     }

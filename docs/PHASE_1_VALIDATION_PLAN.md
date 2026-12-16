@@ -96,7 +96,8 @@ bash scripts/verify_local_install.sh --committed --authorize-build once --author
 
 ## 受控源码发布与对账
 
-仅验收[本地单文件发布](../README.md#本地批准一次源码写入)，不授权模型读取源码、执行候选或自动续跑。
+本节验收[单文件及整组审批发布](../README.md#本地批准一次源码写入)和[只读复验](../README.md#只读复验已发布的源码)。
+两种发布都只写一个目标文件，不授权模型读取源码、执行候选或自动续跑。
 
 ```sh
 cargo test --offline --locked --jobs 2 --test source_patch_preview_cli --test source_patch_apply_cli
@@ -113,6 +114,21 @@ bash scripts/verify_local_install.sh --committed
 - 确认安装版输出和唯一的 `source_bytes_verified` 事件含同一份 `verification_result`，核对 `verification_event_id`、`verification_sequence` 与实际事件标识和序号。对账时逐项修改任务、尝试、
   检查类型、验证器、状态、原始产物摘要或时间范围，均应拒绝。旧格式同时缺少验证器要求和结果时沿用原对账规则。
   新授权声明 `verification_required=source_readback_v1`，若回读事件存在却缺结果，判为不一致；整笔事件缺失仍为待核对。
+- 在两个独立的合成工作区分别发布后，按下例复验。`source_before` 和 `other_before` 都是发布前保留的
+  `sha256:` 加 64 位小写十六进制摘要。安装脚本使用同一项目配置，单文件不传 `--source`，整组传全部原始版本。
+
+  ```sh
+  steerbox dev verify-source "$dev_runtime/config.json" install-source "$tmp/preview"
+  steerbox dev verify-source "$dev_runtime/config.json" install-source-set "$set_workspace" \
+      --source src/other.rs "$other_before" --source src/value.rs "$source_before"
+  ```
+
+- 安装版两次复验各应输出一个 JSON 对象，要求 `status=verified`、`bytes_verified=true`、`tests_run=false`，
+  `verification_event_id` 和 `verification_sequence` 分别等于对应发布回执中的值。不得以此判定功能测试通过。
+- 对两种发布分别将目标 `src/value.rs` 换回原始字节，保持复验参数不变。应退出 `1`、标准输出为空，
+  不得修复目标。成功和拒绝均应保持复验前的工作区内容及运行历史不变。
+- CLI 专项另查错误运行键、相同内容换工作区、审批缺失、回读事件重复或乱序等拒绝路径。
+  整组还应拒绝漏报成员、更新原始摘要或非目标文件变化。
 - 预置暂停或取消，核对命令已应用且未改文件。错误摘要或恢复原文后重放同一运行键，安装版应按指定原因拒绝，
   标准输出为空，工作区与运行目录不变。另测工作区重叠、孤立工具记录、损坏记录及末行未封行的旧账本。
 - 令临时文件名冲突，检查未覆盖已有文件，步骤和运行均记录失败。分别在文件变更、步骤完成和运行完成事件

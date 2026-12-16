@@ -34,6 +34,23 @@ pub(super) fn read_source(_: &Path, _: usize) -> Result<Option<Vec<u8>>, Recover
     Err(RecoveryInputError::UnsafeOrUnavailable)
 }
 
+/// Publication checks must decode the same files held under the store locks.
+#[cfg(unix)]
+pub(super) fn read_pinned(file: &mut File, cap: usize) -> Result<Vec<u8>, RecoveryInputError> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| RecoveryInputError::UnsafeOrUnavailable)?;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        return Err(RecoveryInputError::UnsafeOrUnavailable);
+    }
+    read_open_file(file, cap, false, |_| {})
+}
+
+#[cfg(not(unix))]
+pub(super) fn read_pinned(_: &mut std::fs::File, _: usize) -> Result<Vec<u8>, RecoveryInputError> {
+    Err(RecoveryInputError::UnsafeOrUnavailable)
+}
+
 #[cfg(unix)]
 pub(super) fn read_private(path: &Path, cap: usize) -> Result<Vec<u8>, RecoveryInputError> {
     let parent = private_parent(path)?;

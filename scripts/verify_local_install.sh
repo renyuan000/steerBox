@@ -509,6 +509,34 @@ apply_source() {
     cli dev apply-source "$dev_runtime/config.json" "$1" "$tmp/preview" src/value.rs \
         "$source_before" --approve-once "$2" <"$tmp/source-patch.json"
 }
+check_source_reverification() {
+    local receipt=$1 key=$2 workspace=$3 status=0
+    shift 3
+    local snapshot="$tmp/verify-$key" target="$workspace/src/value.rs"
+    local args=(dev verify-source "$dev_runtime/config.json" "$key" "$workspace" "$@")
+    cp -a -- "$workspace" "$snapshot"
+    cp -a -- "$dev_runtime" "$snapshot-runtime"
+    cli "${args[@]}" </dev/null >"$tmp/out" || fail "source verification failed: $key"
+    jq -es --slurpfile applied "$receipt" '
+        length == 1 and (.[0] | .status == "verified" and .bytes_verified == true
+            and .tests_run == false
+            and .verification_event_id == $applied[0].verification_event_id
+            and .verification_sequence == $applied[0].verification_sequence)
+    ' "$tmp/out" >/dev/null || fail "source verification receipt mismatch: $key"
+    diff -qr -- "$snapshot" "$workspace" || fail "source verification changed workspace: $key"
+    diff -qr -- "$snapshot-runtime" "$dev_runtime" || fail "source verification changed runtime: $key"
+
+    # Keep the workspace identity and verification arguments; change only the target bytes.
+    cp -- "$tmp/preview-before/src/value.rs" "$target"
+    cli "${args[@]}" </dev/null >"$tmp/out" 2>"$tmp/err" || status=$?
+    [[ $status == 1 && ! -s $tmp/out ]] || fail "expected changed target rejection: $key"
+    [[ $(head -n 1 "$tmp/err") == 'steerbox: source publication could not be verified' ]] ||
+        fail "unexpected source verification error: $key"
+    cmp -s -- "$tmp/preview-before/src/value.rs" "$target" || fail "verification rewrote target: $key"
+    cp -- "$snapshot/src/value.rs" "$target"
+    diff -qr -- "$snapshot" "$workspace" || fail "rejected verification changed workspace: $key"
+    diff -qr -- "$snapshot-runtime" "$dev_runtime" || fail "source verification changed runtime: $key"
+}
 reject_source() {
     local status=0 snapshot="$tmp/dev-before-$1"
     cp -a -- "$dev_runtime" "$snapshot"
@@ -553,6 +581,7 @@ jq -es --arg before "$source_before" --arg after "$source_after" \
         and (has("exit_code") or has("output_summary") or has("failure_category") | not))
 ' "$tmp/applied.json" >/dev/null 2>&1 || fail 'unexpected source publication result'
 printf 'fn value() -> i32 { 2 }\n' | cmp -s - "$tmp/preview/src/value.rs" || fail 'unexpected published source bytes'
+check_source_reverification "$tmp/applied.json" install-source "$tmp/preview"
 # Restore only the fixture bytes so a stale source digest cannot mask run-key reuse.
 cp -- "$tmp/preview-before/src/value.rs" "$tmp/preview/src/value.rs"
 reject_source install-source "$source_after" 'source patch history unavailable or run key already used'
@@ -604,6 +633,7 @@ jq -es --arg approval "$set_approval" --arg before "$source_before" --arg after 
 ' "$tmp/applied-source-set.json" >/dev/null || fail 'unexpected source set publication result'
 printf 'fn value() -> i32 { 2 }\n' >"$tmp/source-set-expected/src/value.rs"
 diff -qr -- "$tmp/source-set-expected" "$set_workspace" || fail 'unexpected source set publication bytes'
+check_source_reverification "$tmp/applied-source-set.json" "$set_key" "$set_workspace" "${set_versions[@]}"
 printf 'source_apply_set=passed wrong_run_key=rejected bytes_verified=true tests_run=false\n'
 
 if [[ $calibrate == true ]]; then

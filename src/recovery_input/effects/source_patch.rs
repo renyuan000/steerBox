@@ -12,7 +12,160 @@ pub(super) fn matches_history(
     approvals: Option<&BTreeMap<String, ApprovalRecord>>,
     pending: &mut bool,
 ) -> bool {
-    let run = state.loop_run.loop_run_id.as_str();
+    let context = PublicationContext {
+        project_id: &state.goal.project_id,
+        recovery_goal: Some(&state.goal),
+        run: &state.loop_run.loop_run_id,
+        task_id: &state.task_run.task_id,
+        task_run_id: &state.task_run.task_run_id,
+        attempt: state.task_run.current_attempt_id.as_deref(),
+    };
+    check_history(&context, events, chain, approvals, pending)
+}
+
+struct PublicationContext<'a> {
+    project_id: &'a str,
+    recovery_goal: Option<&'a crate::domain::GoalContract>,
+    run: &'a str,
+    task_id: &'a str,
+    task_run_id: &'a str,
+    attempt: Option<&'a str>,
+}
+
+/// Verify one historical publication. The caller validates the target and compares
+/// current bytes; matching bytes do not establish which run last wrote them.
+pub(crate) fn verified_publication(
+    config: &crate::runtime_config::RuntimeConfig,
+    key: &str,
+    events_file: &mut std::fs::File,
+    approvals_file: &mut std::fs::File,
+) -> Option<(EventEnvelope, EventEnvelope)> {
+    use crate::recovery_input::{io, reconcile, AUDIT_CAP, EVENT_CAP};
+    let history = io::read_pinned(events_file, EVENT_CAP).ok()?;
+    let ledger = io::read_pinned(approvals_file, AUDIT_CAP).ok()?;
+    let events = reconcile::decode_events(&reconcile::lines(&history).ok()?).ok()?;
+    let approvals = reconcile::decode_approvals(&reconcile::lines(&ledger).ok()?).ok()?;
+    let run = format!("loop-{key}");
+    let goal_id = format!("goal-{key}");
+    let task = format!("task-{key}");
+    let attempt = format!("{run}:attempt:1");
+    let mut selected = Vec::new();
+    // A conflicting claim on this run must not disappear during selection.
+    for event in events.iter().filter(|event| {
+        reconcile::belongs_to_loop(event, &run)
+            || event.correlation_id == run
+            || (event.aggregate_type == "loop_run" && event.aggregate_id == run)
+            || event.task_run_id.as_deref() == Some(&task)
+            || event.payload["task_run_id"] == task
+            || event.attempt_id.as_deref() == Some(&attempt)
+            || event.payload["attempt_id"] == attempt
+    }) {
+        if !reconcile::run_identity_matches(event, &run, &config.project_ref, &goal_id, &task)
+            || !publication_identity_matches(event, &run, &task, &attempt)
+        {
+            return None;
+        }
+        selected.push(event);
+    }
+    let [begin, step, policy, auth, start, change, verified, done, end] = selected.as_slice()
+    else {
+        return None;
+    };
+    if begin.event_type != "loop_started"
+        || begin.payload["status"] != "running"
+        || begin.local_event_id() != format!("{run}:started")
+        || step.event_type != "step_started"
+        || step.local_event_id() != "step-1:started"
+        || step.payload["step_no"] != 1
+        || step.payload["phase"] != "act"
+        || policy.event_type != "policy_decision"
+        || auth.event_type != "source_patch_authorized"
+        || auth.payload["verification_required"] != "source_readback_v1"
+        || start.event_type != "source_patch_started"
+        || change.event_type != "file_change_recorded"
+        || verified.event_type != "source_bytes_verified"
+        || !verified.payload["verification_result"].is_object()
+        || done.event_type != "step_completed"
+        || done.local_event_id() != "step-1:completed"
+        || end.event_type != "loop_completed"
+        || end.payload["status"] != "completed"
+        || end.local_event_id() != format!("{run}:completed")
+    {
+        return None;
+    }
+    let context = PublicationContext {
+        project_id: &config.project_ref,
+        recovery_goal: None,
+        run: &run,
+        task_id: &task,
+        task_run_id: &task,
+        attempt: Some(&attempt),
+    };
+    let mut pending = false;
+    if !check_history(&context, &events, None, Some(&approvals), &mut pending) || pending {
+        return None;
+    }
+    Some(((*auth).clone(), (*verified).clone()))
+}
+
+fn publication_identity_matches(
+    event: &EventEnvelope,
+    run: &str,
+    task: &str,
+    attempt: &str,
+) -> bool {
+    // Policy decisions carry a step but no attempt.
+    let (kind, aggregate, step, attempt) = match event.event_type.as_str() {
+        "policy_decision" => ("policy", "edit_source", Some("step-1"), None),
+        "step_started" | "step_completed" => ("loop_step", "step-1", Some("step-1"), Some(attempt)),
+        _ => ("loop_run", run, None, Some(attempt)),
+    };
+    event.aggregate_type == kind
+        && event.aggregate_id == aggregate
+        && event.correlation_id == run
+        && event.loop_run_id.as_deref() == Some(run)
+        && event.project_id.is_some()
+        && event.goal_id.is_some()
+        && event.task_run_id.is_some()
+        && event.task_id.is_none()
+        && event.step_id.as_deref() == step
+        && event.attempt_id.as_deref() == attempt
+        && event.payload.is_object()
+        && ["project_id", "goal_id", "task_run_id", "loop_run_id"]
+            .iter()
+            .all(|key| event.payload.get(*key).is_none_or(|id| !id.is_null()))
+        && event.payload.get("task_id").is_none_or(|id| id == task)
+        && event
+            .payload
+            .get("correlation_id")
+            .is_none_or(|id| id == run)
+        && event
+            .payload
+            .get("aggregate_type")
+            .is_none_or(|id| id == kind)
+        && event
+            .payload
+            .get("aggregate_id")
+            .is_none_or(|id| id == aggregate)
+        && event
+            .payload
+            .get("step_id")
+            .is_none_or(|id| step.is_some_and(|expected| id == expected))
+        && event.payload.get("step_no").is_none_or(|n| n == 1)
+        && event
+            .payload
+            .get("attempt_id")
+            .is_none_or(|id| attempt.is_some_and(|expected| id == expected))
+}
+
+fn check_history(
+    context: &PublicationContext<'_>,
+    events: &[EventEnvelope],
+    chain: Option<&[&SideEffectRecord]>,
+    approvals: Option<&BTreeMap<String, ApprovalRecord>>,
+    pending: &mut bool,
+) -> bool {
+    let run = context.run;
     let mut step_start = None;
     let mut step_end = None;
     let mut policy = None;
@@ -75,7 +228,7 @@ pub(super) fn matches_history(
             .payload
             .get("verification_required")
             .is_some_and(|v| v != "source_readback_v1")
-        || !valid_intent(state, auth, grant)
+        || !valid_intent(context, auth, grant)
         || (approvals.is_some() && grant.is_none())
         || step_end.is_some_and(|end| {
             !same_call_context(auth, end)
@@ -112,14 +265,14 @@ pub(super) fn matches_history(
         *pending = true;
         return change.is_none() || status != Some("failed");
     };
-    change.is_some_and(|change| valid_readback(state, auth, change, end))
+    change.is_some_and(|change| valid_readback(context, auth, change, end))
         && status.is_none_or(|s| s == "completed")
         && end.payload["tests_run"] == false
         && end.payload["after_sha256"] == auth.payload["after_sha256"]
 }
 
 fn valid_readback(
-    state: &RecoveryState,
+    context: &PublicationContext<'_>,
     auth: &EventEnvelope,
     change: &EventEnvelope,
     end: &EventEnvelope,
@@ -134,13 +287,12 @@ fn valid_readback(
     let Ok(result) = serde_json::from_value::<VerificationResult>(value.clone()) else {
         return false;
     };
-    let task = &state.task_run;
     auth.payload["verification_required"] == result.command_or_evaluator_ref
-        && result.verification_id == format!("{}:step-1:source_bytes", state.loop_run.loop_run_id)
-        && result.task_id == task.task_id
-        && result.task_run_id == task.task_run_id
+        && result.verification_id == format!("{}:step-1:source_bytes", context.run)
+        && result.task_id == context.task_id
+        && result.task_run_id == context.task_run_id
         && Some(&result.attempt_id) == end.attempt_id.as_ref()
-        && Some(&result.attempt_id) == task.current_attempt_id.as_ref()
+        && Some(result.attempt_id.as_str()) == context.attempt
         && result.check_type == "source_bytes"
         && result.command_or_evaluator_ref == "source_readback_v1"
         && result.status == VerificationStatus::Passed
@@ -157,7 +309,7 @@ fn valid_readback(
 }
 
 fn valid_intent(
-    state: &RecoveryState,
+    context: &PublicationContext<'_>,
     auth: &EventEnvelope,
     grant: Option<&ApprovalRecord>,
 ) -> bool {
@@ -170,7 +322,9 @@ fn valid_intent(
     ) else {
         return false;
     };
-    if !state.goal.is_within_scope(path)
+    if context
+        .recovery_goal
+        .is_some_and(|goal| !goal.is_within_scope(path))
         || before == after
         || [root, before, after].iter().any(|s| {
             crate::workspace_snapshot::validate_content_hash(s).is_err()
@@ -192,13 +346,7 @@ fn valid_intent(
         _ => return false,
     };
     // These are raw file digests, not the path-bound hashes in the checkpoints.
-    let scoped = set.map(|set| {
-        (
-            set,
-            state.goal.project_id.as_str(),
-            state.loop_run.loop_run_id.as_str(),
-        )
-    });
+    let scoped = set.map(|set| (set, context.project_id, context.run));
     let Ok(intent) =
         crate::loop_controller::source_patch::intent_digest(root, path, before, after, scoped)
     else {
@@ -209,9 +357,9 @@ fn valid_intent(
     }
     let Some(grant) = grant else { return true };
     let req = &grant.request;
-    req.project_id == state.goal.project_id
-        && req.session_id == state.loop_run.loop_run_id
-        && req.task_run_id == state.task_run.task_run_id
+    req.project_id == context.project_id
+        && req.session_id == context.run
+        && req.task_run_id == context.task_run_id
         && req.tool_id == "edit_source"
         && req.data_class == "metadata_only"
         && grant.status == ApprovalStatus::Consumed
@@ -390,6 +538,73 @@ mod tests {
                 bytes.push(b'\n');
             }
             fs::write(path, bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn reinspection_rejects_conflicting_publication_identities() {
+        let f = Fixture::with_scoped_second(true);
+        let path = f.config.events_path();
+        let original = fs::read(&path).unwrap();
+        let verify = |key: &str| {
+            verified_publication(
+                &f.config,
+                key,
+                &mut fs::File::open(&path).unwrap(),
+                &mut fs::File::open(f.config.approvals_path()).unwrap(),
+            )
+        };
+        assert!(verify("first").is_some());
+        let (_, verified) = verify("second").unwrap();
+        assert_ne!(verified.event_id, verified.local_event_id());
+        for (kind, field, value) in [
+            ("loop_started", "aggregate_id", json!("loop-first")),
+            ("step_started", "aggregate_type", json!("loop_run")),
+            ("step_started", "payload.step_no", json!(2)),
+            ("policy_decision", "aggregate_id", json!("other")),
+            (
+                "policy_decision",
+                "attempt_id",
+                json!("loop-second:attempt:1"),
+            ),
+            (
+                "source_patch_authorized",
+                "correlation_id",
+                json!("loop-first"),
+            ),
+            ("source_patch_started", "step_id", json!("step-1")),
+            ("file_change_recorded", "payload.project_id", json!("other")),
+            (
+                "source_bytes_verified",
+                "payload.goal_id",
+                json!("goal-first"),
+            ),
+            (
+                "source_bytes_verified",
+                "payload.task_run_id",
+                json!("task-first"),
+            ),
+            (
+                "source_bytes_verified",
+                "payload.attempt_id",
+                json!("loop-first:attempt:1"),
+            ),
+            ("step_completed", "step_id", Value::Null),
+            ("loop_completed", "payload.loop_run_id", json!("loop-first")),
+        ] {
+            f.mutate(path.clone(), |rows| {
+                let row = rows
+                    .iter_mut()
+                    .find(|row| row["loop_run_id"] == "loop-second" && row["event_type"] == kind)
+                    .unwrap();
+                if let Some(key) = field.strip_prefix("payload.") {
+                    row["payload"][key] = value;
+                } else {
+                    row[field] = value;
+                }
+            });
+            assert!(verify("second").is_none(), "{kind}: {field}");
+            fs::write(&path, &original).unwrap();
         }
     }
 

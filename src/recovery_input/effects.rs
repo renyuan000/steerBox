@@ -7,7 +7,7 @@ use crate::domain::EventEnvelope;
 use crate::tool_registry::SideEffectClass;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-mod source_patch;
+pub(super) mod source_patch;
 
 pub(super) fn reconcile(
     state: &RecoveryState,

@@ -103,6 +103,11 @@ pub(crate) fn intent_digest(
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+fn set_digest(versions: &BTreeMap<String, String>) -> Result<String, ApplyError> {
+    let encoded = serde_json::to_vec(versions).map_err(|_| ApplyError::Invalid)?;
+    Ok(format!("sha256:{:x}", Sha256::digest(encoded)))
+}
+
 fn scoped_publication<'a>(
     config: &RuntimeConfig,
     key: &str,
@@ -116,8 +121,7 @@ fn scoped_publication<'a>(
     let (relative, before) = versions
         .get_key_value(&proposal.path)
         .ok_or(ApplyError::Mismatch)?;
-    let encoded = serde_json::to_vec(versions).map_err(|_| ApplyError::Invalid)?;
-    let digest = format!("sha256:{:x}", Sha256::digest(encoded));
+    let digest = set_digest(versions)?;
     let run = format!("loop-{key}");
     let hash = intent_digest(
         &root,
@@ -183,15 +187,92 @@ pub fn apply_scoped_once(
     publish_once(config, key, publication)
 }
 
-fn load_config(config_path: &Path, key: &str) -> Result<RuntimeConfig, ApplyError> {
-    if !(1..=64).contains(&key.len())
-        || !key
+fn valid_key(key: &str) -> bool {
+    (1..=64).contains(&key.len())
+        && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
+}
+
+fn load_config(config_path: &Path, key: &str) -> Result<RuntimeConfig, ApplyError> {
+    if !valid_key(key) {
         return Err(ApplyError::Invalid);
     }
     RuntimeConfig::load(config_path).map_err(|_| ApplyError::Invalid)
+}
+
+/// Recheck a completed publication against current bytes. No store is created
+/// and no verification event is appended to the finished attempt.
+pub fn verify_source(
+    config_path: &Path,
+    key: &str,
+    workspace: &Path,
+    versions: Option<&BTreeMap<String, String>>,
+) -> Option<serde_json::Value> {
+    use crate::audit_store::AuditParent;
+    use crate::tool_executor::source_patch::{valid_target, validate_proposal_scope};
+    use crate::workspace_read::{
+        read_single_link_regular_bounded, MAX_WORKSPACE_VERIFICATION_BYTES,
+    };
+
+    if !valid_key(key) {
+        return None;
+    }
+    let bytes =
+        read_single_link_regular_bounded(config_path, MAX_WORKSPACE_VERIFICATION_BYTES).ok()?;
+    let config = RuntimeConfig::from_json_str(std::str::from_utf8(&bytes).ok()?).ok()?;
+    let root = identity(&config, workspace).ok()?;
+    let open = |path: &Path| AuditParent::open(path, false).ok()??.open_read().ok()?;
+    let mut events = open(&config.events_path())?;
+    events.try_lock().ok()?;
+    let event_meta = events.metadata().ok()?;
+    // ApprovalStore serializes writes on the sibling lock, not on the ledger.
+    // Open the existing lock read-only: missing evidence must never initialize a store.
+    let mut lock_name = config.approvals_path().into_os_string();
+    lock_name.push(".lock");
+    let lock_path = Path::new(&lock_name);
+    let lock = open(lock_path)?;
+    lock.try_lock().ok()?;
+    let lock_meta = lock.metadata().ok()?;
+    let mut approvals = open(&config.approvals_path())?;
+    let approval_meta = approvals.metadata().ok()?;
+    let (auth, verified) =
+        crate::recovery_input::verified_publication(&config, key, &mut events, &mut approvals)?;
+    let path = auth.payload["path"].as_str()?;
+    let after = auth.payload["after_sha256"].as_str()?;
+    if auth.payload["workspace_root_hash"] != root || !valid_target(workspace, path) {
+        return None;
+    }
+    match (auth.payload.get("source_set_sha256"), versions) {
+        (None, None) => {}
+        (Some(hash), Some(set)) => {
+            validate_proposal_scope(workspace, set).ok()?;
+            if hash != &set_digest(set).ok()? || auth.payload["before_sha256"] != *set.get(path)? {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let changed = |path: &Path, before: &std::fs::Metadata| {
+        Some(crate::recovery_inspector::metadata_changed(
+            before,
+            &open(path)?.metadata().ok()?,
+        ))
+    };
+    if !crate::workspace_read::verify_published_files(workspace, path, after, versions, &root)
+        || identity(&config, workspace).ok()? != root
+        || changed(&config.events_path(), &event_meta)?
+        || changed(&config.approvals_path(), &approval_meta)?
+        || changed(lock_path, &lock_meta)?
+    {
+        return None;
+    }
+    Some(
+        json!({"status":"verified","bytes_verified":true,"tests_run":false,
+        "loop_run_id":verified.loop_run_id,"task_run_id":verified.task_run_id,
+        "verification_event_id":verified.event_id,"verification_sequence":verified.sequence_no,
+        "after_sha256":after,"attempt_id":verified.attempt_id}),
+    )
 }
 
 /// Both trusted digests must come from the operator, outside the patch document.
