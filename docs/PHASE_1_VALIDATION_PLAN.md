@@ -40,6 +40,14 @@ cargo test --offline --locked --jobs 2 --bin steerbox provider_readonly_cli
 搜索后未读或读取其它文件时禁止提案、Unicode 截断和摘要漂移。它只证明本地授权与执行边界，
 不证明递归仓库搜索、真实模型自主定位或源码功能修复。
 
+源码提案 CLI 处理函数的三协议搜索至提案顺序、私有交付和工作区不变性由下列合成回归覆盖：
+
+```sh
+cargo test --offline --locked --bin steerbox real_http_source_proposal_cli_searches_then_reads_before_proposing
+```
+
+该测试注入合成凭据及本机 HTTP 响应，不启动二进制进程或访问真实中转；通过不构成真实模型开发验收。
+
 ```sh
 cargo test --offline --locked --test readonly_provider_loop --test tool_executor -- --test-threads=1
 ```
