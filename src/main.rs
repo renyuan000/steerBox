@@ -1326,6 +1326,7 @@ fn print_usage() {
     eprintln!("    Recovery permits at most two observation-only model calls sharing one deadline/budget; no tools or writes.");
     eprintln!("  steerbox loop provider-readonly <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --max-iterations <1..16> --path <relative.md>... [--credential-source env]");
     eprintln!("  steerbox loop preflight-readonly <same arguments as provider-readonly>");
+    eprintln!("    Offline preflight only: replace --path entries with --share-source-with <provider_id> (--source <relative-path> <sha256:64lowerhex>)...");
     eprintln!("    Default credential source is fail-closed; `--credential-source env` resolves only opaque env:NAME references.");
     eprintln!("  steerbox loop preflight-markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --path <relative.md>... [--check-draft-model <id>]");
     eprintln!("  steerbox loop provider-markdown <same scope arguments as preflight-markdown> --authorize-markdown once [--authorize-source-sha256 <digest>] [--authorize-snapshot once] [--authorize-feedback once | --authorize-draft-correction once [--draft-correction-model <id>]] [--credential-source env]");

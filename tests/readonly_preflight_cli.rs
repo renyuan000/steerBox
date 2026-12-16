@@ -12,6 +12,8 @@ use std::{
 use steerbox::runtime_config::RuntimeConfig;
 
 const SUMMARY: &str = "preflight=passed scope=readonly credentials=not_checked transport=not_checked history=not_checked\n";
+const SOURCE_SUMMARY: &str = "preflight=passed scope=source-readonly credentials=not_checked transport=not_checked history=not_checked\n";
+const MAIN_SHA: &str = "sha256:536e506bb90914c243a12b397b9a998f85ae2cbd9ba02dfd03a9e155ca5ca0f4";
 const DESTINATIONS: [&str; 8] = [
     "events.jsonl",
     "model-calls.jsonl",
@@ -75,7 +77,7 @@ impl Fixture {
         }
     }
 
-    fn args(&self) -> Vec<String> {
+    fn base_args(&self) -> Vec<String> {
         vec![
             "loop".into(),
             "preflight-readonly".into(),
@@ -91,9 +93,36 @@ impl Fixture {
             self.workspace.display().to_string(),
             "--max-iterations".into(),
             "2".into(),
-            "--path".into(),
-            "README.md".into(),
         ]
+    }
+
+    fn args(&self) -> Vec<String> {
+        let mut args = self.base_args();
+        args.extend(["--path".into(), "README.md".into()]);
+        args
+    }
+
+    fn source_args(&self, provider: &str, path: &str) -> Vec<String> {
+        let mut args = self.base_args();
+        args.extend([
+            "--share-source-with".into(),
+            provider.into(),
+            "--source".into(),
+            path.into(),
+            MAIN_SHA.into(),
+            "--credential-source".into(),
+            "env".into(),
+        ]);
+        args
+    }
+
+    fn local_endpoint(&mut self) -> TcpListener {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        self.config.model_profiles[0].endpoint =
+            format!("https://{}/v1", listener.local_addr().unwrap());
+        self.config.write_json(self.config.config_path()).unwrap();
+        listener
     }
 
     fn invoke(&self, args: Vec<String>) -> Output {
@@ -109,18 +138,22 @@ impl Fixture {
     }
 
     fn check_unchanged(&self, args: Vec<String>, success: bool) -> Output {
+        self.check_summary(args, success.then_some(SUMMARY))
+    }
+
+    fn check_summary(&self, args: Vec<String>, expected: Option<&str>) -> Output {
         let before = snapshot(self.directory.path());
         let output = self.invoke(args);
         assert_eq!(
             output.status.success(),
-            success,
+            expected.is_some(),
             "stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(snapshot(self.directory.path()), before);
-        if success {
-            assert_eq!(String::from_utf8_lossy(&output.stdout), SUMMARY);
+        if let Some(summary) = expected {
+            assert_eq!(String::from_utf8_lossy(&output.stdout), summary);
             assert!(output.stderr.is_empty());
         } else {
             assert!(!String::from_utf8_lossy(&output.stdout).contains("preflight=passed"));
@@ -170,15 +203,8 @@ fn preflight_accepts_both_protocols_without_running_tools_or_opening_stores() {
 #[test]
 fn preflight_explicit_env_does_not_resolve_credentials_or_connect() {
     for provider in ["openai", "anthropic"] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let mut fixture = Fixture::new(provider, true);
-        fixture.config.model_profiles[0].endpoint =
-            format!("https://{}/v1", listener.local_addr().unwrap());
-        fixture
-            .config
-            .write_json(fixture.config.config_path())
-            .unwrap();
+        let listener = fixture.local_endpoint();
         let mut args = fixture.args();
         args.extend(["--credential-source".into(), "env".into()]);
         fixture.check_unchanged(args, true);
@@ -198,6 +224,59 @@ fn preflight_explicit_env_does_not_resolve_credentials_or_connect() {
         assert_eq!(snapshot(fixture.directory.path()), before);
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
+}
+
+#[test]
+fn source_preflight_is_offline_and_execution_rejects_the_same_scope() {
+    for provider in ["openai", "anthropic"] {
+        let mut fixture = Fixture::new(provider, true);
+        let listener = fixture.local_endpoint();
+        fs::create_dir(fixture.workspace.join("src")).unwrap();
+        fs::write(fixture.workspace.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let mut args = fixture.source_args(provider, "src/main.rs");
+        fixture.check_summary(args.clone(), Some(SOURCE_SUMMARY));
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        args[1] = "provider-readonly".into();
+        let output = fixture.check_unchanged(args, false);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).lines().next(),
+            Some("steerbox: source inspection is available only in preflight-readonly")
+        );
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+}
+
+#[test]
+fn source_preflight_rejects_invalid_authority_without_disclosure_or_connection() {
+    let mut fixture = Fixture::new("openai", true);
+    let listener = fixture.local_endpoint();
+    let path = "synthetic-private.rs";
+    fs::write(fixture.workspace.join(path), "fn main() {}\n").unwrap();
+    fs::write(fixture.directory.path().join(path), "fn main() {}\n").unwrap();
+    let mut mixed = fixture.source_args("openai", path);
+    mixed.extend(["--path".into(), "README.md".into()]);
+    let rejected = |args| {
+        let output = fixture.check_unchanged(args, false);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for private in [path, MAIN_SHA, "other-provider", "changed_source_marker"] {
+            assert!(!stderr.contains(private));
+        }
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    };
+    rejected(fixture.source_args("other-provider", path));
+    rejected(fixture.source_args("openai", &format!("../{path}")));
+    rejected(mixed);
+    fs::write(
+        fixture.workspace.join(path),
+        "fn changed_source_marker() {}\n",
+    )
+    .unwrap();
+    rejected(fixture.source_args("openai", path));
 }
 
 #[test]

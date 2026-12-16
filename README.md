@@ -59,6 +59,21 @@ printf '%s\n' '{"expected":"let mut total = i64::from(values[0]);\n    for &valu
 只接受包含 `expected`、`replacement` 两个字符串的单个 JSON 对象。原片段不能全为空白，须逐字节唯一匹配，
 包括换行；重叠匹配、内容不变或结果全为空白均拒绝。正式写入仍需重新核实版本、审批和独立验证。
 
+### 离线预检源码读取
+
+在已初始化并配置模型的项目中，使用上面固定样例的工作区和原文摘要。指定模型配置中的供应商标识。
+
+```bash
+steerbox loop preflight-readonly "$config" "$project" goal-check loop-check task-check "$model" \
+    'Inspect sum' 'Check empty input' --workspace "$workspace" --max-iterations 2 \
+    --share-source-with "$provider" --source src/totals.rs "sha256:${before%% *}"
+```
+
+可重复列出最多 16 个不同的源码文件，不能混用 Markdown 的 `--path`。预检只检查本地配置、版本和路径，
+不连接模型、不检查凭据或历史。`loop provider-readonly` 拒绝这组源码参数。
+库调用方使用 `prepare_source_readonly` 并注入传输实现时，传输方可见工作区绝对路径、授权路径及摘要，
+后续请求可含模型所选文件的正文。注入真实传输前须另行确认接收方、外发范围和费用。
+
 ### 离线审查源码提案
 
 沿用上例的 `workspace` 和 `before`。将**未经重新序列化**的决策 JSON 作为标准输入，不能先经过会合并重复键的工具。

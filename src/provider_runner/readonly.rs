@@ -19,6 +19,35 @@ pub struct BoundedReadOnlyProviderRun {
     inner: ForegroundProviderRun,
     run: BoundedReadOnlyRunConfig,
     workspace_identity: WorkspaceIdentity,
+    source_hashes: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Inspection<'a> {
+    Markdown(&'a BoundedReadOnlyRunConfig),
+    Source(&'a BoundedReadOnlyRunConfig, &'a [String]),
+}
+
+impl Inspection<'_> {
+    pub(super) fn context(self) -> Value {
+        let (run, example) = match self {
+            Self::Markdown(run) => (run, action_example(run)),
+            Self::Source(run, hashes) => (run, source_example(run, hashes)),
+        };
+        let mut context = json!({
+            "workspace":run.workspace,"allowed_paths":run.allowed_paths,"max_iterations":run.max_iterations,
+            "action_example":example
+        });
+        if let Self::Source(_, hashes) = self {
+            context["source_files"] = json!(run
+                .allowed_paths
+                .iter()
+                .zip(hashes)
+                .map(|(path, digest)| json!({"path":path,"expected_sha256":digest}))
+                .collect::<Vec<_>>());
+        }
+        context
+    }
 }
 
 /// This synchronous outcome does not imply a background worker or durable resume.
@@ -57,6 +86,7 @@ struct WorkspaceIdentity {
 pub struct ReadOnlyRuntimePathCheck {
     run: BoundedReadOnlyRunConfig,
     workspace_identity: WorkspaceIdentity,
+    source_hashes: Option<Vec<String>>,
     events: PathBuf,
     model_calls: PathBuf,
     projection: Option<PathBuf>,
@@ -64,7 +94,7 @@ pub struct ReadOnlyRuntimePathCheck {
 
 impl ReadOnlyRuntimePathCheck {
     pub fn revalidate(&self) -> Result<(), ProviderRunError> {
-        if validate_run(&self.run)? != self.workspace_identity {
+        if validate_run(&self.run, self.source_hashes.as_deref())? != self.workspace_identity {
             return Err(ProviderRunError::InvalidRequest);
         }
         validate_stores(
@@ -82,12 +112,51 @@ impl ForegroundProviderRun {
         request: ProviderRunRequest,
         run: BoundedReadOnlyRunConfig,
     ) -> Result<BoundedReadOnlyProviderRun, ProviderRunError> {
-        let workspace_identity = validate_run(&run)?;
-        let inner = Self::prepare_internal(config, request, None, None, Some(&run))?;
+        let workspace_identity = validate_run(&run, None)?;
+        let inner = Self::prepare_internal(
+            config,
+            request,
+            None,
+            None,
+            Some(Inspection::Markdown(&run)),
+        )?;
         Ok(BoundedReadOnlyProviderRun {
             inner,
             run,
             workspace_identity,
+            source_hashes: None,
+        })
+    }
+
+    /// Authorize the selected provider to receive only the named source versions.
+    /// Each digest is "sha256:" plus the lowercase SHA-256 of the complete file.
+    pub fn prepare_source_readonly(
+        config: &RuntimeConfig,
+        request: ProviderRunRequest,
+        run: BoundedReadOnlyRunConfig,
+        share_with_provider: &str,
+        sha256: Vec<String>,
+    ) -> Result<BoundedReadOnlyProviderRun, ProviderRunError> {
+        if share_with_provider.trim().is_empty()
+            || !config.model_profiles.iter().any(|profile| {
+                profile.model_id == request.model_id && profile.provider == share_with_provider
+            })
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let workspace_identity = validate_run(&run, Some(&sha256))?;
+        let inner = Self::prepare_internal(
+            config,
+            request,
+            None,
+            None,
+            Some(Inspection::Source(&run, &sha256)),
+        )?;
+        Ok(BoundedReadOnlyProviderRun {
+            inner,
+            run,
+            workspace_identity,
+            source_hashes: Some(sha256),
         })
     }
 }
@@ -102,6 +171,7 @@ impl BoundedReadOnlyProviderRun {
         let check = ReadOnlyRuntimePathCheck {
             run: self.run.clone(),
             workspace_identity: self.workspace_identity.clone(),
+            source_hashes: self.source_hashes.clone(),
             events: events.to_owned(),
             model_calls: model_calls.to_owned(),
             projection: projection.map(Path::to_owned),
@@ -157,6 +227,10 @@ impl BoundedReadOnlyProviderRun {
         model_calls: ModelCallStore,
         sink: S,
     ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
+        // Source inspection is still limited to preflight and injected transports.
+        if self.source_hashes.is_some() {
+            return Err(ProviderRunError::InvalidRequest);
+        }
         self.preflight(&events, &model_calls)?;
         match self.inner.profile.endpoint_protocol.as_str() {
             OPENAI_COMPATIBLE_CHAT_PROTOCOL | OPENAI_RESPONSES_PROTOCOL => {
@@ -198,7 +272,11 @@ impl BoundedReadOnlyProviderRun {
             Vec::new(),
             vec!["read_only_verification".into()],
         );
-        goal.allowed_tools = vec!["git_status".into(), "markdown_link_check".into()];
+        goal.allowed_tools = if self.source_hashes.is_some() {
+            vec!["read_file".into(), "file_write_verification".into()]
+        } else {
+            vec!["git_status".into(), "markdown_link_check".into()]
+        };
         goal.allowed_models = vec![request.model_id.clone()];
         let limit = self.run.max_iterations;
         let budget = LoopBudget::new(limit, 2 * limit, limit, 1, 0, limit + 1, 2, 1);
@@ -238,8 +316,9 @@ impl BoundedReadOnlyProviderRun {
                 inner: adapter,
                 config: &self.run,
                 workspace_identity: &self.workspace_identity,
+                source_hashes: self.source_hashes.as_deref(),
             };
-            let outcome = controller.run_resolved_model_loop(
+            let outcome = controller.run_resolved_model_loop_with_completion_check(
                 &adapter,
                 ModelRequest {
                     model_id: request.model_id.clone(),
@@ -253,6 +332,14 @@ impl BoundedReadOnlyProviderRun {
                 &self.inner.route,
                 &runtime,
                 limit,
+                &|| {
+                    if adapter.source_hashes.is_some() && !adapter.scope_valid() {
+                        return Err(ModelAdapterError::ResolvedBindingMismatch {
+                            field: "source_files",
+                        });
+                    }
+                    Ok(())
+                },
             )?;
             Ok(BoundedReadOnlyProviderRunOutcome {
                 outcome,
@@ -289,6 +376,14 @@ struct ReadOnlyBoundAdapter<'a, A> {
     inner: A,
     config: &'a BoundedReadOnlyRunConfig,
     workspace_identity: &'a WorkspaceIdentity,
+    source_hashes: Option<&'a [String]>,
+}
+
+impl<A> ReadOnlyBoundAdapter<'_, A> {
+    fn scope_valid(&self) -> bool {
+        validate_run(self.config, self.source_hashes)
+            .is_ok_and(|identity| &identity == self.workspace_identity)
+    }
 }
 
 impl<A: ResolvedModelAdapter> ResolvedModelAdapter for ReadOnlyBoundAdapter<'_, A> {
@@ -297,14 +392,18 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for ReadOnlyBoundAdapter<'_, 
         request: ModelRequest,
         pack: &ResolvedPromptPack,
     ) -> Result<ResolvedModelResponseWithAction, ResolvedCallFailure> {
-        let response = self.inner.complete_resolved_with_action(request, pack)?;
-        let valid = validate_run(self.config)
-            .is_ok_and(|identity| &identity == self.workspace_identity)
-            && response
-                .response
-                .action
-                .as_ref()
-                .is_none_or(|action| authorized_action(self.config, action));
+        if self.source_hashes.is_some() && !self.scope_valid() {
+            return Err(ResolvedCallFailure::new(
+                ModelAdapterError::ProviderTextUnmappable,
+            ));
+        }
+        let mut response = self.inner.complete_resolved_with_action(request, pack)?;
+        let valid = self.scope_valid()
+            && response.response.action.as_ref().is_none_or(|action| {
+                authorized_action(self.config, action, self.source_hashes)
+                    && (self.source_hashes.is_none()
+                        || response.response.decision == ModelDecision::ContinueObservation)
+            });
         if !valid {
             return Err(ResolvedCallFailure::after_response(
                 ModelAdapterError::ProviderTextUnmappable,
@@ -313,12 +412,25 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for ReadOnlyBoundAdapter<'_, 
                 pack.model_name(),
             ));
         }
+        if self.source_hashes.is_some() {
+            // A model can echo ordinary source in public labels even after redaction.
+            response.response.summary = "bounded source inspection".into();
+            if let Some(action) = response.response.action.as_mut() {
+                action.action_id = "source-read".into();
+                action.parameters["expected_sha256"] =
+                    action.verification.parameters["expected_sha256"].clone();
+            }
+        }
         Ok(response)
     }
 }
 
-fn authorized_action(run: &BoundedReadOnlyRunConfig, action: &ModelActionEnvelope) -> bool {
-    action.validate().is_ok()
+fn authorized_action(
+    run: &BoundedReadOnlyRunConfig,
+    action: &ModelActionEnvelope,
+    hashes: Option<&[String]>,
+) -> bool {
+    let scoped = action.validate().is_ok()
         && action.path_scope.root == run.workspace.to_string_lossy()
         && action
             .path_scope
@@ -330,8 +442,29 @@ fn authorized_action(run: &BoundedReadOnlyRunConfig, action: &ModelActionEnvelop
             .allowed_paths
             .iter()
             .enumerate()
-            .all(|(index, path)| !action.path_scope.allowed_paths[..index].contains(path))
-        && authorized_parameters(run, action, &action.tool_id, &action.parameters)
+            .all(|(index, path)| !action.path_scope.allowed_paths[..index].contains(path));
+    if !scoped {
+        return false;
+    }
+    if let Some(hashes) = hashes {
+        let Some(path) = action.parameters["path"].as_str() else {
+            return false;
+        };
+        return action.tool_id == "read_file"
+            && action.parameters == json!({"path":path})
+            && action.path_scope.allowed_paths.iter().any(|p| p == path)
+            && action.verification.verifier_tool_id == "file_write_verification"
+            && run
+                .allowed_paths
+                .iter()
+                .zip(hashes)
+                .any(|(allowed, digest)| {
+                    path == allowed
+                        && action.verification.parameters
+                            == json!({"path":path,"expected_sha256":digest})
+                });
+    }
+    authorized_parameters(run, action, &action.tool_id, &action.parameters)
         && authorized_parameters(
             run,
             action,
@@ -367,12 +500,18 @@ fn authorized_parameters(
 }
 
 #[cfg(not(unix))]
-fn validate_run(_: &BoundedReadOnlyRunConfig) -> Result<WorkspaceIdentity, ProviderRunError> {
+fn validate_run(
+    _: &BoundedReadOnlyRunConfig,
+    _: Option<&[String]>,
+) -> Result<WorkspaceIdentity, ProviderRunError> {
     Err(ProviderRunError::InvalidRequest)
 }
 
 #[cfg(unix)]
-fn validate_run(run: &BoundedReadOnlyRunConfig) -> Result<WorkspaceIdentity, ProviderRunError> {
+fn validate_run(
+    run: &BoundedReadOnlyRunConfig,
+    hashes: Option<&[String]>,
+) -> Result<WorkspaceIdentity, ProviderRunError> {
     run.workspace
         .to_str()
         .ok_or(ProviderRunError::InvalidRequest)?;
@@ -385,6 +524,7 @@ fn validate_run(run: &BoundedReadOnlyRunConfig) -> Result<WorkspaceIdentity, Pro
         || !(1..=16).contains(&run.max_iterations)
         || run.allowed_paths.is_empty()
         || run.allowed_paths.len() > 256
+        || hashes.is_some_and(|h| h.len() != run.allowed_paths.len() || h.len() > 16)
     {
         return Err(ProviderRunError::InvalidRequest);
     }
@@ -397,7 +537,7 @@ fn validate_run(run: &BoundedReadOnlyRunConfig) -> Result<WorkspaceIdentity, Pro
         let relative = Path::new(path);
         let normal: PathBuf = relative.components().collect();
         if path.is_empty()
-            || !(path.ends_with(".md") || path.ends_with(".markdown"))
+            || (hashes.is_none() && !(path.ends_with(".md") || path.ends_with(".markdown")))
             || !relative
                 .components()
                 .all(|part| matches!(part, Component::Normal(_)))
@@ -408,7 +548,8 @@ fn validate_run(run: &BoundedReadOnlyRunConfig) -> Result<WorkspaceIdentity, Pro
         }
         let target = run.workspace.join(path);
         reject_symlink_components(&target)?;
-        let target_metadata = fs::metadata(target).map_err(|_| ProviderRunError::InvalidRequest)?;
+        let target_metadata =
+            fs::metadata(&target).map_err(|_| ProviderRunError::InvalidRequest)?;
         if !target_metadata.is_file() {
             return Err(ProviderRunError::InvalidRequest);
         }
@@ -419,11 +560,40 @@ fn validate_run(run: &BoundedReadOnlyRunConfig) -> Result<WorkspaceIdentity, Pro
                 return Err(ProviderRunError::InvalidRequest);
             }
         }
+        if let Some(hashes) = hashes {
+            if !matches!(
+                relative.extension().and_then(|ext| ext.to_str()),
+                Some(
+                    "rs" | "py"
+                        | "go"
+                        | "js"
+                        | "ts"
+                        | "tsx"
+                        | "jsx"
+                        | "c"
+                        | "h"
+                        | "cpp"
+                        | "hpp"
+                        | "java"
+                )
+            ) || relative
+                .components()
+                .any(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."))
+            {
+                return Err(ProviderRunError::InvalidRequest);
+            }
+            crate::tool_executor::read_authorized_source(&target, &hashes[index])
+                .map_err(|_| ProviderRunError::InvalidRequest)?;
+        }
     }
     let canonical =
         fs::canonicalize(&run.workspace).map_err(|_| ProviderRunError::InvalidRequest)?;
+    let example = match hashes {
+        Some(hashes) => source_example(run, hashes),
+        None => action_example(run),
+    };
     if canonical.parent().is_none()
-        || serde_json::from_value::<ModelActionEnvelope>(action_example(run)["action"].clone())
+        || serde_json::from_value::<ModelActionEnvelope>(example["action"].clone())
             .map_err(|_| ProviderRunError::InvalidRequest)?
             .validate()
             .is_err()
@@ -498,6 +668,24 @@ fn validate_stores(
         }
     }
     Ok(())
+}
+
+pub(super) fn source_tool_summary() -> Value {
+    let mut summary = tool_summary();
+    summary["allowed"] = json!(["read_file", "file_write_verification"]);
+    summary["parameters"] = json!({
+        "read_file":{"path":"one authorized source_files path"},
+        "file_write_verification":{"path":"same path","expected_sha256":"copy its exact source_files digest"}
+    });
+    summary
+}
+
+fn source_example(run: &BoundedReadOnlyRunConfig, hashes: &[String]) -> Value {
+    json!({"decision":"continue_observation","summary":"Inspect an authorized file","action":{
+        "schema_version":1,"action_id":"inspect-1","tool_id":"read_file","parameters":{"path":run.allowed_paths[0]},
+        "path_scope":{"root":run.workspace,"allowed_paths":run.allowed_paths},
+        "verification":{"verifier_tool_id":"file_write_verification","parameters":{"path":run.allowed_paths[0],"expected_sha256":hashes[0]}}
+    }})
 }
 
 pub(super) fn tool_summary() -> Value {

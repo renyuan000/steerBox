@@ -558,6 +558,212 @@ fn both_protocols_execute_verified_action_then_complete_with_shared_audit() {
     }
 }
 
+const SUM_TARGET: &str = "src/totals.rs";
+const SUM_SOURCE: &str = "pub fn sum(values: &[i32]) -> i64 {\n    i64::from(values[0])\n}\n";
+const SUM_UNSELECTED_PATH: &str = "src/units.rs";
+const SUM_UNSELECTED_SOURCE: &str = "pub const UNSELECTED_SCALE: i32 = 7;\n";
+const SUM_EXCLUDED_SOURCE: &str = "pub const EXCLUDED_MARKER: i32 = 42;\n";
+
+fn source_digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn prepare_sum_source_readonly(
+    fixture: &Fixture,
+    provider: &str,
+    iterations: u32,
+) -> (BoundedReadOnlyProviderRun, Script) {
+    fs::create_dir(fixture.workspace.join("src")).unwrap();
+    fs::write(
+        fixture.workspace.join(SUM_UNSELECTED_PATH),
+        SUM_UNSELECTED_SOURCE,
+    )
+    .unwrap();
+    fs::write(fixture.workspace.join(SUM_TARGET), SUM_SOURCE).unwrap();
+    fs::write(
+        fixture.workspace.join("src/excluded.rs"),
+        SUM_EXCLUDED_SOURCE,
+    )
+    .unwrap();
+    let version = source_digest(SUM_SOURCE);
+    let mut run = fixture.run(iterations);
+    run.allowed_paths = vec![SUM_UNSELECTED_PATH.into(), SUM_TARGET.into()];
+    let mut task = request();
+    task.objective = "Inspect the sum function for empty input".into();
+    let prepared = ForegroundProviderRun::prepare_source_readonly(
+        &fixture.config(provider, Some(100)),
+        task,
+        run,
+        provider,
+        vec![source_digest(SUM_UNSELECTED_SOURCE), version.clone()],
+    )
+    .unwrap();
+    let read = json!({
+        "decision":"continue_observation", "summary":"Inspect sum", "action":{
+            "schema_version":1, "action_id":"inspect-sum", "tool_id":"read_file",
+            "parameters":{"path":SUM_TARGET},
+            "path_scope":{"root":fixture.workspace, "allowed_paths":[SUM_TARGET]},
+            "verification":{"verifier_tool_id":"file_write_verification",
+                "parameters":{"path":SUM_TARGET, "expected_sha256":version}}
+        }
+    });
+    (prepared, Script::new(vec![read, decision("complete_loop")]))
+}
+
+#[test]
+fn source_readonly_sends_only_the_selected_version_after_verified_read() {
+    let version = source_digest(SUM_SOURCE);
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let (prepared, script) = prepare_sum_source_readonly(&fixture, provider, 2);
+        let sink = StreamReporter::new(Vec::new());
+        let outcome = if provider == "anthropic" {
+            prepared.run_with_anthropic_transport(&script, fixture.events(), fixture.calls(), sink)
+        } else {
+            prepared.run_with_transport(&script, fixture.events(), fixture.calls(), sink)
+        }
+        .unwrap();
+        assert_eq!(outcome.loop_status, LoopStatus::Completed);
+        assert_eq!(outcome.budget().tool_calls_used, 2);
+        let calls = fixture.calls().read_all().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].verification_status, "passed");
+
+        let wires = script.wires.borrow();
+        assert_eq!(wires.len(), 2);
+        for wire in wires.iter() {
+            assert!(!wire.contains("UNSELECTED_SCALE"));
+            assert!(!wire.contains("excluded.rs"));
+            assert!(!wire.contains("EXCLUDED_MARKER"));
+            assert!(!wire.contains(&source_digest(SUM_EXCLUDED_SOURCE)));
+        }
+        let user = |wire: &str| {
+            let body: Value = serde_json::from_str(wire).unwrap();
+            let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+            let text = content
+                .as_str()
+                .or_else(|| content[0]["text"].as_str())
+                .unwrap();
+            serde_json::from_str::<Value>(text).unwrap()
+        };
+        assert!(!wires[0].contains("values[0]"));
+        assert_eq!(
+            user(&wires[0])["context_package"]["source_files"],
+            json!([
+                {"path":SUM_UNSELECTED_PATH, "expected_sha256":source_digest(SUM_UNSELECTED_SOURCE)},
+                {"path":SUM_TARGET, "expected_sha256":version}
+            ])
+        );
+        let followup = user(&wires[1]);
+        let observation: Value =
+            serde_json::from_str(followup["observation"].as_str().unwrap()).unwrap();
+        assert_eq!(observation["tool_id"], "read_file");
+        assert_eq!(
+            observation["action_output"]["result"],
+            json!({"tool_id":"read_file", "path":SUM_TARGET, "content":SUM_SOURCE, "executed":true})
+        );
+        let verified = &observation["verification_output"]["result"];
+        assert_eq!(verified["path"], SUM_TARGET);
+        assert_eq!(verified["expected_sha256"], version);
+        assert_eq!(verified["actual_sha256"], version);
+        assert_eq!(verified["verified"], true);
+        assert_eq!(
+            fs::read(fixture.workspace.join(SUM_TARGET)).unwrap(),
+            SUM_SOURCE.as_bytes()
+        );
+    }
+}
+
+fn assert_final_source_change_rejected(path: &str, subject: ProgressSubject) {
+    use steerbox::model_adapter::ModelAdapterError;
+
+    const CHANGED_SOURCE: &[u8] = b"// changed during final completion\n";
+
+    struct ChangeOnFinalCompletion {
+        path: PathBuf,
+        subject: ProgressSubject,
+        completed: usize,
+    }
+
+    impl ProgressSink for ChangeOnFinalCompletion {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == self.subject && event.status == ProgressStatus::Completed {
+                self.completed += 1;
+                if self.completed == 2 {
+                    fs::write(&self.path, CHANGED_SOURCE).unwrap();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (prepared, script) = prepare_sum_source_readonly(&fixture, "openai-compatible", 3);
+    let path = fixture.workspace.join(path);
+    let result = prepared.run_with_transport(
+        &script,
+        fixture.events(),
+        fixture.calls(),
+        ChangeOnFinalCompletion {
+            path: path.clone(),
+            subject,
+            completed: 0,
+        },
+    );
+    assert_eq!(fs::read(&path).unwrap(), CHANGED_SOURCE);
+    assert_eq!(script.calls.get(), 2);
+    assert!(
+        matches!(
+            result,
+            Err(ProviderRunError::Controller(
+                LoopControllerError::ModelAdapter(ModelAdapterError::ResolvedBindingMismatch {
+                    field: "source_files"
+                })
+            ))
+        ),
+        "{result:?}"
+    );
+
+    let events = fixture.events().read_all().unwrap();
+    let terminals: Vec<_> = events
+        .iter()
+        .map(|event| event.event_type.as_str())
+        .filter(|kind| matches!(*kind, "loop_failed" | "loop_completed" | "loop_cancelled"))
+        .collect();
+    assert_eq!(terminals, ["loop_failed"]);
+    fixture.assert_projection(
+        LoopStatus::Failed,
+        &[
+            ("step-1", LoopStepStatus::Completed),
+            ("step-1:loop:2", LoopStepStatus::Completed),
+        ],
+    );
+
+    let calls = fixture.calls().read_all().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].model_call_id, calls[1].model_call_id);
+    for call in calls {
+        assert!(call.error_class.is_none());
+        assert_eq!((call.input_tokens, call.output_tokens), (Some(3), Some(2)));
+    }
+}
+
+#[test]
+fn source_readonly_rejects_unselected_source_changed_during_final_model_completion() {
+    assert_final_source_change_rejected(SUM_UNSELECTED_PATH, ProgressSubject::Model);
+}
+
+#[test]
+fn source_readonly_rejects_selected_source_changed_during_final_model_completion() {
+    assert_final_source_change_rejected(SUM_TARGET, ProgressSubject::Model);
+}
+
+#[test]
+fn source_readonly_rejects_selected_source_changed_during_final_step_completion() {
+    assert_final_source_change_rejected(SUM_TARGET, ProgressSubject::Step);
+}
+
 #[test]
 fn bounded_resolved_loop_audits_budget_stop_without_an_extra_model_call() {
     for provider in ["openai-compatible", "anthropic"] {

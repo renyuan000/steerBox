@@ -18,7 +18,27 @@ struct Arguments {
     config_path: String,
     request: ProviderRunRequest,
     run: BoundedReadOnlyRunConfig,
+    share_with_provider: Option<String>,
+    sha256: Vec<String>,
     credentials: CliCredentialResolver,
+}
+
+impl Arguments {
+    fn prepare(
+        self,
+        config: &RuntimeConfig,
+    ) -> Result<BoundedReadOnlyProviderRun, ProviderRunError> {
+        match self.share_with_provider {
+            Some(provider) => ForegroundProviderRun::prepare_source_readonly(
+                config,
+                self.request,
+                self.run,
+                &provider,
+                self.sha256,
+            ),
+            None => ForegroundProviderRun::prepare_readonly(config, self.request, self.run),
+        }
+    }
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static str> {
@@ -35,6 +55,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
     let mut workspace = None;
     let mut iterations = None;
     let mut paths = Vec::new();
+    let mut share_with_provider = None;
+    let mut sha256 = Vec::new();
     let mut credentials = None;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(INVALID)?;
@@ -56,12 +78,19 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
                 }
                 iterations = Some(count);
             }
-            "--path" if paths.len() < 256 => {
+            "--share-source-with" if share_with_provider.is_none() => {
+                if value.trim().is_empty() || value.starts_with("--") {
+                    return Err(INVALID);
+                }
+                share_with_provider = Some(value);
+            }
+            "--path" | "--source" if paths.len() < 256 => {
+                let source = flag == "--source";
                 let relative = PathBuf::from(&value);
                 let normalized: PathBuf = relative.components().collect();
                 if value.is_empty()
                     || value.starts_with("--")
-                    || !(value.ends_with(".md") || value.ends_with(".markdown"))
+                    || !(source || value.ends_with(".md") || value.ends_with(".markdown"))
                     || !relative
                         .components()
                         .all(|part| matches!(part, Component::Normal(_)))
@@ -69,6 +98,16 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
                     || paths.contains(&value)
                 {
                     return Err(INVALID);
+                }
+                if source {
+                    let digest = args.next().ok_or(INVALID)?;
+                    let hex = digest.strip_prefix("sha256:").ok_or(INVALID)?;
+                    if hex.len() != 64
+                        || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    {
+                        return Err(INVALID);
+                    }
+                    sha256.push(digest);
                 }
                 paths.push(value);
             }
@@ -78,7 +117,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
             _ => return Err(INVALID),
         }
     }
-    if paths.is_empty() {
+    if paths.is_empty()
+        || match share_with_provider {
+            Some(_) => sha256.len() != paths.len(),
+            None => !sha256.is_empty(),
+        }
+    {
         return Err(INVALID);
     }
     Ok(Arguments {
@@ -89,6 +133,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
             allowed_paths: paths,
             max_iterations: iterations.ok_or(INVALID)?,
         },
+        share_with_provider,
+        sha256,
         credentials: credentials.unwrap_or(CliCredentialResolver::Unconfigured),
     })
 }
@@ -96,18 +142,27 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
 /// Offline preparation only: no credential lookup, transport, store open or run.
 pub fn preflight(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>> {
     let args = parse(args)?;
-    let config = RuntimeConfig::load(args.config_path)?;
-    let prepared = ForegroundProviderRun::prepare_readonly(&config, args.request, args.run)?;
+    let scope = if args.share_with_provider.is_some() {
+        "source-readonly"
+    } else {
+        "readonly"
+    };
+    let config = RuntimeConfig::load(&args.config_path)?;
+    let prepared = args.prepare(&config)?;
     prepared.validate_runtime_paths(
         &config.events_path(),
         &config.model_calls_path(),
         Some(&config.state_path()),
     )?;
-    Ok("preflight=passed scope=readonly credentials=not_checked transport=not_checked history=not_checked".into())
+    Ok(format!("preflight=passed scope={scope} credentials=not_checked transport=not_checked history=not_checked"))
 }
 
 pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>> {
-    run_with(args, |prepared, credentials, events, calls| {
+    let args = parse(args)?;
+    if args.share_with_provider.is_some() {
+        return Err("source inspection is available only in preflight-readonly".into());
+    }
+    execute_prepared(args, |prepared, credentials, events, calls| {
         prepared.run_with_resolver(
             credentials,
             events,
@@ -120,8 +175,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>>
     })
 }
 
-fn run_with(
-    args: impl Iterator<Item = String>,
+fn execute_prepared(
+    args: Arguments,
     execute: impl FnOnce(
         BoundedReadOnlyProviderRun,
         CliCredentialResolver,
@@ -129,9 +184,9 @@ fn run_with(
         ModelCallStore,
     ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError>,
 ) -> Result<String, Box<dyn Error>> {
-    let args = parse(args)?;
-    let config = RuntimeConfig::load(args.config_path)?;
-    let prepared = ForegroundProviderRun::prepare_readonly(&config, args.request, args.run)?;
+    let config = RuntimeConfig::load(&args.config_path)?;
+    let credentials = args.credentials.clone();
+    let prepared = args.prepare(&config)?;
     let paths = prepared.validate_runtime_paths(
         &config.events_path(),
         &config.model_calls_path(),
@@ -140,7 +195,7 @@ fn run_with(
     let mut events = EventLog::open(config.events_path())?;
     let _writer = events.try_run_writer()?;
     let calls = ModelCallStore::open(config.model_calls_path())?;
-    let result = execute(prepared, args.credentials, events, calls);
+    let result = execute(prepared, credentials, events, calls);
     let outcome =
         crate::provider_cli::finish_with_projection(&config, result, || paths.revalidate())?;
     Ok(format!(
@@ -166,6 +221,18 @@ mod tests {
     use steerbox::http_transport::CredentialResolver;
     use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
     use steerbox::state_store::StateStore;
+
+    fn run_with(
+        args: impl Iterator<Item = String>,
+        execute: impl FnOnce(
+            BoundedReadOnlyProviderRun,
+            CliCredentialResolver,
+            EventLog,
+            ModelCallStore,
+        ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError>,
+    ) -> Result<String, Box<dyn Error>> {
+        execute_prepared(parse(args)?, execute)
+    }
 
     struct Fixture {
         _directory: tempfile::TempDir,
@@ -196,7 +263,7 @@ mod tests {
             }
         }
 
-        fn args(&self) -> std::vec::IntoIter<String> {
+        fn base_args(&self) -> Vec<String> {
             vec![
                 self.config.config_path().display().to_string(),
                 "project".into(),
@@ -210,10 +277,13 @@ mod tests {
                 self.workspace.display().to_string(),
                 "--max-iterations".into(),
                 "2".into(),
-                "--path".into(),
-                "README.md".into(),
             ]
-            .into_iter()
+        }
+
+        fn args(&self) -> std::vec::IntoIter<String> {
+            let mut args = self.base_args();
+            args.extend(["--path".into(), "README.md".into()]);
+            args.into_iter()
         }
     }
 
@@ -243,7 +313,14 @@ mod tests {
             }
         }
 
-        fn response(&self, anthropic: bool) -> TransportResponse {
+        fn response(&self, anthropic: bool, body: &str) -> TransportResponse {
+            if body.contains("source_files") {
+                assert!(!body.contains("UNSELECTED_BODY"));
+                assert_eq!(
+                    body.matches("SELECTED_BODY").count(),
+                    usize::from(self.responses.borrow().len() == 1)
+                );
+            }
             let content = self
                 .responses
                 .borrow_mut()
@@ -264,12 +341,12 @@ mod tests {
             &self,
             _: &str,
             _: Option<&str>,
-            _: &str,
+            body: &str,
             _: Duration,
             streaming: bool,
         ) -> Result<TransportResponse, TransportError> {
             assert!(!streaming);
-            Ok(self.response(false))
+            Ok(self.response(false, body))
         }
     }
 
@@ -278,13 +355,218 @@ mod tests {
             &self,
             _: &str,
             _: &AnthropicHeaders,
-            _: &str,
+            body: &str,
             _: Duration,
             streaming: bool,
         ) -> Result<TransportResponse, AnthropicTransportError> {
             assert!(!streaming);
-            Ok(self.response(true))
+            Ok(self.response(true, body))
         }
+    }
+
+    const MAIN_SHA: &str =
+        "sha256:536e506bb90914c243a12b397b9a998f85ae2cbd9ba02dfd03a9e155ca5ca0f4";
+
+    #[test]
+    fn source_cli_preserves_pairs_and_requires_exclusive_explicit_sharing() {
+        let fixture = Fixture::new("fixture");
+        let args = |flags: &[&str]| {
+            let mut args = fixture.base_args();
+            args.extend(flags.iter().copied().map(str::to_owned));
+            parse(args.into_iter())
+        };
+        let other = format!("sha256:{}", "a".repeat(64));
+        let parsed = args(&[
+            "--source",
+            "src/main.rs",
+            MAIN_SHA,
+            "--share-source-with",
+            "fixture",
+            "--source",
+            "src/lib.rs",
+            &other,
+        ])
+        .unwrap();
+        assert_eq!(parsed.request.model_id, "fixture-model");
+        assert_eq!(parsed.share_with_provider.as_deref(), Some("fixture"));
+        assert_eq!(parsed.run.allowed_paths, ["src/main.rs", "src/lib.rs"]);
+        assert_eq!(parsed.sha256, [MAIN_SHA, other.as_str()]);
+
+        let share = ["--share-source-with", "fixture"];
+        let source = ["--source", "src/main.rs", MAIN_SHA];
+        let markdown = ["--path", "README.md"];
+        let upper = format!("sha256:{}", "A".repeat(64));
+        for flags in [
+            share.to_vec(),
+            source.to_vec(),
+            [&share[..], &markdown].concat(),
+            [&share[..], &source, &markdown].concat(),
+            [&markdown[..], &source, &share].concat(),
+            [&share[..], &share, &source].concat(),
+            [&share[..], &source, &source].concat(),
+            [&share[..], &source[..2]].concat(),
+            [&share[..], &source[..2], &["sha256:private"]].concat(),
+            [&share[..], &source[..2], &[upper.as_str()]].concat(),
+            [&share[..], &["--source", "../private.rs", MAIN_SHA]].concat(),
+        ] {
+            assert_eq!(args(&flags).err(), Some(INVALID));
+        }
+    }
+
+    #[test]
+    fn source_cli_sends_only_the_verified_file_and_keeps_public_records_body_free() {
+        use sha2::{Digest, Sha256};
+        for provider in ["fixture", "anthropic"] {
+            for case in [
+                "ok",
+                "unlisted",
+                "wrong_digest",
+                "wrong_file",
+                "wrong_tool",
+                "extra",
+                "terminal",
+            ] {
+                let fixture = Fixture::new(provider);
+                let mut args = fixture.base_args();
+                args.extend(["--share-source-with".into(), provider.into()]);
+                for (path, body) in [("lib.rs", "SELECTED_BODY"), ("test.rs", "UNSELECTED_BODY")] {
+                    fs::write(fixture.workspace.join(path), body).unwrap();
+                    args.extend([
+                        "--source".into(),
+                        path.into(),
+                        format!("sha256:{:x}", Sha256::digest(body)),
+                    ]);
+                }
+                let mut response = json!({"decision":"continue_observation","summary":"SELECTED_BODY","action":{
+                    "schema_version":1,"action_id":"SELECTED_BODY","tool_id":"read_file","parameters":{"path":"lib.rs"},
+                    "path_scope":{"root":fixture.workspace,"allowed_paths":["lib.rs","test.rs"]},
+                    "verification":{"verifier_tool_id":"file_write_verification",
+                        "parameters":{"path":"lib.rs","expected_sha256":format!("sha256:{:x}",Sha256::digest("SELECTED_BODY"))}}
+                }});
+                match case {
+                    "ok" => (),
+                    "unlisted" => response["action"]["parameters"]["path"] = json!("other.rs"),
+                    "wrong_digest" => {
+                        response["action"]["verification"]["parameters"]["expected_sha256"] =
+                            json!(MAIN_SHA)
+                    }
+                    "wrong_file" => {
+                        response["action"]["verification"]["parameters"]["path"] = json!("test.rs")
+                    }
+                    "wrong_tool" => response["action"]["tool_id"] = json!("git_status"),
+                    "extra" => response["action"]["parameters"]["extra"] = json!(true),
+                    "terminal" => response["decision"] = json!("complete_loop"),
+                    _ => unreachable!(),
+                }
+                let result = run_with(args.into_iter(), |prepared, _, events, calls| {
+                    let transport = SyntheticTransport {
+                        responses: RefCell::new(VecDeque::from([
+                            response,
+                            json!({"decision":"complete_loop","summary":"SELECTED_BODY"}),
+                        ])),
+                    };
+                    let sink = StreamReporter::new(Vec::new());
+                    if provider == "anthropic" {
+                        prepared.run_with_anthropic_transport(transport, events, calls, sink)
+                    } else {
+                        prepared.run_with_transport(transport, events, calls, sink)
+                    }
+                });
+                let tools = steerbox::tool_call_store::ToolCallRecordStore::open(
+                    fixture.config.tool_calls_path(),
+                )
+                .unwrap()
+                .read_page(0, 10)
+                .unwrap();
+                if case == "ok" {
+                    assert!(result.unwrap().contains("iterations=2"));
+                    assert_eq!(tools.len(), 4);
+                    let records = ModelCallStore::open(fixture.config.model_calls_path())
+                        .unwrap()
+                        .read_all()
+                        .unwrap();
+                    assert_eq!(records.len(), 2);
+                    assert_eq!(records[0].verification_status, "passed");
+                } else {
+                    assert!(result.is_err(), "{case}");
+                    assert!(tools.is_empty(), "{case}");
+                }
+                for path in [
+                    fixture.config.events_path(),
+                    fixture.config.model_calls_path(),
+                    fixture.config.state_path(),
+                    fixture.config.tool_calls_path(),
+                ] {
+                    if path.exists() {
+                        let public = fs::read_to_string(path).unwrap();
+                        assert!(!public.contains("SELECTED_BODY"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn source_preflight_reports_scope_without_opening_stores() {
+        let fixture = Fixture::new("fixture");
+        fs::create_dir(fixture.workspace.join("src")).unwrap();
+        fs::write(fixture.workspace.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let args = fixture.base_args().into_iter();
+        let flags = [
+            "--share-source-with",
+            "fixture",
+            "--source",
+            "src/main.rs",
+            MAIN_SHA,
+        ];
+        assert_eq!(
+            preflight(args.chain(flags.into_iter().map(str::to_owned))).unwrap(),
+            "preflight=passed scope=source-readonly credentials=not_checked transport=not_checked history=not_checked"
+        );
+        assert!(!fixture.config.events_path().exists());
+        assert!(!fixture.config.model_calls_path().exists());
+    }
+
+    #[test]
+    fn source_preflight_rejects_mismatched_provider_version_and_unsafe_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let fixture = Fixture::new("fixture");
+        let path = fixture.workspace.join("main.rs");
+        fs::write(&path, "fn main() {}\n").unwrap();
+        let args = |provider: &str, name: &str| {
+            let mut args = fixture.base_args();
+            args.extend(
+                ["--share-source-with", provider, "--source", name, MAIN_SHA]
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+            args.into_iter()
+        };
+        assert!(preflight(args("fixture", "main.rs")).is_ok());
+        assert!(preflight(args("other", "main.rs")).is_err());
+        assert_eq!(
+            run(args("fixture", "main.rs")).unwrap_err().to_string(),
+            "source inspection is available only in preflight-readonly"
+        );
+        for name in [".hidden.rs", "main.txt"] {
+            fs::copy(&path, fixture.workspace.join(name)).unwrap();
+            assert!(preflight(args("fixture", name)).is_err());
+        }
+        symlink(&path, fixture.workspace.join("link.rs")).unwrap();
+        assert!(preflight(args("fixture", "link.rs")).is_err());
+        fs::write(&path, "fn main() { }\n").unwrap();
+        assert!(preflight(args("fixture", "main.rs")).is_err());
+        fs::write(&path, "fn main() {}\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(preflight(args("fixture", "main.rs")).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(preflight(args("fixture", "main.rs")).is_ok());
+        fs::hard_link(&path, fixture.workspace.join("alias.rs")).unwrap();
+        assert!(preflight(args("fixture", "main.rs")).is_err());
+        assert!(!fixture.config.events_path().exists());
+        assert!(!fixture.config.model_calls_path().exists());
+        assert!(!fixture.config.state_path().exists());
     }
 
     #[test]
