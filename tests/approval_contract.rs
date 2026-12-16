@@ -270,6 +270,78 @@ fn replay_grant(req: &ApprovalRequest, scope: ApprovalScope) -> [ApprovalRecord;
     [replay_snapshot(req, ApprovalStatus::Pending), approved]
 }
 
+fn fixed_build_request() -> ApprovalRequest {
+    let mut build = request("fixed-build");
+    build.created_at -= Duration::minutes(1);
+    build.tool_id = "build_empty_sum_v1".into();
+    build.capability = format!("empty-sum-build-v1:{}", "a".repeat(64));
+    build.data_class = "metadata_only".into();
+    build.summary = "build the fixed empty-sum fixture once".into();
+    build
+}
+
+#[test]
+fn generic_submit_cannot_register_a_fixed_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.jsonl");
+    let store = ApprovalStore::open(&path);
+    store
+        .submit(fixed_build_request())
+        .expect_err("reserved tool");
+    assert!(ApprovalStore::inspect(&path).unwrap().is_empty());
+}
+
+#[test]
+fn generic_resolve_cannot_decide_a_pending_fixed_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.jsonl");
+    let build = fixed_build_request();
+    let pending = replay_snapshot(&build, ApprovalStatus::Pending);
+    write_replay_snapshots(&path, std::slice::from_ref(&pending));
+    let before = std::fs::read(&path).unwrap();
+    let store = ApprovalStore::open(&path);
+    assert_eq!(store.read_all().unwrap(), [pending]);
+    for decision in [
+        ApprovalDecision::Approve(ApprovalScope::Once),
+        ApprovalDecision::Approve(ApprovalScope::Task),
+        ApprovalDecision::Approve(ApprovalScope::Session),
+        ApprovalDecision::Reject,
+    ] {
+        store
+            .resolve(&build.request_id, decision)
+            .expect_err("reserved tool");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn generic_consume_cannot_use_exact_or_reusable_fixed_build_grants() {
+    use steerbox::approval_contract::ApprovalError;
+
+    for scope in [
+        ApprovalScope::Once,
+        ApprovalScope::Task,
+        ApprovalScope::Session,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.jsonl");
+        let mut build = fixed_build_request();
+        let history = replay_grant(&build, scope);
+        write_replay_snapshots(&path, &history);
+        let before = std::fs::read(&path).unwrap();
+        let store = ApprovalStore::open(&path);
+        assert_eq!(store.read_all().unwrap(), [history[1].clone()]);
+        for id in ["fixed-build", "other-build"] {
+            build.request_id = id.into();
+            assert!(matches!(
+                store.consume(&build),
+                Ok(false) | Err(ApprovalError::Conflict | ApprovalError::InvalidRequest(_))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+}
+
 #[test]
 fn metadata_field_boundaries_are_part_of_the_approval() {
     let dir = tempfile::tempdir().unwrap();

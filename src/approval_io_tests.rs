@@ -79,6 +79,105 @@ impl Fixture {
     }
 }
 
+fn register_fixed_build(
+    fixture: &Fixture,
+    after_verification: impl FnOnce(),
+) -> Result<ApprovalRecord, ApprovalError> {
+    let raw_lines = fixture.before.iter().filter(|&&byte| byte == b'\n').count();
+    register_fixed_build_with_lines(fixture, raw_lines, after_verification)
+}
+
+fn register_fixed_build_with_lines(
+    fixture: &Fixture,
+    raw_lines: usize,
+    after_verification: impl FnOnce(),
+) -> Result<ApprovalRecord, ApprovalError> {
+    let guard = fixture.store.lock_state().unwrap();
+    let ledger = guard.parent.open_read().unwrap().unwrap();
+    let verified = ledger.metadata().unwrap();
+    assert_eq!(identity(&verified), fixture.identity);
+    let now = Utc::now();
+    let request = ApprovalRequest::at(
+        "synthetic-build:build:approval",
+        &fixture.request.project_id,
+        "synthetic-build",
+        "synthetic-build",
+        FIXED_BUILD_TOOL,
+        format!("empty-sum-build-v1:sha256:{}", "a".repeat(64)),
+        "metadata_only",
+        "Compile the fixed empty-sum verification inputs in isolation",
+        now,
+        now + FIXED_BUILD_TTL,
+    )
+    .unwrap();
+    assert!(!guard.records.contains_key(&request.request_id));
+    after_verification();
+    record_fixed_build(
+        &guard.parent,
+        &verified,
+        raw_lines,
+        &guard.records,
+        request,
+        None,
+    )
+}
+
+#[test]
+fn fixed_build_appends_one_pending_request_to_verified_ledger() {
+    let fixture = Fixture::approved_once();
+    let record = register_fixed_build(&fixture, || {}).unwrap();
+    assert_eq!(record.status, ApprovalStatus::Pending);
+    assert_eq!(record.request.tool_id, FIXED_BUILD_TOOL);
+    let mut expected = fixture.before.clone();
+    serde_json::to_writer(&mut expected, &record).unwrap();
+    expected.push(b'\n');
+    assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+    assert_eq!(
+        identity(&fs::metadata(&fixture.path).unwrap()),
+        fixture.identity
+    );
+}
+
+#[test]
+fn fixed_build_rejects_append_at_raw_line_limit() {
+    let fixture = Fixture::approved_once();
+    register_fixed_build_with_lines(&fixture, 10_000, || {}).unwrap_err();
+    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+}
+
+#[test]
+fn fixed_build_does_not_recreate_a_missing_verified_ledger() {
+    let fixture = Fixture::approved_once();
+    let moved = fixture.directory.join("original.jsonl");
+    register_fixed_build(&fixture, || {
+        fs::rename(&fixture.path, &moved).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(
+        fs::symlink_metadata(&fixture.path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(fs::read(moved).unwrap(), fixture.before);
+}
+
+#[test]
+fn fixed_build_rejects_a_byte_identical_replacement_without_writing_either_ledger() {
+    let fixture = Fixture::approved_once();
+    let moved = fixture.directory.join("original.jsonl");
+    register_fixed_build(&fixture, || {
+        fs::rename(&fixture.path, &moved).unwrap();
+        fs::copy(&moved, &fixture.path).unwrap();
+        assert_ne!(
+            fs::metadata(&fixture.path).unwrap().ino(),
+            fs::metadata(&moved).unwrap().ino()
+        );
+        assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+    })
+    .unwrap_err();
+    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+    assert_eq!(fs::read(moved).unwrap(), fixture.before);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
     PartialWrite,

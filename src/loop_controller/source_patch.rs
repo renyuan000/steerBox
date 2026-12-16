@@ -187,7 +187,7 @@ pub fn apply_scoped_once(
     publish_once(config, key, publication)
 }
 
-fn valid_key(key: &str) -> bool {
+pub(super) fn valid_key(key: &str) -> bool {
     (1..=64).contains(&key.len())
         && key
             .bytes()
@@ -209,7 +209,14 @@ pub fn verify_source(
     workspace: &Path,
     versions: Option<&BTreeMap<String, String>>,
 ) -> Option<serde_json::Value> {
-    let verified = verified_source_publication(config_path, key, workspace, versions, |_| true)?;
+    let verified = verified_source_publication(
+        config_path,
+        key,
+        workspace,
+        versions,
+        |_| true,
+        |publication, _| Some(publication),
+    )?;
     Some(
         json!({"status":"verified","bytes_verified":true,"tests_run":false,
         "loop_run_id":verified.loop_run_id,"task_run_id":verified.task_run_id,
@@ -233,14 +240,22 @@ pub(crate) struct VerifiedSourcePublication {
     pub(crate) source_set_sha256: Option<String>,
 }
 
-/// Bind a historical publication to the bytes observed during this check.
-pub(crate) fn verified_source_publication(
+pub(super) struct PinnedApprovalLedger<'a> {
+    pub(super) parent: &'a crate::audit_store::AuditParent,
+    pub(super) metadata: &'a std::fs::Metadata,
+    pub(super) raw_lines: usize,
+    pub(super) records: &'a BTreeMap<String, crate::approval_contract::ApprovalRecord>,
+}
+
+/// Bind history to the observed bytes, then finish under the same store locks.
+pub(super) fn verified_source_publication<T>(
     config_path: &Path,
     key: &str,
     workspace: &Path,
     versions: Option<&BTreeMap<String, String>>,
     check_inputs: impl FnOnce(&VerifiedSourcePublication) -> bool,
-) -> Option<VerifiedSourcePublication> {
+    finish: impl FnOnce(VerifiedSourcePublication, PinnedApprovalLedger<'_>) -> Option<T>,
+) -> Option<T> {
     use crate::audit_store::AuditParent;
     use crate::tool_executor::source_patch::{valid_target, validate_proposal_scope};
     use crate::workspace_read::{
@@ -266,10 +281,13 @@ pub(crate) fn verified_source_publication(
     let lock = open(lock_path)?;
     lock.try_lock().ok()?;
     let lock_meta = lock.metadata().ok()?;
-    let mut approvals = open(&config.approvals_path())?;
+    let approval_parent = AuditParent::open(&config.approvals_path(), false).ok()??;
+    let mut approvals = approval_parent.open_read().ok()??;
     let approval_meta = approvals.metadata().ok()?;
-    let (auth, verified) =
+    let history =
         crate::recovery_input::verified_publication(&config, key, &mut events, &mut approvals)?;
+    let auth = history.authorized;
+    let verified = history.verified;
     let path = auth.payload["path"].as_str()?;
     let after = auth.payload["after_sha256"].as_str()?;
     if auth.payload["workspace_root_hash"] != root || !valid_target(workspace, path) {
@@ -316,7 +334,15 @@ pub(crate) fn verified_source_publication(
     {
         return None;
     }
-    Some(publication)
+    finish(
+        publication,
+        PinnedApprovalLedger {
+            parent: &approval_parent,
+            metadata: &approval_meta,
+            raw_lines: history.raw_lines,
+            records: &history.approvals,
+        },
+    )
 }
 
 /// Both trusted digests must come from the operator, outside the patch document.

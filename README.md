@@ -176,6 +176,24 @@ steerbox dev verify-source "$config" fix-002 "$workspace" \
 文件改动后又恢复到相同字节也可能通过，不能据此判断最后写入者、模型贡献或期间是否发生过修改。
 缺少结构化回读结果的旧记录无法复验。事件日志或审批锁正被占用时，命令会拒绝本次检查。
 
+### 固定样例构建审批
+
+仅适用于 `empty-sum-v1` 已通过 `apply-source` 发布的注释版或参考修复版。沿用发布键和工作区，
+先检查预检返回的项目、发布事件、输入和配方，再使用其中的完整 `build_intent_sha256`。
+
+```bash
+steerbox dev preflight-empty-sum "$config" "$publication_key" "$workspace"
+steerbox dev request-empty-sum-build "$config" "$publication_key" "$workspace" check-001 "$build_intent_sha256"
+steerbox approval status "$config"
+# 仅在人工确认后执行。拒绝时将 approve-once 改为 reject。
+steerbox dev decide-empty-sum-build "$config" "$publication_key" "$workspace" check-001 "$build_intent_sha256" approve-once
+```
+
+验证键须与发布键不同，使用 1 至 64 个英文字母、数字、下划线或连字符。审批 ID 为
+`verify-check-001:build:approval`，有效期 15 分钟。重复登记不续期。若命令失败，先查询
+`approval status` 的 `effective_status` 并核对账本，尤其是写入或同步结果不确定时。
+本入口仅记录决定，不消费批准、不编译，也不授权或执行测试。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回

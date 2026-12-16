@@ -508,6 +508,335 @@ mod empty_sum_preflight {
         assert_eq!(approvals[0].status, ApprovalStatus::Consumed);
         assert_refused(&fixture);
     }
+
+    fn published_build() -> (Fixture, String) {
+        let (fixture, receipt) = publish(TARGET);
+        let intent = assert_ready(&fixture, &preflight(&fixture), &receipt);
+        (fixture, intent)
+    }
+
+    fn build_approval(
+        fixture: &Fixture,
+        workspace: &Path,
+        key: &str,
+        intent: &str,
+        decision: Option<&str>,
+    ) -> Option<Value> {
+        let mut project = snapshot(fixture.project.path());
+        let files = snapshot(workspace);
+        let command = if decision.is_some() {
+            "decide-empty-sum-build"
+        } else {
+            "request-empty-sum-build"
+        };
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .current_dir(fixture.project.path())
+            .args(["dev", command])
+            .arg(fixture.config.config_path())
+            .arg("sum-fix")
+            .arg(workspace.canonicalize().unwrap())
+            .args([key, intent])
+            .args(decision)
+            .output()
+            .unwrap();
+        assert_eq!(snapshot(workspace), files);
+        assert_no_body(&output.stdout);
+        assert_no_body(&output.stderr);
+        if !output.status.success() {
+            assert_eq!(snapshot(fixture.project.path()), project);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr).lines().next(),
+                Some("steerbox: fixed build approval refused; check approval status")
+            );
+            return None;
+        }
+
+        let path = fixture.config.approvals_path();
+        let ledger = fs::read(&path).unwrap();
+        let previous = project.insert(path, Some(ledger.clone())).unwrap().unwrap();
+        assert!(ledger.starts_with(&previous));
+        assert_no_body(&ledger);
+        assert_eq!(snapshot(fixture.project.path()), project);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["build_run"], false);
+        assert_eq!(result["tests_run"], false);
+        Some(result)
+    }
+
+    const BUILD_KEY: &str = "verify-sum";
+
+    fn request_build(fixture: &Fixture, intent: &str) -> Value {
+        let result = build_approval(fixture, fixture.workspace.path(), BUILD_KEY, intent, None)
+            .expect("register build approval");
+        assert_eq!(result["status"], "pending");
+        let id = result["approval_request_id"].as_str().unwrap();
+        assert!(!id.trim().is_empty());
+        let expires =
+            chrono::DateTime::parse_from_rfc3339(result["expires_at"].as_str().unwrap()).unwrap();
+        let records = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+        assert_eq!(records.len(), 2);
+        let pending = records.iter().find(|r| r.request.request_id == id).unwrap();
+        assert_eq!(pending.status, ApprovalStatus::Pending);
+        assert_eq!(pending.scope, None);
+        assert_eq!(pending.request.expires_at, expires);
+        assert!(records.iter().any(|r| r.status == ApprovalStatus::Consumed));
+        result
+    }
+
+    #[test]
+    fn build_registration_and_once_decision_are_idempotent_without_execution() {
+        let (fixture, intent) = published_build();
+        let root = fixture.workspace.path();
+        let path = fixture.config.approvals_path();
+        let first = request_build(&fixture, &intent);
+        let pending = fs::read(&path).unwrap();
+        let retry = request_build(&fixture, &intent);
+        for field in ["approval_request_id", "expires_at"] {
+            assert_eq!(retry[field], first[field]);
+        }
+        assert_eq!(fs::read(&path).unwrap(), pending);
+
+        let approve = || {
+            let result = build_approval(&fixture, root, BUILD_KEY, &intent, Some("approve-once"))
+                .expect("approve once");
+            assert_eq!(result["status"], "approved");
+            assert_eq!(result["scope"], "once");
+        };
+        approve();
+        let approved = fs::read(&path).unwrap();
+        approve();
+        assert_eq!(fs::read(&path).unwrap(), approved);
+        let records = ApprovalStore::inspect(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        let id = first["approval_request_id"].as_str().unwrap();
+        let build = records.iter().find(|r| r.request.request_id == id).unwrap();
+        assert_eq!(build.status, ApprovalStatus::Approved);
+        assert_eq!(build.scope, Some(ApprovalScope::Once));
+        assert!(records.iter().any(|r| r.status == ApprovalStatus::Consumed));
+    }
+
+    #[test]
+    fn build_decision_requires_registration_and_forbids_broad_grants() {
+        let (fixture, intent) = published_build();
+        let decide = |key, action| {
+            build_approval(
+                &fixture,
+                fixture.workspace.path(),
+                key,
+                &intent,
+                Some(action),
+            )
+        };
+        for action in ["approve-once", "reject"] {
+            assert!(decide(BUILD_KEY, action).is_none());
+        }
+        request_build(&fixture, &intent);
+        assert!(decide("other-verification", "approve-once").is_none());
+        for action in ["approve-task", "approve-session"] {
+            assert!(decide(BUILD_KEY, action).is_none());
+        }
+    }
+
+    #[test]
+    fn build_registration_and_decision_recheck_the_publication_and_workspace() {
+        let (fixture, intent) = published_build();
+        let (other, other_intent) = published_build();
+        assert_ne!(intent, other_intent);
+        let root = fixture.workspace.path();
+        request_build(&fixture, &intent);
+        for action in [None, Some("approve-once"), Some("reject")] {
+            assert!(build_approval(&fixture, root, BUILD_KEY, &other_intent, action).is_none());
+            assert!(
+                build_approval(&fixture, other.workspace.path(), BUILD_KEY, &intent, action)
+                    .is_none()
+            );
+        }
+        fs::write(root.join("checks.rs"), format!("{CHECKS}// changed\n")).unwrap();
+        assert!(build_approval(&fixture, root, BUILD_KEY, &intent, Some("approve-once")).is_none());
+    }
+
+    #[test]
+    fn rejected_build_cannot_be_reopened_or_approved() {
+        let (fixture, intent) = published_build();
+        let root = fixture.workspace.path();
+        let pending = request_build(&fixture, &intent);
+        let result = build_approval(&fixture, root, BUILD_KEY, &intent, Some("reject")).unwrap();
+        assert_eq!(result["status"], "rejected");
+        let path = fixture.config.approvals_path();
+        let rejected = fs::read(&path).unwrap();
+        let retry = build_approval(&fixture, root, BUILD_KEY, &intent, Some("reject")).unwrap();
+        assert_eq!(retry["status"], "rejected");
+        assert_eq!(fs::read(&path).unwrap(), rejected);
+        if let Some(retry) = build_approval(&fixture, root, BUILD_KEY, &intent, None) {
+            assert_eq!(retry["status"], "rejected");
+        }
+        assert!(build_approval(&fixture, root, BUILD_KEY, &intent, Some("approve-once")).is_none());
+        assert_eq!(fs::read(&path).unwrap(), rejected);
+        let records = ApprovalStore::inspect(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        let id = pending["approval_request_id"].as_str().unwrap();
+        let build = records.iter().find(|r| r.request.request_id == id).unwrap();
+        assert_eq!(build.status, ApprovalStatus::Rejected);
+        assert_eq!(build.scope, None);
+    }
+
+    #[test]
+    fn same_publication_supports_independent_build_decisions() {
+        let (fixture, intent) = published_build();
+        let root = fixture.workspace.path();
+        let path = fixture.config.approvals_path();
+        let second_key = "verify-sum-second";
+        let first = request_build(&fixture, &intent);
+        let second = build_approval(&fixture, root, second_key, &intent, None).unwrap();
+        assert_eq!(second["status"], "pending");
+        let first_id = first["approval_request_id"].as_str().unwrap();
+        let second_id = second["approval_request_id"].as_str().unwrap();
+        assert_ne!(first_id, second_id);
+
+        let approved =
+            build_approval(&fixture, root, BUILD_KEY, &intent, Some("approve-once")).unwrap();
+        assert_eq!(approved["status"], "approved");
+        assert_eq!(approved["scope"], "once");
+        let second_pending = ApprovalStore::open(&path).latest(second_id).unwrap();
+        assert_eq!(second_pending.status, ApprovalStatus::Pending);
+        assert_eq!(second_pending.scope, None);
+
+        let rejected = build_approval(&fixture, root, second_key, &intent, Some("reject")).unwrap();
+        assert_eq!(rejected["status"], "rejected");
+        let records = ApprovalStore::inspect(&path).unwrap();
+        assert_eq!(records.len(), 3);
+        let first = records
+            .iter()
+            .find(|r| r.request.request_id == first_id)
+            .unwrap();
+        let second = records
+            .iter()
+            .find(|r| r.request.request_id == second_id)
+            .unwrap();
+        assert_eq!(first.status, ApprovalStatus::Approved);
+        assert_eq!(first.scope, Some(ApprovalScope::Once));
+        assert_eq!(second.status, ApprovalStatus::Rejected);
+        assert_eq!(second.scope, None);
+        assert!(records.iter().any(|r| r.status == ApprovalStatus::Consumed));
+    }
+
+    #[test]
+    fn repeated_build_decision_rejects_invalid_resolved_at_without_appending() {
+        use chrono::{Duration, Utc};
+        use steerbox::approval_contract::ApprovalRecord;
+        for (action, status) in [("approve-once", "approved"), ("reject", "rejected")] {
+            let (fixture, intent) = published_build();
+            let root = fixture.workspace.path();
+            let path = fixture.config.approvals_path();
+            let pending = request_build(&fixture, &intent);
+            let prefix = fs::read_to_string(&path).unwrap();
+            let decide = || build_approval(&fixture, root, BUILD_KEY, &intent, Some(action));
+            assert_eq!(decide().unwrap()["status"], status);
+            let ledger = fs::read_to_string(&path).unwrap();
+            let mut record: ApprovalRecord =
+                serde_json::from_str(ledger.strip_prefix(&prefix).unwrap()).unwrap();
+            assert_eq!(pending["approval_request_id"], record.request.request_id);
+            let created = record.request.created_at;
+            let expires = record.request.expires_at;
+            let resolved = record.resolved_at.unwrap();
+            assert!(created <= resolved && resolved < expires);
+            let future = expires - Duration::minutes(1);
+            assert!(Utc::now() < future && future < expires);
+            for invalid in [created - Duration::seconds(1), expires, future] {
+                record.resolved_at = Some(invalid);
+                let forged = format!("{prefix}{}\n", serde_json::to_string(&record).unwrap());
+                fs::write(&path, &forged).unwrap();
+                assert!(decide().is_none(), "{action}: resolved_at={invalid}");
+                assert_eq!(fs::read(&path).unwrap(), forged.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn build_request_never_pushes_readable_history_over_the_replay_limit() {
+        let (fixture, intent) = published_build();
+        let path = fixture.config.approvals_path();
+        let original = fs::read_to_string(&path).unwrap();
+        // Replay permits identical consecutive snapshots. Pad only with legal JSON whitespace.
+        let last = original.lines().last().unwrap();
+        let mut padded = original.clone();
+        let limit = 4 * 1024 * 1024;
+        for _ in 0..4 {
+            padded.push_str(last);
+            let remaining = limit - 1 - padded.len();
+            let spaces = (1024 * 1024 - 1 - last.len()).min(remaining - 1);
+            padded.extend(std::iter::repeat_n(' ', spaces));
+            padded.push('\n');
+        }
+        assert_eq!(padded.len(), limit - 1);
+        fs::write(&path, &padded).unwrap();
+        assert!(preflight(&fixture).status.success());
+        assert!(
+            build_approval(&fixture, fixture.workspace.path(), BUILD_KEY, &intent, None).is_none()
+        );
+        assert_eq!(fs::read(&path).unwrap(), padded.as_bytes());
+        assert!(preflight(&fixture).status.success());
+    }
+
+    #[test]
+    fn build_approval_rejects_invalid_stored_times_without_appending() {
+        use chrono::{Duration, Utc};
+
+        let (fixture, intent) = published_build();
+        let root = fixture.workspace.path();
+        let pending = request_build(&fixture, &intent);
+        let id = pending["approval_request_id"].as_str().unwrap();
+        let path = fixture.config.approvals_path();
+        let original = fs::read_to_string(&path).unwrap();
+        let now = Utc::now();
+        let cases = [
+            (
+                "future",
+                now + Duration::hours(1),
+                now + Duration::minutes(75),
+            ),
+            (
+                "too long",
+                now - Duration::minutes(1),
+                now + Duration::hours(24),
+            ),
+            (
+                "expired",
+                now - Duration::minutes(30),
+                now - Duration::minutes(15),
+            ),
+        ];
+        for (case, created, expires) in cases {
+            assert!(expires > created, "{case}");
+            let mut forged = String::new();
+            let mut matched = 0;
+            for line in original.split_inclusive('\n') {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                if row["request"]["request_id"] == id {
+                    assert_eq!(row["status"], "pending");
+                    row["request"]["created_at"] = json!(created);
+                    row["request"]["expires_at"] = json!(expires);
+                    forged.push_str(&row.to_string());
+                    forged.push('\n');
+                    matched += 1;
+                } else {
+                    forged.push_str(line);
+                }
+            }
+            assert_eq!(matched, 1);
+            fs::write(&path, &forged).unwrap();
+            for action in [None, Some("approve-once"), Some("reject")] {
+                assert!(
+                    build_approval(&fixture, root, BUILD_KEY, &intent, action).is_none(),
+                    "{case}: {action:?}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), forged.as_bytes(), "{case}");
+            }
+        }
+    }
 }
 
 #[test]

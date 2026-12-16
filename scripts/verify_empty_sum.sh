@@ -151,6 +151,55 @@ verify_preflight() {
                      results: $results, publication: $publication}
         }
     ' <<<"$response" >/dev/null 2>&1 || fail preflight
+    printf 'sha256:%s\n' "${hash%% *}"
+}
+
+verify_build_approvals() {
+    local label=fixed run=$tmp/fixed config=$runtime/config.json
+    local ledger=$runtime/.steerbox/approvals.jsonl events=$runtime/.steerbox/events.jsonl
+    local intent events_hash decision key state scope ledger_hash
+    local -a args
+
+    events_hash=$(digest "$events") || fail build_approval_history
+    intent=$(verify_preflight "$label" "$run" "$fixed") || fail build_approval_preflight
+    for decision in reject approve-once; do
+        key="calibration-$decision"
+        state=rejected scope=null
+        if [[ $decision == approve-once ]]; then
+            state=approved scope='"once"'
+        fi
+        args=("$config" "$label" "$run" "$key" "$intent")
+        cli dev request-empty-sum-build "${args[@]}" </dev/null >"$tmp/first" 2>/dev/null || fail build_approval_request
+        ledger_hash=$(digest "$ledger") || fail build_approval_history
+        cli dev request-empty-sum-build "${args[@]}" </dev/null >"$tmp/retry" 2>/dev/null || fail build_approval_retry
+        [[ $(digest "$ledger") == "$ledger_hash" ]] || fail build_approval_retry
+        jq -es --arg id "verify-$key:build:approval" --arg intent "$intent" --slurpfile retry "$tmp/retry" '
+            length == 1 and . == $retry and (.[0] |
+                .approval_request_id == $id and .build_intent_sha256 == $intent
+                and .status == "pending" and has("scope") and .scope == null
+                and (.expires_at | type == "string" and length > 0)
+                and .build_run == false and .tests_authorized == false and .tests_run == false)
+        ' "$tmp/first" >/dev/null 2>&1 || fail build_approval_pending
+
+        cli dev decide-empty-sum-build "${args[@]}" "$decision" </dev/null 2>/dev/null |
+            jq -es --slurpfile pending "$tmp/first" --arg state "$state" --argjson scope "$scope" '
+                . == [($pending[0] | .status = $state | .scope = $scope)]
+            ' >/dev/null 2>&1 || fail build_approval_decision
+    done
+
+    cli approval status "$config" </dev/null 2>/dev/null |
+        jq -es '
+            length == 1 and (.[0] | type == "array" and length == 4
+                and ([.[] | select(.status == "consumed" and .tool_id == "edit_source")] | length == 2)
+                and ([.[] | select(.tool_id == "build_empty_sum_v1")
+                    | [.request_id, .status, .effective_status]] | sort) == [
+                    ["verify-calibration-approve-once:build:approval", "approved", "approved"],
+                    ["verify-calibration-reject:build:approval", "rejected", "rejected"]
+                ])
+        ' >/dev/null 2>&1 || fail build_approval_status
+    [[ $(digest "$events") == "$events_hash" ]] || fail build_approval_history
+    verify_inputs "$run" "$fixed"
+    printf 'empty_sum_build_approval=passed input=synthetic build_run=false tests_run=false\n'
 }
 
 run_case() {
@@ -166,7 +215,7 @@ run_case() {
         bash "$scripts/check_empty_sum_publication.sh" "$tmp/$label.receipt" \
             "$runtime/.steerbox/events.jsonl" "${runtime##*/}" "$label" \
             "sha256:$original" "sha256:$expected" || fail publication
-        verify_preflight "$label" "$run" "$expected"
+        verify_preflight "$label" "$run" "$expected" >/dev/null
     fi
     verify_inputs "$run" "$expected"
     build checks "$run/checks.rs" --test
@@ -233,3 +282,6 @@ run_case comment "$comment" defect
 run_case fixed "$fixed" fixed
 verify_inputs "$fixture" "$original"
 printf 'empty_sum_calibration=passed autonomous_deliveries=0\n'
+
+# All external builds and tests finish before the separate approval-only checks.
+verify_build_approvals

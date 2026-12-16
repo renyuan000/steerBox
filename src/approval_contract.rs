@@ -21,6 +21,9 @@ use thiserror::Error;
 #[path = "approval_io_tests.rs"]
 mod io_tests;
 
+pub(crate) const FIXED_BUILD_TOOL: &str = "build_empty_sum_v1";
+pub(crate) const FIXED_BUILD_TTL: chrono::Duration = chrono::Duration::minutes(15);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApprovalRequest {
     pub request_id: String,
@@ -257,6 +260,7 @@ impl ApprovalStore {
 
     pub fn submit(&self, request: ApprovalRequest) -> Result<ApprovalRecord, ApprovalError> {
         request.validate()?;
+        reject_reserved_tool(&request)?;
         let mut state = self.lock_state()?;
         self.ensure_initialized(&state)?;
         Self::submit_locked(&mut state, request)
@@ -292,7 +296,7 @@ impl ApprovalStore {
             .get(request_id)
             .cloned()
             .ok_or_else(|| ApprovalError::InvalidRequest("unknown request_id".into()))?;
-
+        reject_reserved_tool(&current.request)?;
         let now = Utc::now();
         match (&current.status, decision) {
             (ApprovalStatus::Pending | ApprovalStatus::Approved, ApprovalDecision::Approve(_))
@@ -347,6 +351,7 @@ impl ApprovalStore {
         notify_pending: impl FnOnce() -> Result<(), E>,
     ) -> Result<PolicyApproval, E> {
         request.validate()?;
+        reject_reserved_tool(&request)?;
         let mut state = self.lock_state()?;
         self.ensure_initialized(&state)?;
         if state
@@ -377,6 +382,7 @@ impl ApprovalStore {
         io: &mut impl ApprovalIo,
     ) -> Result<bool, ApprovalError> {
         request.validate()?;
+        reject_reserved_tool(request)?;
         let mut state = self.lock_state()?;
         self.ensure_initialized(&state)?;
         Self::consume_locked(&mut state, request, io)
@@ -512,6 +518,107 @@ impl ApprovalStore {
     }
 }
 
+fn reject_reserved_tool(request: &ApprovalRequest) -> Result<(), ApprovalError> {
+    if request.tool_id == FIXED_BUILD_TOOL {
+        return Err(ApprovalError::InvalidRequest(
+            "fixed build approval requires the dedicated operator command".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The caller holds the publication and approval locks and supplies the records
+/// decoded from the verified ledger. Append only to that ledger's inode.
+pub(crate) fn record_fixed_build(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: ApprovalRequest,
+    decision: Option<ApprovalDecision>,
+) -> Result<ApprovalRecord, ApprovalError> {
+    request.validate()?;
+    if request.tool_id != FIXED_BUILD_TOOL
+        || matches!(
+            decision,
+            Some(ApprovalDecision::Approve(
+                ApprovalScope::Task | ApprovalScope::Session
+            ))
+        )
+    {
+        return Err(ApprovalError::Conflict);
+    }
+    let now = Utc::now();
+    let existing = records.get(&request.request_id);
+    if let Some(current) = existing {
+        if !current.request.same_intent(&request)
+            || current.request.created_at > now
+            || current.resolved_at.is_some_and(|at| {
+                at < current.request.created_at || at >= current.request.expires_at || at > now
+            })
+            || current.request.expires_at - current.request.created_at != FIXED_BUILD_TTL
+            || matches!(
+                current.scope,
+                Some(ApprovalScope::Task | ApprovalScope::Session)
+            )
+        {
+            return Err(ApprovalError::Conflict);
+        }
+        if current.request.expires_at <= now {
+            return Err(ApprovalError::Terminal);
+        }
+    }
+    let record = match (existing, decision) {
+        (None, None) => ApprovalRecord::pending(request),
+        (None, Some(_)) => return Err(ApprovalError::InvalidRequest("unknown request_id".into())),
+        (Some(current), None)
+            if matches!(
+                current.status,
+                ApprovalStatus::Pending | ApprovalStatus::Approved
+            ) =>
+        {
+            return Ok(current.clone());
+        }
+        (Some(current), Some(decision)) if current.status == ApprovalStatus::Pending => {
+            let mut record = current.clone();
+            record.resolved_at = Some(now);
+            match decision {
+                ApprovalDecision::Approve(scope) => {
+                    record.status = ApprovalStatus::Approved;
+                    record.scope = Some(scope);
+                }
+                ApprovalDecision::Reject => record.status = ApprovalStatus::Rejected,
+            }
+            record
+        }
+        (Some(current), Some(ApprovalDecision::Approve(ApprovalScope::Once)))
+            if current.status == ApprovalStatus::Approved =>
+        {
+            return Ok(current.clone());
+        }
+        (Some(current), Some(ApprovalDecision::Reject))
+            if current.status == ApprovalStatus::Rejected =>
+        {
+            return Ok(current.clone());
+        }
+        _ => return Err(ApprovalError::Terminal),
+    };
+    let encoded = encoded_snapshot(&record)?;
+    if !crate::recovery_input::audit_append_fits(verified.len(), raw_lines, encoded.len()) {
+        return Err(ApprovalError::Conflict);
+    }
+    let mut file = parent.open_existing_append()?;
+    if crate::recovery_inspector::metadata_changed(verified, &file.metadata()?) {
+        return Err(ApprovalError::Conflict);
+    }
+    write_snapshot(parent, &mut file, &encoded, &mut FileApprovalIo)?;
+    let current = parent.open_read()?.ok_or(ApprovalError::Conflict)?;
+    if crate::recovery_inspector::metadata_changed(&file.metadata()?, &current.metadata()?) {
+        return Err(ApprovalError::Conflict);
+    }
+    Ok(record)
+}
+
 fn load_records(path: &Path) -> Result<BTreeMap<String, ApprovalRecord>, ApprovalError> {
     load_records_at(&approval_parent(path)?)
 }
@@ -594,12 +701,26 @@ fn append_snapshot_with_io(
     record: &ApprovalRecord,
     io: &mut impl ApprovalIo,
 ) -> Result<(), ApprovalError> {
+    let encoded = encoded_snapshot(record)?;
+    let mut file = parent.open_append()?;
+    write_snapshot(parent, &mut file, &encoded, io)
+}
+
+fn encoded_snapshot(record: &ApprovalRecord) -> Result<Vec<u8>, ApprovalError> {
     let mut encoded =
         serde_json::to_vec(record).map_err(|_| ApprovalError::InvalidJson { line: 0 })?;
     encoded.push(b'\n');
-    let mut file = parent.open_append()?;
-    io.write_line(&mut file, &encoded)?;
-    io.sync_file(&file)?;
+    Ok(encoded)
+}
+
+fn write_snapshot(
+    parent: &AuditParent,
+    file: &mut File,
+    encoded: &[u8],
+    io: &mut impl ApprovalIo,
+) -> Result<(), ApprovalError> {
+    io.write_line(file, encoded)?;
+    io.sync_file(file)?;
     io.sync_directory(parent)?;
     Ok(())
 }

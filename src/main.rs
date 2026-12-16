@@ -766,6 +766,37 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("loop"), Some("preflight-provider")) => {
             println!("{}", provider_cli::preflight(args)?);
         }
+        (Some("dev"), Some(mode @ ("request-empty-sum-build" | "decide-empty-sum-build"))) => {
+            use steerbox::approval_contract::{ApprovalDecision, ApprovalScope};
+
+            const INVALID: &str = "fixed build approval refused; check approval status";
+            let config = args.next().ok_or(INVALID)?;
+            let publication = args.next().ok_or(INVALID)?;
+            let workspace = args.next().ok_or(INVALID)?;
+            let verification = args.next().ok_or(INVALID)?;
+            let digest = args.next().ok_or(INVALID)?;
+            let decision = match (mode, args.next().as_deref()) {
+                ("request-empty-sum-build", None) => None,
+                ("decide-empty-sum-build", Some("approve-once")) => {
+                    Some(ApprovalDecision::Approve(ApprovalScope::Once))
+                }
+                ("decide-empty-sum-build", Some("reject")) => Some(ApprovalDecision::Reject),
+                _ => return Err(INVALID.into()),
+            };
+            if args.next().is_some() {
+                return Err(INVALID.into());
+            }
+            let result = steerbox::loop_controller::empty_sum::build_approval(
+                config.as_ref(),
+                &publication,
+                workspace.as_ref(),
+                &verification,
+                &digest,
+                decision,
+            )
+            .ok_or(INVALID)?;
+            println!("{result}");
+        }
         (Some("dev"), Some("preflight-empty-sum")) => {
             const INVALID: &str = "fixed source verification preflight refused";
             let config = args.next().ok_or(INVALID)?;
@@ -1382,6 +1413,8 @@ fn print_usage() {
     eprintln!(
         "  steerbox dev preflight-empty-sum <config.json> <publication-key> <absolute-workspace>"
     );
+    eprintln!("  steerbox dev request-empty-sum-build <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256>");
+    eprintln!("  steerbox dev decide-empty-sum-build <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256> <approve-once|reject>");
     eprintln!("  steerbox dev markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <path> <expected> <replacement> <auto|ask|approved>");
 }
 

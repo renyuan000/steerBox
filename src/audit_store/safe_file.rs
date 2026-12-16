@@ -216,6 +216,16 @@ impl AuditParent {
         Ok(file)
     }
 
+    /// Never recreate a ledger that disappeared after publication validation.
+    pub(crate) fn open_existing_append(&self) -> io::Result<File> {
+        let flags =
+            libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let file = open_at(&self.directory, &self.name, flags, 0)
+            .map_err(|error| io_error("existing ledger open", error))?;
+        validate_file(&file)?;
+        Ok(file)
+    }
+
     /// Open for in-place overwrite, but do not truncate before fd validation.
     pub(crate) fn open_write(&self) -> io::Result<File> {
         let flags =
@@ -400,6 +410,13 @@ impl AuditParent {
 
     pub(crate) fn open_append(&self) -> io::Result<File> {
         Err(io_error("file open", io::ErrorKind::Unsupported.into()))
+    }
+
+    pub(crate) fn open_existing_append(&self) -> io::Result<File> {
+        Err(io_error(
+            "existing ledger open",
+            io::ErrorKind::Unsupported.into(),
+        ))
     }
 
     pub(crate) fn open_write(&self) -> io::Result<File> {

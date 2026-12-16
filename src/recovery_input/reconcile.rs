@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) const RECORD_LIMIT: u32 = 10_000;
-const LINE_CAP: usize = 1024 * 1024;
+pub(super) const LINE_CAP: usize = 1024 * 1024;
 
 pub(super) struct Scan {
     pub(super) sources: Vec<SourceBoundary>,

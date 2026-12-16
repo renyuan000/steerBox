@@ -39,12 +39,13 @@ pub(crate) fn verified_publication(
     key: &str,
     events_file: &mut std::fs::File,
     approvals_file: &mut std::fs::File,
-) -> Option<(EventEnvelope, EventEnvelope)> {
+) -> Option<VerifiedPublicationHistory> {
     use crate::recovery_input::{io, reconcile, AUDIT_CAP, EVENT_CAP};
     let history = io::read_pinned(events_file, EVENT_CAP).ok()?;
     let ledger = io::read_pinned(approvals_file, AUDIT_CAP).ok()?;
     let events = reconcile::decode_events(&reconcile::lines(&history).ok()?).ok()?;
-    let approvals = reconcile::decode_approvals(&reconcile::lines(&ledger).ok()?).ok()?;
+    let approval_lines = reconcile::lines(&ledger).ok()?;
+    let approvals = reconcile::decode_approvals(&approval_lines).ok()?;
     let run = format!("loop-{key}");
     let goal_id = format!("goal-{key}");
     let task = format!("task-{key}");
@@ -105,7 +106,19 @@ pub(crate) fn verified_publication(
     if !check_history(&context, &events, None, Some(&approvals), &mut pending) || pending {
         return None;
     }
-    Some(((*auth).clone(), (*verified).clone()))
+    Some(VerifiedPublicationHistory {
+        authorized: (*auth).clone(),
+        verified: (*verified).clone(),
+        raw_lines: approval_lines.len(),
+        approvals,
+    })
+}
+
+pub(crate) struct VerifiedPublicationHistory {
+    pub(crate) authorized: EventEnvelope,
+    pub(crate) verified: EventEnvelope,
+    pub(crate) raw_lines: usize,
+    pub(crate) approvals: BTreeMap<String, ApprovalRecord>,
 }
 
 fn publication_identity_matches(
@@ -555,7 +568,7 @@ mod tests {
             )
         };
         assert!(verify("first").is_some());
-        let (_, verified) = verify("second").unwrap();
+        let verified = verify("second").unwrap().verified;
         assert_ne!(verified.event_id, verified.local_event_id());
         for (kind, field, value) in [
             ("loop_started", "aggregate_id", json!("loop-first")),

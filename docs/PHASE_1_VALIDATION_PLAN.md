@@ -109,6 +109,34 @@ bash scripts/verify_local_install.sh --committed --authorize-build once --author
 系统库和链接器仍依赖可信主机。隔离或工具检查失败即停止，不回退到宿主执行。
 校准只接受已知摘要的手写样例。进程外核对只证明固定输入的返回值，未提供任意模型候选的执行权限或进程组总资源配额。
 
+### 构建审批 CLI
+
+本项仅覆盖固定 `empty-sum-v1` 样例的注释版和参考修复版。先用 `dev preflight-empty-sum` 取得
+同一项目、父发布和工作区的 `build_intent_sha256`，再以指定的验证键提出构建审批请求并查询状态。
+
+```sh
+steerbox dev request-empty-sum-build "$config" "$publication_key" "$workspace" \
+  "$verification_key" "$build_intent_sha256"
+steerbox approval status "$config"
+```
+
+用相同参数提交一次人工决策。将下面的 `approve-once` 换成 `reject` 可拒绝该请求。
+再次运行 `approval status`，按请求 ID 核对结果。
+
+```sh
+steerbox dev decide-empty-sum-build "$config" "$publication_key" "$workspace" \
+  "$verification_key" "$build_intent_sha256" approve-once
+steerbox approval status "$config"
+```
+
+验收条件如下。安装脚本在外部校准完成后独立核对审批，成功标志为 `empty_sum_build_approval=passed`。
+
+- 请求与决策均复核项目、父发布、工作区和构建意图。更换固定输入或摘要须拒绝。未登记的验证键不能直接决定；同一父发布可用不同验证键分别登记、决定。
+- 登记与决定沿用复核时的事件锁和审批锁。账本消失不得创建，同路径换成相同字节的另一文件也不得追加。通用审批入口不能登记、决定或消费该工具的授权。
+- 新请求有效期为 15 分钟。同一 ID、同一意图的重复请求复用原请求和过期时间，同 ID 不同意图须拒绝。过期请求不得批准或因重提而刷新。
+- 分别在独立的合成请求中验证 `approve-once` 和 `reject`。查询结果应反映原请求的决策，构建审批保持未消费。
+- 本批仅记录构建审批请求及决策。验收须确认无构建或测试执行、无批准消费、无测试审批创建。
+
 ## 受控源码发布与对账
 
 本节验收[单文件及整组审批发布](../README.md#本地批准一次源码写入)和[只读复验](../README.md#只读复验已发布的源码)。
