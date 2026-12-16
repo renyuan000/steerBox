@@ -12,8 +12,11 @@ budgets, next step number, no-progress tracker, strategy and strategy revision.
 Capture does not change the loop, consume an approval, reset a counter or call a
 provider. The host must stop concurrent writers before capture and assessment.
 
-The record contains private task text, including the no-progress fingerprint
-(which can contain the original observation). It must not be used as model
+The record contains private task text. New model-action fingerprints use a
+domain-separated SHA-256 digest of length-prefixed model ID, goal ID and
+observation. Matching legacy fingerprints retain their repetition count on
+the next observation. Earlier records may still contain the original
+observation in plaintext. The record must not be used as model
 context or emitted in progress, Debug or error messages. It contains no provider
 configuration, credentials, endpoint, ApprovalStore or reusable authority.
 

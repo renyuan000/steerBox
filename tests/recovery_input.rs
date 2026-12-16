@@ -896,15 +896,21 @@ fn no_progress_rejection_preserves_consumed_budget_and_fingerprint() {
     assert_eq!(input.state().next_step_no(), 2);
     assert_eq!(input.state().no_progress().no_progress_steps, 2);
     assert_eq!(input.state().no_progress().same_action_repetitions, 2);
-    assert!(input
+    let fingerprint = input
         .state()
         .no_progress()
         .last_action_fingerprint
-        .as_ref()
-        .unwrap()
-        .contains("private observation"));
+        .as_deref()
+        .unwrap();
+    let hex = fingerprint.strip_prefix("sha256:").unwrap();
+    assert_eq!(hex.len(), 64);
+    assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert!(!fingerprint.contains("private observation"));
     let saved = dir.path().join("recovery.json");
     input.persist_new(&saved, &paths).unwrap();
+    assert!(!fs::read_to_string(&saved)
+        .unwrap()
+        .contains("private observation"));
     let loaded = RecoveryInput::load(&saved).unwrap();
     assert_eq!(input.state(), loaded.state());
     assert!(!format!("{loaded:?} {:?}", loaded.state()).contains("private observation"));

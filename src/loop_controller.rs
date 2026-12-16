@@ -425,8 +425,10 @@ impl<'a> WorkspaceEditActionRuntime<'a> {
     }
 }
 
+type CompletionCheck<'a> = dyn Fn() -> Result<(), ModelAdapterError> + 'a;
+
 enum ResolvedModelActionRuntime<'a> {
-    ReadOnly(&'a ModelActionRuntime<'a>),
+    ReadOnly(&'a ModelActionRuntime<'a>, &'a CompletionCheck<'a>),
     WorkspaceEdit(&'a WorkspaceEditActionRuntime<'a>),
     MarkdownDraft(&'a WorkspaceEditActionRuntime<'a>),
 }
@@ -1523,12 +1525,21 @@ impl ReadOnlyLoopController {
     }
 
     pub fn complete(&mut self) -> Result<LoopRun, LoopControllerError> {
+        self.complete_with_check(&|| Ok(()))
+    }
+
+    fn complete_with_check(
+        &mut self,
+        check: &CompletionCheck<'_>,
+    ) -> Result<LoopRun, LoopControllerError> {
         self.prepare_action()?;
         if let Some(plan) = &self.plan_execution {
             if plan.stage != PlanExecutionStage::Completed {
                 return Err(LoopControllerError::PlanNotCompleted(plan.stage));
             }
         }
+        // Pending commands and their progress callbacks must precede the final check.
+        check()?;
         let attempt_id = self
             .current_attempt_id()
             .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?
@@ -2300,7 +2311,7 @@ impl ReadOnlyLoopController {
             pack,
             route,
             step_id,
-            Some(ResolvedModelActionRuntime::ReadOnly(runtime)),
+            Some(ResolvedModelActionRuntime::ReadOnly(runtime, &|| Ok(()))),
             true,
         )
         .map(|outcome| outcome.decision)
@@ -2366,6 +2377,30 @@ impl ReadOnlyLoopController {
         runtime: &ModelActionRuntime<'_>,
         max_iterations: u32,
     ) -> Result<ResolvedModelLoopOutcome, LoopControllerError> {
+        self.run_resolved_model_loop_with_completion_check(
+            adapter,
+            request,
+            pack,
+            route,
+            runtime,
+            max_iterations,
+            &|| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_resolved_model_loop_with_completion_check<
+        A: ResolvedModelAdapter + ?Sized,
+    >(
+        &mut self,
+        adapter: &A,
+        request: ModelRequest,
+        pack: &ResolvedPromptPack,
+        route: &RouteDecision,
+        runtime: &ModelActionRuntime<'_>,
+        max_iterations: u32,
+        check: &CompletionCheck<'_>,
+    ) -> Result<ResolvedModelLoopOutcome, LoopControllerError> {
         validate_resolved_request_binding(&request, pack, &self.goal, &self.loop_run)?;
         if max_iterations == 0 {
             return Err(self.finish_resolved_iteration_limit(
@@ -2394,7 +2429,7 @@ impl ReadOnlyLoopController {
                 &current_pack,
                 route,
                 step_id.clone(),
-                Some(ResolvedModelActionRuntime::ReadOnly(runtime)),
+                Some(ResolvedModelActionRuntime::ReadOnly(runtime, check)),
                 true,
             ) {
                 Ok(outcome) => outcome,
@@ -2960,13 +2995,16 @@ impl ReadOnlyLoopController {
         if let Some(budget) = self.task_run.reported_token_budget.as_ref() {
             budget.check_send(&model_call_id)?;
         }
-        let action_fingerprint = format!(
-            "{}\n{}\n{}",
-            request.model_id, self.goal.goal_id, request.observation
-        );
-        let repeated_action = check_no_progress && self.next_step_no > 1;
         let mut next_progress = self.no_progress.clone();
-        if repeated_action && next_progress.observe(&action_fingerprint, false) {
+        if check_no_progress
+            && observe_model_action(
+                &mut next_progress,
+                &request.model_id,
+                &self.goal.goal_id,
+                &request.observation,
+            )
+            && self.next_step_no > 1
+        {
             self.no_progress = next_progress;
             self.append_model_event(
                 "no_progress_detected",
@@ -2985,9 +3023,6 @@ impl ReadOnlyLoopController {
                     BudgetKind::NoProgressSteps
                 },
             ));
-        }
-        if check_no_progress && !repeated_action {
-            next_progress.observe(&action_fingerprint, false);
         }
         let mut next_budget = self.budget.clone();
         if let Err(kind) = next_budget.consume_step() {
@@ -3283,7 +3318,7 @@ impl ReadOnlyLoopController {
         if let Some(action) = resolved.response.action.as_ref() {
             let mut workspace_verification_passed = false;
             let failure = match action_runtime {
-                Some(ResolvedModelActionRuntime::ReadOnly(runtime)) => match self
+                Some(ResolvedModelActionRuntime::ReadOnly(runtime, _)) => match self
                     .execute_model_action_with_audit(
                         runtime.registry,
                         runtime.gate,
@@ -3610,7 +3645,11 @@ impl ReadOnlyLoopController {
             None,
         )?;
         if complete_loop && decision == ModelDecision::CompleteLoop {
-            self.complete()?;
+            if let Some(ResolvedModelActionRuntime::ReadOnly(_, check)) = action_runtime {
+                self.complete_with_check(check)?;
+            } else {
+                self.complete()?;
+            }
         }
         Ok(ResolvedStepOutcome {
             decision,
@@ -3687,9 +3726,15 @@ impl ReadOnlyLoopController {
         let step_id = step_id.into();
         let observation = observation.into();
         let model_id = model_id.into();
-        let action_fingerprint = format!("{model_id}\n{}\n{observation}", self.goal.goal_id);
-        let repeated_action = check_no_progress && self.next_step_no > 1;
-        if repeated_action && self.no_progress.observe(&action_fingerprint, false) {
+        if check_no_progress
+            && observe_model_action(
+                &mut self.no_progress,
+                &model_id,
+                &self.goal.goal_id,
+                &observation,
+            )
+            && self.next_step_no > 1
+        {
             self.append_model_event(
                 "no_progress_detected",
                 &format!("{step_id}:no_progress"),
@@ -3707,9 +3752,6 @@ impl ReadOnlyLoopController {
                     BudgetKind::NoProgressSteps
                 },
             ));
-        }
-        if check_no_progress && !repeated_action {
-            self.no_progress.observe(&action_fingerprint, false);
         }
         let mut step = LoopStep::new(
             step_id.clone(),
@@ -6462,6 +6504,37 @@ fn model_call_failure_metadata(error: &ModelAdapterError) -> (&'static str, &'st
     }
 }
 
+fn observe_model_action(
+    tracker: &mut NoProgressTracker,
+    model_id: &str,
+    goal_id: &str,
+    observation: &str,
+) -> bool {
+    let mut hash = Sha256::new();
+    hash.update(b"steerbox:model-action:v1\0");
+    for field in [model_id, goal_id, observation] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    let fingerprint = format!("sha256:{:x}", hash.finalize());
+
+    // Upgrade a matching legacy key before observe so its repetition count survives.
+    if tracker
+        .last_action_fingerprint
+        .as_deref()
+        .is_some_and(|old| {
+            old.strip_prefix(model_id)
+                .and_then(|rest| rest.strip_prefix('\n'))
+                .and_then(|rest| rest.strip_prefix(goal_id))
+                .and_then(|rest| rest.strip_prefix('\n'))
+                == Some(observation)
+        })
+    {
+        tracker.last_action_fingerprint = Some(fingerprint.clone());
+    }
+    tracker.observe(fingerprint, false)
+}
+
 fn with_goal_risk_floor(mut features: TaskFeatures, goal_risk: RiskLevel) -> TaskFeatures {
     features.risk_level = match (features.risk_level, goal_risk) {
         (RiskLevel::Critical, _) | (_, RiskLevel::Critical) => RiskLevel::Critical,
@@ -6905,6 +6978,20 @@ fn markdown_verification_requires_an_explicit_empty_missing_list() {
             Err(MarkdownLinkFailure::InvalidEvidence)
         );
     }
+}
+
+#[test]
+fn legacy_action_fingerprint_keeps_repetition_limit_on_upgrade() {
+    let mut tracker = NoProgressTracker::new(3, 2);
+    assert!(!tracker.observe("model\ngoal\nfirst\nsecond", false));
+    assert!(observe_model_action(
+        &mut tracker,
+        "model",
+        "goal",
+        "first\nsecond"
+    ));
+    assert_eq!(tracker.same_action_repetitions, 2);
+    assert!(!tracker.last_action_fingerprint.unwrap().contains("first"));
 }
 
 #[cfg(all(test, unix))]

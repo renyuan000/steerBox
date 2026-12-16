@@ -4507,6 +4507,80 @@ fn provider_failure_audit_write_failure_is_fail_closed() {
 }
 
 #[test]
+fn legacy_repeat_keeps_consumed_budget_without_plaintext_observation() {
+    use steerbox::model_adapter::{LocalFixtureModelAdapter, ModelDecision};
+    use steerbox::recovery_input::RecoveryInputPaths;
+
+    let directory = TestDirectory::new();
+    let budget = LoopBudget::new(2, 0, 2, 1, 0, 3, 2, 1);
+    let mut controller = controller_with_budget(&directory, vec![".".into()], budget);
+    let adapter = LocalFixtureModelAdapter::new(ModelDecision::ContinueObservation, "continue");
+    let observation = "ordinary fixture observation";
+    controller
+        .run_model_step(&adapter, "logical-model", "step-1", observation)
+        .unwrap();
+    assert!(matches!(
+        controller.run_model_step(&adapter, "logical-model", "step-2", observation),
+        Err(LoopControllerError::BudgetExhausted(
+            BudgetKind::SameActionRepetitions
+        ))
+    ));
+    let paths = RecoveryInputPaths::events_only(directory.events());
+    let input = controller.capture_recovery_input(&paths).unwrap();
+    let tracker = input.state().no_progress();
+    assert_eq!(tracker.same_action_repetitions, 2);
+    let fingerprint = tracker.last_action_fingerprint.as_deref().unwrap();
+    assert!(fingerprint.starts_with("sha256:"));
+    assert!(!fingerprint.contains(observation));
+    assert_eq!(input.state().task_run().budget.steps_used, 2);
+    assert_eq!(input.state().task_run().budget.model_calls_used, 2);
+}
+
+#[test]
+fn resolved_repeat_preserves_budget_without_plaintext_observation_in_recovery() {
+    use steerbox::recovery_input::RecoveryInputPaths;
+
+    let directory = TestDirectory::new();
+    let paths = RecoveryInputPaths::events_only(directory.events());
+    let (pack, route) = resolved_fixture();
+    let transport = FakeTransport::valid();
+    let sends = transport.sends.clone();
+    let adapter = ProviderModelAdapter::new(
+        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+        None,
+    );
+    let budget = LoopBudget::new(2, 0, 2, 1, 0, 3, 2, 1);
+    let mut controller = controller_with_budget(&directory, vec![".".into()], budget)
+        .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+
+    for (step, count) in [("step-1", 1), ("step-2", 2)] {
+        let request = token_budget_request(&pack, step);
+        let result = controller.run_resolved_model_step(&adapter, request, &pack, &route, step);
+        if count == 1 {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(LoopControllerError::BudgetExhausted(
+                    BudgetKind::SameActionRepetitions
+                ))
+            ));
+        }
+        let input = controller.capture_recovery_input(&paths).unwrap();
+        let state = input.state();
+        let tracker = state.no_progress();
+        assert_eq!(tracker.no_progress_steps, count);
+        assert_eq!(tracker.same_action_repetitions, count);
+        let fingerprint = tracker.last_action_fingerprint.as_deref().unwrap();
+        assert!(!fingerprint.is_empty());
+        assert!(!fingerprint.contains(pack.observation()));
+        assert_eq!(state.task_run().budget.steps_used, 1);
+        assert_eq!(state.task_run().budget.model_calls_used, 1);
+    }
+    assert_eq!(sends.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn resolved_model_repeat_is_rejected_before_second_provider_call() {
     let directory = TestDirectory::new();
     let (pack, route) = resolved_fixture();
