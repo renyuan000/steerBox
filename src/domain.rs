@@ -1357,6 +1357,10 @@ pub enum SuccessRequirement {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Task {
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_attempt_id: Option<String>,
     pub project_id: String,
     pub goal_id: String,
     pub title: String,
@@ -1369,6 +1373,9 @@ pub struct Task {
     pub required_capabilities: Vec<String>,
     pub required_artifacts: Vec<String>,
     pub evidence_refs: Vec<String>,
+    // Preserve history across retries. Legacy snapshots lack an attempt boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt_evidence_start: Option<usize>,
     pub success_criteria: Vec<String>,
     pub verification_plan: Vec<String>,
     pub verification_passed: bool,
@@ -1386,6 +1393,8 @@ impl Task {
     ) -> Self {
         Self {
             task_id: task_id.into(),
+            task_run_id: None,
+            current_attempt_id: None,
             project_id: project_id.into(),
             goal_id: goal_id.into(),
             title: title.into(),
@@ -1398,6 +1407,7 @@ impl Task {
             required_capabilities: Vec::new(),
             required_artifacts: Vec::new(),
             evidence_refs: Vec::new(),
+            attempt_evidence_start: None,
             success_criteria: Vec::new(),
             verification_plan: Vec::new(),
             verification_passed: false,
@@ -1414,7 +1424,10 @@ impl Task {
 
     pub fn add_evidence_ref(&mut self, evidence_ref: impl Into<String>) {
         let evidence_ref = evidence_ref.into();
-        if !self.evidence_refs.contains(&evidence_ref) {
+        if !evidence_ref.trim().is_empty()
+            && evidence_ref.trim() == evidence_ref
+            && !self.evidence_refs.contains(&evidence_ref)
+        {
             self.evidence_refs.push(evidence_ref);
             self.object_version += 1;
         }
@@ -1445,7 +1458,10 @@ impl Task {
             if !self.verification_passed {
                 missing.push(SuccessRequirement::VerificationPassed);
             }
-            if self.evidence_refs.is_empty() {
+            let current = self
+                .attempt_evidence_start
+                .and_then(|start| self.evidence_refs.get(start..));
+            if !current.is_some_and(|refs| refs.iter().any(|id| !id.trim().is_empty())) {
                 missing.push(SuccessRequirement::EvidencePresent);
             }
             if self.policy_blocked {
@@ -1457,6 +1473,18 @@ impl Task {
             if !missing.is_empty() {
                 return Err(TaskTransitionError::SuccessPreconditionFailed { missing });
             }
+        }
+        if matches!(
+            (self.domain_state, next),
+            (TaskState::Failed, TaskState::Queued) | (_, TaskState::Running)
+        ) {
+            self.verification_passed = false;
+            self.attempt_finished = false;
+            self.attempt_evidence_start = Some(self.evidence_refs.len());
+        }
+        if next == TaskState::Queued {
+            self.current_attempt_id = None;
+            self.task_run_id = None;
         }
         self.domain_state = next;
         self.object_version += 1;

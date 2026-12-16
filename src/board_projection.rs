@@ -1,7 +1,7 @@
 use crate::domain::{EventEnvelope, Task, TaskState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -23,11 +23,14 @@ pub struct BoardProjection {
     tasks: BTreeMap<String, Task>,
 }
 
+type AttemptHistory<'a> = BTreeMap<String, BTreeSet<(&'a str, &'a str)>>;
+
 impl BoardProjection {
     pub fn rebuild(events: &[EventEnvelope]) -> Result<Self, BoardProjectionError> {
         let mut projection = Self::default();
+        let mut attempts = BTreeMap::new();
         for event in events {
-            projection.apply(event)?;
+            projection.apply(event, &mut attempts)?;
         }
         Ok(projection)
     }
@@ -40,10 +43,14 @@ impl BoardProjection {
         self.tasks.values()
     }
 
-    fn apply(&mut self, event: &EventEnvelope) -> Result<(), BoardProjectionError> {
+    fn apply<'a>(
+        &mut self,
+        event: &'a EventEnvelope,
+        attempts: &mut AttemptHistory<'a>,
+    ) -> Result<(), BoardProjectionError> {
         match event.event_type.as_str() {
             "task_created" => self.apply_task_created(event),
-            "task_state_changed" => self.apply_state_changed(event),
+            "task_state_changed" => self.apply_state_changed(event, attempts),
             "task_verification_passed" => self.apply_verification_passed(event),
             "task_evidence_added" => self.apply_evidence_added(event),
             "task_policy_blocked" => self.apply_policy_blocked(event),
@@ -70,7 +77,11 @@ impl BoardProjection {
         Ok(())
     }
 
-    fn apply_state_changed(&mut self, event: &EventEnvelope) -> Result<(), BoardProjectionError> {
+    fn apply_state_changed<'a>(
+        &mut self,
+        event: &'a EventEnvelope,
+        attempts: &mut AttemptHistory<'a>,
+    ) -> Result<(), BoardProjectionError> {
         self.validate_task_identity(event)?;
         let task = self.task_mut(event)?;
         let value = value_string(&event.payload, "state").ok_or_else(|| {
@@ -86,11 +97,47 @@ impl BoardProjection {
                 reason: error.to_string(),
             },
         )?;
+        let starting = state == TaskState::Running
+            && matches!(
+                task.domain_state,
+                TaskState::Queued | TaskState::WaitingHuman
+            );
+        if starting {
+            if task.domain_state == TaskState::WaitingHuman && task.task_run_id != event.task_run_id
+            {
+                return Err(invalid_attempt(event));
+            }
+            // Once a task uses attempt IDs, replays must not downgrade to unbound evidence.
+            let seen = attempts.entry(task.task_id.clone()).or_default();
+            match (event.task_run_id.as_deref(), event.attempt_id.as_deref()) {
+                (None, None) if seen.is_empty() => {}
+                (Some(run), Some(attempt))
+                    if !run.is_empty()
+                        && run.trim() == run
+                        && !attempt.is_empty()
+                        && attempt.trim() == attempt
+                        && seen.insert((run, attempt)) => {}
+                _ => return Err(invalid_attempt(event)),
+            }
+        } else if matches!(
+            task.domain_state,
+            TaskState::Running
+                | TaskState::Verifying
+                | TaskState::WaitingDependency
+                | TaskState::WaitingHuman
+        ) {
+            check_attempt(task, event)?;
+        }
         task.transition_to(state)
             .map_err(|error| BoardProjectionError::InvalidTransition {
                 event_id: event.event_id.clone(),
                 reason: error.to_string(),
-            })
+            })?;
+        if starting {
+            task.task_run_id.clone_from(&event.task_run_id);
+            task.current_attempt_id.clone_from(&event.attempt_id);
+        }
+        Ok(())
     }
 
     fn apply_verification_passed(
@@ -98,7 +145,9 @@ impl BoardProjection {
         event: &EventEnvelope,
     ) -> Result<(), BoardProjectionError> {
         self.validate_task_identity(event)?;
-        self.task_mut(event)?.record_verification_passed();
+        let task = self.task_mut(event)?;
+        check_attempt(task, event)?;
+        task.record_verification_passed();
         Ok(())
     }
 
@@ -109,7 +158,9 @@ impl BoardProjection {
             "evidence_ref",
             value_string(&event.payload, "evidence_ref"),
         )?;
-        self.task_mut(event)?.add_evidence_ref(evidence);
+        let task = self.task_mut(event)?;
+        check_attempt(task, event)?;
+        task.add_evidence_ref(evidence);
         Ok(())
     }
 
@@ -123,7 +174,9 @@ impl BoardProjection {
                 event_id: event.event_id.clone(),
                 field: "blocked".into(),
             })?;
-        self.task_mut(event)?.set_policy_blocked(blocked);
+        let task = self.task_mut(event)?;
+        check_attempt(task, event)?;
+        task.set_policy_blocked(blocked);
         Ok(())
     }
 
@@ -138,7 +191,9 @@ impl BoardProjection {
             });
         }
         self.validate_task_identity(event)?;
-        self.task_mut(event)?.finish_attempt();
+        let task = self.task_mut(event)?;
+        check_attempt(task, event)?;
+        task.finish_attempt();
         Ok(())
     }
 
@@ -180,6 +235,21 @@ impl BoardProjection {
                 reason: "task event precedes task_created".into(),
             })
     }
+}
+
+fn invalid_attempt(event: &EventEnvelope) -> BoardProjectionError {
+    BoardProjectionError::InvalidField {
+        event_id: event.event_id.clone(),
+        field: "attempt_id".into(),
+        reason: "missing, reused or inconsistent task run and attempt identity".into(),
+    }
+}
+
+fn check_attempt(task: &Task, event: &EventEnvelope) -> Result<(), BoardProjectionError> {
+    if task.task_run_id != event.task_run_id || task.current_attempt_id != event.attempt_id {
+        return Err(invalid_attempt(event));
+    }
+    Ok(())
 }
 
 fn task_id(event: &EventEnvelope) -> String {

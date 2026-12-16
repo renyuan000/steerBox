@@ -447,6 +447,137 @@ fn task_state_machine_accepts_contract_transitions_and_rejects_invalid_ones() {
 }
 
 #[test]
+fn requeued_task_requires_fresh_success_evidence_and_keeps_policy_block() {
+    use steerbox::domain::{SuccessRequirement::*, TaskTransitionError::SuccessPreconditionFailed};
+    use TaskState::{Failed, Queued, Ready, Running, Succeeded, Verifying};
+
+    let mut task = Task::new("task-retry", "project-1", "goal-1", "Retry fixture");
+    for state in [Ready, Queued, Running, Verifying] {
+        task.transition_to(state).unwrap();
+    }
+    task.record_verification_passed();
+    task.add_evidence_ref("evidence-1");
+    task.finish_attempt();
+    task.set_policy_blocked(true);
+    task.transition_to(Failed).unwrap();
+    task.transition_to(Queued).unwrap();
+    assert!(!task.verification_passed);
+    assert!(!task.attempt_finished);
+    assert!(task.policy_blocked);
+    assert_eq!(task.evidence_refs, ["evidence-1"]);
+
+    task.transition_to(Running).unwrap();
+    task.transition_to(Verifying).unwrap();
+    let assert_missing = |task: &mut Task, missing| {
+        assert_eq!(
+            task.transition_to(Succeeded),
+            Err(SuccessPreconditionFailed { missing })
+        );
+        assert_eq!(task.domain_state, Verifying);
+    };
+    assert_missing(
+        &mut task,
+        vec![
+            VerificationPassed,
+            EvidencePresent,
+            PolicyClear,
+            AttemptFinished,
+        ],
+    );
+    task.record_verification_passed();
+    task.finish_attempt();
+    assert_missing(&mut task, vec![EvidencePresent, PolicyClear]);
+    for invalid in ["evidence-1", "", " \t "] {
+        let mut retry = task.clone();
+        retry.set_policy_blocked(false);
+        retry.add_evidence_ref(invalid);
+        assert_missing(&mut retry, vec![EvidencePresent]);
+    }
+
+    task.add_evidence_ref("evidence-2");
+    assert_missing(&mut task, vec![PolicyClear]);
+    task.set_policy_blocked(false);
+    task.transition_to(Succeeded).unwrap();
+    assert_eq!(task.domain_state, Succeeded);
+    assert_eq!(task.evidence_refs, ["evidence-1", "evidence-2"]);
+}
+
+#[test]
+fn task_snapshot_preserves_attempt_boundary_and_legacy_evidence_cannot_prove_success() {
+    use steerbox::domain::{SuccessRequirement::EvidencePresent, TaskTransitionError};
+    use TaskState::{Failed, Queued, Ready, Running, Succeeded, Verifying};
+
+    let mut task = Task::new("task-snapshot", "project-1", "goal-1", "Retry fixture");
+    for state in [Ready, Queued, Running] {
+        task.transition_to(state).unwrap();
+    }
+    task.add_evidence_ref("previous");
+    for state in [Failed, Queued, Running, Verifying] {
+        task.transition_to(state).unwrap();
+    }
+    task.record_verification_passed();
+    task.add_evidence_ref("current");
+    task.finish_attempt();
+
+    let mut snapshot = serde_json::to_value(&task).unwrap();
+    assert_eq!(snapshot["attempt_evidence_start"], 1);
+    let mut restored: Task = serde_json::from_value(snapshot.clone()).unwrap();
+    assert_eq!(restored, task);
+    restored.transition_to(Succeeded).unwrap();
+
+    snapshot
+        .as_object_mut()
+        .unwrap()
+        .remove("attempt_evidence_start");
+    let mut legacy: Task = serde_json::from_value(snapshot).unwrap();
+    assert_eq!(legacy.evidence_refs, ["previous", "current"]);
+    let before = legacy.clone();
+    assert_eq!(
+        legacy.transition_to(Succeeded),
+        Err(TaskTransitionError::SuccessPreconditionFailed {
+            missing: vec![EvidencePresent],
+        })
+    );
+    assert_eq!(legacy, before);
+}
+
+#[test]
+fn queued_task_signals_do_not_count_toward_the_running_attempt() {
+    use steerbox::domain::{SuccessRequirement::*, TaskTransitionError};
+    use TaskState::{Queued, Ready, Running, Succeeded, Verifying};
+
+    let mut task = Task::new("task-queued", "project-1", "goal-1", "Queued fixture");
+    task.transition_to(Ready).unwrap();
+    task.transition_to(Queued).unwrap();
+    task.record_verification_passed();
+    task.add_evidence_ref("queued");
+    task.finish_attempt();
+    task.transition_to(Running).unwrap();
+    assert!(!task.verification_passed);
+    assert!(!task.attempt_finished);
+    assert_eq!(task.evidence_refs, ["queued"]);
+
+    let before = task.clone();
+    assert_eq!(
+        task.transition_to(Succeeded),
+        Err(TaskTransitionError::Illegal {
+            from: Running,
+            to: Succeeded,
+        })
+    );
+    assert_eq!(task, before);
+    task.transition_to(Verifying).unwrap();
+    let before = task.clone();
+    assert_eq!(
+        task.transition_to(Succeeded),
+        Err(TaskTransitionError::SuccessPreconditionFailed {
+            missing: vec![VerificationPassed, EvidencePresent, AttemptFinished],
+        })
+    );
+    assert_eq!(task, before);
+}
+
+#[test]
 fn board_column_maps_attention_states_separately_from_done() {
     let mut blocked = Task::new("task-2", "project-1", "goal-1", "Blocked fixture");
     blocked.transition_to(TaskState::Ready).unwrap();
