@@ -1,8 +1,9 @@
-//! Shared preparation for a single host-selected source version.
+//! Review one replacement against host-selected source versions.
 
 use super::{read_authorized_source, MAX_OUTPUT_BYTES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use thiserror::Error;
@@ -58,6 +59,13 @@ pub struct SourceProposal {
     #[serde(flatten)]
     preview: SourcePreview,
     patch: Patch,
+}
+
+#[derive(Serialize)]
+pub struct ScopedProposal {
+    path: String,
+    #[serde(flatten)]
+    proposal: SourceProposal,
 }
 
 fn reviewable(text: &str) -> bool {
@@ -117,6 +125,56 @@ pub fn review(
     digest: &str,
     input: impl Read,
 ) -> Result<SourceProposal, PreviewError> {
+    let change = parse_change(input)?;
+    if change.path != relative {
+        return Err(PreviewError::Input);
+    }
+    if !valid_target(workspace, relative) {
+        return Err(PreviewError::Source);
+    }
+    let source = read_authorized_source(&workspace.join(relative), digest)
+        .map_err(|_| PreviewError::Source)?;
+    review_change(change, digest, source)
+}
+
+/// Offline review against a caller-supplied set of exact file versions.
+/// Only caller paths are opened, after checking the proposed target is a member.
+pub fn review_scoped(
+    workspace: &Path,
+    versions: &BTreeMap<String, String>,
+    input: impl Read,
+) -> Result<ScopedProposal, PreviewError> {
+    if !(1..=8).contains(&versions.len())
+        || versions
+            .keys()
+            .any(|path| !valid_target(workspace, path) || !reviewable(path))
+    {
+        return Err(PreviewError::Source);
+    }
+    let change = parse_change(input)?;
+    let (path, digest) = versions
+        .get_key_value(&change.path)
+        .ok_or(PreviewError::Input)?;
+    let mut selected = None;
+    let mut total = 0;
+    for (file, version) in versions {
+        let source = read_authorized_source(&workspace.join(file), version)
+            .map_err(|_| PreviewError::Source)?;
+        total += source.len();
+        if total > 32 * 1024 {
+            return Err(PreviewError::Source);
+        }
+        if file == path {
+            selected = Some(source);
+        }
+    }
+    Ok(ScopedProposal {
+        path: path.clone(),
+        proposal: review_change(change, digest, selected.ok_or(PreviewError::Source)?)?,
+    })
+}
+
+fn parse_change(input: impl Read) -> Result<ProposedChange, PreviewError> {
     let proposal: Proposal = crate::recovery_input::decode_strict(&read_input(input)?)
         .map_err(|_| PreviewError::Input)?;
     let action = proposal.action;
@@ -126,25 +184,32 @@ pub fn review(
         || action.validate().is_err()
         || action.tool_id != "propose_source_patch"
         || action.path_scope.root != "/workspace"
-        || action.path_scope.allowed_paths != [relative]
         || action.verification.verifier_tool_id != "preview_source"
-        || action.verification.parameters != serde_json::json!({"path": relative})
     {
         return Err(PreviewError::Input);
     }
     let change: ProposedChange =
         serde_json::from_value(action.parameters).map_err(|_| PreviewError::Input)?;
-    if change.path != relative || !reviewable(&change.expected) || !reviewable(&change.replacement)
+    if action.path_scope.allowed_paths != [change.path.as_str()]
+        || action.verification.parameters != serde_json::json!({"path": change.path})
+        || !reviewable(&change.expected)
+        || !reviewable(&change.replacement)
     {
         return Err(PreviewError::Input);
     }
+    Ok(change)
+}
+
+fn review_change(
+    change: ProposedChange,
+    digest: &str,
+    source: String,
+) -> Result<SourceProposal, PreviewError> {
     let patch = Patch {
         expected: change.expected,
         replacement: change.replacement,
     };
-    let bytes = serde_json::to_vec(&patch).map_err(|_| PreviewError::Input)?;
-    let mut preview = preview(workspace, relative, digest, bytes.as_slice())?;
-    preview.status = "proposed";
+    let preview = prepare_change(source, &patch)?.summary("proposed", digest);
     Ok(SourceProposal { preview, patch })
 }
 
@@ -157,14 +222,7 @@ pub fn preview(
     input: impl Read,
 ) -> Result<SourcePreview, PreviewError> {
     let patch = prepare(workspace, relative, digest, input)?;
-    Ok(SourcePreview {
-        status: "preview",
-        before_sha256: digest.to_owned(),
-        after_sha256: patch.after_sha256,
-        start_line: patch.start_line,
-        written: false,
-        tests_run: false,
-    })
+    Ok(patch.summary("preview", digest))
 }
 
 pub(crate) struct PreparedPatch {
@@ -172,6 +230,19 @@ pub(crate) struct PreparedPatch {
     pub candidate: String,
     pub after_sha256: String,
     start_line: usize,
+}
+
+impl PreparedPatch {
+    fn summary(self, status: &'static str, digest: &str) -> SourcePreview {
+        SourcePreview {
+            status,
+            before_sha256: digest.to_owned(),
+            after_sha256: self.after_sha256,
+            start_line: self.start_line,
+            written: false,
+            tests_run: false,
+        }
+    }
 }
 
 pub(crate) fn valid_target(workspace: &Path, relative: &str) -> bool {
@@ -212,6 +283,10 @@ pub(crate) fn prepare(
     let patch: Patch = serde_json::from_slice(&bytes).map_err(|_| PreviewError::Input)?;
     let source = read_authorized_source(&workspace.join(relative), digest)
         .map_err(|_| PreviewError::Source)?;
+    prepare_change(source, &patch)
+}
+
+fn prepare_change(source: String, patch: &Patch) -> Result<PreparedPatch, PreviewError> {
     let (candidate, start_line) = splice(&source, &patch.expected, &patch.replacement)?;
     Ok(PreparedPatch {
         after_sha256: format!("sha256:{:x}", Sha256::digest(candidate.as_bytes())),

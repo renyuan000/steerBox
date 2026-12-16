@@ -73,6 +73,19 @@ steerbox dev review-source "$workspace" src/totals.rs "sha256:${before%% *}" < r
 成功时返回 `status=proposed`、前后摘要、起始行、`written=false`、`tests_run=false` 和 **含源码正文的 `patch`**，请勿将输出写入公共日志。
 命令不联系供应商，不能核实模型身份、生成是否截断或费用。提案不代表批准，更不代表修复成功。
 
+若决策基于多个文件，可对同一份原始决策检查整组版本。下例仍用固定样例，允许提案从两个文件中选一个。
+
+```bash
+lib_before=$(sha256sum <"$workspace/src/lib.rs")
+steerbox dev review-source-set "$workspace" \
+    --source src/lib.rs "sha256:${lib_before%% *}" \
+    --source src/totals.rs "sha256:${before%% *}" < response.json
+```
+
+列出 1 至 8 个不同路径，原文合计不超过 32 KiB。使用决策所依据的版本摘要。即使只改一个文件，
+其余文件缺失或版本不符也会拒绝。成功结果另含选中的 `path`，仍只返回一个补丁。文件逐个核对，
+没有锁定整个工作区。后续 `apply-source` 只核对单个目标，批准前须确认其余依据仍然有效。
+
 ### 本地批准一次源码写入
 
 仅限可信操作者在独占的 Unix 工作区使用。先备份原文件，或确认能从版本控制精确恢复。

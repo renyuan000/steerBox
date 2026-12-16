@@ -162,6 +162,29 @@ fi
 diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail 'rejected source review changed workspace'
 printf 'source_review=proposed edit_source=rejected workspace=unchanged tests_run=false\n'
 
+# Select the second source with the same decision, then invalidate only the first.
+cp -a -- "$tmp/preview" "$tmp/review-set"
+printf 'fn other() -> i32 { 3 }\n' >"$tmp/review-set/src/other.rs"
+other_digest=$(sha256sum <"$tmp/review-set/src/other.rs")
+review_set_args=(dev review-source-set "$tmp/review-set"
+    --source src/other.rs "sha256:${other_digest%% *}" --source src/value.rs "$source_before")
+cp -a -- "$tmp/review-set" "$tmp/review-set-before"
+cli "${review_set_args[@]}" <"$tmp/source-response.json" >"$tmp/proposal-set.json" 2>"$tmp/review-set.err"
+[[ ! -s $tmp/review-set.err ]] || fail 'unexpected source set review diagnostics'
+jq -es --slurpfile proposal "$tmp/proposal.json" '
+    . == [($proposal[0] + {path:"src/value.rs"})]
+' "$tmp/proposal-set.json" >/dev/null || fail 'unexpected source set proposal'
+diff -qr -- "$tmp/review-set-before" "$tmp/review-set" || fail 'source set review changed workspace'
+
+printf 'fn other() -> i32 { 4 }\n' >"$tmp/review-set/src/other.rs"
+cp -a -- "$tmp/review-set" "$tmp/review-set-stale"
+status=0
+cli "${review_set_args[@]}" <"$tmp/source-response.json" >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 && ! -s $tmp/out && -s $tmp/err ]] || fail 'source set review did not reject stale unselected source'
+[[ $(head -n 1 "$tmp/err") == 'steerbox: source path or version unavailable' ]] || fail 'wrong stale source rejection reason'
+diff -qr -- "$tmp/review-set-stale" "$tmp/review-set" || fail 'rejected source set review changed workspace'
+printf 'source_review_set=proposed stale_unselected=rejected workspace=unchanged tests_run=false\n'
+
 # The CLI requires the runtime to be a direct child of /temp/steerbox.
 mkdir -p /temp/steerbox
 runtime=$(mktemp -d /temp/steerbox/install-check-XXXXXXXX)

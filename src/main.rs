@@ -778,6 +778,30 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             )?;
             println!("{}", serde_json::to_string(&proposal)?);
         }
+        (Some("dev"), Some("review-source-set")) => {
+            const INVALID: &str = "invalid review-source-set arguments";
+            let workspace = args.next().ok_or(INVALID)?;
+            let mut versions = std::collections::BTreeMap::new();
+            while let Some(flag) = args.next() {
+                if flag != "--source" || versions.len() == 8 {
+                    return Err(INVALID.into());
+                }
+                let path = args.next().ok_or(INVALID)?;
+                let digest = args.next().ok_or(INVALID)?;
+                if versions.insert(path, digest).is_some() {
+                    return Err(INVALID.into());
+                }
+            }
+            if versions.is_empty() {
+                return Err(INVALID.into());
+            }
+            let proposal = steerbox::tool_executor::source_patch::review_scoped(
+                workspace.as_ref(),
+                &versions,
+                std::io::stdin().lock(),
+            )?;
+            println!("{}", serde_json::to_string(&proposal)?);
+        }
         (Some("dev"), Some("preview-source")) => {
             let arguments: Vec<_> = args.take(4).collect();
             let [workspace, relative, digest] = arguments.as_slice() else {
@@ -1267,6 +1291,7 @@ fn print_usage() {
     eprintln!("    For one post-write repair add --repair-loop <parent_loop> --repair-task <parent_task> --authorize-repair once with fresh run IDs and --authorize-source-sha256; excludes feedback and draft correction.");
     eprintln!("    Authorizes only this one-shot Markdown scope; no persistent approval, retries or automatic rollback.");
     eprintln!("  steerbox dev review-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < response.json");
+    eprintln!("  steerbox dev review-source-set <absolute-workspace> (--source <relative-path> <sha256:64lowerhex>)... < response.json");
     eprintln!("    Output contains source; keep it out of logs. A proposal is not approval.");
     eprintln!("  steerbox dev preview-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < patch.json");
     eprintln!("  steerbox dev apply-source <config.json> <run-key> <absolute-workspace> <relative-path> <before_sha256> --approve-once <after_sha256> < patch.json");
