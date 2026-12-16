@@ -592,6 +592,7 @@ fn prepare_sum_source(
     iterations: u32,
     proposal: bool,
 ) -> (BoundedReadOnlyProviderRun, Script) {
+    use std::os::unix::fs::PermissionsExt;
     fs::create_dir(fixture.workspace.join("src")).unwrap();
     fs::write(
         fixture.workspace.join(SUM_UNSELECTED_PATH),
@@ -599,6 +600,13 @@ fn prepare_sum_source(
     )
     .unwrap();
     fs::write(fixture.workspace.join(SUM_TARGET), SUM_SOURCE).unwrap();
+    for name in [SUM_TARGET, SUM_UNSELECTED_PATH] {
+        fs::set_permissions(
+            fixture.workspace.join(name),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     fs::write(
         fixture.workspace.join("src/excluded.rs"),
         SUM_EXCLUDED_SOURCE,
@@ -695,6 +703,110 @@ fn source_readonly_sends_only_the_selected_version_after_verified_read() {
             SUM_SOURCE.as_bytes()
         );
     }
+}
+
+#[test]
+fn source_readonly_verifier_rejects_a_hard_link_present_only_during_verification() {
+    assert_transient_source_change_rejected(true);
+}
+
+#[test]
+fn source_readonly_verifier_rejects_changed_bytes_even_when_restored_before_next_send() {
+    assert_transient_source_change_rejected(false);
+}
+
+fn assert_transient_source_change_rejected(hard_link: bool) {
+    use std::rc::Rc;
+
+    struct ChangeDuringVerification {
+        target: PathBuf,
+        alias: Option<PathBuf>,
+        starts: usize,
+        terminal: Rc<Cell<Option<ProgressStatus>>>,
+    }
+
+    impl ProgressSink for ChangeDuringVerification {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject != ProgressSubject::Tool {
+                return Ok(());
+            }
+            match event.status {
+                ProgressStatus::Started => {
+                    self.starts += 1;
+                    if self.starts == 2 {
+                        assert!(event.subject_id.ends_with(":file_write_verification"));
+                        if let Some(alias) = &self.alias {
+                            fs::hard_link(&self.target, alias)?;
+                        } else {
+                            fs::write(&self.target, "fn temporary() {}")?;
+                        }
+                    }
+                }
+                ProgressStatus::Completed | ProgressStatus::Failed if self.starts == 2 => {
+                    // Restore the scope before any outer source recheck can reject it.
+                    if let Some(alias) = &self.alias {
+                        fs::remove_file(alias)?;
+                    } else {
+                        fs::write(&self.target, SUM_SOURCE)?;
+                    }
+                    self.terminal.set(Some(event.status));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (prepared, script) = prepare_sum_source_readonly(&fixture, "openai-compatible", 2);
+    let terminal = Rc::new(Cell::new(None));
+    let result = prepared.run_with_transport(
+        &script,
+        fixture.events(),
+        fixture.calls(),
+        ChangeDuringVerification {
+            target: fixture.workspace.join(SUM_TARGET),
+            alias: hard_link.then(|| fixture.directory.path().join("temporary-alias.rs")),
+            starts: 0,
+            terminal: terminal.clone(),
+        },
+    );
+    assert_eq!(terminal.get(), Some(ProgressStatus::Failed));
+    assert!(result.is_err());
+    assert_eq!(script.calls.get(), 1);
+    assert!(!script.wires.borrow()[0].contains("values[0]"));
+    let calls = fixture.calls().read_all().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        (calls[0].input_tokens, calls[0].output_tokens),
+        (Some(3), Some(2))
+    );
+    assert_eq!(calls[0].tool_call_count, 2);
+    assert_eq!(calls[0].verification_status, "failed");
+    assert_eq!(calls[0].error_class.as_deref(), Some("verification_failed"));
+
+    let tools = fixture.tools();
+    let [read_start, read, verify_start, failed] = tools.as_slice() else {
+        panic!("expected exactly two tool calls with start and terminal records");
+    };
+    assert_eq!(read_start.status, "started");
+    assert_eq!(read_start.tool_call_id, read.tool_call_id);
+    assert_eq!(read.tool_id, "read_file");
+    assert_eq!(read.status, "completed");
+    assert_eq!(verify_start.status, "started");
+    assert_eq!(verify_start.tool_call_id, failed.tool_call_id);
+    assert_eq!(failed.tool_id, "file_write_verification");
+    assert_eq!(failed.status, "failed");
+    let events = fixture.events().read_all().unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "tool_call_failed"
+            && event.payload["tool_call_id"] == failed.tool_call_id));
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "model_action_verified"));
+    fixture.assert_projection(LoopStatus::Failed, &[("step-1", LoopStepStatus::Failed)]);
+    assert_private_sum_run(&fixture, &format!("{result:?}"), 1);
 }
 
 fn sum_proposal(path: &str) -> Value {

@@ -43,7 +43,8 @@ use crate::stream_reporter::{ProgressEvent, ProgressSink, ProgressStatus, Progre
 use crate::task_features::TaskFeatures;
 use crate::tool_call_store::{ToolCallRecordStore, ToolCallStoreError};
 use crate::tool_executor::{
-    ReadOnlyToolExecutor, ToolCallInput, ToolCallOutput, ToolExecutionError, WorkspaceToolExecutor,
+    ReadOnlyToolExecutor, StructuredToolAction, ToolCallInput, ToolCallOutput, ToolExecutionError,
+    VerificationBinding, WorkspaceToolExecutor,
 };
 use crate::tool_registry::ToolRegistry;
 use crate::user_command_inbox::{
@@ -4444,7 +4445,7 @@ impl ReadOnlyLoopController {
         input: ToolCallInput,
         step_id: impl Into<String>,
         progress: Option<(&mut WorkspaceActionProgress, bool)>,
-        expected_hash: Option<&str>,
+        binding: Option<VerificationBinding<'_>>,
     ) -> Result<ToolCallOutput, LoopControllerError> {
         let step_id = step_id.into();
         let recipe_ref = tool_recipe_ref(registry, &input.tool_id);
@@ -4468,12 +4469,8 @@ impl ReadOnlyLoopController {
         } else {
             None
         };
-        let output = match executor.execute_with_markdown_version(
-            registry,
-            workspace,
-            input.clone(),
-            expected_hash,
-        ) {
+        let execution = executor.execute_with_binding(registry, workspace, input.clone(), binding);
+        let output = match execution {
             Ok(output) => output,
             Err(error) => {
                 if progress.is_some() {
@@ -5030,7 +5027,7 @@ impl ReadOnlyLoopController {
             },
             format!("{step_id}:verification"),
             Some((progress, enforce_budget)),
-            Some(&expected_hash),
+            Some(VerificationBinding::Markdown(&expected_hash)),
         ) {
             Ok(output) => output,
             Err(error) => {
@@ -5192,13 +5189,23 @@ impl ReadOnlyLoopController {
                 verification_started: false,
             });
         }
-        if let Err(error) = executor.map_action(registry, workspace, action) {
-            return Err(ModelActionFailure {
+        let mapped = executor
+            .map_action(registry, workspace, action)
+            .map_err(|error| ModelActionFailure {
                 error: error.into(),
                 attempted_tool_calls: 0,
                 verification_started: false,
-            });
-        }
+            })?;
+        let binding = match &mapped {
+            StructuredToolAction::ReadFileVersion {
+                path,
+                expected_sha256,
+            } => Some(VerificationBinding::Source {
+                path,
+                digest: expected_sha256,
+            }),
+            _ => None,
+        };
         let step_id = step_id.into();
         if let Err(error) = self.append_model_event(
             "model_action_started",
@@ -5262,7 +5269,7 @@ impl ReadOnlyLoopController {
             },
             format!("{step_id}:verification"),
             Some((&mut progress, false)),
-            None,
+            binding,
         ) {
             Ok(output) => output,
             Err(error) => {
@@ -5841,7 +5848,7 @@ impl ReadOnlyLoopController {
                 self.loop_run.loop_run_id, self.goal_revision.revision
             ),
             Some((&mut progress, true)),
-            Some(&hash),
+            Some(VerificationBinding::Markdown(&hash)),
         )?;
         let stage = match check_markdown_links(&output.result) {
             Ok(()) => PlanExecutionStage::Completed,

@@ -107,6 +107,11 @@ pub enum ToolExecutionError {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ReadOnlyToolExecutor;
 
+pub(crate) enum VerificationBinding<'a> {
+    Markdown(&'a str),
+    Source { path: &'a str, digest: &'a str },
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WorkspaceToolExecutionError {
     #[error("tool is not registered: {0}")]
@@ -204,23 +209,26 @@ impl ReadOnlyToolExecutor {
         workspace: &Path,
         input: ToolCallInput,
     ) -> Result<ToolCallOutput, ToolExecutionError> {
-        self.execute_with_markdown_version(registry, workspace, input, None)
+        self.execute_with_binding(registry, workspace, input, None)
     }
 
-    pub(crate) fn execute_with_markdown_version(
+    pub(crate) fn execute_with_binding(
         &self,
         registry: &ToolRegistry,
         workspace: &Path,
         input: ToolCallInput,
-        expected_hash: Option<&str>,
+        binding: Option<VerificationBinding<'_>>,
     ) -> Result<ToolCallOutput, ToolExecutionError> {
         let profile = registry
             .get(&input.tool_id)
             .ok_or_else(|| ToolExecutionError::NotRegistered(input.tool_id.clone()))?;
         ensure_read_only_profile(profile)?;
-        if expected_hash.is_some() && profile.recipe_ref.as_deref() != Some("markdown-link-check") {
-            return Err(ToolExecutionError::InvalidArguments);
-        }
+        let expected_hash = match (&binding, profile.recipe_ref.as_deref()) {
+            (None, _)
+            | (Some(VerificationBinding::Source { .. }), Some("file-write-verification")) => None,
+            (Some(VerificationBinding::Markdown(hash)), Some("markdown-link-check")) => Some(*hash),
+            _ => return Err(ToolExecutionError::InvalidArguments),
+        };
         if !input.arguments.is_object() {
             return Err(ToolExecutionError::InvalidArguments);
         }
@@ -286,8 +294,19 @@ impl ReadOnlyToolExecutor {
             let relative_path = required_string(&input.arguments, "path")?;
             let expected_sha256 = required_string(&input.arguments, "expected_sha256")?;
             validate_sha256(&expected_sha256)?;
-            let path = resolve_workspace_path(workspace, &relative_path)?;
-            let actual_sha256 = hash_bounded_file(&path)?;
+            let actual_sha256 = if let Some(VerificationBinding::Source { path, digest }) = binding
+            {
+                if relative_path != path || expected_sha256 != digest {
+                    return Err(ToolExecutionError::InvalidArguments);
+                }
+                // Repeat the original bounded read after the verifier's start callback.
+                // Only a successful comparison can yield this digest; never expose new bytes.
+                read_versioned_source(workspace, path, digest)?;
+                digest.to_owned()
+            } else {
+                let path = resolve_workspace_path(workspace, &relative_path)?;
+                hash_bounded_file(&path)?
+            };
             let verified = actual_sha256 == expected_sha256;
             return Ok(ToolCallOutput {
                 summary: format!(
@@ -347,16 +366,7 @@ impl ReadOnlyToolExecutor {
             let digest = source_digest(&input.arguments)?;
             let relative_path = required_string(&input.arguments, "path")?;
             if let Some(digest) = digest {
-                let relative = Path::new(&relative_path);
-                if !relative
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_)))
-                    || relative_path.contains('\\')
-                    || relative_path.chars().any(char::is_control)
-                {
-                    return Err(ToolExecutionError::InvalidArguments);
-                }
-                let content = read_authorized_source(&workspace.join(relative), &digest)?;
+                let content = read_versioned_source(workspace, &relative_path, &digest)?;
                 return Ok(ToolCallOutput {
                     summary: "authorized source read".into(),
                     result: serde_json::json!({
@@ -622,6 +632,23 @@ fn resolve_workspace_path(workspace: &Path, relative: &str) -> Result<PathBuf, T
     }
 }
 
+fn read_versioned_source(
+    workspace: &Path,
+    path: &str,
+    digest: &str,
+) -> Result<String, ToolExecutionError> {
+    let relative = Path::new(path);
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return Err(ToolExecutionError::InvalidArguments);
+    }
+    read_authorized_source(&workspace.join(relative), digest)
+}
+
 fn source_digest(parameters: &Value) -> Result<Option<String>, ToolExecutionError> {
     if parameters.get("expected_sha256").is_none() {
         require_exact_keys(parameters, &["path"])?;
@@ -774,6 +801,48 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Captured
 mod tests {
     use super::read_bounded;
     use std::io::Cursor;
+
+    #[cfg(unix)]
+    #[test]
+    fn source_verification_requires_the_same_recipe_path_and_version() {
+        use super::{ReadOnlyToolExecutor, ToolCallInput, ToolRegistry, VerificationBinding};
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+        let registry = ToolRegistry::baseline().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let original = b"fn original() {}";
+        let changed = b"fn modified() {}";
+        let digest = format!("sha256:{:x}", Sha256::digest(original));
+        for name in ["a.rs", "b.rs"] {
+            let path = root.path().join(name);
+            std::fs::write(&path, original).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let verify = |tool: &str, path: &str, expected: &str| {
+            ReadOnlyToolExecutor.execute_with_binding(
+                &registry,
+                root.path(),
+                ToolCallInput {
+                    tool_id: tool.into(),
+                    arguments: serde_json::json!({"path":path,"expected_sha256":expected}),
+                },
+                Some(VerificationBinding::Source {
+                    path: "a.rs",
+                    digest: &digest,
+                }),
+            )
+        };
+        let verifier = "file_write_verification";
+        let output = verify(verifier, "a.rs", &digest).unwrap();
+        assert_eq!(output.result["actual_sha256"], digest);
+        assert!(output.result.get("content").is_none());
+        assert!(verify("read_file", "a.rs", &digest).is_err());
+        assert!(verify(verifier, "b.rs", &digest).is_err());
+        std::fs::write(root.path().join("a.rs"), changed).unwrap();
+        assert!(verify(verifier, "a.rs", &digest).is_err());
+        let newer = format!("sha256:{:x}", Sha256::digest(changed));
+        assert!(verify(verifier, "a.rs", &newer).is_err());
+    }
 
     #[test]
     fn bounded_reader_retains_only_limit_and_preserves_utf8() {
