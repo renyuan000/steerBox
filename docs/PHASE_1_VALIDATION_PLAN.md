@@ -39,12 +39,17 @@ bash scripts/verify_local_install.sh --committed
 
 ```sh
 bash scripts/test_empty_sum_results.sh
+bash scripts/test_empty_sum_publication.sh
 bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once
 ```
 
 两个授权参数各覆盖一次三组固定样例校准。只给其中之一时退出 2；都省略时沿用原安装检查，跳过校准。
 校准脚本只复制预先核对摘要的三个输入文件，每组独立编译到新的临时目录，编译失败跳过测试。
-注释和参考修复分别由安装版 `dev apply-source` 发布，核对写入回执后再由脚本执行独立测试。
+注释和参考修复分别由安装版 `dev apply-source` 发布。编译前，校准脚本在临时项目中核对回执及实际事件：
+授权、字节回读、完成应各出现一次且顺序一致。授权与回读要绑定相同的工作区摘要、目标、版本和尝试，
+回执的事件 ID、序号和完整验证结果应与日志一致。缺失、冲突或复用其他运行的证据时拒绝校准。
+核对全局事件 ID 唯一、序号递增、回读起止时间有效，以及回读后同运行没有新的变更记录。
+该检查仅用于固定摘要的可信样例。它不能鉴别回执和日志被同时伪造，也不能据此接受任意候选程序自行打印的测试结果。
 
 2026-12-16，提交 `a30d721` 的本地安装版，23 个合成结果检查用例及三组隔离校准通过：
 

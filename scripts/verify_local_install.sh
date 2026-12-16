@@ -608,6 +608,7 @@ printf 'source_apply_set=passed wrong_run_key=rejected bytes_verified=true tests
 
 if [[ $calibrate == true ]]; then
     env -i PATH=/usr/bin:/bin bash "$repo/scripts/test_empty_sum_results.sh"
+    env -i PATH=/usr/bin:/bin bash "$repo/scripts/test_empty_sum_publication.sh"
     sum_log="$tmp/empty-sum.out"
     env -i PATH=/usr/bin:/bin bash "$repo/scripts/verify_empty_sum.sh" "$binary" "${@:2}" | tee "$sum_log"
     sum_manifest="$tmp/empty-sum-deliveries.jsonl"

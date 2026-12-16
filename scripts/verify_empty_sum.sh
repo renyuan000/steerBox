@@ -75,11 +75,9 @@ run_case() {
     if [[ $label != original ]]; then
         cli dev apply-source "$runtime/config.json" "$label" "$run" src/totals.rs \
             "sha256:$original" --approve-once "sha256:$expected" <"$tmp/$label.json" >"$tmp/$label.receipt"
-        jq -es --arg version "sha256:$expected" --arg id "loop-$label:step-1:source_bytes" '
-            length == 1 and (.[0] | .written == true and .bytes_verified == true and .tests_run == false
-            and .verification_result.verification_id == $id and .verification_result.status == "passed"
-            and .verification_result.check_type == "source_bytes" and .verification_result.artifact_refs == [$version])
-        ' "$tmp/$label.receipt" >/dev/null || fail publication
+        bash "$scripts/check_empty_sum_publication.sh" "$tmp/$label.receipt" \
+            "$runtime/.steerbox/events.jsonl" "${runtime##*/}" "$label" \
+            "sha256:$original" "sha256:$expected" || fail publication
     fi
     verify_inputs "$run" "$expected"
     "${limits[@]}" --cpu=10 --as=2147483648 --fsize=33554432 -- \
