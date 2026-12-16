@@ -110,6 +110,49 @@ probe_value() {
     printf '%s exit=%s verdict=%s argv=%s\n' "$name" "$rc" "$verdict" "$*" >>"$output/rows"
 }
 
+verify_preflight() {
+    local label=$1 run=$2 expected=$3 response intent hash calibration publication results
+    calibration=$(digest "$scripts/verify_empty_sum.sh") || fail preflight_recipe
+    publication=$(digest "$scripts/check_empty_sum_publication.sh") || fail preflight_recipe
+    results=$(digest "$scripts/check_empty_sum_results.sh") || fail preflight_recipe
+
+    response=$(cli dev preflight-empty-sum "$runtime/config.json" "$label" "$run" </dev/null 2>/dev/null |
+        jq -es -c 'select(length == 1) | .[0] | objects' 2>/dev/null) || fail preflight
+    # Hash the sorted, compact JSON bytes without jq's trailing newline.
+    intent=$(jq -ecS '.build_intent | objects' <<<"$response" 2>/dev/null) || fail preflight
+    hash=$(printf '%s' "$intent" | sha256sum) || fail preflight
+
+    jq -e --slurpfile receipt "$tmp/$label.receipt" --slurpfile events "$runtime/.steerbox/events.jsonl" \
+        --arg hash "sha256:${hash%% *}" --arg project "${runtime##*/}" --arg key "$label" \
+        --arg before "sha256:$original" --arg after "sha256:$expected" \
+        --arg interface "sha256:$interface" --arg checks "sha256:$checks" \
+        --arg calibration "sha256:$calibration" --arg publication "sha256:$publication" \
+        --arg results "sha256:$results" --arg probe "sha256:$probe" --arg oracle "sha256:$oracle" '
+        def digest: type == "string" and length == 71 and test("^sha256:[0-9a-f]{64}$");
+        $receipt[0] as $r
+        | ($events | map(select(.event_type == "source_bytes_verified"
+            and .event_id == $r.verification_event_id and .sequence_no == $r.verification_sequence))) as $verified
+        | $verified[0].payload.workspace_root_hash as $root
+        | ($verified | length == 1) and ($root | digest)
+        and .status == "ready_for_approval" and .isolation == "not_checked"
+        and .build_authorized == false and .tests_authorized == false
+        and .build_run == false and .tests_run == false
+        and .verification_event_id == $r.verification_event_id
+        and .verification_sequence == $r.verification_sequence
+        and (.build_intent_sha256 | digest) and .build_intent_sha256 == $hash
+        and .build_intent == {
+            schema: "empty-sum-v1:build:1", project_id: $project,
+            loop_run_id: ("loop-" + $key), task_run_id: ("task-" + $key),
+            attempt_id: ("loop-" + $key + ":attempt:1"),
+            verification_event_id: $r.verification_event_id, verification_sequence: $r.verification_sequence,
+            workspace_root_hash: $root, path: "src/totals.rs", before_sha256: $before, after_sha256: $after,
+            fixed_inputs: {"src/lib.rs": $interface, "checks.rs": $checks},
+            recipe: {calibration: $calibration, probe: $probe, oracle: $oracle,
+                     results: $results, publication: $publication}
+        }
+    ' <<<"$response" >/dev/null 2>&1 || fail preflight
+}
+
 run_case() {
     local label=$1 expected=$2 mode=$3 run=$tmp/$1 output=$tmp/$1-out rc=0 artifact observed
     local probe_artifact transcript report
@@ -123,6 +166,7 @@ run_case() {
         bash "$scripts/check_empty_sum_publication.sh" "$tmp/$label.receipt" \
             "$runtime/.steerbox/events.jsonl" "${runtime##*/}" "$label" \
             "sha256:$original" "sha256:$expected" || fail publication
+        verify_preflight "$label" "$run" "$expected"
     fi
     verify_inputs "$run" "$expected"
     build checks "$run/checks.rs" --test

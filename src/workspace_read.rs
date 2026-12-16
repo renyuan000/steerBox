@@ -114,6 +114,15 @@ pub(crate) fn verify_published_files(
 
 #[cfg(unix)]
 fn open_source(root: &AuditParent, relative: &str) -> Option<std::fs::File> {
+    // Only the fixed verification recipe supplies this root-level test driver.
+    // Publication targets and user-supplied manifests remain restricted to src/.
+    if relative == "checks.rs" {
+        return root
+            .sibling("checks.rs".as_ref())
+            .ok()?
+            .open_read_candidate()
+            .ok()?;
+    }
     let mut leaf = root.sibling("src".as_ref()).ok()?;
     for part in relative.strip_prefix("src/")?.split('/') {
         if matches!(part, "" | "." | "..") {

@@ -35,6 +35,21 @@ bash scripts/verify_local_install.sh --committed
 
 ## 固定源码隔离校准
 
+已经通过 `dev apply-source` 从原始版本发布注释版或参考修复版时，可以只读核对构建意图：
+
+```sh
+steerbox dev preflight-empty-sum "$config" "$publication_key" "$workspace"
+```
+
+预检限于该固定样例的单文件发布，运行键沿用原发布键。它在历史锁内复查发布事件和已消费审批，
+按工作区根身份核对 `src/totals.rs`、`src/lib.rs` 和 `checks.rs`。构建意图包含原发布引用、
+输入版本和打包时的校准脚本、发布检查、测试判定、数值驱动及判定器摘要。
+`build_intent_sha256` 为 `build_intent` 按键排序的紧凑 JSON 的 SHA-256（UTF-8，无尾随换行，带 `sha256:` 前缀）。
+任一配方文件变化都应使旧意图失效。原始缺陷版本没有父发布，仅作为外部基线。
+
+`ready_for_approval` 仅表示可供审查。预检不创建审批、不执行构建或测试，也不检查实际工具链和隔离可用性。
+它不冻结输入。执行前仍须重新核对父发布、配方与实际输入，分别取得构建和测试授权。
+
 在可信仓库根目录复验 [empty-sum-v1](AGENT_CORE_CAPABILITY_BASELINE.md#固定对照任务empty-sum-v1)：
 
 ```sh

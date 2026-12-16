@@ -766,6 +766,22 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("loop"), Some("preflight-provider")) => {
             println!("{}", provider_cli::preflight(args)?);
         }
+        (Some("dev"), Some("preflight-empty-sum")) => {
+            const INVALID: &str = "fixed source verification preflight refused";
+            let config = args.next().ok_or(INVALID)?;
+            let key = args.next().ok_or(INVALID)?;
+            let workspace = args.next().ok_or(INVALID)?;
+            if args.next().is_some() {
+                return Err(INVALID.into());
+            }
+            let result = steerbox::loop_controller::empty_sum::preflight(
+                config.as_ref(),
+                &key,
+                workspace.as_ref(),
+            )
+            .ok_or(INVALID)?;
+            println!("{result}");
+        }
         (Some("dev"), Some("verify-source")) => {
             const INVALID: &str = "source publication could not be verified";
             let config = args.next().ok_or(INVALID)?;
@@ -1363,6 +1379,9 @@ fn print_usage() {
     eprintln!("  steerbox dev preview-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < patch.json");
     eprintln!("  steerbox dev apply-source <config.json> <run-key> <absolute-workspace> <relative-path> <before_sha256> --approve-once <after_sha256> < patch.json");
     eprintln!("  steerbox dev verify-source <config.json> <run-key> <absolute-workspace> [--source <relative-path> <before_sha256>]...");
+    eprintln!(
+        "  steerbox dev preflight-empty-sum <config.json> <publication-key> <absolute-workspace>"
+    );
     eprintln!("  steerbox dev markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <path> <expected> <replacement> <auto|ask|approved>");
 }
 

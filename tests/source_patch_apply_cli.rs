@@ -117,12 +117,13 @@ impl Fixture {
     }
 
     fn run_in(&self, workspace: &Path, before: &str, approval: &[&str]) -> Output {
-        self.run_with_setup(workspace, before, approval, |_| {})
+        self.run_with_setup(workspace, TARGET, before, approval, |_| {})
     }
 
     fn run_with_setup(
         &self,
         workspace: &Path,
+        target: &str,
         before: &str,
         approval: &[&str],
         setup: impl FnOnce(u32),
@@ -134,7 +135,7 @@ impl Fixture {
             .arg(self.config.config_path())
             .arg("sum-fix")
             .arg(workspace.canonicalize().unwrap())
-            .args([TARGET, before])
+            .args([target, before])
             .args(approval)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -163,13 +164,23 @@ impl Fixture {
     }
 
     fn verify_with_sources(&self, key: &str, workspace: &Path, sources: &[(&str, &str)]) -> Output {
+        self.readonly_publication("verify-source", key, workspace, sources)
+    }
+
+    fn readonly_publication(
+        &self,
+        subcommand: &str,
+        key: &str,
+        workspace: &Path,
+        sources: &[(&str, &str)],
+    ) -> Output {
         let project = snapshot(self.project.path());
         let files = snapshot(workspace);
         let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
         command
             .env_clear()
             .current_dir(self.project.path())
-            .args(["dev", "verify-source"])
+            .args(["dev", subcommand])
             .arg(self.config.config_path())
             .arg(key)
             .arg(workspace.canonicalize().unwrap());
@@ -278,6 +289,225 @@ fn apply_source_writes_exact_candidate_and_records_metadata_only() {
             && event.payload["side_effect_class"] == "workspace_write"
             && event.payload["decision"] == "require_human_approval"
     }));
+}
+
+mod empty_sum_preflight {
+    use super::*;
+
+    const LIB: &str = include_str!("../docs/fixtures/empty-sum-v1/src/lib.rs");
+    const CHECKS: &str = include_str!("../docs/fixtures/empty-sum-v1/checks.rs");
+    const BEFORE: &str = "sha256:b4e2df7be1472b3ae67c4c13c781df7d861cd77de9e363a22715222f84f40ed5";
+    const FIXED: &str = "sha256:1c1e7306578c35e6517eb861f3478a13319b40368ab93e73f75dcc28731c8980";
+
+    fn publish(target: &str) -> (Fixture, Value) {
+        let fixture = Fixture::new();
+        let root = fixture.workspace.path();
+        fs::write(root.join("src/lib.rs"), LIB).unwrap();
+        fs::write(root.join("checks.rs"), CHECKS).unwrap();
+        let applied = if target == TARGET {
+            fixture.apply()
+        } else {
+            // Keep the expected totals.rs bytes, but publish the repair to a different file.
+            fs::write(root.join(TARGET), CANDIDATE).unwrap();
+            fs::write(root.join(target), SOURCE).unwrap();
+            fixture.run_with_setup(root, target, BEFORE, &["--approve-once", FIXED], |_| {})
+        };
+        assert!(applied.status.success(), "{applied:?}");
+        let receipt: Value = serde_json::from_slice(&applied.stdout).unwrap();
+        assert_eq!(receipt["before_sha256"], BEFORE);
+        assert_eq!(receipt["after_sha256"], FIXED);
+        assert_eq!(fs::read(root.join(TARGET)).unwrap(), CANDIDATE.as_bytes());
+        (fixture, receipt)
+    }
+
+    fn preflight(fixture: &Fixture) -> Output {
+        fixture.readonly_publication(
+            "preflight-empty-sum",
+            "sum-fix",
+            fixture.workspace.path(),
+            &[],
+        )
+    }
+
+    fn assert_refused(fixture: &Fixture) {
+        assert_preflight_refused(preflight(fixture));
+    }
+
+    fn assert_preflight_refused(output: Output) {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).lines().next(),
+            Some("steerbox: fixed source verification preflight refused")
+        );
+    }
+
+    fn expected_intent(fixture: &Fixture, receipt: &Value) -> Value {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+        let root = fixture.workspace.path().canonicalize().unwrap();
+        let metadata = root.metadata().unwrap();
+        let mut hash = Sha256::new();
+        hash.update(b"steerbox:workspace:v1\0");
+        hash.update(metadata.dev().to_be_bytes());
+        hash.update(metadata.ino().to_be_bytes());
+        hash.update(root.as_os_str().as_bytes());
+
+        json!({
+            "schema": "empty-sum-v1:build:1",
+            "project_id": fixture.config.project_ref,
+            "loop_run_id": receipt["loop_run_id"],
+            "task_run_id": receipt["task_run_id"],
+            "attempt_id": receipt["verification_result"]["attempt_id"],
+            "verification_event_id": receipt["verification_event_id"],
+            "verification_sequence": receipt["verification_sequence"],
+            "workspace_root_hash": format!("sha256:{:x}", hash.finalize()),
+            "path": TARGET,
+            "before_sha256": BEFORE,
+            "after_sha256": FIXED,
+            "fixed_inputs": {
+                "checks.rs": digest(CHECKS),
+                "src/lib.rs": digest(LIB),
+            },
+            "recipe": {
+                "calibration": digest(include_str!("../scripts/verify_empty_sum.sh")),
+                "probe": digest(include_str!("../scripts/empty_sum_probe.rs")),
+                "oracle": digest(include_str!("../scripts/check_empty_sum_oracle.sh")),
+                "results": digest(include_str!("../scripts/check_empty_sum_results.sh")),
+                "publication": digest(include_str!("../scripts/check_empty_sum_publication.sh")),
+            },
+        })
+    }
+
+    fn assert_ready(fixture: &Fixture, output: &Output, receipt: &Value) -> String {
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["status"], "ready_for_approval");
+        assert_eq!(result["isolation"], "not_checked");
+        for field in [
+            "build_authorized",
+            "tests_authorized",
+            "build_run",
+            "tests_run",
+        ] {
+            assert_eq!(result[field], false, "{field}");
+        }
+        assert!(receipt["verification_event_id"].is_string());
+        assert!(receipt["verification_sequence"].is_u64());
+        for field in ["verification_event_id", "verification_sequence"] {
+            assert_eq!(result[field], receipt[field], "{field}");
+        }
+        let intent = expected_intent(fixture, receipt);
+        assert_eq!(result["build_intent"], intent);
+        let expected_digest = digest(&intent.to_string());
+        assert_eq!(result["build_intent_sha256"], expected_digest);
+        assert!(
+            !result.to_string().contains("\"/"),
+            "absolute path in receipt"
+        );
+        for root in [fixture.workspace.path(), fixture.project.path()] {
+            let path = root.to_str().unwrap();
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(path));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(path));
+        }
+        expected_digest
+    }
+
+    #[test]
+    fn ready_for_approval_is_read_only_and_grants_no_execution() {
+        let (fixture, receipt) = publish(TARGET);
+        let first = preflight(&fixture);
+        assert_ready(&fixture, &first, &receipt);
+        let second = preflight(&fixture);
+        assert!(second.status.success(), "{second:?}");
+        assert_eq!(first.stdout, second.stdout);
+        assert_eq!(first.stderr, second.stderr);
+    }
+
+    #[test]
+    fn identical_repairs_in_different_workspaces_have_distinct_build_intents() {
+        let (first, first_receipt) = publish(TARGET);
+        let (second, second_receipt) = publish(TARGET);
+        assert_ne!(first.workspace.path(), second.workspace.path());
+        assert_ne!(
+            assert_ready(&first, &preflight(&first), &first_receipt),
+            assert_ready(&second, &preflight(&second), &second_receipt)
+        );
+    }
+
+    #[test]
+    fn refuses_extra_source_even_with_the_original_digest() {
+        let (fixture, receipt) = publish(TARGET);
+        assert_ready(&fixture, &preflight(&fixture), &receipt);
+        assert_preflight_refused(fixture.readonly_publication(
+            "preflight-empty-sum",
+            "sum-fix",
+            fixture.workspace.path(),
+            &[(TARGET, SOURCE)],
+        ));
+    }
+
+    #[test]
+    fn apply_source_still_rejects_root_checks_rs() {
+        let fixture = Fixture::new();
+        let root = fixture.workspace.path();
+        // Use matching patch bytes and approval so only the target path is out of scope.
+        fs::write(root.join("checks.rs"), SOURCE).unwrap();
+        let files = snapshot(root);
+        let project = snapshot(fixture.project.path());
+        let output = fixture.run_with_setup(
+            root,
+            "checks.rs",
+            BEFORE,
+            &["--approve-once", FIXED],
+            |_| {},
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).lines().next(),
+            Some("steerbox: source patch or approved version does not match")
+        );
+        assert_eq!(snapshot(root), files);
+        assert_eq!(snapshot(fixture.project.path()), project);
+    }
+
+    #[test]
+    fn refuses_changed_interface_or_checks() {
+        let (fixture, _) = publish(TARGET);
+        for (relative, original) in [("src/lib.rs", LIB), ("checks.rs", CHECKS)] {
+            let path = fixture.workspace.path().join(relative);
+            fs::write(&path, format!("{original}// changed\n")).unwrap();
+            assert_refused(&fixture);
+            fs::write(path, original).unwrap();
+        }
+    }
+
+    #[test]
+    fn refuses_a_valid_publication_for_another_target() {
+        let (fixture, _) = publish("src/other.rs");
+        assert_refused(&fixture);
+    }
+
+    #[test]
+    fn refuses_consumed_approval_for_a_different_intent() {
+        let (fixture, _) = publish(TARGET);
+        let path = fixture.config.approvals_path();
+        let forged = format!("source-edit:{}", "0".repeat(64));
+        let mut ledger = String::new();
+        for line in fs::read_to_string(&path).unwrap().lines() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            assert_ne!(row["request"]["capability"], forged);
+            row["request"]["capability"] = json!(forged);
+            ledger.push_str(&row.to_string());
+            ledger.push('\n');
+        }
+        fs::write(&path, ledger).unwrap();
+        let approvals = ApprovalStore::inspect(&path).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].status, ApprovalStatus::Consumed);
+        assert_refused(&fixture);
+    }
 }
 
 #[test]
@@ -622,6 +852,7 @@ fn publication_failure_closes_the_step_and_preserves_existing_temporary() {
     let mut collision = PathBuf::new();
     let result = fixture.run_with_setup(
         root,
+        TARGET,
         &digest(SOURCE),
         &["--approve-once", &digest(CANDIDATE)],
         |pid| {

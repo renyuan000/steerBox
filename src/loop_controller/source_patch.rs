@@ -209,6 +209,38 @@ pub fn verify_source(
     workspace: &Path,
     versions: Option<&BTreeMap<String, String>>,
 ) -> Option<serde_json::Value> {
+    let verified = verified_source_publication(config_path, key, workspace, versions, |_| true)?;
+    Some(
+        json!({"status":"verified","bytes_verified":true,"tests_run":false,
+        "loop_run_id":verified.loop_run_id,"task_run_id":verified.task_run_id,
+        "verification_event_id":verified.verification_event_id,"verification_sequence":verified.verification_sequence,
+        "after_sha256":verified.after_sha256,"attempt_id":verified.attempt_id}),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedSourcePublication {
+    pub(crate) project_id: String,
+    pub(crate) loop_run_id: String,
+    pub(crate) task_run_id: String,
+    pub(crate) attempt_id: String,
+    pub(crate) verification_event_id: String,
+    pub(crate) verification_sequence: u64,
+    pub(crate) workspace_root_hash: String,
+    pub(crate) path: String,
+    pub(crate) before_sha256: String,
+    pub(crate) after_sha256: String,
+    pub(crate) source_set_sha256: Option<String>,
+}
+
+/// Bind a historical publication to the bytes observed during this check.
+pub(crate) fn verified_source_publication(
+    config_path: &Path,
+    key: &str,
+    workspace: &Path,
+    versions: Option<&BTreeMap<String, String>>,
+    check_inputs: impl FnOnce(&VerifiedSourcePublication) -> bool,
+) -> Option<VerifiedSourcePublication> {
     use crate::audit_store::AuditParent;
     use crate::tool_executor::source_patch::{valid_target, validate_proposal_scope};
     use crate::workspace_read::{
@@ -243,36 +275,48 @@ pub fn verify_source(
     if auth.payload["workspace_root_hash"] != root || !valid_target(workspace, path) {
         return None;
     }
-    match (auth.payload.get("source_set_sha256"), versions) {
-        (None, None) => {}
+    let source_set_sha256 = match (auth.payload.get("source_set_sha256"), versions) {
+        (None, None) => None,
         (Some(hash), Some(set)) => {
             validate_proposal_scope(workspace, set).ok()?;
             if hash != &set_digest(set).ok()? || auth.payload["before_sha256"] != *set.get(path)? {
                 return None;
             }
+            Some(hash.as_str()?.to_owned())
         }
         _ => return None,
-    }
+    };
     let changed = |path: &Path, before: &std::fs::Metadata| {
         Some(crate::recovery_inspector::metadata_changed(
             before,
             &open(path)?.metadata().ok()?,
         ))
     };
-    if !crate::workspace_read::verify_published_files(workspace, path, after, versions, &root)
-        || identity(&config, workspace).ok()? != root
+    let publication = VerifiedSourcePublication {
+        project_id: verified.project_id?,
+        loop_run_id: verified.loop_run_id?,
+        task_run_id: verified.task_run_id?,
+        attempt_id: verified.attempt_id?,
+        verification_event_id: verified.event_id,
+        verification_sequence: verified.sequence_no?,
+        workspace_root_hash: root,
+        path: path.to_owned(),
+        before_sha256: auth.payload["before_sha256"].as_str()?.to_owned(),
+        after_sha256: after.to_owned(),
+        source_set_sha256,
+    };
+    // Keep both store locks until any recipe-specific inputs are also checked.
+    let root = &publication.workspace_root_hash;
+    if !crate::workspace_read::verify_published_files(workspace, path, after, versions, root)
+        || !check_inputs(&publication)
+        || identity(&config, workspace).ok()? != *root
         || changed(&config.events_path(), &event_meta)?
         || changed(&config.approvals_path(), &approval_meta)?
         || changed(lock_path, &lock_meta)?
     {
         return None;
     }
-    Some(
-        json!({"status":"verified","bytes_verified":true,"tests_run":false,
-        "loop_run_id":verified.loop_run_id,"task_run_id":verified.task_run_id,
-        "verification_event_id":verified.event_id,"verification_sequence":verified.sequence_no,
-        "after_sha256":after,"attempt_id":verified.attempt_id}),
-    )
+    Some(publication)
 }
 
 /// Both trusted digests must come from the operator, outside the patch document.
