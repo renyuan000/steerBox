@@ -1,4 +1,5 @@
 //! Private, opt-in recovery inputs. Correspondence never grants execution authority.
+pub mod cold_start;
 mod effects;
 pub(crate) use effects::source_patch::verified_publication;
 mod io;

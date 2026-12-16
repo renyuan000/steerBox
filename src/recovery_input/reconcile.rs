@@ -61,6 +61,32 @@ pub(super) fn decode_approvals(
     Ok(grants)
 }
 
+pub(super) fn decode_commands(
+    lines: &[&[u8]],
+) -> Result<(HashMap<String, UserCommandEntry>, bool), RecoveryInputError> {
+    let mut inbox: HashMap<String, UserCommandEntry> = HashMap::new();
+    let mut consistent = true;
+    for line in lines {
+        let row: UserCommandEntry = validation::decode(line)?;
+        row.command
+            .validate()
+            .map_err(|_| RecoveryInputError::InvalidRecord)?;
+        let status = row.status;
+        consistent &= match inbox.get(&row.command.command_id) {
+            None => status == CommandStatus::Pending,
+            Some(prior) => {
+                prior.command == row.command
+                    && (status == prior.status
+                        || prior.status == CommandStatus::Pending
+                        || (prior.status == CommandStatus::Classified
+                            && status != CommandStatus::Pending))
+            }
+        };
+        inbox.insert(row.command.command_id.clone(), row);
+    }
+    Ok((inbox, consistent))
+}
+
 pub(super) fn scan(
     paths: &RecoveryInputPaths,
     state: &RecoveryState,
@@ -205,25 +231,8 @@ pub(super) fn scan(
                         audit_records |= !lines.is_empty();
                     }
                     RecoverySource::Commands => {
-                        let mut inbox: HashMap<String, UserCommandEntry> = HashMap::new();
-                        for line in &lines {
-                            let row: UserCommandEntry = validation::decode(line)?;
-                            row.command
-                                .validate()
-                                .map_err(|_| RecoveryInputError::InvalidRecord)?;
-                            let status = row.status;
-                            consistent &= match inbox.get(&row.command.command_id) {
-                                None => status == CommandStatus::Pending,
-                                Some(prior) => {
-                                    prior.command == row.command
-                                        && (status == prior.status
-                                            || prior.status == CommandStatus::Pending
-                                            || (prior.status == CommandStatus::Classified
-                                                && status != CommandStatus::Pending))
-                                }
-                            };
-                            inbox.insert(row.command.command_id.clone(), row);
-                        }
+                        let (inbox, valid) = decode_commands(&lines)?;
+                        consistent &= valid;
                         commands = Some(inbox);
                     }
                     RecoverySource::Approvals => {
@@ -495,17 +504,24 @@ fn reconcile_tools(
         }
     }
     *pending |= !open.is_empty();
-    Ok(consistent && match_tool_events(history, &state.loop_run.loop_run_id, local, pending))
+    let run = state.loop_run.loop_run_id.as_str();
+    Ok(consistent
+        && match_tool_events(
+            history.iter().filter(|e| belongs_to_loop(e, run)),
+            run,
+            local,
+            pending,
+        ))
 }
 
-fn match_tool_events(
-    history: &[EventEnvelope],
+pub(super) fn match_tool_events<'a>(
+    history: impl Iterator<Item = &'a EventEnvelope>,
     run: &str,
     mut rows: HashMap<String, ToolCallRecord>,
     pending: &mut bool,
 ) -> bool {
     let mut active: HashMap<_, (String, &EventEnvelope)> = HashMap::new();
-    for event in history.iter().filter(|e| belongs_to_loop(e, run)) {
+    for event in history {
         // A read-only model action wraps its own tool request. The edit itself
         // is recorded at mutation start, before its separate verifier runs.
         let (suffix, outcome) = match event.event_type.as_str() {

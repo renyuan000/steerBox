@@ -1,0 +1,560 @@
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use steerbox::agent_watch::AgentWatch;
+use steerbox::agent_watch_store::WatchStore;
+use steerbox::audit_store::append_jsonl;
+use steerbox::domain::EventEnvelope;
+use steerbox::runtime_config::RuntimeConfig;
+use steerbox::state_store::StateStore;
+use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandEntry, UserCommandInbox};
+
+const LOOP_ID: &str = "private-loop-9281";
+const TASK_ID: &str = "private-task-6134";
+const TIMEOUT: &str = "--heartbeat-timeout-ms";
+const OPTIONAL_STORES: [&str; 7] = [
+    "approvals",
+    "commands",
+    "agents",
+    "model_calls",
+    "model_failures",
+    "tools",
+    "side_effects",
+];
+
+// Include directories to catch lock creation and cleanup. Reads may change atime.
+#[derive(Debug, PartialEq, Eq)]
+struct Entry {
+    inode: u64,
+    mode: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    bytes: Vec<u8>,
+}
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Entry> {
+    let mut entries = BTreeMap::new();
+    let mut paths = vec![root.to_owned()];
+    while let Some(path) = paths.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let bytes = if meta.is_symlink() {
+            fs::read_link(&path)
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec()
+        } else if meta.is_dir() {
+            paths.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+            Vec::new()
+        } else {
+            assert!(meta.is_file(), "unexpected runtime entry: {path:?}");
+            fs::read(&path).unwrap()
+        };
+        entries.insert(
+            path,
+            Entry {
+                inode: meta.ino(),
+                mode: meta.mode(),
+                modified: (meta.mtime(), meta.mtime_nsec()),
+                changed: (meta.ctime(), meta.ctime_nsec()),
+                bytes,
+            },
+        );
+    }
+    entries
+}
+
+struct Project {
+    root: tempfile::TempDir,
+    config: RuntimeConfig,
+}
+
+impl Project {
+    fn new() -> Self {
+        fs::create_dir_all("/temp/steerbox").unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("report-fixture-")
+            .tempdir_in("/temp/steerbox")
+            .unwrap();
+        let name = root.path().file_name().unwrap().to_str().unwrap();
+        let config = RuntimeConfig::default_for_project(name).unwrap();
+        assert_eq!(config.data_root, root.path());
+        config.write_json(config.config_path()).unwrap();
+        Self { root, config }
+    }
+
+    fn history(&self, kinds: &[&str], save_state: bool) {
+        let mut events = Vec::new();
+        let mut bytes = Vec::new();
+        for (index, &kind) in kinds.iter().enumerate() {
+            let sequence = index as u64 + 1;
+            let mut event = EventEnvelope::new(
+                "loop_run",
+                format!("private-event-{sequence}"),
+                kind,
+                LOOP_ID,
+                "private-correlation",
+                json!({"note": "private-body", "path": "/private-workspace/doc.md"}),
+            )
+            .unwrap();
+            event.sequence_no = Some(sequence);
+            event.project_id = Some(self.config.project_ref.clone());
+            event.goal_id = Some("private-goal".into());
+            event.task_run_id = Some(TASK_ID.into());
+            event.loop_run_id = Some(LOOP_ID.into());
+            serde_json::to_writer(&mut bytes, &event).unwrap();
+            bytes.push(b'\n');
+            events.push(event);
+        }
+        // Avoid seeding writer locks or auxiliary stores before taking the baseline.
+        let path = self.config.events_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        if save_state {
+            StateStore::rebuild(&events)
+                .unwrap()
+                .persist(self.config.state_path())
+                .unwrap();
+        }
+    }
+
+    fn pending_pause(&self) -> UserCommandEntry {
+        let command = UserCommand::new(
+            "private-command",
+            "private-actor",
+            &self.config.project_ref,
+            "private-goal",
+            TASK_ID,
+            LOOP_ID,
+            CommandKind::Pause,
+            "private-correlation",
+            json!({"note":"private-pause"}),
+        )
+        .unwrap();
+        UserCommandInbox::open(self.config.commands_path())
+            .submit(command)
+            .unwrap()
+    }
+
+    fn invoke(&self, args: &[&str], exit: i32) -> Output {
+        let root = self.root.path();
+        let before = snapshot(root);
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .current_dir(root)
+            .args(["recovery", "report"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(snapshot(root), before, "report changed the runtime");
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for marker in ["private-", "report-fixture-", root.to_str().unwrap()] {
+                assert!(!text.contains(marker), "report leaked fixture data");
+            }
+        }
+        assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
+        output
+    }
+
+    fn report(&self, options: &[&str], exit: i32) -> Value {
+        let report = self.report_with_stores(options, exit);
+        for key in OPTIONAL_STORES {
+            assert_eq!(report["sources"][key], "missing", "unexpected {key} status");
+        }
+        report
+    }
+
+    fn report_with_stores(&self, options: &[&str], exit: i32) -> Value {
+        let config = self.config.config_path();
+        let mut args = vec![config.to_str().unwrap()];
+        args.extend_from_slice(options);
+        let first = self.invoke(&args, exit);
+        let second = self.invoke(&args, exit);
+        assert_eq!(first.stdout, second.stdout, "report bytes changed");
+        assert!(first.stderr.is_empty() && second.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&first.stdout).expect("one JSON report");
+        assert_eq!(report["mode"], "diagnostic_only");
+        assert_eq!(report["execution_resumed"], false);
+        assert_eq!(report["resume_authorized"], false);
+        assert_eq!(report["review_required"], exit == 2);
+        assert!(report["loops"].is_array());
+        let sources = report["sources"].as_object().unwrap();
+        assert!(sources["events"].is_string());
+        assert!(sources["state"].is_string());
+        for key in OPTIONAL_STORES {
+            assert!(sources[key].is_string(), "missing {key} status");
+        }
+        report
+    }
+}
+
+fn assert_loop(report: &Value, status: &str, sequence: u64) {
+    assert_eq!(report["sources"]["events"], "complete");
+    let loops = report["loops"].as_array().unwrap();
+    assert_eq!(loops.len(), 1);
+    let row = &loops[0];
+    assert_eq!(row["status"], status);
+    assert_eq!(row["last_sequence_no"], sequence);
+    assert_refs(row, &["task_run_ref", "loop_ref"]);
+    assert_ne!(row["task_run_ref"], row["loop_ref"]);
+}
+
+fn assert_refs(row: &Value, keys: &[&str]) {
+    for &key in keys {
+        let hex = row[key].as_str().unwrap().strip_prefix("sha256:").unwrap();
+        assert_eq!(hex.len(), 64);
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+}
+
+#[test]
+fn completed_loop_with_matching_state_needs_no_optional_stores() {
+    let project = Project::new();
+    project.history(&["loop_started", "loop_completed"], true);
+    let report = project.report(&[], 0);
+    assert_eq!(report["sources"]["state"], "matches");
+    assert_loop(&report, "completed", 2);
+}
+
+#[test]
+fn interrupted_running_loop_has_unknown_liveness() {
+    for saved in [false, true] {
+        let project = Project::new();
+        project.history(&["loop_started"], saved);
+        let report = project.report(&[TIMEOUT, "1"], 2);
+        assert_eq!(
+            report["sources"]["state"],
+            if saved { "matches" } else { "missing" }
+        );
+        assert_loop(&report, "running", 1);
+        assert_eq!(report["loops"][0]["liveness"], "unknown");
+    }
+}
+
+#[test]
+fn human_pause_survives_cold_start() {
+    for saved in [false, true] {
+        let project = Project::new();
+        project.history(&["loop_started", "loop_paused"], saved);
+        let report = project.report(&[], 2);
+        assert_eq!(
+            report["sources"]["state"],
+            if saved { "matches" } else { "missing" }
+        );
+        assert_loop(&report, "paused", 2);
+    }
+}
+
+#[test]
+fn missing_events_require_review_without_initializing_stores() {
+    let project = Project::new();
+    let report = project.report(&[], 2);
+    assert_eq!(report["sources"]["events"], "missing");
+    assert!(report["loops"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn missing_events_do_not_hide_pause_consumption_or_supervision() {
+    let project = Project::new();
+    project.pending_pause();
+    let config = &project.config;
+    let mut approval = json!({
+        "request": {
+            "request_id": "private-request", "project_id": config.project_ref,
+            "session_id": LOOP_ID, "task_run_id": TASK_ID, "tool_id": "edit_markdown",
+            "capability": "private-capability", "data_class": "metadata_only",
+            "summary": "private-reason", "created_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-01-01T00:10:00Z"
+        },
+        "status": "pending", "scope": null, "resolved_at": null
+    });
+    append_jsonl(config.approvals_path(), &approval).unwrap();
+    approval["scope"] = json!("once");
+    approval["resolved_at"] = json!("2026-01-01T00:01:00Z");
+    for status in ["approved", "consumed"] {
+        approval["status"] = json!(status);
+        append_jsonl(config.approvals_path(), &approval).unwrap();
+    }
+
+    let watches = WatchStore::new(config.events_path().with_file_name("agent-watch.json"));
+    let mut started = AgentWatch::queued(
+        "private-worker",
+        TASK_ID,
+        "private-attempt",
+        "private-provider",
+        "private-account",
+        1,
+    )
+    .unwrap();
+    started.start_attempt("private-attempt", 2).unwrap();
+    watches.register(started).unwrap();
+    let mut paused = AgentWatch::new(
+        "private-watcher",
+        "private-other-task",
+        "private-provider",
+        "private-account",
+        1,
+    )
+    .unwrap();
+    paused.pause(2).unwrap();
+    watches.register(paused).unwrap();
+
+    let report = project.report_with_stores(&[TIMEOUT, "1"], 2);
+    assert_eq!(report["sources"]["events"], "missing");
+    for key in ["commands", "approvals", "agents"] {
+        assert_eq!(report["sources"][key], "complete");
+    }
+    assert_eq!(report["commands"].as_array().unwrap().len(), 1);
+    let command = &report["commands"][0];
+    assert_eq!(command["kind"], "pause");
+    assert_eq!(command["status"], "pending");
+    assert_refs(command, &["command_ref", "loop_ref"]);
+    assert_eq!(report["approvals"].as_array().unwrap().len(), 1);
+    let grant = &report["approvals"][0];
+    assert_eq!(grant["status"], "consumed");
+    assert_eq!(grant["outcome"], "unknown");
+    assert_refs(grant, &["request_ref"]);
+
+    let agents = report["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2);
+    let running = agents.iter().find(|a| a["status"] == "running").unwrap();
+    let paused = agents.iter().find(|a| a["status"] == "paused").unwrap();
+    assert_refs(running, &["task_ref", "attempt_ref"]);
+    assert_eq!(running["phase"], "started");
+    assert_eq!(running["lost"], true);
+    assert_eq!(running["paused"], false);
+    assert_eq!(running["side_effect_unknown"], false);
+    assert_refs(paused, &["task_ref"]);
+    assert_eq!(paused["paused"], true);
+    assert_eq!(paused["lost"], false);
+    assert_eq!(paused["side_effect_unknown"], false);
+}
+
+#[test]
+fn conflicting_intent_for_one_command_id_invalidates_history() {
+    let project = Project::new();
+    project.history(&["loop_started", "loop_completed"], true);
+    let mut conflicting = project.pending_pause();
+    conflicting.command.command_kind = CommandKind::Resume;
+    append_jsonl(project.config.commands_path(), &conflicting).unwrap();
+    let report = project.report_with_stores(&[], 2);
+    assert_eq!(report["sources"]["commands"], "invalid");
+}
+
+#[test]
+fn symlinked_model_journal_is_neither_complete_nor_missing() {
+    let project = Project::new();
+    project.history(&["loop_started", "loop_completed"], true);
+    let target = project.root.path().join("private-journal");
+    fs::write(&target, b"").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let journal = project.config.model_calls_path();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    symlink(target, journal).unwrap();
+    let report = project.report_with_stores(&[], 2);
+    let status = report["sources"]["model_calls"].as_str().unwrap();
+    assert!(!matches!(status, "complete" | "missing" | ""));
+}
+
+#[test]
+fn corrupt_or_unsealed_tail_overrides_a_clean_completed_projection() {
+    let project = Project::new();
+    project.history(&["loop_started", "loop_completed"], true);
+    let path = project.config.events_path();
+    let mut history = fs::read(&path).unwrap();
+    let mut malformed = history.clone();
+    malformed.extend_from_slice(b"{private-broken-tail}\n");
+    assert_eq!(history.pop(), Some(b'\n'));
+    for corrupt in [malformed, history] {
+        fs::write(&path, corrupt).unwrap();
+        let report = project.report(&[], 2);
+        let status = report["sources"]["events"].as_str().unwrap();
+        assert!(!matches!(status, "complete" | "missing" | ""));
+    }
+}
+
+#[test]
+fn completed_write_requires_its_own_effect_chain() {
+    for tool in ["edit_source", "edit_markdown"] {
+        for owner in [LOOP_ID, "private-other"] {
+            check_write_evidence(tool, owner);
+        }
+    }
+}
+
+fn check_write_evidence(tool: &str, owner: &str) {
+    let project = Project::new();
+    let (start, end) = if tool == "edit_source" {
+        (
+            ("source_patch_started", "publish"),
+            ("source_bytes_verified", "bytes_verified"),
+        )
+    } else {
+        (
+            ("model_action_started", "action_started"),
+            ("file_change_recorded", "file_change_recorded"),
+        )
+    };
+    let mut log = steerbox::event_log::EventLog::open(project.config.events_path()).unwrap();
+    for (kind, suffix) in [
+        ("loop_started", "start"),
+        start,
+        end,
+        ("loop_completed", "end"),
+    ] {
+        let mut event = EventEnvelope::new(
+            "loop_run",
+            format!("private-step:{suffix}"),
+            kind,
+            LOOP_ID,
+            "private-correlation",
+            json!({"tool_id":tool,"side_effect_class":"workspace_write"}),
+        )
+        .unwrap();
+        event.project_id = Some(project.config.project_ref.clone());
+        event.goal_id = Some("private-goal".into());
+        event.task_run_id = Some(TASK_ID.into());
+        event.loop_run_id = Some(LOOP_ID.into());
+        log.append(event).unwrap();
+    }
+    StateStore::rebuild(&log.read_all().unwrap())
+        .unwrap()
+        .persist(project.config.state_path())
+        .unwrap();
+    for status in ["started", "completed"] {
+        append_jsonl(
+            project.config.tool_calls_path(),
+            &json!({
+                "tool_call_id":format!("{LOOP_ID}:tool:2:private-step:{tool}"), "tool_id":tool,
+                "project_id":project.config.project_ref, "goal_id":"private-goal",
+                "task_run_id":TASK_ID, "loop_run_id":LOOP_ID, "step_id":"private-step",
+                "side_effect_class":"workspacewrite", "status":status,
+                "summary":"private-summary", "created_at":"2026-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap();
+    }
+    let report = project.report_with_stores(&[], 2);
+    assert_eq!(report["actions"]["tool_event_gap"], false);
+    assert_eq!(report["actions"]["write_evidence_gap"], true);
+    for status in ["started", "completed"] {
+        append_jsonl(
+            project.config.side_effects_path(),
+            &json!({
+                "side_effect_id":"private-step:side-effect", "goal_id":"private-goal",
+                "loop_run_id":owner, "tool_id":tool,
+                "class":"workspace_write", "status":status, "summary":"private-summary",
+                "created_at":"2026-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap();
+    }
+    let report = project.report_with_stores(&[], if owner == LOOP_ID { 0 } else { 2 });
+    assert_eq!(report["actions"]["tool_event_gap"], false);
+    assert_eq!(report["actions"]["write_evidence_gap"], owner != LOOP_ID);
+}
+
+#[test]
+fn killed_worker_leaves_pause_and_unsettled_model_request_visible() {
+    use std::os::unix::process::ExitStatusExt;
+    use steerbox::event_log::EventLog;
+
+    // Use an isolated process so no destructor or graceful shutdown can save progress.
+    const CHILD: &str = "STEERBOX_SYNTHETIC_REPORT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let config = RuntimeConfig::load("config.json").unwrap();
+        let mut log = EventLog::open(config.events_path()).unwrap();
+        let mut event = EventEnvelope::new(
+            "loop_run",
+            "private-step:model_started",
+            "model_call_started",
+            LOOP_ID,
+            "private-correlation",
+            json!({
+                "model_call_id":"private-call", "provider_id":"private-provider",
+                "endpoint_id":"private-endpoint", "model_id":"private-model",
+                "route_decision_id":"private-route", "resolved_prompt_pack_id":"private-pack"
+            }),
+        )
+        .unwrap();
+        event.project_id = Some(config.project_ref.clone());
+        event.goal_id = Some("private-goal".into());
+        event.loop_run_id = Some(LOOP_ID.into());
+        event.task_run_id = Some(TASK_ID.into());
+        event.attempt_id = Some("private-attempt".into());
+        assert_eq!(log.append(event).unwrap(), 2);
+        let pause = UserCommand::new(
+            "private-command",
+            "private-actor",
+            config.project_ref.clone(),
+            "private-goal",
+            TASK_ID,
+            LOOP_ID,
+            CommandKind::Pause,
+            "private-correlation",
+            json!({}),
+        )
+        .unwrap();
+        UserCommandInbox::open(config.commands_path())
+            .submit(pause)
+            .unwrap();
+        // SAFETY: SIGKILL targets only this disposable child after both acknowledgements.
+        unsafe { libc::raise(libc::SIGKILL) };
+        panic!("child unexpectedly survived");
+    }
+    let project = Project::new();
+    project.history(&["loop_started"], false);
+    let result = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env(CHILD, "1")
+        .current_dir(project.root.path())
+        .args([
+            "--exact",
+            "killed_worker_leaves_pause_and_unsettled_model_request_visible",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.signal(), Some(libc::SIGKILL), "{result:?}");
+    let report = project.report_with_stores(&[], 2);
+    assert_loop(&report, "running", 1);
+    assert_refs(&report["loops"][0], &["last_observed_attempt_ref"]);
+    assert_eq!(report["sources"]["state"], "missing");
+    assert_eq!(report["commands"][0]["kind"], "pause");
+    assert_eq!(report["commands"][0]["status"], "pending");
+    assert_eq!(report["models"]["status"], "unresolved");
+    assert_eq!(report["models"]["actual_cost"], "unknown");
+    assert_eq!(
+        report["models"]["by_task"][0]["coverage"]["started_without_record"],
+        1
+    );
+}
+
+#[test]
+fn invalid_arguments_exit_one() {
+    let project = Project::new();
+    let config = project.config.config_path();
+    let path = config.to_str().unwrap();
+    for args in [
+        &[][..],
+        &[path, "--apply"],
+        &[path, "unexpected"],
+        &[path, TIMEOUT],
+        &[path, TIMEOUT, "0"],
+        &[path, TIMEOUT, "-1"],
+        &[path, TIMEOUT, "1.5"],
+        &[path, TIMEOUT, "1", TIMEOUT, "2"],
+    ] {
+        project.invoke(args, 1);
+    }
+}

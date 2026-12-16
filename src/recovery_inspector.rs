@@ -321,6 +321,14 @@ struct FileRead {
     status: &'static str,
 }
 
+pub(crate) fn bounded_bytes(path: &Path, cap: usize) -> Result<Vec<u8>, &'static str> {
+    let file = read_file(path, cap);
+    match file.status {
+        "complete" => Ok(file.bytes),
+        status => Err(status),
+    }
+}
+
 fn read_file(path: &Path, cap: usize) -> FileRead {
     let opened = AuditParent::open(path, false)
         .and_then(|parent| parent.map_or(Ok(None), |parent| parent.open_read()));

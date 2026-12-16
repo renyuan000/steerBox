@@ -18,6 +18,11 @@ cargo install --locked --path . --root "$HOME/.local"
 项目数据目录所在的文件系统须支持硬链接。初始化先写完配置，再发布 `config.json`。
 初始化只创建本地运行数据，不配置模型凭据。远程 Git 安装需先确认目标提交已推送且可访问。
 
+异常重启后，先用 `steerbox recovery report /temp/steerbox/my-first-project/config.json`
+只读核对任务、暂停、审批、委托和调用记录。返回 2 时查看 JSON 中的 `sources` 及未决项；
+返回 0 也不授权重跑。不会发送模型请求、修复日志或唤醒子代理。
+详见[崩溃恢复边界](./docs/CRASH_RECOVERY_BOUNDARIES.md)。
+
 本地工具链可用且默认 Cargo registry 已缓存锁定依赖时，可运行 [`bash scripts/verify_local_install.sh`](./scripts/verify_local_install.sh)
 离线安装临时调试版。脚本需要 `jq`，检查参数拒绝、合成中转模板初始化、防覆盖、Markdown 预检、
 发送前取消和零调用对账，以及默认禁用凭据解析时的失败分类、任务用量与工作区不变性。

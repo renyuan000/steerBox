@@ -42,6 +42,7 @@ mod provider_cli;
 mod provider_markdown_cli;
 mod provider_readonly_cli;
 mod recovery_inspect_cli;
+mod recovery_report_cli;
 
 fn main() {
     if let Err(error) = run(env::args().skip(1)) {
@@ -79,6 +80,7 @@ fn source_versions(
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     match (args.next().as_deref(), args.next().as_deref()) {
         (Some("recovery"), Some("inspect")) => recovery_inspect_cli::run(args)?,
+        (Some("recovery"), Some("report")) => recovery_report_cli::run(args)?,
         (Some("recovery"), Some("rebuild-state")) => {
             let path = args.next().ok_or("missing config path")?;
             if args.next().as_deref() != Some("--apply") || args.next().is_some() {
@@ -1412,6 +1414,7 @@ fn init_project(project_ref: String, template: Option<String>) -> Result<(), Box
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  steerbox recovery rebuild-state <config> --apply");
+    eprintln!("  steerbox recovery report <config> [--heartbeat-timeout-ms <positive integer>]");
     eprintln!("  steerbox recovery inspect <events.jsonl> [--state <state.json>] [--tools <tools.jsonl>] [--side-effects <side-effects.jsonl>]");
     eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative-path> [--snapshot-root <absolute-directory> --project-id <id>]");
     eprintln!("  steerbox init <project_ref> [--template <config.json>]");

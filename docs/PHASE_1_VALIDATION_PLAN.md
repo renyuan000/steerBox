@@ -1,5 +1,18 @@
 # Phase 1 Validation Plan
 
+## 非正常退出后的只读核对
+
+```sh
+cargo test --offline --locked --jobs 2 --test recovery_report_cli -- --test-threads=1
+cargo test --offline --locked --jobs 2 --lib --bin steerbox --test recovery_input --test recovery_tool_calls --test recovery_rebuild_cli --test event_log_recovery
+```
+
+在 Unix 合成目录中，子进程确认模型开始事件和待处理暂停后由 SIGKILL 终止，不保存状态；
+两个新 CLI 进程均须报告未知存活、未结算调用及待处理暂停，且运行目录内容与元数据不变（不比较访问时间）。
+验证主日志缺失时仍可观察已消费审批和委托，拒绝把坏尾、命令冲突、链接日志、
+缺失或跨循环错配的编辑副作用判为正常。无真实模型请求。另需在获准的可丢弃虚拟机上演练断电，
+以故障域外保存的确认序列核查真实丢失和重复，进程强杀不能替代该验收。
+
 ## 源码只读边界
 
 ```sh

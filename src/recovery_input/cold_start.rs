@@ -1,0 +1,247 @@
+//! Read-only inventory after an unclean shutdown. No writer locks or store constructors.
+mod actions;
+
+use super::{decode_strict, reconcile, RecoveryInputError, AUDIT_CAP, EVENT_CAP, RECORD_CAP};
+use crate::agent_watch::{AgentWatch, WatchStatus};
+use crate::approval_contract::ApprovalStatus;
+use crate::domain::{EventEnvelope, LoopStatus, LoopStepStatus};
+use crate::model_call_store::ModelCallStore;
+use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
+use crate::recovery_inspector::bounded_bytes;
+use crate::runtime_config::RuntimeConfig;
+use crate::state_store::StateStore;
+use crate::user_command_inbox::{CommandKind, CommandStatus};
+use chrono::Utc;
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+pub fn reference(id: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(id.as_bytes()))
+}
+
+#[derive(Default)]
+struct Sources {
+    status: BTreeMap<&'static str, &'static str>,
+    review: bool,
+}
+
+impl Sources {
+    // Absence is distinct from a present but unreadable or partially written store.
+    fn read<T: Default>(
+        &mut self,
+        key: &'static str,
+        path: &Path,
+        cap: usize,
+        decode: impl FnOnce(&[u8]) -> Result<T, RecoveryInputError>,
+    ) -> Option<T> {
+        let result = bounded_bytes(path, cap).and_then(|bytes| {
+            decode(&bytes).map_err(|e| match e {
+                RecoveryInputError::LimitReached => "limit_reached",
+                _ => "invalid",
+            })
+        });
+        self.status
+            .insert(key, result.as_ref().err().copied().unwrap_or("complete"));
+        match result {
+            Ok(value) => Some(value),
+            Err("missing") if key != "events" && key != "state" => Some(T::default()),
+            Err(_) => {
+                self.review = true;
+                None
+            }
+        }
+    }
+
+    fn journal<T: DeserializeOwned + Serialize>(
+        &mut self,
+        key: &'static str,
+        path: &Path,
+    ) -> Option<Vec<T>> {
+        self.read(key, path, AUDIT_CAP, |bytes| {
+            reconcile::lines(bytes)?
+                .into_iter()
+                .map(decode_strict)
+                .collect()
+        })
+    }
+
+    fn projection(&mut self, path: &Path, events: Option<&[EventEnvelope]>) -> Vec<Value> {
+        let stored = self.read::<StateStore>("state", path, RECORD_CAP, |bytes| {
+            let value = decode_strict(bytes)?;
+            let raw: Value =
+                serde_json::from_slice(bytes).map_err(|_| RecoveryInputError::InvalidRecord)?;
+            if serde_json::to_value(&value).ok() != Some(raw) {
+                return Err(RecoveryInputError::InvalidRecord);
+            }
+            Ok(value)
+        });
+        if stored.is_some() {
+            self.status.insert("state", "not_compared");
+        }
+        let Some(events) = events else { return vec![] };
+        let Ok(state) = StateStore::rebuild(events) else {
+            self.status.insert("events", "invalid_lifecycle");
+            self.review = true;
+            return vec![];
+        };
+        if let Some(stored) = stored {
+            self.review |= state != stored;
+            self.status.insert(
+                "state",
+                if state == stored {
+                    "matches"
+                } else {
+                    "mismatch"
+                },
+            );
+        }
+        self.review |= state.loops().next().is_none()
+            || state.steps().any(|s| s.status == LoopStepStatus::Running);
+        let mut attempts = BTreeMap::new();
+        for event in events {
+            if let (Some(run), Some(task), Some(id)) =
+                (&event.loop_run_id, &event.task_run_id, &event.attempt_id)
+            {
+                attempts.insert((run, task), id.as_str());
+            }
+        }
+        state.loops().map(|row| {
+            self.review |= row.status != LoopStatus::Completed;
+            let step = row.current_step_id.as_deref().and_then(|id| state.step(&row.loop_run_id, id));
+            json!({
+                "loop_ref": reference(&row.loop_run_id), "task_run_ref": reference(&row.task_run_id),
+                "last_observed_attempt_ref": attempts.get(&(&row.loop_run_id, &row.task_run_id)).copied().map(reference),
+                "step_ref": row.current_step_id.as_deref().map(reference),
+                "step_status": step.map(|s| s.status), "last_sequence_no": row.last_sequence_no,
+                "status": row.status, "liveness": "unknown",
+            })
+        }).collect()
+    }
+
+    fn approvals(&mut self, path: &Path, now_ms: i64) -> Vec<Value> {
+        let grants = self
+            .read("approvals", path, AUDIT_CAP, |bytes| {
+                reconcile::decode_approvals(&reconcile::lines(bytes)?)
+            })
+            .unwrap_or_default();
+        grants.into_values().map(|row| {
+            self.review |= matches!(row.status, ApprovalStatus::Pending | ApprovalStatus::Approved | ApprovalStatus::Consumed);
+            json!({
+                "request_ref": reference(&row.request.request_id),
+                "task_run_ref": reference(&row.request.task_run_id), "status": row.status,
+                "scope": row.scope, "past_expiry": row.request.expires_at.timestamp_millis() <= now_ms,
+                "outcome": "unknown",
+            })
+        }).collect()
+    }
+
+    fn commands(&mut self, path: &Path) -> Vec<Value> {
+        let inbox = self
+            .read("commands", path, AUDIT_CAP, |bytes| {
+                let (rows, valid) = reconcile::decode_commands(&reconcile::lines(bytes)?)?;
+                valid
+                    .then_some(rows)
+                    .ok_or(RecoveryInputError::InvalidRecord)
+            })
+            .unwrap_or_default();
+        let mut entries: Vec<_> = inbox.into_values().collect();
+        entries.sort_by(|a, b| a.command.command_id.cmp(&b.command.command_id));
+        entries.into_iter().map(|row| {
+            let cmd = row.command;
+            self.review |= matches!(row.status, CommandStatus::Pending | CommandStatus::Classified | CommandStatus::WaitingHuman | CommandStatus::Conflict)
+                || (row.status == CommandStatus::Applied && matches!(cmd.command_kind, CommandKind::Pause | CommandKind::Cancel | CommandKind::Takeover));
+            json!({
+                "command_ref": reference(&cmd.command_id), "loop_ref": reference(&cmd.loop_run_id),
+                "task_run_ref": reference(&cmd.task_run_id), "kind": cmd.command_kind, "status": row.status,
+            })
+        }).collect()
+    }
+
+    fn agents(&mut self, path: &Path, now: u64, timeout: u64) -> Vec<Value> {
+        let watches = self
+            .read("agents", path, 8 * 1024 * 1024 + 1, |bytes| {
+                let watches: Vec<AgentWatch> = decode_strict(bytes)?;
+                let mut ids = BTreeSet::new();
+                for row in &watches {
+                    if row.validate().is_err() || !ids.insert(row.task_id()) {
+                        return Err(RecoveryInputError::InvalidRecord);
+                    }
+                }
+                Ok(watches)
+            })
+            .unwrap_or_default();
+        watches.iter().map(|watch| {
+            let row = watch.report(now, timeout);
+            self.review |= row.status != WatchStatus::Completed || row.paused || row.side_effect_unknown;
+            json!({
+                "agent_ref": reference(&row.agent_id), "task_ref": reference(&row.task_id),
+                "attempt_ref": row.delegation.as_ref().map(|d| reference(&d.attempt_id)),
+                "phase": row.delegation.map(|d| d.phase), "status": row.status,
+                "approval_ref": row.pending_approval_id.as_deref().map(reference),
+                "paused": row.paused, "lost": row.lost, "side_effect_unknown": row.side_effect_unknown,
+            })
+        }).collect()
+    }
+}
+
+/// The model summarizer receives private evidence and must emit only safe diagnostic metadata.
+pub fn inspect(
+    config_path: &Path,
+    timeout: u64,
+    summarize_models: impl FnOnce(
+        Option<&[EventEnvelope]>,
+        Option<&[ModelCallRecord]>,
+        Option<&[ModelCallFailureRecord]>,
+    ) -> (Value, bool),
+) -> Result<(Value, bool), &'static str> {
+    if timeout == 0 {
+        return Err("invalid heartbeat timeout");
+    }
+    let bytes = bounded_bytes(config_path, RECORD_CAP).map_err(|_| "configuration unavailable")?;
+    let config = RuntimeConfig::from_json_str(
+        std::str::from_utf8(&bytes).map_err(|_| "invalid configuration")?,
+    )
+    .map_err(|_| "invalid configuration")?;
+    let now = Utc::now().timestamp_millis();
+    let mut sources = Sources::default();
+    let events = sources.read("events", &config.events_path(), EVENT_CAP, |bytes| {
+        reconcile::decode_events(&reconcile::lines(bytes)?)
+    });
+    let loops = sources.projection(&config.state_path(), events.as_deref());
+    let approvals = sources.approvals(&config.approvals_path(), now);
+    let commands = sources.commands(&config.commands_path());
+    let agents = sources.agents(
+        &config.events_path().with_file_name("agent-watch.json"),
+        now.max(0) as u64,
+        timeout,
+    );
+    let [success, failure, _, _] = ModelCallStore::storage_paths_for(config.model_calls_path());
+    let calls = sources.journal("model_calls", &success);
+    let failures = sources.journal("model_failures", &failure);
+    let (models, model_review) =
+        summarize_models(events.as_deref(), calls.as_deref(), failures.as_deref());
+    let tools = sources.journal("tools", &config.tool_calls_path());
+    let effects = sources.journal("side_effects", &config.side_effects_path());
+    let (mut actions, action_review) = actions::summarize(
+        tools.as_deref().unwrap_or_default(),
+        effects.as_deref().unwrap_or_default(),
+    );
+    let tool_gap = events
+        .as_deref()
+        .zip(tools.as_deref())
+        .map(|(history, rows)| actions::tool_event_gap(history, rows));
+    actions["tool_event_gap"] = json!(tool_gap);
+    let review = sources.review || model_review || action_review || tool_gap != Some(false);
+    let report = json!({
+        "schema_version": 1, "mode": "diagnostic_only", "review_required": review,
+        "execution_resumed": false, "resume_authorized": false,
+        "complete_recovery_coverage": false, "cross_store_atomic": false,
+        "sources": sources.status, "heartbeat_timeout_ms": timeout,
+        "loops": loops, "approvals": approvals, "commands": commands, "agents": agents,
+        "models": models, "actions": actions,
+    });
+    Ok((report, review))
+}
