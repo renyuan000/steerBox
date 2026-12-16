@@ -6,9 +6,18 @@ use std::{
     collections::BTreeMap,
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
     time::SystemTime,
 };
-use steerbox::tool_executor::source_patch::{review_scoped, PreviewError};
+use steerbox::{
+    provider_adapter::{ProviderResponse, ProviderUsage},
+    runtime_config::{
+        ANTHROPIC_MESSAGES_PROTOCOL, OPENAI_COMPATIBLE_CHAT_PROTOCOL, OPENAI_RESPONSES_PROTOCOL,
+    },
+    tool_executor::source_patch::{
+        review_scoped, review_scoped_provider_response, PreviewError, ScopedProposal,
+    },
+};
 use tempfile::TempDir;
 
 type Versions = BTreeMap<String, String>;
@@ -91,6 +100,24 @@ impl Fixture {
     }
 
     fn review(&self, versions: &Versions, input: &str) -> Result<Value, PreviewError> {
+        self.check_read_only(|root| review_scoped(root, versions, input.as_bytes()))
+    }
+
+    fn review_provider(
+        &self,
+        versions: &Versions,
+        protocol: &str,
+        response: &ProviderResponse,
+    ) -> Result<Value, PreviewError> {
+        self.check_read_only(|root| {
+            review_scoped_provider_response(root, versions, protocol, response)
+        })
+    }
+
+    fn check_read_only(
+        &self,
+        review: impl FnOnce(&Path) -> Result<ScopedProposal, PreviewError>,
+    ) -> Result<Value, PreviewError> {
         let before = self.snapshot();
         let root = self.workspace.path().canonicalize().unwrap();
         // On atime/relatime mounts, isolate unexpected reads from our snapshots.
@@ -99,7 +126,7 @@ impl Fixture {
         other
             .set_times(fs::FileTimes::new().set_accessed(past))
             .unwrap();
-        let result = review_scoped(&root, versions, input.as_bytes());
+        let result = review(&root);
         assert_eq!(other.metadata().unwrap().accessed().unwrap(), past);
         assert_eq!(self.snapshot(), before);
         result.map(|proposal| serde_json::to_value(proposal).unwrap())
@@ -108,6 +135,93 @@ impl Fixture {
 
 fn sum_proposal() -> String {
     proposal(TARGET, EXPECTED, REPLACEMENT).to_string()
+}
+
+const PROTOCOLS: [(&str, &str, &str); 3] = [
+    (OPENAI_COMPATIBLE_CHAT_PROTOCOL, "stop", "length"),
+    (OPENAI_RESPONSES_PROTOCOL, "stop", "length"),
+    (ANTHROPIC_MESSAGES_PROTOCOL, "end_turn", "max_tokens"),
+];
+
+fn sum_response(reason: &str) -> ProviderResponse {
+    let mut response = ProviderResponse::text("fixture-request", "fixture-model", sum_proposal());
+    response.finish_reason = Some(reason.into());
+    response.usage = Some(ProviderUsage {
+        prompt_tokens: Some(21),
+        completion_tokens: Some(13),
+        total_tokens: Some(34),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+    });
+    response
+}
+
+#[test]
+fn scoped_provider_review_returns_only_the_selected_proposal() {
+    let fixture = Fixture::new();
+    let versions = Fixture::versions();
+    for (protocol, complete, _) in PROTOCOLS {
+        let response = sum_response(complete);
+        assert_eq!(
+            fixture
+                .review_provider(&versions, protocol, &response)
+                .unwrap(),
+            json!({
+                "path": TARGET, "status": "proposed", "written": false, "tests_run": false,
+                "before_sha256": digest(SOURCE), "after_sha256": digest(CANDIDATE),
+                "start_line": 2, "patch": {"expected": EXPECTED, "replacement": REPLACEMENT}
+            }),
+            "{protocol}"
+        );
+    }
+}
+
+#[test]
+fn scoped_provider_review_rejects_missing_usage_and_truncated_generation() {
+    let fixture = Fixture::new();
+    let versions = Fixture::versions();
+    for (protocol, complete, truncated) in PROTOCOLS {
+        let mut missing = sum_response(complete);
+        missing.usage = None;
+        let mut no_input = sum_response(complete);
+        no_input.usage.as_mut().unwrap().prompt_tokens = None;
+        let mut no_output = sum_response(complete);
+        no_output.usage.as_mut().unwrap().completion_tokens = None;
+        for (case, response) in [
+            ("missing usage", missing),
+            ("missing input", no_input),
+            ("missing output", no_output),
+            ("truncated", sum_response(truncated)),
+        ] {
+            assert_eq!(
+                fixture.review_provider(&versions, protocol, &response),
+                Err(PreviewError::Input),
+                "{protocol}: {case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scoped_provider_review_rechecks_the_unselected_version() {
+    let fixture = Fixture::new();
+    let versions = Fixture::versions();
+    let changed = "pub const SCALE: u32 = 11;\n";
+    fixture.write(COMPANION, changed);
+    let mut refreshed = versions.clone();
+    refreshed.insert(COMPANION.into(), digest(changed));
+    for (protocol, complete, _) in PROTOCOLS {
+        let response = sum_response(complete);
+        assert_eq!(
+            fixture.review_provider(&versions, protocol, &response),
+            Err(PreviewError::Source),
+            "{protocol}"
+        );
+        let proposal = fixture
+            .review_provider(&refreshed, protocol, &response)
+            .unwrap();
+        assert_eq!(proposal["after_sha256"], digest(CANDIDATE), "{protocol}");
+    }
 }
 
 #[test]

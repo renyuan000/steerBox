@@ -133,7 +133,9 @@ steerbox dev apply-source-set "$config" fix-002 "$workspace" --approve-once "$ap
     --source src/totals.rs "sha256:${before%% *}" < response.json
 ```
 
-批准摘要绑定项目、运行键、工作区、整组原文版本和唯一候选。写入前复核整组，写入后核对候选及其余成员的版本。
+供应商整组响应可通过库 API `review_scoped_provider_response` 按明确协议验证生成终态、输入和输出用量，
+再审查严格原始决策及调用者提供的整组文件版本。宿主必须保留发起模型请求时使用的原始版本清单，不能在收到响应后刷新摘要。
+该 helper 只复核响应，不执行写入。批准摘要绑定项目、运行键、工作区、整组原文版本和唯一候选。写入前复核整组，写入后核对候选及其余成员的版本。
 仍须保持工作区独占。逐个读取无法提供整组文件的原子快照。写后核对失败时，按命令提示核对现场和审计记录。
 
 成功输出的 `verification_result` 与同一运行的 `source_bytes_verified` 事件对应。

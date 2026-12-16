@@ -98,6 +98,25 @@ pub fn review_provider_response(
     protocol: &str,
     response: &crate::provider_adapter::ProviderResponse,
 ) -> Result<SourceProposal, PreviewError> {
+    validate_provider_response(protocol, response)?;
+    review(workspace, relative, digest, response.text.as_bytes())
+}
+
+/// Review the original decision against every version supplied to the provider.
+pub fn review_scoped_provider_response(
+    workspace: &Path,
+    versions: &BTreeMap<String, String>,
+    protocol: &str,
+    response: &crate::provider_adapter::ProviderResponse,
+) -> Result<ScopedProposal, PreviewError> {
+    validate_provider_response(protocol, response)?;
+    review_scoped(workspace, versions, response.text.as_bytes())
+}
+
+fn validate_provider_response(
+    protocol: &str,
+    response: &crate::provider_adapter::ProviderResponse,
+) -> Result<(), PreviewError> {
     use crate::runtime_config::{
         ANTHROPIC_MESSAGES_PROTOCOL, OPENAI_COMPATIBLE_CHAT_PROTOCOL, OPENAI_RESPONSES_PROTOCOL,
     };
@@ -115,7 +134,7 @@ pub fn review_provider_response(
     {
         return Err(PreviewError::Input);
     }
-    review(workspace, relative, digest, response.text.as_bytes())
+    Ok(())
 }
 
 /// Validate the original response before duplicate keys can be lost in a JSON value.

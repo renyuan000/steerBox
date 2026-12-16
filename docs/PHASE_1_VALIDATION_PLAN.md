@@ -22,6 +22,7 @@ bash scripts/verify_local_install.sh --committed
 
 - CLI：以合成原始决策审查固定样例，返回的补丁重新预览后摘要一致。错误目标、过期摘要、重复字段、扩权和无效输入须拒绝，标准输出为空，诊断不含正文。
 - 整组版本：同一清单分别选中两份源文件，核对路径、单个补丁和前后摘要。拒绝重复路径、摘要交叉绑定、未选文件缺失或过期；验证 8/9 个文件和 32 KiB/多 1 字节的边界。
+- 整组供应商响应：对三种协议分别传入合成响应，核对生成终态、输入和输出用量及未选成员版本，任一不符时拒绝，工作区保持原样。
 - 回环：Chat、Responses、Messages 各测合法、截断、直接写入与重复字段。每例仅一次无源码请求，工作区不变。
   另将 Messages 与 Chat 或 Responses 的结束标记交叉验证，或删除部分、全部用量，检查库入口拒绝。此检查无法区分 Chat 与 Responses。
 - 安装版：核对 `source_review=proposed edit_source=rejected workspace=unchanged tests_run=false`。单文件发布使用独立补丁；整组发布复用原始决策并另行批准，换键时拒绝。
@@ -86,7 +87,7 @@ bash scripts/verify_local_install.sh --committed
   成功时逐字节核对文件，标准输出及历史中不含补丁正文。`tests_run=false`，不得替代功能验证。
 - 对多文件决策，使用同一项目和运行键绑定预览与发布。检查放弃成员、变更其版本、更换项目或运行键均会拒绝。
   发布前复核所有已选原文，发布后复核目标候选和其余成员。恢复对账重算批准意图，并用已消费审批核对整组摘要。
-- 确认安装版输出和唯一的 `source_bytes_verified` 事件含同一份 `verification_result`。对账时逐项修改任务、尝试、
+- 确认安装版输出和唯一的 `source_bytes_verified` 事件含同一份 `verification_result`，核对 `verification_event_id`、`verification_sequence` 与实际事件标识和序号。对账时逐项修改任务、尝试、
   检查类型、验证器、状态、原始产物摘要或时间范围，均应拒绝。旧格式同时缺少验证器要求和结果时沿用原对账规则。
   新授权声明 `verification_required=source_readback_v1`，若回读事件存在却缺结果，判为不一致；整笔事件缺失仍为待核对。
 - 预置暂停或取消，核对命令已应用且未改文件。错误摘要或恢复原文后重放同一运行键，安装版应按指定原因拒绝，
