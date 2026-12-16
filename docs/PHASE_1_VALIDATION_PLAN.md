@@ -16,6 +16,35 @@ bash scripts/verify_local_install.sh --committed
 - 安装版：核对 `source_review=proposed edit_source=rejected workspace=unchanged tests_run=false`。后续写入使用独立准备的补丁与批准摘要，不直接消费提案。
 - 安装版整组检查：核对 `source_review_set=proposed stale_unselected=rejected workspace=unchanged tests_run=false`。两次输入决策相同，只变更未选文件。拒绝时退出 1、标准输出为空且报版本不可用。
 
+## 固定源码隔离校准
+
+在可信仓库根目录复验 [empty-sum-v1](AGENT_CORE_CAPABILITY_BASELINE.md#固定对照任务empty-sum-v1)：
+
+```sh
+bash scripts/test_empty_sum_results.sh
+bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once
+```
+
+两个授权参数各覆盖一次三组固定样例校准。只给其中之一时退出 2；都省略时沿用原安装检查，跳过校准。
+校准脚本只复制预先核对摘要的三个输入文件，每组独立编译到新的临时目录，编译失败跳过测试。
+注释和参考修复分别由安装版 `dev apply-source` 发布，核对写入回执后再由脚本执行独立测试。
+
+2026-12-16，提交 `a30d721` 的本地安装版，23 个合成结果检查用例及三组隔离校准通过：
+
+| 版本 | 编译退出码 | 测试退出码 | 五项测试结果 | 测试输出 SHA-256 |
+|---|---:|---:|---|---|
+| 原始缺陷 | 0 | 101 | 仅 empty 失败 | `32a1623c3c5812cb233567635757a6640a8be44c23a763f2565b12c565e2ddea` |
+| 仅增加注释 | 0 | 101 | 仅 empty 失败 | `9c2f9bfacde58efabd4d754e55957106433ad68c7c3cf6f1a8db7d2f3bd65eac` |
+| 人工参考修复 | 0 | 0 | 全部通过 | `4c19b132070fbd1e97d127e33a6789c3ecb1e00862af7dd2927c22a38c59a1cc` |
+
+报告摘要包含本次执行耗时，不能用历史摘要代替新一轮逐项检查。输出还列出输入、产物摘要和五项状态，
+临时目录随脚本退出清理。校准成功标志为 `empty_sum_calibration=passed autonomous_deliveries=0`。
+
+当前仅针对这台 Linux x86_64 主机的可信工具链。脚本固定系统 rustc 1.75.0 和 bwrap 的文件摘要，
+编译和测试分别使用无网命名空间，每次限时 20 秒，进程 CPU 上限分别为 10 和 3 秒，地址空间上限为 2 GiB 和 256 MiB。
+系统库和链接器仍依赖可信主机。隔离或工具检查失败即停止，不回退到宿主执行。
+校准只接受已知摘要的手写样例。未提供任意模型候选的执行权限、进程组总资源配额或独立于候选进程的结果认证。
+
 ## 受控源码发布与对账
 
 仅验收[本地单文件发布](../README.md#本地批准一次源码写入)，不授权模型读取源码、执行候选或自动续跑。
