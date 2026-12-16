@@ -603,6 +603,78 @@ pub(crate) fn record_fixed_build(
         }
         _ => return Err(ApprovalError::Terminal),
     };
+    append_verified_fixed_build(parent, verified, raw_lines, record, &mut FileApprovalIo)
+}
+
+/// Use the snapshot obtained under both locks. Reload after every attempt:
+/// a failed sync can leave a complete consumption visible on disk.
+pub(crate) fn consume_fixed_build(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+) -> Result<ApprovalRecord, ApprovalError> {
+    consume_fixed_build_with_io(
+        parent,
+        verified,
+        raw_lines,
+        records,
+        request,
+        &mut FileApprovalIo,
+    )
+}
+
+fn consume_fixed_build_with_io(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+    io: &mut impl ApprovalIo,
+) -> Result<ApprovalRecord, ApprovalError> {
+    let mut consumed = live_fixed_build(records, request)?.clone();
+    consumed.status = ApprovalStatus::Consumed;
+    append_verified_fixed_build(parent, verified, raw_lines, consumed, io)
+}
+
+pub(crate) fn live_fixed_build<'a>(
+    records: &'a BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+) -> Result<&'a ApprovalRecord, ApprovalError> {
+    request.validate()?;
+    let current = records
+        .get(&request.request_id)
+        .ok_or_else(|| ApprovalError::InvalidRequest("unknown request_id".into()))?;
+    let stored = &current.request;
+    if stored.tool_id != FIXED_BUILD_TOOL
+        || stored.request_id != request.request_id
+        || !stored.same_intent(request)
+        || stored.expires_at - stored.created_at != FIXED_BUILD_TTL
+    {
+        return Err(ApprovalError::Conflict);
+    }
+    let now = Utc::now();
+    if current.status != ApprovalStatus::Approved
+        || current.scope != Some(ApprovalScope::Once)
+        || !current
+            .resolved_at
+            .is_some_and(|at| stored.created_at <= at && at <= now)
+        || now >= stored.expires_at
+    {
+        return Err(ApprovalError::Terminal);
+    }
+    Ok(current)
+}
+
+fn append_verified_fixed_build(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    record: ApprovalRecord,
+    io: &mut impl ApprovalIo,
+) -> Result<ApprovalRecord, ApprovalError> {
+    // Keep registration and consumption on the same bounded, pinned append path.
     let encoded = encoded_snapshot(&record)?;
     if !crate::recovery_input::audit_append_fits(verified.len(), raw_lines, encoded.len()) {
         return Err(ApprovalError::Conflict);
@@ -611,7 +683,7 @@ pub(crate) fn record_fixed_build(
     if crate::recovery_inspector::metadata_changed(verified, &file.metadata()?) {
         return Err(ApprovalError::Conflict);
     }
-    write_snapshot(parent, &mut file, &encoded, &mut FileApprovalIo)?;
+    write_snapshot(parent, &mut file, &encoded, io)?;
     let current = parent.open_read()?.ok_or(ApprovalError::Conflict)?;
     if crate::recovery_inspector::metadata_changed(&file.metadata()?, &current.metadata()?) {
         return Err(ApprovalError::Conflict);

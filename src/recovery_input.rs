@@ -2,6 +2,10 @@
 mod effects;
 pub(crate) use effects::source_patch::verified_publication;
 mod io;
+#[cfg(target_os = "linux")]
+pub(crate) fn persist_build_file(path: &Path, bytes: &[u8]) -> Result<(), RecoveryInputError> {
+    io::persist_new(path, bytes)
+}
 pub mod markdown;
 mod reconcile;
 mod validation;

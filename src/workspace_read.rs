@@ -3,6 +3,7 @@
 use crate::audit_store::AuditParent;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     io::{self, Read},
     path::Path,
 };
@@ -98,17 +99,29 @@ pub(crate) fn verify_published_files(
     workspace: &Path,
     target: &str,
     after: &str,
-    versions: Option<&std::collections::BTreeMap<String, String>>,
+    versions: Option<&BTreeMap<String, String>>,
     expected_root: &str,
 ) -> bool {
+    read_verified_published_files(workspace, target, after, versions, expected_root).is_some()
+}
+
+/// Same scope and manifest contract as verify_published_files. Use the returned
+/// text directly: reopening a path would be a separate observation.
+pub(crate) fn read_verified_published_files(
+    workspace: &Path,
+    target: &str,
+    after: &str,
+    versions: Option<&BTreeMap<String, String>>,
+    expected_root: &str,
+) -> Option<BTreeMap<String, String>> {
     #[cfg(unix)]
     {
-        verify_published_with(workspace, target, after, versions, expected_root, || {}).is_some()
+        verify_published_with(workspace, target, after, versions, expected_root, || {})
     }
     #[cfg(not(unix))]
     {
         let _ = (workspace, target, after, versions, expected_root);
-        false
+        None
     }
 }
 
@@ -138,10 +151,10 @@ fn verify_published_with(
     workspace: &Path,
     target: &str,
     after: &str,
-    versions: Option<&std::collections::BTreeMap<String, String>>,
+    versions: Option<&BTreeMap<String, String>>,
     expected_root: &str,
     after_reads: impl FnOnce(),
-) -> Option<()> {
+) -> Option<BTreeMap<String, String>> {
     use crate::recovery_inspector::metadata_changed;
     use crate::tool_executor::read_authorized_source_with;
     use std::os::unix::fs::MetadataExt;
@@ -162,14 +175,17 @@ fn verify_published_with(
         .flatten()
         .filter_map(|(path, digest)| (path != target).then_some((path.as_str(), digest.as_str())));
     let mut held = Vec::new();
+    let mut sources = BTreeMap::new();
     for (path, digest) in others.chain(std::iter::once((target, after))) {
         let file = open_source(&root, path)?;
         let before = file.metadata().ok()?;
-        read_authorized_source_with(digest, |limit| read_single_link_fd(&file, &before, limit))
-            .ok()?;
+        let source =
+            read_authorized_source_with(digest, |limit| read_single_link_fd(&file, &before, limit))
+                .ok()?;
         if metadata_changed(&before, &file.metadata().ok()?) {
             return None;
         }
+        sources.insert(path.to_owned(), source);
         held.push((path, file, before));
     }
 
@@ -193,7 +209,7 @@ fn verify_published_with(
     {
         return None;
     }
-    Some(())
+    Some(sources)
 }
 
 #[cfg(all(test, unix))]
@@ -259,6 +275,42 @@ mod tests {
         }));
         assert!(check(&|| {}));
         assert!(!check(&|| fs::write(root.join(target), b"changed").unwrap()));
+    }
+
+    #[test]
+    fn published_text_preserves_line_endings_and_discards_stale_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = "src/totals.rs";
+        let original = BTreeMap::from([
+            (target.to_owned(), "// fixed\n".to_owned()),
+            ("src/lib.rs".to_owned(), "mod totals;\r\n".to_owned()),
+            ("checks.rs".to_owned(), "// checks\n\n".to_owned()),
+        ]);
+        fs::create_dir(root.join("src")).unwrap();
+        let mut versions = BTreeMap::new();
+        for (path, text) in &original {
+            fs::write(root.join(path), text).unwrap();
+            if path != target {
+                versions.insert(path.clone(), digest(text.as_bytes()));
+            }
+        }
+        let expected = root_hash(root);
+        let after = digest(original[target].as_bytes());
+        assert_eq!(
+            read_verified_published_files(root, target, &after, Some(&versions), &expected),
+            Some(original)
+        );
+        let checks = root.join("checks.rs");
+        let snapshot =
+            verify_published_with(root, target, &after, Some(&versions), &expected, || {
+                fs::write(&checks, "// changed after reads\n").unwrap();
+            });
+        assert_eq!(
+            fs::read_to_string(checks).unwrap(),
+            "// changed after reads\n"
+        );
+        assert!(snapshot.is_none());
     }
 
     #[test]

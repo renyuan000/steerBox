@@ -354,7 +354,7 @@ mod empty_sum_preflight {
         hash.update(root.as_os_str().as_bytes());
 
         json!({
-            "schema": "empty-sum-v1:build:1",
+            "schema": "empty-sum-v1:build:2",
             "project_id": fixture.config.project_ref,
             "loop_run_id": receipt["loop_run_id"],
             "task_run_id": receipt["task_run_id"],
@@ -375,6 +375,8 @@ mod empty_sum_preflight {
                 "oracle": digest(include_str!("../scripts/check_empty_sum_oracle.sh")),
                 "results": digest(include_str!("../scripts/check_empty_sum_results.sh")),
                 "publication": digest(include_str!("../scripts/check_empty_sum_publication.sh")),
+                "compiler": digest(include_str!("../src/loop_controller/empty_sum/compiler.rs")),
+                "runner": digest(include_str!("../src/loop_controller/empty_sum/runner.rs")),
             },
         })
     }
@@ -584,6 +586,165 @@ mod empty_sum_preflight {
         assert_eq!(pending.request.expires_at, expires);
         assert!(records.iter().any(|r| r.status == ApprovalStatus::Consumed));
         result
+    }
+
+    #[test]
+    fn build_requires_an_approved_request() {
+        let (fixture, intent) = published_build();
+        let refused = || assert_build_refused(&fixture, "sum-fix", BUILD_KEY, &intent);
+        refused();
+        request_build(&fixture, &intent);
+        refused();
+        let root = fixture.workspace.path();
+        let rejected = build_approval(&fixture, root, BUILD_KEY, &intent, Some("reject")).unwrap();
+        assert_eq!(rejected["status"], "rejected");
+        refused();
+    }
+
+    #[test]
+    fn build_rejects_mismatched_keys_intent_and_changed_inputs_without_consuming_approval() {
+        let (fixture, intent) = published_build();
+        let root = fixture.workspace.path();
+        request_build(&fixture, &intent);
+        let approved =
+            build_approval(&fixture, root, BUILD_KEY, &intent, Some("approve-once")).unwrap();
+        assert_eq!(approved["status"], "approved");
+        assert_eq!(approved["scope"], "once");
+
+        assert_build_refused(&fixture, "other-publication", BUILD_KEY, &intent);
+        assert_build_refused(&fixture, "sum-fix", "other-verification", &intent);
+        assert_ne!(intent, FIXED);
+        assert_build_refused(&fixture, "sum-fix", BUILD_KEY, FIXED);
+
+        for (relative, original) in [
+            (TARGET, CANDIDATE),
+            ("src/lib.rs", LIB),
+            ("checks.rs", CHECKS),
+        ] {
+            let path = root.join(relative);
+            fs::write(&path, format!("{original}// changed after approval\n")).unwrap();
+            assert_build_refused(&fixture, "sum-fix", BUILD_KEY, &intent);
+            fs::write(path, original).unwrap();
+        }
+    }
+
+    fn assert_build_refused(fixture: &Fixture, publication: &str, key: &str, intent: &str) {
+        let root = fixture.workspace.path();
+        let project = snapshot(fixture.project.path());
+        let files = snapshot(root);
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .current_dir(fixture.project.path())
+            .args(["dev", "build-empty-sum"])
+            .arg(fixture.config.config_path())
+            .arg(publication)
+            .arg(root.canonicalize().unwrap())
+            .args([key, intent])
+            .output()
+            .unwrap();
+        assert_eq!(snapshot(fixture.project.path()), project);
+        assert_eq!(snapshot(root), files);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).lines().next(),
+            Some("steerbox: fixed build unavailable; inspect approval and build records before retry")
+        );
+        assert_no_body(&output.stderr);
+    }
+
+    const BUILD_KEYS: [&str; 2] = [BUILD_KEY, "verify-sum-second"];
+
+    fn approved_build_keys(fixture: &Fixture, intent: &str) -> [String; 2] {
+        let root = fixture.workspace.path();
+        let ids = BUILD_KEYS.map(|key| {
+            let pending = build_approval(fixture, root, key, intent, None).unwrap();
+            assert_eq!(pending["status"], "pending");
+            let approved =
+                build_approval(fixture, root, key, intent, Some("approve-once")).unwrap();
+            assert_eq!(approved["status"], "approved");
+            assert_eq!(approved["scope"], "once");
+            assert_eq!(
+                approved["approval_request_id"],
+                pending["approval_request_id"]
+            );
+            approved["approval_request_id"].as_str().unwrap().to_owned()
+        });
+        assert_ne!(ids[0], ids[1]);
+        let store = ApprovalStore::open(fixture.config.approvals_path());
+        for id in &ids {
+            let record = store.latest(id).unwrap();
+            assert_eq!(record.status, ApprovalStatus::Approved);
+            assert_eq!(record.scope, Some(ApprovalScope::Once));
+        }
+        ids
+    }
+
+    fn build_directory(fixture: &Fixture, intent: &str) -> PathBuf {
+        let hash = intent.strip_prefix("sha256:").unwrap();
+        fixture
+            .project
+            .path()
+            .join(format!(".steerbox/build-{hash}"))
+    }
+
+    #[test]
+    fn interrupted_build_evidence_blocks_both_approved_keys() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let (fixture, receipt) = publish(TARGET);
+        let intent = assert_ready(&fixture, &preflight(&fixture), &receipt);
+        let ids = approved_build_keys(&fixture, &intent);
+        let dir = build_directory(&fixture, &intent);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mut evidence = json!({
+            "schema": "empty-sum-v1:build-run:1",
+            "verification_key": BUILD_KEY,
+            "approval_request_id": ids[0],
+            "build_intent_sha256": intent,
+            "build_intent": expected_intent(&fixture, &receipt),
+            "tests_authorized": false,
+            "tests_run": false,
+            "planned_at": chrono::Utc::now(),
+        });
+        // Keep both grants live to isolate the directory from the consumption check.
+        for status in ["planned", "started", "uncertain"] {
+            if status == "started" {
+                evidence["started_at"] = json!(chrono::Utc::now());
+            }
+            evidence["status"] = json!(status);
+            let path = dir.join(format!("{status}.json"));
+            fs::write(&path, evidence.to_string()).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            for key in BUILD_KEYS {
+                assert_build_refused(&fixture, "sum-fix", key, &intent);
+            }
+        }
+    }
+
+    #[test]
+    fn consumed_build_without_directory_blocks_replay_even_with_another_grant() {
+        let (fixture, intent) = published_build();
+        let [first, second] = approved_build_keys(&fixture, &intent);
+        let path = fixture.config.approvals_path();
+        let mut consumed = ApprovalStore::open(&path).latest(&first).unwrap();
+        consumed.status = ApprovalStatus::Consumed;
+        let mut ledger = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(ledger, "{}", serde_json::to_string(&consumed).unwrap()).unwrap();
+        drop(ledger);
+
+        let records = ApprovalStore::inspect(&path).unwrap();
+        assert!(records.contains(&consumed));
+        let other = records
+            .iter()
+            .find(|r| r.request.request_id == second)
+            .unwrap();
+        assert_eq!(other.status, ApprovalStatus::Approved);
+        assert_eq!(other.request.capability, consumed.request.capability);
+        assert!(!build_directory(&fixture, &intent).try_exists().unwrap());
+        for key in BUILD_KEYS {
+            assert_build_refused(&fixture, "sum-fix", key, &intent);
+        }
     }
 
     #[test]

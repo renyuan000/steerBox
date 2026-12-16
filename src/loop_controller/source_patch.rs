@@ -214,8 +214,8 @@ pub fn verify_source(
         key,
         workspace,
         versions,
-        |_| true,
-        |publication, _| Some(publication),
+        |_| Some(()),
+        |publication, _, ()| Some(publication),
     )?;
     Some(
         json!({"status":"verified","bytes_verified":true,"tests_run":false,
@@ -241,6 +241,7 @@ pub(crate) struct VerifiedSourcePublication {
 }
 
 pub(super) struct PinnedApprovalLedger<'a> {
+    pub(super) runtime: &'a Path,
     pub(super) parent: &'a crate::audit_store::AuditParent,
     pub(super) metadata: &'a std::fs::Metadata,
     pub(super) raw_lines: usize,
@@ -248,13 +249,13 @@ pub(super) struct PinnedApprovalLedger<'a> {
 }
 
 /// Bind history to the observed bytes, then finish under the same store locks.
-pub(super) fn verified_source_publication<T>(
+pub(super) fn verified_source_publication<T, I>(
     config_path: &Path,
     key: &str,
     workspace: &Path,
     versions: Option<&BTreeMap<String, String>>,
-    check_inputs: impl FnOnce(&VerifiedSourcePublication) -> bool,
-    finish: impl FnOnce(VerifiedSourcePublication, PinnedApprovalLedger<'_>) -> Option<T>,
+    check_inputs: impl FnOnce(&VerifiedSourcePublication) -> Option<I>,
+    finish: impl FnOnce(VerifiedSourcePublication, PinnedApprovalLedger<'_>, I) -> Option<T>,
 ) -> Option<T> {
     use crate::audit_store::AuditParent;
     use crate::tool_executor::source_patch::{valid_target, validate_proposal_scope};
@@ -325,9 +326,11 @@ pub(super) fn verified_source_publication<T>(
     };
     // Keep both store locks until any recipe-specific inputs are also checked.
     let root = &publication.workspace_root_hash;
-    if !crate::workspace_read::verify_published_files(workspace, path, after, versions, root)
-        || !check_inputs(&publication)
-        || identity(&config, workspace).ok()? != *root
+    if !crate::workspace_read::verify_published_files(workspace, path, after, versions, root) {
+        return None;
+    }
+    let inputs = check_inputs(&publication)?;
+    if identity(&config, workspace).ok()? != *root
         || changed(&config.events_path(), &event_meta)?
         || changed(&config.approvals_path(), &approval_meta)?
         || changed(lock_path, &lock_meta)?
@@ -337,11 +340,13 @@ pub(super) fn verified_source_publication<T>(
     finish(
         publication,
         PinnedApprovalLedger {
+            runtime: &config.data_root,
             parent: &approval_parent,
             metadata: &approval_meta,
             raw_lines: history.raw_lines,
             records: &history.approvals,
         },
+        inputs,
     )
 }
 

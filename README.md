@@ -194,6 +194,19 @@ steerbox dev decide-empty-sum-build "$config" "$publication_key" "$workspace" ch
 `approval status` 的 `effective_status` 并核对账本，尤其是写入或同步结果不确定时。
 本入口仅记录决定，不消费批准、不编译，也不授权或执行测试。
 
+在已校准的 Linux 主机上，可使用同一验证键和预检摘要编译这份固定样例：
+
+```bash
+steerbox dev build-empty-sum "$config" "$publication_key" "$workspace" check-001 "$build_intent_sha256"
+```
+
+运行目录与工作区须独占。使用新版 `empty-sum-v1:build:2` 预检；旧摘要不能授权新构建。
+构建按意图占用项目运行目录中的 `.steerbox/build-<摘要的64位十六进制部分>/`。
+该目录保留三份样例输入、独立探针，以及 `planned.json`、`started.json` 和成功后的 `built.json`。
+成功回执的 `artifacts` 包含两份程序相对于该目录的路径、大小和摘要。`tests_run=false` 表示尚未执行功能测试。
+目录已存在或同一意图已有消费记录时，换验证键也不能重跑。若缺少完整成功记录或存在 `uncertain.json`，
+保留目录与审批账本供人工对账，不要删除记录或自行启动产物。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回

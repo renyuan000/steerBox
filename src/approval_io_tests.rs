@@ -145,6 +145,177 @@ fn fixed_build_rejects_append_at_raw_line_limit() {
     assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
 }
 
+fn fixed_build_grant() -> ApprovalRecord {
+    let now = Utc::now();
+    let created = now - Duration::minutes(1);
+    let request = ApprovalRequest::at(
+        "synthetic-build:build:approval",
+        "synthetic-project",
+        "synthetic-build",
+        "synthetic-build",
+        FIXED_BUILD_TOOL,
+        format!("empty-sum-build-v1:sha256:{}", "a".repeat(64)),
+        "metadata_only",
+        "Compile the fixed empty-sum verification inputs in isolation",
+        created,
+        created + FIXED_BUILD_TTL,
+    )
+    .unwrap();
+    ApprovalRecord {
+        request,
+        status: ApprovalStatus::Approved,
+        scope: Some(ApprovalScope::Once),
+        resolved_at: Some(now),
+    }
+}
+
+fn fixed_build_ledger(grant: &ApprovalRecord) -> Fixture {
+    let mut fixture = Fixture::approved_once();
+    let pending = ApprovalRecord::pending(grant.request.clone());
+    let mut bytes = serde_json::to_vec(&pending).unwrap();
+    bytes.push(b'\n');
+    if grant.status != ApprovalStatus::Pending {
+        serde_json::to_writer(&mut bytes, grant).unwrap();
+        bytes.push(b'\n');
+    }
+    fs::write(&fixture.path, &bytes).unwrap();
+    fixture.before = bytes;
+    fixture.request = grant.request.clone();
+    assert_eq!(
+        fixture.store.read_all().unwrap().as_slice(),
+        std::slice::from_ref(grant)
+    );
+    fixture
+}
+
+#[test]
+fn fixed_build_consumes_once_and_rejects_stale_and_reloaded_replays() {
+    let grant = fixed_build_grant();
+    let fixture = fixed_build_ledger(&grant);
+    let mut expected = grant.clone();
+    expected.status = ApprovalStatus::Consumed;
+    let mut bytes = fixture.before.clone();
+    serde_json::to_writer(&mut bytes, &expected).unwrap();
+    bytes.push(b'\n');
+    {
+        let guard = fixture.store.lock_state().unwrap();
+        let verified = guard
+            .parent
+            .open_read()
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .unwrap();
+        let consume =
+            || consume_fixed_build(&guard.parent, &verified, 2, &guard.records, &grant.request);
+        assert_eq!(consume().unwrap(), expected);
+        consume().unwrap_err();
+    }
+    let reopened = ApprovalStore::open(&fixture.path);
+    let guard = reopened.lock_state().unwrap();
+    assert_eq!(guard.records[&grant.request.request_id], expected);
+    let verified = guard
+        .parent
+        .open_read()
+        .unwrap()
+        .unwrap()
+        .metadata()
+        .unwrap();
+    consume_fixed_build(&guard.parent, &verified, 3, &guard.records, &grant.request).unwrap_err();
+    assert_eq!(fs::read(&fixture.path).unwrap(), bytes);
+}
+
+#[test]
+fn fixed_build_requires_exact_live_once_grant() {
+    let original = fixed_build_grant();
+    let deny = |grant: &ApprovalRecord, request: &ApprovalRequest| {
+        let fixture = fixed_build_ledger(grant);
+        let guard = fixture.store.lock_state().unwrap();
+        let verified = guard
+            .parent
+            .open_read()
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .unwrap();
+        let lines = fixture.before.iter().filter(|&&b| b == b'\n').count();
+        consume_fixed_build(&guard.parent, &verified, lines, &guard.records, request).unwrap_err();
+        assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+    };
+    let mut other = original.request.clone();
+    other.request_id.push_str("-other");
+    deny(&original, &other);
+    for scope in [ApprovalScope::Task, ApprovalScope::Session] {
+        let mut wide = original.clone();
+        wide.scope = Some(scope);
+        deny(&wide, &original.request);
+        deny(&wide, &other);
+    }
+    let mut changed = original.request.clone();
+    changed.capability.push('b');
+    deny(&original, &changed);
+    let mut wrong_tool = original.clone();
+    wrong_tool.request.tool_id = "read_file".into();
+    deny(&wrong_tool, &wrong_tool.request);
+    deny(
+        &ApprovalRecord::pending(original.request.clone()),
+        &original.request,
+    );
+    let mut rejected = original.clone();
+    rejected.status = ApprovalStatus::Rejected;
+    rejected.scope = None;
+    deny(&rejected, &original.request);
+    let mut bad_ttl = original.clone();
+    bad_ttl.request.expires_at += Duration::seconds(1);
+    deny(&bad_ttl, &original.request);
+    let mut expired = original.clone();
+    expired.request.created_at -= FIXED_BUILD_TTL;
+    expired.request.expires_at -= FIXED_BUILD_TTL;
+    expired.resolved_at = Some(expired.request.created_at);
+    deny(&expired, &original.request);
+    for at in [
+        original.request.created_at - Duration::seconds(1),
+        Utc::now() + Duration::minutes(1),
+    ] {
+        let mut invalid = original.clone();
+        invalid.resolved_at = Some(at);
+        deny(&invalid, &original.request);
+    }
+}
+
+#[test]
+fn fixed_build_consumption_requires_capacity_and_the_verified_inode() {
+    let grant = fixed_build_grant();
+    let fixture = fixed_build_ledger(&grant);
+    let guard = fixture.store.lock_state().unwrap();
+    let verified = guard
+        .parent
+        .open_read()
+        .unwrap()
+        .unwrap()
+        .metadata()
+        .unwrap();
+    let consume = |lines| {
+        consume_fixed_build(
+            &guard.parent,
+            &verified,
+            lines,
+            &guard.records,
+            &grant.request,
+        )
+    };
+    consume(10_000).unwrap_err();
+    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+    let moved = fixture.directory.join("original.jsonl");
+    fs::rename(&fixture.path, &moved).unwrap();
+    consume(2).unwrap_err();
+    assert!(!fixture.path.try_exists().unwrap());
+    fs::copy(&moved, &fixture.path).unwrap();
+    consume(2).unwrap_err();
+    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+    assert_eq!(fs::read(moved).unwrap(), fixture.before);
+}
+
 #[test]
 fn fixed_build_does_not_recreate_a_missing_verified_ledger() {
     let fixture = Fixture::approved_once();
@@ -282,6 +453,74 @@ impl ApprovalIo for ObservedIo {
 }
 
 // Retry/reopen assertions cover currently readable bytes, not power-loss recovery.
+#[test]
+fn fixed_build_write_or_sync_failure_never_acknowledges_or_reauthorizes() {
+    for fault in [
+        Fault::PartialWrite,
+        Fault::CompleteWrite,
+        Fault::FileSync,
+        Fault::DirectorySync,
+    ] {
+        let grant = fixed_build_grant();
+        let fixture = fixed_build_ledger(&grant);
+        let mut io = ObservedIo::new(&fixture, Some(fault));
+        {
+            let guard = fixture.store.lock_state().unwrap();
+            let verified = guard
+                .parent
+                .open_read()
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .unwrap();
+            let error = consume_fixed_build_with_io(
+                &guard.parent,
+                &verified,
+                2,
+                &guard.records,
+                &grant.request,
+                &mut io,
+            )
+            .unwrap_err();
+            assert!(matches!(error, ApprovalError::Io(_)), "{fault:?}");
+            assert_eq!(guard.records[&grant.request.request_id], grant);
+        }
+        let calls: &[&str] = match fault {
+            Fault::PartialWrite | Fault::CompleteWrite => &["write_line"],
+            Fault::FileSync => &["write_line", "sync_file"],
+            Fault::DirectorySync => &["write_line", "sync_file", "sync_directory"],
+        };
+        assert_eq!(io.calls, calls, "{fault:?}");
+        let mut expected = fixture.before.clone();
+        expected.extend_from_slice(&io.encoded[..io.written]);
+        assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+
+        let reopened = ApprovalStore::open(&fixture.path);
+        if fault == Fault::PartialWrite {
+            assert!(matches!(
+                reopened.read_all(),
+                Err(ApprovalError::InvalidJson { line: 3 })
+            ));
+        } else {
+            let guard = reopened.lock_state().unwrap();
+            assert_eq!(
+                guard.records[&grant.request.request_id].status,
+                ApprovalStatus::Consumed
+            );
+            let verified = guard
+                .parent
+                .open_read()
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .unwrap();
+            consume_fixed_build(&guard.parent, &verified, 3, &guard.records, &grant.request)
+                .unwrap_err();
+        }
+        assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+    }
+}
+
 fn assert_failed_consume(fault: Fault, expected_calls: &[&str]) {
     let fixture = Fixture::approved_once();
     let mut io = ObservedIo::new(&fixture, Some(fault));

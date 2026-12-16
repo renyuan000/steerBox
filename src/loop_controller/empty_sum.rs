@@ -5,8 +5,14 @@ use super::source_patch::{
 use crate::approval_contract::{
     record_fixed_build, ApprovalDecision, ApprovalRequest, FIXED_BUILD_TOOL, FIXED_BUILD_TTL,
 };
-use crate::workspace_read::verify_published_files;
+use crate::workspace_read::read_verified_published_files;
+#[cfg(target_os = "linux")]
+mod compiler;
+#[cfg(target_os = "linux")]
+mod runner;
 use chrono::Utc;
+#[cfg(target_os = "linux")]
+pub use runner::build;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
@@ -32,7 +38,7 @@ fn with_intent<T>(
     config: &Path,
     key: &str,
     workspace: &Path,
-    finish: impl FnOnce(BuildIntent, PinnedApprovalLedger<'_>) -> Option<T>,
+    finish: impl FnOnce(BuildIntent, PinnedApprovalLedger<'_>, BTreeMap<String, String>) -> Option<T>,
 ) -> Option<T> {
     let inputs = BTreeMap::from([
         ("src/lib.rs".to_owned(), INTERFACE.to_owned()),
@@ -44,19 +50,20 @@ fn with_intent<T>(
         workspace,
         None,
         |publication| {
-            publication.path == TARGET
+            (publication.path == TARGET
                 && publication.before_sha256 == ORIGINAL
                 && matches!(publication.after_sha256.as_str(), COMMENT | FIXED)
-                && publication.source_set_sha256.is_none()
-                && verify_published_files(
-                    workspace,
-                    TARGET,
-                    &publication.after_sha256,
-                    Some(&inputs),
-                    &publication.workspace_root_hash,
-                )
+                && publication.source_set_sha256.is_none())
+            .then_some(())?;
+            read_verified_published_files(
+                workspace,
+                TARGET,
+                &publication.after_sha256,
+                Some(&inputs),
+                &publication.workspace_root_hash,
+            )
         },
-        |parent, ledger| finish(build_intent(parent, &inputs)?, ledger),
+        |parent, ledger, sources| finish(build_intent(parent, &inputs)?, ledger, sources),
     )
 }
 
@@ -72,9 +79,11 @@ fn build_intent(
         "oracle": digest(include_bytes!("../../scripts/check_empty_sum_oracle.sh")),
         "results": digest(include_bytes!("../../scripts/check_empty_sum_results.sh")),
         "publication": digest(include_bytes!("../../scripts/check_empty_sum_publication.sh")),
+        "compiler": digest(include_bytes!("empty_sum/compiler.rs")),
+        "runner": digest(include_bytes!("empty_sum/runner.rs")),
     });
     let metadata = json!({
-        "schema": "empty-sum-v1:build:1",
+        "schema": "empty-sum-v1:build:2",
         "project_id": parent.project_id,
         "loop_run_id": parent.loop_run_id,
         "task_run_id": parent.task_run_id,
@@ -95,7 +104,7 @@ fn build_intent(
 /// The intent is a review reference. Execution must recheck the actual
 /// toolchain, isolation, inputs, and approval.
 pub fn preflight(config: &Path, key: &str, workspace: &Path) -> Option<Value> {
-    let intent = with_intent(config, key, workspace, |intent, _| Some(intent))?;
+    let intent = with_intent(config, key, workspace, |intent, _, _| Some(intent))?;
     Some(json!({
         "status": "ready_for_approval",
         "build_authorized": false, "tests_authorized": false,
@@ -105,6 +114,31 @@ pub fn preflight(config: &Path, key: &str, workspace: &Path) -> Option<Value> {
         "build_intent_sha256": intent.sha256,
         "build_intent": intent.metadata,
     }))
+}
+
+fn build_request(
+    intent: &BuildIntent,
+    verification_key: &str,
+    expected: &str,
+) -> Option<ApprovalRequest> {
+    if intent.sha256 != expected || !valid_key(verification_key) {
+        return None;
+    }
+    let now = Utc::now();
+    let session = format!("verify-{verification_key}");
+    ApprovalRequest::at(
+        format!("{session}:build:approval"),
+        &intent.project_id,
+        &session,
+        &session,
+        FIXED_BUILD_TOOL,
+        format!("empty-sum-build-v1:{expected}"),
+        "metadata_only",
+        "Compile the fixed empty-sum verification inputs in isolation",
+        now,
+        now + FIXED_BUILD_TTL,
+    )
+    .ok()
 }
 
 /// Register or decide one build request. Neither operation consumes it.
@@ -119,25 +153,8 @@ pub fn build_approval(
     if !valid_key(verification_key) || verification_key == publication_key {
         return None;
     }
-    with_intent(config, publication_key, workspace, |intent, ledger| {
-        if intent.sha256 != expected {
-            return None;
-        }
-        let now = Utc::now();
-        let session = format!("verify-{verification_key}");
-        let request = ApprovalRequest::at(
-            format!("{session}:build:approval"),
-            intent.project_id,
-            &session,
-            &session,
-            FIXED_BUILD_TOOL,
-            format!("empty-sum-build-v1:{expected}"),
-            "metadata_only",
-            "Compile the fixed empty-sum verification inputs in isolation",
-            now,
-            now + FIXED_BUILD_TTL,
-        )
-        .ok()?;
+    with_intent(config, publication_key, workspace, |intent, ledger, _| {
+        let request = build_request(&intent, verification_key, expected)?;
         let record = record_fixed_build(
             ledger.parent,
             ledger.metadata,
