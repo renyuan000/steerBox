@@ -3,8 +3,11 @@ use super::*;
 use crate::approval_contract::{ApprovalDecision, ApprovalScope};
 use crate::domain::{VerificationResult, VerificationStatus};
 use crate::runtime_config::RuntimeConfig;
-use crate::tool_executor::source_patch::{prepare, PreparedPatch};
+use crate::tool_executor::source_patch::{
+    prepare, prepare_scoped, read_version_set, PreparedPatch, ScopedProposal,
+};
 use crate::tool_registry::{SideEffectClass, ToolProfile};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 const TOOL: &str = "edit_source";
@@ -32,17 +35,19 @@ struct Publication<'a> {
     root: String,
     before: &'a str,
     patch: PreparedPatch,
+    scope: Option<VersionSet<'a>>,
+}
+
+struct VersionSet<'a> {
+    versions: &'a BTreeMap<String, String>,
+    digest: String,
+    approval: String,
 }
 
 #[cfg(unix)]
-fn identity(config: &RuntimeConfig, workspace: &Path) -> Result<String, ApplyError> {
+fn workspace_identity(workspace: &Path) -> Result<String, ApplyError> {
     use std::os::unix::fs::MetadataExt;
-    let runtime = &config.data_root;
-    if workspace.starts_with(runtime)
-        || runtime.starts_with(workspace)
-        || workspace.canonicalize().ok().as_deref() != Some(workspace)
-        || runtime.canonicalize().ok().as_deref() != Some(runtime.as_path())
-    {
+    if workspace.canonicalize().ok().as_deref() != Some(workspace) {
         return Err(ApplyError::Invalid);
     }
     let meta = workspace.metadata().map_err(|_| ApplyError::Invalid)?;
@@ -54,8 +59,133 @@ fn identity(config: &RuntimeConfig, workspace: &Path) -> Result<String, ApplyErr
 }
 
 #[cfg(not(unix))]
-fn identity(_: &RuntimeConfig, _: &Path) -> Result<String, ApplyError> {
+fn workspace_identity(_: &Path) -> Result<String, ApplyError> {
     Err(ApplyError::Invalid)
+}
+
+fn identity(config: &RuntimeConfig, workspace: &Path) -> Result<String, ApplyError> {
+    let runtime = &config.data_root;
+    if workspace.starts_with(runtime)
+        || runtime.starts_with(workspace)
+        || runtime.canonicalize().ok().as_deref() != Some(runtime.as_path())
+    {
+        return Err(ApplyError::Invalid);
+    }
+    workspace_identity(workspace)
+}
+
+pub(crate) fn intent_digest(
+    root: &str,
+    path: &str,
+    before: &str,
+    after: &str,
+    set: Option<(&str, &str, &str)>,
+) -> Result<String, serde_json::Error> {
+    let bytes = match set {
+        Some((set, project, run)) => serde_json::to_vec(&(
+            "source-set-v1",
+            project,
+            run,
+            root,
+            path,
+            before,
+            after,
+            set,
+        ))?,
+        None => serde_json::to_vec(&(root, path, before, after))?,
+    };
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn scoped_publication<'a>(
+    config: &RuntimeConfig,
+    key: &str,
+    workspace: &'a Path,
+    versions: &'a BTreeMap<String, String>,
+    input: impl std::io::Read,
+) -> Result<(ScopedProposal, Publication<'a>), ApplyError> {
+    let root = identity(config, workspace)?;
+    let (proposal, patch) =
+        prepare_scoped(workspace, versions, input).map_err(|_| ApplyError::Mismatch)?;
+    let (relative, before) = versions
+        .get_key_value(&proposal.path)
+        .ok_or(ApplyError::Mismatch)?;
+    let encoded = serde_json::to_vec(versions).map_err(|_| ApplyError::Invalid)?;
+    let digest = format!("sha256:{:x}", Sha256::digest(encoded));
+    let run = format!("loop-{key}");
+    let hash = intent_digest(
+        &root,
+        relative,
+        before,
+        &patch.after_sha256,
+        Some((&digest, &config.project_ref, &run)),
+    )
+    .map_err(|_| ApplyError::Invalid)?;
+    if identity(config, workspace)? != root {
+        return Err(ApplyError::Mismatch);
+    }
+    let scope = VersionSet {
+        versions,
+        digest,
+        approval: format!("sha256:{hash}"),
+    };
+    Ok((
+        proposal,
+        Publication {
+            workspace,
+            relative,
+            root,
+            before,
+            patch,
+            scope: Some(scope),
+        },
+    ))
+}
+
+/// Return the private proposal plus a digest for separate operator approval.
+pub fn review_for_approval(
+    config_path: &Path,
+    key: &str,
+    workspace: &Path,
+    versions: &BTreeMap<String, String>,
+    input: impl std::io::Read,
+) -> Result<serde_json::Value, ApplyError> {
+    let config = load_config(config_path, key)?;
+    let (proposal, publication) = scoped_publication(&config, key, workspace, versions, input)?;
+    let mut result = serde_json::to_value(proposal).map_err(|_| ApplyError::Invalid)?;
+    result["approval_sha256"] = json!(publication.scope.ok_or(ApplyError::Invalid)?.approval);
+    Ok(result)
+}
+
+pub fn apply_scoped_once(
+    config_path: &Path,
+    key: &str,
+    workspace: &Path,
+    versions: &BTreeMap<String, String>,
+    approved: &str,
+    input: impl std::io::Read,
+) -> Result<serde_json::Value, ApplyError> {
+    let config = load_config(config_path, key)?;
+    let (_, publication) = scoped_publication(&config, key, workspace, versions, input)?;
+    if !publication
+        .scope
+        .as_ref()
+        .is_some_and(|s| s.approval == approved)
+    {
+        return Err(ApplyError::Mismatch);
+    }
+    publish_once(config, key, publication)
+}
+
+fn load_config(config_path: &Path, key: &str) -> Result<RuntimeConfig, ApplyError> {
+    if !(1..=64).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(ApplyError::Invalid);
+    }
+    RuntimeConfig::load(config_path).map_err(|_| ApplyError::Invalid)
 }
 
 /// Both trusted digests must come from the operator, outside the patch document.
@@ -68,15 +198,10 @@ pub fn apply_once(
     approved_after: &str,
     input: impl std::io::Read,
 ) -> Result<serde_json::Value, ApplyError> {
-    if !(1..=64).contains(&key.len())
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        || !crate::redaction::redact_text(relative).is_ok_and(|clean| clean == relative)
-    {
+    if !crate::redaction::redact_text(relative).is_ok_and(|clean| clean == relative) {
         return Err(ApplyError::Invalid);
     }
-    let config = RuntimeConfig::load(config_path).map_err(|_| ApplyError::Invalid)?;
+    let config = load_config(config_path, key)?;
     let root = identity(&config, workspace)?;
     let patch = prepare(workspace, relative, before, input).map_err(|_| ApplyError::Mismatch)?;
     if patch.after_sha256 != approved_after || identity(&config, workspace)? != root {
@@ -88,7 +213,18 @@ pub fn apply_once(
         root,
         before,
         patch,
+        scope: None,
     };
+    publish_once(config, key, publication)
+}
+
+fn publish_once(
+    config: RuntimeConfig,
+    key: &str,
+    publication: Publication<'_>,
+) -> Result<serde_json::Value, ApplyError> {
+    let relative = publication.relative;
+    let workspace = publication.workspace;
     let loop_id = format!("loop-{key}");
     let task_id = format!("task-{key}");
     let mut events = EventLog::open(config.events_path()).map_err(|_| ApplyError::History)?;
@@ -153,11 +289,14 @@ pub fn apply_once(
                 audit_incomplete,
             }
         })?;
-    Ok(
-        json!({"status":"applied","written":true,"bytes_verified":true,"tests_run":false,
+    let mut result = json!({"status":"applied","written":true,"bytes_verified":true,"tests_run":false,
         "verification_result":verification_result,
-        "before_sha256":before,"after_sha256":approved_after,"loop_run_id":loop_id,"task_run_id":task_id}),
-    )
+        "before_sha256":publication.before,"after_sha256":publication.patch.after_sha256,
+        "loop_run_id":loop_id,"task_run_id":task_id});
+    if let Some(scope) = publication.scope {
+        result["approval_sha256"] = json!(scope.approval);
+    }
+    Ok(result)
 }
 
 fn rejected() -> LoopControllerError {
@@ -355,6 +494,10 @@ impl Publication<'_> {
         )?;
         let result = (|| {
             c.prepare_action()?;
+            if let Some(scope) = &self.scope {
+                read_version_set(self.workspace, scope.versions, self.relative)
+                    .map_err(|_| rejected())?;
+            }
             if identity(config, self.workspace).ok().as_ref() != Some(&self.root) {
                 return Err(rejected());
             }
@@ -379,6 +522,18 @@ impl Publication<'_> {
                 &self.workspace.join(self.relative),
                 &self.patch.after_sha256,
             )?;
+            if let Some(scope) = &self.scope {
+                for (path, digest) in scope
+                    .versions
+                    .iter()
+                    .filter(|(path, _)| *path != self.relative)
+                {
+                    crate::tool_executor::read_authorized_source(
+                        &self.workspace.join(path),
+                        digest,
+                    )?;
+                }
+            }
             if actual != self.patch.candidate
                 || identity(config, self.workspace).ok().as_ref() != Some(&self.root)
             {
@@ -478,12 +633,15 @@ impl Publication<'_> {
         if decision.decision != PolicyDecision::RequireHumanApproval {
             return Err(rejected());
         }
-        let intent = serde_json::to_vec(&(
+        let intent = intent_digest(
             &self.root,
             self.relative,
             self.before,
             &self.patch.after_sha256,
-        ))
+            self.scope
+                .as_ref()
+                .map(|s| (s.digest.as_str(), c.goal.project_id.as_str(), id.as_str())),
+        )
         .map_err(|_| rejected())?;
         let now = chrono::Utc::now();
         let approval = ApprovalRequest::at(
@@ -492,7 +650,7 @@ impl Publication<'_> {
             id.clone(),
             request.task_run_id,
             TOOL,
-            format!("source-edit:{:x}", Sha256::digest(intent)),
+            format!("source-edit:{intent}"),
             "metadata_only",
             "local operator approved one version-bound source edit",
             now,
@@ -509,10 +667,14 @@ impl Publication<'_> {
         if !approvals.consume(&approval)? {
             return Err(rejected());
         }
-        c.append_model_event("source_patch_authorized", "step-1:authorized",
-            json!({"approval_request_id":approval.request_id,"workspace_root_hash":self.root,
+        let mut authorized = json!({"approval_request_id":approval.request_id,"workspace_root_hash":self.root,
             "verification_required":"source_readback_v1",
-            "path":self.relative,"before_sha256":self.before,"after_sha256":self.patch.after_sha256}))?;
+            "path":self.relative,"before_sha256":self.before,"after_sha256":self.patch.after_sha256});
+        if let Some(scope) = &self.scope {
+            authorized["source_set_sha256"] = json!(scope.digest);
+            authorized["approval_sha256"] = json!(scope.approval);
+        }
+        c.append_model_event("source_patch_authorized", "step-1:authorized", authorized)?;
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 use super::*;
 use crate::domain::{VerificationResult, VerificationStatus};
 use crate::recovery_input::reconcile::same_call_context;
+#[cfg(all(test, unix))]
 use sha2::{Digest, Sha256};
 
 pub(super) fn matches_history(
@@ -178,11 +179,35 @@ fn valid_intent(
     {
         return false;
     }
-    let Some(grant) = grant else { return true };
+    let set = match (p.get("source_set_sha256"), p.get("approval_sha256")) {
+        (None, None) => None,
+        (Some(value), Some(_))
+            if value.as_str().is_some_and(|hash| {
+                crate::workspace_snapshot::validate_content_hash(hash).is_ok()
+                    && !hash.bytes().any(|b| b.is_ascii_uppercase())
+            }) && p["verification_required"] == "source_readback_v1" =>
+        {
+            value.as_str()
+        }
+        _ => return false,
+    };
     // These are raw file digests, not the path-bound hashes in the checkpoints.
-    let Ok(intent) = serde_json::to_vec(&(root, path, before, after)) else {
+    let scoped = set.map(|set| {
+        (
+            set,
+            state.goal.project_id.as_str(),
+            state.loop_run.loop_run_id.as_str(),
+        )
+    });
+    let Ok(intent) =
+        crate::loop_controller::source_patch::intent_digest(root, path, before, after, scoped)
+    else {
         return false;
     };
+    if set.is_some() && p["approval_sha256"] != format!("sha256:{intent}") {
+        return false;
+    }
+    let Some(grant) = grant else { return true };
     let req = &grant.request;
     req.project_id == state.goal.project_id
         && req.session_id == state.loop_run.loop_run_id
@@ -194,7 +219,7 @@ fn valid_intent(
         && grant
             .resolved_at
             .is_some_and(|at| req.created_at <= at && at < req.expires_at)
-        && req.capability == format!("source-edit:{:x}", Sha256::digest(intent))
+        && req.capability == format!("source-edit:{intent}")
 }
 
 #[cfg(all(test, unix))]
@@ -222,6 +247,10 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_scoped_second(false)
+        }
+
+        fn with_scoped_second(scoped: bool) -> Self {
             fs::create_dir_all("/temp/steerbox").unwrap();
             let project = tempfile::Builder::new()
                 .prefix("recover-source-")
@@ -239,6 +268,38 @@ mod tests {
                 let target = root.join("src/lib.rs");
                 fs::write(&target, "fn old() {}").unwrap();
                 fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+                if key == "second" && scoped {
+                    use crate::loop_controller::source_patch::{
+                        apply_scoped_once, review_for_approval,
+                    };
+                    let versions = BTreeMap::from([("src/lib.rs".into(), digest("fn old() {}"))]);
+                    let response = json!({
+                        "decision":"complete_loop","summary":"change name","action":{
+                            "schema_version":1,"action_id":"rename","tool_id":"propose_source_patch",
+                            "parameters":{"path":"src/lib.rs","expected":"old","replacement":"new"},
+                            "path_scope":{"root":"/workspace","allowed_paths":["src/lib.rs"]},
+                            "verification":{"verifier_tool_id":"preview_source","parameters":{"path":"src/lib.rs"}}
+                        }
+                    }).to_string();
+                    let review = review_for_approval(
+                        &config.config_path(),
+                        key,
+                        &root,
+                        &versions,
+                        response.as_bytes(),
+                    )
+                    .unwrap();
+                    apply_scoped_once(
+                        &config.config_path(),
+                        key,
+                        &root,
+                        &versions,
+                        review["approval_sha256"].as_str().unwrap(),
+                        response.as_bytes(),
+                    )
+                    .unwrap();
+                    continue;
+                }
                 apply_once(
                     &config.config_path(),
                     key,
@@ -329,6 +390,53 @@ mod tests {
                 bytes.push(b'\n');
             }
             fs::write(path, bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn scoped_approval_cannot_lose_or_replace_its_reviewed_set() {
+        for case in 0..4 {
+            let f = Fixture::with_scoped_second(true);
+            f.check("second", RecoveryVerdict::AuditReconciliationRequired);
+            f.mutate(f.config.events_path(), |rows| {
+                let auth = rows
+                    .iter_mut()
+                    .find(|r| {
+                        r["loop_run_id"] == "loop-second"
+                            && r["event_type"] == "source_patch_authorized"
+                    })
+                    .unwrap();
+                let payload = auth["payload"].as_object_mut().unwrap();
+                assert!(payload.contains_key("approval_sha256"));
+                assert!(payload.contains_key("source_set_sha256"));
+                match case {
+                    0 => {
+                        payload.remove("approval_sha256");
+                    }
+                    1 => {
+                        payload.remove("source_set_sha256");
+                    }
+                    2 => {
+                        payload.remove("approval_sha256");
+                        payload.remove("source_set_sha256");
+                    }
+                    _ => {
+                        let swapped = format!("sha256:{}", "b".repeat(64));
+                        let intent = crate::loop_controller::source_patch::intent_digest(
+                            payload["workspace_root_hash"].as_str().unwrap(),
+                            payload["path"].as_str().unwrap(),
+                            payload["before_sha256"].as_str().unwrap(),
+                            payload["after_sha256"].as_str().unwrap(),
+                            Some((&swapped, &f.config.project_ref, "loop-second")),
+                        )
+                        .unwrap();
+                        payload.insert("source_set_sha256".into(), json!(swapped));
+                        payload.insert("approval_sha256".into(), json!(format!("sha256:{intent}")));
+                    }
+                }
+            });
+            f.check("second", RecoveryVerdict::InconsistentState);
+            f.check("first", RecoveryVerdict::AuditReconciliationRequired);
         }
     }
 

@@ -63,7 +63,7 @@ pub struct SourceProposal {
 
 #[derive(Serialize)]
 pub struct ScopedProposal {
-    path: String,
+    pub(crate) path: String,
     #[serde(flatten)]
     proposal: SourceProposal,
 }
@@ -144,6 +144,14 @@ pub fn review_scoped(
     versions: &BTreeMap<String, String>,
     input: impl Read,
 ) -> Result<ScopedProposal, PreviewError> {
+    prepare_scoped(workspace, versions, input).map(|(proposal, _)| proposal)
+}
+
+pub(crate) fn prepare_scoped(
+    workspace: &Path,
+    versions: &BTreeMap<String, String>,
+    input: impl Read,
+) -> Result<(ScopedProposal, PreparedPatch), PreviewError> {
     if !(1..=8).contains(&versions.len())
         || versions
             .keys()
@@ -155,6 +163,31 @@ pub fn review_scoped(
     let (path, digest) = versions
         .get_key_value(&change.path)
         .ok_or(PreviewError::Input)?;
+    let selected = read_version_set(workspace, versions, path)?;
+    let patch = Patch {
+        expected: change.expected,
+        replacement: change.replacement,
+    };
+    let prepared = prepare_change(selected, &patch)?;
+    let proposal = SourceProposal {
+        preview: prepared.summary("proposed", digest),
+        patch,
+    };
+    Ok((
+        ScopedProposal {
+            path: path.clone(),
+            proposal,
+        },
+        prepared,
+    ))
+}
+
+// The controller rechecks the previously validated immutable map before publication.
+pub(crate) fn read_version_set(
+    workspace: &Path,
+    versions: &BTreeMap<String, String>,
+    path: &str,
+) -> Result<String, PreviewError> {
     let mut selected = None;
     let mut total = 0;
     for (file, version) in versions {
@@ -168,10 +201,7 @@ pub fn review_scoped(
             selected = Some(source);
         }
     }
-    Ok(ScopedProposal {
-        path: path.clone(),
-        proposal: review_change(change, digest, selected.ok_or(PreviewError::Source)?)?,
-    })
+    selected.ok_or(PreviewError::Source)
 }
 
 fn parse_change(input: impl Read) -> Result<ProposedChange, PreviewError> {
@@ -233,11 +263,11 @@ pub(crate) struct PreparedPatch {
 }
 
 impl PreparedPatch {
-    fn summary(self, status: &'static str, digest: &str) -> SourcePreview {
+    fn summary(&self, status: &'static str, digest: &str) -> SourcePreview {
         SourcePreview {
             status,
             before_sha256: digest.to_owned(),
-            after_sha256: self.after_sha256,
+            after_sha256: self.after_sha256.clone(),
             start_line: self.start_line,
             written: false,
             tests_run: false,

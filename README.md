@@ -84,7 +84,7 @@ steerbox dev review-source-set "$workspace" \
 
 列出 1 至 8 个不同路径，原文合计不超过 32 KiB。使用决策所依据的版本摘要。即使只改一个文件，
 其余文件缺失或版本不符也会拒绝。成功结果另含选中的 `path`，仍只返回一个补丁。文件逐个核对，
-没有锁定整个工作区。后续 `apply-source` 只核对单个目标，批准前须确认其余依据仍然有效。
+没有锁定整个工作区。需要把这些版本一直绑定到写入时，使用下面的整组审批入口。
 
 ### 本地批准一次源码写入
 
@@ -105,6 +105,21 @@ steerbox dev apply-source "$config" fix-001 "$workspace" "$relative" "$before" -
 对应 `goal-fix-001`、`loop-fix-001` 和 `task-fix-001`。写入前核对审批、待处理控制命令和文件版本。
 成功返回 `written=true`、`bytes_verified=true`、`tests_run=false`。只确认写后字节与批准内容一致，
 没有调用模型、编译或运行测试。命令行标志代表本地调用者的明确授权，不提供独立的人类身份认证。
+
+从多文件决策发布时，提交同一份决策和同一组文件版本，并使用同一个项目配置和新运行键。
+
+```bash
+steerbox dev review-source-set "$workspace" --bind-approval "$config" fix-002 \
+    --source src/lib.rs "sha256:${lib_before%% *}" \
+    --source src/totals.rs "sha256:${before%% *}" < response.json
+# 人工检查提案后，将核准的 approval_sha256 传给下一条命令。
+steerbox dev apply-source-set "$config" fix-002 "$workspace" --approve-once "$approved_set" \
+    --source src/lib.rs "sha256:${lib_before%% *}" \
+    --source src/totals.rs "sha256:${before%% *}" < response.json
+```
+
+批准摘要绑定项目、运行键、工作区、整组原文版本和唯一候选。写入前复核整组，写入后核对候选及其余成员的版本。
+仍须保持工作区独占。逐个读取无法提供整组文件的原子快照。写后核对失败时，按命令提示核对现场和审计记录。
 
 成功输出的 `verification_result` 与同一运行的 `source_bytes_verified` 事件对应。
 `check_type=source_bytes`、`status=passed` 表示本次回读通过，`artifact_refs` 是批准后文件的完整字节摘要。

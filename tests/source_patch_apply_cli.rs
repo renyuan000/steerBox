@@ -505,3 +505,217 @@ fn apply_source_cannot_reuse_run_key_even_after_restoring_source() {
     assert_eq!(fs::read(&target).unwrap(), SOURCE.as_bytes());
     assert_eq!(snapshot(fixture.project.path()), history);
 }
+
+const UNITS: &str = "src/units.rs";
+const SCALE: &str = "pub const SCALE: u32 = 10;\n";
+const UPDATED_SCALE: &str = "pub const SCALE: u32 = 12;\n";
+const SOURCES: &[(&str, &str)] = &[(TARGET, SOURCE), (UNITS, SCALE)];
+const SET_RUN_KEY: &str = "sum-fix";
+
+fn source_decision(replacement: &str) -> String {
+    json!({
+        "decision": "complete_loop", "summary": "fix empty sum",
+        "action": {
+            "schema_version": 1, "action_id": "fix", "tool_id": "propose_source_patch",
+            "parameters": {"path": TARGET, "expected": EXPECTED, "replacement": replacement},
+            "path_scope": {"root": "/workspace", "allowed_paths": [TARGET]},
+            "verification": {"verifier_tool_id": "preview_source", "parameters": {"path": TARGET}}
+        }
+    })
+    .to_string()
+}
+
+fn seed_units(root: &Path) {
+    let path = root.join(UNITS);
+    fs::write(&path, SCALE).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+impl Fixture {
+    fn run_set(
+        &self,
+        workspace: &Path,
+        key: &str,
+        approval: Option<&str>,
+        sources: &[(&str, &str)],
+        decision: &str,
+    ) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+        command
+            .env_clear()
+            .current_dir(self.project.path())
+            .arg("dev");
+        let root = workspace.canonicalize().unwrap();
+        let config = self.config.config_path();
+        if let Some(approval) = approval {
+            command
+                .arg("apply-source-set")
+                .arg(&config)
+                .arg(key)
+                .arg(root)
+                .args(["--approve-once", approval]);
+        } else {
+            command
+                .arg("review-source-set")
+                .arg(root)
+                .arg("--bind-approval")
+                .arg(&config)
+                .arg(key);
+        }
+        for &(path, contents) in sources {
+            command.args(["--source", path]).arg(digest(contents));
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let sent = child.stdin.take().unwrap().write_all(decision.as_bytes());
+        let output = child.wait_with_output().unwrap();
+        if let Err(error) = sent {
+            assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+            assert!(!output.status.success());
+        }
+        assert_no_body(&output.stderr);
+        if approval.is_some() {
+            assert_no_body(&output.stdout);
+            for bytes in snapshot(self.project.path()).values().flatten() {
+                assert_no_body(bytes);
+            }
+        }
+        output
+    }
+
+    fn reviewed_set() -> (Self, String, String) {
+        let fixture = Self::new();
+        let root = fixture.workspace.path();
+        seed_units(root);
+        let original = snapshot(root);
+        let history = snapshot(fixture.project.path());
+        let decision = source_decision(REPLACEMENT);
+        let output = fixture.run_set(root, SET_RUN_KEY, None, SOURCES, &decision);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(snapshot(root), original);
+        assert_eq!(snapshot(fixture.project.path()), history);
+        let review: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(review["status"], "proposed");
+        assert_eq!(review["written"], false);
+        assert_eq!(review["tests_run"], false);
+        assert_eq!(review["path"], TARGET);
+        assert_eq!(review["start_line"], 2);
+        assert_eq!(review["before_sha256"], digest(SOURCE));
+        assert_eq!(review["after_sha256"], digest(CANDIDATE));
+        assert_eq!(review["patch"]["expected"], EXPECTED);
+        assert_eq!(review["patch"]["replacement"], REPLACEMENT);
+        let approval = review["approval_sha256"].as_str().unwrap();
+        let hex = approval.strip_prefix("sha256:").unwrap();
+        assert_eq!(hex.len(), 64);
+        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(approval, digest(CANDIDATE));
+        (fixture, decision, approval.to_owned())
+    }
+
+    fn assert_set_rejected(
+        &self,
+        workspace: &Path,
+        key: &str,
+        approval: &str,
+        sources: &[(&str, &str)],
+        decision: &str,
+    ) {
+        let original = snapshot(workspace);
+        let history = snapshot(self.project.path());
+        assert_rejected(self.run_set(workspace, key, Some(approval), sources, decision));
+        assert_eq!(snapshot(workspace), original);
+        assert_eq!(snapshot(self.project.path()), history);
+    }
+}
+
+#[test]
+fn apply_source_set_writes_only_the_reviewed_candidate_once() {
+    let (fixture, decision, approval) = Fixture::reviewed_set();
+    let root = fixture.workspace.path();
+    let mut expected = snapshot(root);
+    expected.insert(root.join(TARGET), Some(CANDIDATE.as_bytes().to_vec()));
+    let output = fixture.run_set(root, SET_RUN_KEY, Some(&approval), SOURCES, &decision);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(snapshot(root), expected);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["approval_sha256"], approval);
+    assert_eq!(result["status"], "applied");
+    assert_eq!(result["written"], true);
+    assert_eq!(result["bytes_verified"], true);
+    assert_eq!(result["tests_run"], false);
+    assert_eq!(result["before_sha256"], digest(SOURCE));
+    assert_eq!(result["after_sha256"], digest(CANDIDATE));
+    assert_eq!(result["loop_run_id"], "loop-sum-fix");
+    assert_eq!(result["task_run_id"], "task-sum-fix");
+    let verification = &result["verification_result"];
+    assert_eq!(verification["check_type"], "source_bytes");
+    assert_eq!(verification["status"], "passed");
+    assert_eq!(verification["artifact_refs"], json!([digest(CANDIDATE)]));
+
+    fixture.assert_set_rejected(root, SET_RUN_KEY, &approval, SOURCES, &decision);
+    // Restore the reviewed bytes so a stale target cannot mask a replay.
+    fs::write(root.join(TARGET), SOURCE).unwrap();
+    fixture.assert_set_rejected(root, SET_RUN_KEY, &approval, SOURCES, &decision);
+}
+
+#[test]
+fn apply_source_set_rejects_stale_omitted_or_updated_non_target() {
+    let (fixture, decision, approval) = Fixture::reviewed_set();
+    let root = fixture.workspace.path();
+    fs::write(root.join(UNITS), UPDATED_SCALE).unwrap();
+    fixture.assert_set_rejected(root, SET_RUN_KEY, &approval, SOURCES, &decision);
+
+    let (fixture, decision, approval) = Fixture::reviewed_set();
+    let root = fixture.workspace.path();
+    fixture.assert_set_rejected(root, SET_RUN_KEY, &approval, &SOURCES[..1], &decision);
+
+    let (fixture, decision, approval) = Fixture::reviewed_set();
+    let root = fixture.workspace.path();
+    fs::write(root.join(UNITS), UPDATED_SCALE).unwrap();
+    let updated = [(TARGET, SOURCE), (UNITS, UPDATED_SCALE)];
+    fixture.assert_set_rejected(root, SET_RUN_KEY, &approval, &updated, &decision);
+}
+
+#[test]
+fn apply_source_set_rejects_changed_candidate_or_single_file_approval() {
+    let (fixture, _, approval) = Fixture::reviewed_set();
+    let root = fixture.workspace.path();
+    let changed = source_decision("let mut total = 1_i64;\n    for &value in values {");
+    fixture.assert_set_rejected(root, SET_RUN_KEY, &approval, SOURCES, &changed);
+
+    let (fixture, decision, _) = Fixture::reviewed_set();
+    let root = fixture.workspace.path();
+    fixture.assert_set_rejected(root, SET_RUN_KEY, &digest(CANDIDATE), SOURCES, &decision);
+}
+
+#[test]
+fn apply_source_set_rejects_identical_sources_in_another_workspace() {
+    let (fixture, decision, approval) = Fixture::reviewed_set();
+    let other = tempfile::tempdir().unwrap();
+    seed_workspace(other.path());
+    seed_units(other.path());
+    let original = snapshot(fixture.workspace.path());
+    fixture.assert_set_rejected(other.path(), SET_RUN_KEY, &approval, SOURCES, &decision);
+    assert_eq!(snapshot(fixture.workspace.path()), original);
+}
+
+#[test]
+fn apply_source_set_rejects_approval_from_another_project() {
+    let (fixture, decision, approval) = Fixture::reviewed_set();
+    let root = fixture.workspace.path();
+    let history = snapshot(fixture.project.path());
+    let other = Fixture::new();
+    other.assert_set_rejected(root, SET_RUN_KEY, &approval, SOURCES, &decision);
+    assert_eq!(snapshot(fixture.project.path()), history);
+}
+
+#[test]
+fn apply_source_set_rejects_approval_for_another_run_key() {
+    let (fixture, decision, approval) = Fixture::reviewed_set();
+    let root = fixture.workspace.path();
+    fixture.assert_set_rejected(root, "other-sum-fix", &approval, SOURCES, &decision);
+}

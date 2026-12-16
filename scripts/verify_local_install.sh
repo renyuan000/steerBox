@@ -533,6 +533,46 @@ cp -- "$tmp/preview-before/src/value.rs" "$tmp/preview/src/value.rs"
 reject_source install-source "$source_after" 'source patch history unavailable or run key already used'
 printf 'source_apply=passed wrong_approval=rejected replay=rejected bytes_verified=true tests_run=false\n'
 
+set_workspace="$tmp/review-set-before"
+set_config="$dev_runtime/config.json"
+set_key=install-source-set
+set_versions=(--source src/other.rs "sha256:${other_digest%% *}" --source src/value.rs "$source_before")
+cp -a -- "$set_workspace" "$tmp/source-set-expected"
+cp -a -- "$dev_runtime" "$tmp/dev-before-source-set"
+cli dev review-source-set "$set_workspace" --bind-approval "$set_config" "$set_key" \
+    "${set_versions[@]}" <"$tmp/source-response.json" >"$tmp/bound-source-set.json" 2>"$tmp/err"
+[[ ! -s $tmp/err ]] || fail 'unexpected bound source set review diagnostics'
+set_approval=$(jq -ers --slurpfile proposal "$tmp/proposal-set.json" '
+    select(length == 1) | .[0] | select(del(.approval_sha256) == $proposal[0]) | .approval_sha256
+' "$tmp/bound-source-set.json") || fail 'unexpected bound source set proposal'
+[[ $set_approval =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'invalid source set approval digest'
+diff -qr -- "$tmp/source-set-expected" "$set_workspace" || fail 'bound source set review changed workspace'
+diff -qr -- "$tmp/dev-before-source-set" "$dev_runtime" || fail 'bound source set review changed runtime'
+
+apply_source_set() {
+    cli dev apply-source-set "$set_config" "$1" "$set_workspace" --approve-once "$set_approval" \
+        "${set_versions[@]}" <"$tmp/source-response.json"
+}
+status=0
+apply_source_set "$set_key-other" >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 && ! -s $tmp/out ]] || fail 'source set approval accepted a different run key'
+[[ $(head -n 1 "$tmp/err") == 'steerbox: source patch or approved version does not match' ]] \
+    || fail 'wrong source set rejection reason'
+diff -qr -- "$tmp/source-set-expected" "$set_workspace" || fail 'source set rejection changed workspace'
+diff -qr -- "$tmp/dev-before-source-set" "$dev_runtime" || fail 'source set rejection changed runtime'
+
+apply_source_set "$set_key" >"$tmp/applied-source-set.json"
+jq -es --arg approval "$set_approval" --arg before "$source_before" --arg after "$source_after" \
+    --arg key "$set_key" '
+    length == 1 and (.[0] | .status == "applied" and .written == true
+        and .bytes_verified == true and .tests_run == false and .approval_sha256 == $approval
+        and .before_sha256 == $before and .after_sha256 == $after
+        and .loop_run_id == ("loop-" + $key) and .task_run_id == ("task-" + $key))
+' "$tmp/applied-source-set.json" >/dev/null || fail 'unexpected source set publication result'
+printf 'fn value() -> i32 { 2 }\n' >"$tmp/source-set-expected/src/value.rs"
+diff -qr -- "$tmp/source-set-expected" "$set_workspace" || fail 'unexpected source set publication bytes'
+printf 'source_apply_set=passed wrong_run_key=rejected bytes_verified=true tests_run=false\n'
+
 if [[ $calibrate == true ]]; then
     env -i PATH=/usr/bin:/bin bash "$repo/scripts/test_empty_sum_results.sh"
     sum_log="$tmp/empty-sum.out"

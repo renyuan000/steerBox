@@ -55,6 +55,27 @@ fn main() {
     }
 }
 
+fn source_versions(
+    mut args: impl Iterator<Item = String>,
+    invalid: &'static str,
+) -> Result<std::collections::BTreeMap<String, String>, &'static str> {
+    let mut versions = std::collections::BTreeMap::new();
+    while let Some(flag) = args.next() {
+        if flag != "--source" || versions.len() == 8 {
+            return Err(invalid);
+        }
+        let path = args.next().ok_or(invalid)?;
+        let digest = args.next().ok_or(invalid)?;
+        if versions.insert(path, digest).is_some() {
+            return Err(invalid);
+        }
+    }
+    if versions.is_empty() {
+        return Err(invalid);
+    }
+    Ok(versions)
+}
+
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     match (args.next().as_deref(), args.next().as_deref()) {
         (Some("recovery"), Some("inspect")) => recovery_inspect_cli::run(args)?,
@@ -781,26 +802,50 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("dev"), Some("review-source-set")) => {
             const INVALID: &str = "invalid review-source-set arguments";
             let workspace = args.next().ok_or(INVALID)?;
-            let mut versions = std::collections::BTreeMap::new();
-            while let Some(flag) = args.next() {
-                if flag != "--source" || versions.len() == 8 {
-                    return Err(INVALID.into());
-                }
-                let path = args.next().ok_or(INVALID)?;
-                let digest = args.next().ok_or(INVALID)?;
-                if versions.insert(path, digest).is_some() {
-                    return Err(INVALID.into());
-                }
+            let mut args = args.peekable();
+            let binding = if args.next_if(|arg| arg == "--bind-approval").is_some() {
+                Some((args.next().ok_or(INVALID)?, args.next().ok_or(INVALID)?))
+            } else {
+                None
+            };
+            let versions = source_versions(args, INVALID)?;
+            if let Some((config, key)) = binding {
+                let proposal = steerbox::loop_controller::source_patch::review_for_approval(
+                    config.as_ref(),
+                    &key,
+                    workspace.as_ref(),
+                    &versions,
+                    std::io::stdin().lock(),
+                )?;
+                println!("{proposal}");
+            } else {
+                let proposal = steerbox::tool_executor::source_patch::review_scoped(
+                    workspace.as_ref(),
+                    &versions,
+                    std::io::stdin().lock(),
+                )?;
+                println!("{}", serde_json::to_string(&proposal)?);
             }
-            if versions.is_empty() {
-                return Err(INVALID.into());
+        }
+        (Some("dev"), Some("apply-source-set")) => {
+            const INVALID: &str = "invalid apply-source-set arguments";
+            let config = args.next().ok_or(INVALID)?;
+            let key = args.next().ok_or(INVALID)?;
+            let workspace = args.next().ok_or(INVALID)?;
+            if args.next().as_deref() != Some("--approve-once") {
+                return Err("explicit source approval required".into());
             }
-            let proposal = steerbox::tool_executor::source_patch::review_scoped(
+            let approved = args.next().ok_or(INVALID)?;
+            let versions = source_versions(args, INVALID)?;
+            let result = steerbox::loop_controller::source_patch::apply_scoped_once(
+                config.as_ref(),
+                &key,
                 workspace.as_ref(),
                 &versions,
+                &approved,
                 std::io::stdin().lock(),
             )?;
-            println!("{}", serde_json::to_string(&proposal)?);
+            println!("{result}");
         }
         (Some("dev"), Some("preview-source")) => {
             let arguments: Vec<_> = args.take(4).collect();
@@ -1291,7 +1336,8 @@ fn print_usage() {
     eprintln!("    For one post-write repair add --repair-loop <parent_loop> --repair-task <parent_task> --authorize-repair once with fresh run IDs and --authorize-source-sha256; excludes feedback and draft correction.");
     eprintln!("    Authorizes only this one-shot Markdown scope; no persistent approval, retries or automatic rollback.");
     eprintln!("  steerbox dev review-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < response.json");
-    eprintln!("  steerbox dev review-source-set <absolute-workspace> (--source <relative-path> <sha256:64lowerhex>)... < response.json");
+    eprintln!("  steerbox dev review-source-set <absolute-workspace> [--bind-approval <config.json> <run-key>] (--source <relative-path> <sha256:64lowerhex>)... < response.json");
+    eprintln!("  steerbox dev apply-source-set <config.json> <run-key> <absolute-workspace> --approve-once <approval_sha256> (--source <relative-path> <sha256:64lowerhex>)... < response.json");
     eprintln!("    Output contains source; keep it out of logs. A proposal is not approval.");
     eprintln!("  steerbox dev preview-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < patch.json");
     eprintln!("  steerbox dev apply-source <config.json> <run-key> <absolute-workspace> <relative-path> <before_sha256> --approve-once <after_sha256> < patch.json");
