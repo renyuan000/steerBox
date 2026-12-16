@@ -594,6 +594,10 @@ pub(super) fn match_tool_events<'a>(
                 || rows.get(&id).is_some_and(|r| {
                     r.step_id != step
                         || r.tool_id != tool
+                        || event.project_id.as_deref() != Some(r.project_id.as_str())
+                        || event.goal_id.as_deref() != Some(r.goal_id.as_str())
+                        || event.task_run_id.as_deref() != Some(r.task_run_id.as_str())
+                        || event.loop_run_id.as_deref() != Some(r.loop_run_id.as_str())
                         || SideEffectClass::from_audit_label(&r.side_effect_class) != class
                 })
                 || active.insert(key, (id, event)).is_some()

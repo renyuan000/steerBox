@@ -262,6 +262,8 @@ fn missing_events_require_review_without_initializing_stores() {
     let report = project.report(&[], 2);
     assert_eq!(report["sources"]["events"], "missing");
     assert!(report["loops"].as_array().unwrap().is_empty());
+    assert_eq!(report["models"]["status"], "unavailable");
+    assert_eq!(report["models"]["by_task"], json!([]));
 }
 
 #[test]
@@ -393,7 +395,7 @@ fn completed_write_requires_its_own_effect_chain() {
     }
 }
 
-fn check_write_evidence(tool: &str, owner: &str) {
+fn check_write_evidence(tool: &str, owner: &str) -> Project {
     let project = Project::new();
     let (start, end) = if tool == "edit_source" {
         (
@@ -463,6 +465,133 @@ fn check_write_evidence(tool: &str, owner: &str) {
     let report = project.report_with_stores(&[], if owner == LOOP_ID { 0 } else { 2 });
     assert_eq!(report["actions"]["tool_event_gap"], false);
     assert_eq!(report["actions"]["write_evidence_gap"], owner != LOOP_ID);
+    project
+}
+
+#[test]
+fn completed_tool_must_match_event_identity() {
+    for field in ["project_id", "goal_id", "task_run_id"] {
+        let project = check_write_evidence("edit_source", LOOP_ID);
+        let mut paths = vec![project.config.tool_calls_path()];
+        // Keep the write and its effect consistent so only the event binding fails.
+        if field == "goal_id" {
+            paths.push(project.config.side_effects_path());
+        }
+        for path in paths {
+            let rows = steerbox::audit_store::read_jsonl::<Value>(&path).unwrap();
+            assert_eq!(rows.len(), 2);
+            let mut bytes = Vec::new();
+            for mut row in rows {
+                row[field] = json!("private-other");
+                serde_json::to_writer(&mut bytes, &row).unwrap();
+                bytes.push(b'\n');
+            }
+            fs::write(path, bytes).unwrap();
+        }
+        let report = project.report_with_stores(&[], 2);
+        assert_eq!(report["actions"]["tool_event_gap"], true, "{field}");
+        assert_eq!(report["actions"]["write_evidence_gap"], false, "{field}");
+    }
+}
+
+fn change_source_identity(project: &Project, field: &str, value: Value, change_ledger: bool) {
+    let mut paths = vec![project.config.events_path()];
+    if change_ledger {
+        paths.push(project.config.tool_calls_path());
+    }
+    for path in paths {
+        let mut rows = steerbox::audit_store::read_jsonl::<Value>(&path).unwrap();
+        let pair = if path == project.config.events_path() {
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows[1]["event_type"], "source_patch_started");
+            assert_eq!(rows[2]["event_type"], "source_bytes_verified");
+            &mut rows[1..3]
+        } else {
+            assert_eq!(rows.len(), 2);
+            &mut rows[..]
+        };
+        for row in pair {
+            row[field] = value.clone();
+        }
+        let mut bytes = Vec::new();
+        for row in rows {
+            serde_json::to_writer(&mut bytes, &row).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+#[test]
+fn matching_tool_events_and_ledger_cannot_change_the_loop_task() {
+    let project = check_write_evidence("edit_source", LOOP_ID);
+    change_source_identity(&project, "task_run_id", json!("private-other"), true);
+    let report = project.report_with_stores(&[], 2);
+    assert_eq!(report["sources"]["state"], "matches");
+    assert_eq!(report["actions"]["tool_event_gap"], true);
+    assert_eq!(report["actions"]["write_evidence_gap"], false);
+    assert_eq!(report["actions"]["tools"]["unresolved_refs"], json!([]));
+}
+
+#[test]
+fn tool_events_cannot_omit_identity_even_when_both_ends_agree() {
+    for field in ["project_id", "goal_id", "task_run_id", "loop_run_id"] {
+        let project = check_write_evidence("edit_source", LOOP_ID);
+        change_source_identity(&project, field, Value::Null, false);
+        let report = project.report_with_stores(&[], 2);
+        assert_eq!(report["sources"]["state"], "matches", "{field}");
+        assert_eq!(report["actions"]["tool_event_gap"], true, "{field}");
+        assert_eq!(report["actions"]["write_evidence_gap"], false, "{field}");
+    }
+}
+
+#[test]
+fn broken_model_journal_preserves_only_observed_starts() {
+    use steerbox::model_call_store::ModelCallStore;
+
+    for (index, source) in ["model_calls", "model_failures"].into_iter().enumerate() {
+        let project = Project::new();
+        project.history(&["loop_started"], false);
+        let mut log = steerbox::event_log::EventLog::open(project.config.events_path()).unwrap();
+        for id in ["private-first", "private-second"] {
+            let mut event = EventEnvelope::new(
+                "loop_run",
+                format!("{id}:model_started"),
+                "model_call_started",
+                LOOP_ID,
+                "private-correlation",
+                json!({
+                    "model_call_id":id, "provider_id":"private-provider",
+                    "endpoint_id":"private-endpoint", "model_id":"private-model",
+                    "route_decision_id":"private-route", "resolved_prompt_pack_id":"private-pack"
+                }),
+            )
+            .unwrap();
+            event.project_id = Some(project.config.project_ref.clone());
+            event.goal_id = Some("private-goal".into());
+            event.loop_run_id = Some(LOOP_ID.into());
+            event.task_run_id = Some(TASK_ID.into());
+            log.append(event).unwrap();
+        }
+        drop(log);
+        let paths = ModelCallStore::storage_paths_for(project.config.model_calls_path());
+        let journal = &paths[index];
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::write(journal, b"{").unwrap();
+        fs::set_permissions(journal, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let report = project.report_with_stores(&[], 2);
+        assert_loop(&report, "running", 1);
+        assert_eq!(report["sources"][source], "invalid");
+        let models = &report["models"];
+        assert_eq!(models["status"], "unavailable");
+        assert_eq!(models["actual_cost"], "unknown");
+        let rows = models["by_task"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["task_run_ref"], report["loops"][0]["task_run_ref"]);
+        assert_eq!(rows[0]["started_calls"], 2);
+        assert!(rows[0].get("coverage").is_none());
+    }
 }
 
 #[test]

@@ -92,20 +92,42 @@ fn effect_complete(rows: &[&SideEffectRecord]) -> bool {
     }
 }
 
+// Require explicit identities even when a payload supplies a fallback value.
+fn tool_identity(event: &EventEnvelope) -> Option<(&str, &str, &str)> {
+    let run = event.loop_run_id.as_deref()?;
+    let project = event.project_id.as_deref()?;
+    let goal = event.goal_id.as_deref()?;
+    let task = event.task_run_id.as_deref()?;
+    if ![run, project, goal, task].into_iter().all(valid_id)
+        || !super::reconcile::run_identity_matches(event, run, project, goal, task)
+    {
+        return None;
+    }
+    Some((project, goal, task))
+}
+
+#[derive(Default)]
+struct ToolHistory<'a> {
+    owner: Option<(&'a str, &'a str, &'a str)>,
+    events: Vec<&'a EventEnvelope>,
+    rows: HashMap<String, ToolCallRecord>,
+}
+
 // Match within each loop, in log order. Do not rescan the full history per loop.
 pub(super) fn tool_event_gap(events: &[EventEnvelope], tools: &[ToolCallRecord]) -> bool {
-    let mut runs = BTreeMap::new();
+    let mut runs = HashMap::<_, ToolHistory>::new();
     for event in events {
-        let run = event
-            .loop_run_id
-            .as_deref()
-            .or_else(|| event.payload["loop_run_id"].as_str());
-        if let Some(run) = run {
-            runs.entry(run)
-                .or_insert_with(|| (Vec::new(), HashMap::new()))
-                .0
-                .push(event);
-        } else if matches!(
+        if event.event_type == "loop_started" {
+            // A second start cannot establish a new owner for the same loop.
+            runs.entry(event.aggregate_id.as_str())
+                .and_modify(|history| history.owner = None)
+                .or_insert_with(|| ToolHistory {
+                    owner: tool_identity(event),
+                    ..ToolHistory::default()
+                });
+            continue;
+        }
+        let tool_event = matches!(
             event.event_type.as_str(),
             "tool_call_requested"
                 | "tool_call_completed"
@@ -114,20 +136,42 @@ pub(super) fn tool_event_gap(events: &[EventEnvelope], tools: &[ToolCallRecord])
                 | "source_patch_started"
                 | "file_change_recorded"
                 | "source_bytes_verified"
-        ) {
-            return true;
+        ) || (event.event_type == "model_action_failed"
+            && event.payload["phase"] == "execute");
+        if !tool_event {
+            continue;
         }
-    }
-    for row in tools {
-        let Some((_, rows)) = runs.get_mut(row.loop_run_id.as_str()) else {
+        let Some(history) = event.loop_run_id.as_deref().and_then(|id| runs.get_mut(id)) else {
             return true;
         };
-        rows.insert(row.tool_call_id.clone(), row.clone());
+        if history.owner.is_none() || tool_identity(event) != history.owner {
+            return true;
+        }
+        history.events.push(event);
     }
-    runs.into_iter().any(|(run, (history, rows))| {
+    for row in tools {
+        let Some(history) = runs.get_mut(row.loop_run_id.as_str()) else {
+            return true;
+        };
+        let owner = (
+            row.project_id.as_str(),
+            row.goal_id.as_str(),
+            row.task_run_id.as_str(),
+        );
+        if history.owner != Some(owner) {
+            return true;
+        }
+        // Both the start and terminal must match before retaining the latest row.
+        history.rows.insert(row.tool_call_id.clone(), row.clone());
+    }
+    runs.into_iter().any(|(run, history)| {
         let mut pending = false;
-        !super::reconcile::match_tool_events(history.into_iter(), run, rows, &mut pending)
-            || pending
+        !super::reconcile::match_tool_events(
+            history.events.into_iter(),
+            run,
+            history.rows,
+            &mut pending,
+        ) || pending
     })
 }
 

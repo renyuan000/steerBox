@@ -16,8 +16,36 @@ pub(super) fn summarize(
             review,
         )
     };
-    let (Some(events), Some(calls), Some(failures)) = (events, calls, failures) else {
+    let Some(events) = events else {
         return report("unavailable", Vec::new(), true);
+    };
+    let (Some(calls), Some(failures)) = (calls, failures) else {
+        // Keep only starts confirmed by the event stream. An unreadable journal
+        // cannot establish either a missing record or a zero-cost call.
+        // Count observations, not billable invocations. Some terminal kinds
+        // need a journal row even to validate their lifecycle.
+        let mut observed = BTreeMap::new();
+        for event in events
+            .iter()
+            .filter(|e| e.event_type == "model_call_started")
+        {
+            let task = event
+                .task_run_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty());
+            *observed.entry(task).or_insert(0usize) += 1;
+        }
+        let rows = observed
+            .into_iter()
+            .map(|(id, count)| {
+                json!({
+                    "task_run_ref": id.map(super::reference),
+                    "started_calls": count,
+                    "unresolved": true,
+                })
+            })
+            .collect();
+        return report("unavailable", rows, true);
     };
     if calls.iter().any(|c| c.validate().is_err()) || failures.iter().any(|c| c.validate().is_err())
     {
@@ -129,6 +157,29 @@ mod tests {
         ] {
             assert!(review);
             assert_eq!(report["status"], "unavailable");
+        }
+    }
+
+    #[test]
+    fn unavailable_journal_does_not_hide_other_tasks_behind_a_special_terminal() {
+        let mut other = event("private-second", "model_call_started");
+        other.task_run_id = Some("private-second-task".into());
+        let events = [
+            event("private-ok", "model_call_started"),
+            event("private-ok", "model_call_draft_rejected"),
+            other,
+        ];
+        let (report, review) = summarize(Some(&events), Some(&[success()]), None);
+        assert!(review);
+        assert_eq!(report["status"], "unavailable");
+        let rows = report["by_task"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, id) in rows.iter().zip(["private-run", "private-second-task"]) {
+            assert_eq!(row["task_run_ref"], super::super::reference(id));
+            assert_eq!(row["started_calls"], 1);
+            assert_eq!(row["unresolved"], true);
+            assert!(row.get("coverage").is_none());
+            assert!(row.get("usage").is_none());
         }
     }
 
