@@ -767,6 +767,54 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{}", provider_cli::preflight(args)?);
         }
         #[cfg(target_os = "linux")]
+        (
+            Some("dev"),
+            Some(
+                mode @ ("preflight-empty-sum-test"
+                | "request-empty-sum-test"
+                | "decide-empty-sum-test"
+                | "test-empty-sum"),
+            ),
+        ) => {
+            use steerbox::approval_contract::{ApprovalDecision, ApprovalScope};
+            use steerbox::loop_controller::empty_sum::{test_stage, TestAction};
+            const INVALID: &str =
+                "fixed test unavailable; inspect approval and test records before retry";
+            let config = args.next().ok_or(INVALID)?;
+            let publication = args.next().ok_or(INVALID)?;
+            let workspace = args.next().ok_or(INVALID)?;
+            let verification = args.next().ok_or(INVALID)?;
+            let digest = args.next().ok_or(INVALID)?;
+            let action = match (mode, args.next().as_deref()) {
+                ("preflight-empty-sum-test", None) => TestAction::Preflight,
+                ("request-empty-sum-test", None) => TestAction::Request,
+                ("decide-empty-sum-test", Some("approve-once")) => {
+                    TestAction::Decide(ApprovalDecision::Approve(ApprovalScope::Once))
+                }
+                ("decide-empty-sum-test", Some("reject")) => {
+                    TestAction::Decide(ApprovalDecision::Reject)
+                }
+                ("test-empty-sum", None) => TestAction::Run,
+                _ => return Err(INVALID.into()),
+            };
+            if args.next().is_some() {
+                return Err(INVALID.into());
+            }
+            let result = test_stage(
+                config.as_ref(),
+                &publication,
+                workspace.as_ref(),
+                &verification,
+                &digest,
+                action,
+            )
+            .ok_or(INVALID)?;
+            println!("{result}");
+            if result["verdict"] == "failed" {
+                return Err("fixed functional verification failed".into());
+            }
+        }
+        #[cfg(target_os = "linux")]
         (Some("dev"), Some("build-empty-sum")) => {
             const INVALID: &str =
                 "fixed build unavailable; inspect approval and build records before retry";
@@ -1439,6 +1487,13 @@ fn print_usage() {
     eprintln!("  steerbox dev decide-empty-sum-build <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256> <approve-once|reject>");
     #[cfg(target_os = "linux")]
     eprintln!("  steerbox dev build-empty-sum <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256>");
+    #[cfg(target_os = "linux")]
+    {
+        eprintln!("  steerbox dev preflight-empty-sum-test <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256>");
+        eprintln!("  steerbox dev request-empty-sum-test <config.json> <publication-key> <absolute-workspace> <verification-key> <test_intent_sha256>");
+        eprintln!("  steerbox dev decide-empty-sum-test <config.json> <publication-key> <absolute-workspace> <verification-key> <test_intent_sha256> <approve-once|reject>");
+        eprintln!("  steerbox dev test-empty-sum <config.json> <publication-key> <absolute-workspace> <verification-key> <test_intent_sha256>");
+    }
     eprintln!("  steerbox dev markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <path> <expected> <replacement> <auto|ask|approved>");
 }
 

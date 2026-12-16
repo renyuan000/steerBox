@@ -10,16 +10,16 @@ use std::fs::{self, DirBuilder, File};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
-fn create_private(dir: &Path) -> Option<()> {
+pub(super) fn create_private(dir: &Path) -> Option<()> {
     DirBuilder::new().mode(0o700).create(dir).ok()?;
     File::open(dir.parent()?).ok()?.sync_all().ok()
 }
 
-fn save(dir: &Path, name: &str, record: &Value) -> Option<()> {
+pub(super) fn save(dir: &Path, name: &str, record: &Value) -> Option<()> {
     persist_build_file(&dir.join(name), &serde_json::to_vec(record).ok()?).ok()
 }
 
-fn same_directory(path: &Path, pinned: &fs::Metadata) -> Option<()> {
+pub(super) fn same_directory(path: &Path, pinned: &fs::Metadata) -> Option<()> {
     let meta = fs::symlink_metadata(path).ok()?;
     (meta.is_dir()
         && (meta.dev(), meta.ino(), meta.uid(), meta.mode())

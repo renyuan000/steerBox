@@ -26,8 +26,13 @@ summary+='; 0 ignored; 0 measured; 0 filtered out; finished in '
 
 # In the C locale read counts bytes. Success means NUL or a 65,537th byte.
 export LC_ALL=C
-[[ -f $3 && ! -L $3 && -r $3 ]] || reject
-if IFS= read -r -d '' -n 65537 transcript < "$3"; then
+if [[ $3 == --stdin ]]; then
+    [[ -f /dev/stdin ]] || reject
+else
+    [[ -f $3 && ! -L $3 && -r $3 ]] || reject
+    exec < "$3" || reject
+fi
+if IFS= read -r -d '' -n 65537 transcript; then
     reject
 fi
 [[ $transcript == *$'\n' ]] || reject

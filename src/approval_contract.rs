@@ -22,6 +22,7 @@ use thiserror::Error;
 mod io_tests;
 
 pub(crate) const FIXED_BUILD_TOOL: &str = "build_empty_sum_v1";
+pub(crate) const FIXED_TEST_TOOL: &str = "test_empty_sum_v1";
 pub(crate) const FIXED_BUILD_TTL: chrono::Duration = chrono::Duration::minutes(15);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,7 +110,7 @@ impl ApprovalRequest {
         Ok(())
     }
 
-    fn same_intent(&self, other: &Self) -> bool {
+    pub(crate) fn same_intent(&self, other: &Self) -> bool {
         // Timestamps are intentionally excluded: retrying the same request
         // creates a fresh envelope, but must remain idempotent.
         self.session_id == other.session_id
@@ -519,12 +520,12 @@ impl ApprovalStore {
 }
 
 fn reject_reserved_tool(request: &ApprovalRequest) -> Result<(), ApprovalError> {
-    if request.tool_id == FIXED_BUILD_TOOL {
-        return Err(ApprovalError::InvalidRequest(
-            "fixed build approval requires the dedicated operator command".into(),
-        ));
-    }
-    Ok(())
+    let message = match request.tool_id.as_str() {
+        FIXED_BUILD_TOOL => "fixed build approval requires the dedicated operator command",
+        FIXED_TEST_TOOL => "fixed test approval requires the dedicated operator command",
+        _ => return Ok(()),
+    };
+    Err(ApprovalError::InvalidRequest(message.into()))
 }
 
 /// The caller holds the publication and approval locks and supplies the records
@@ -537,8 +538,47 @@ pub(crate) fn record_fixed_build(
     request: ApprovalRequest,
     decision: Option<ApprovalDecision>,
 ) -> Result<ApprovalRecord, ApprovalError> {
+    record_fixed(
+        FIXED_BUILD_TOOL,
+        parent,
+        verified,
+        raw_lines,
+        records,
+        request,
+        decision,
+    )
+}
+
+pub(crate) fn record_fixed_test(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: ApprovalRequest,
+    decision: Option<ApprovalDecision>,
+) -> Result<ApprovalRecord, ApprovalError> {
+    record_fixed(
+        FIXED_TEST_TOOL,
+        parent,
+        verified,
+        raw_lines,
+        records,
+        request,
+        decision,
+    )
+}
+
+fn record_fixed(
+    tool: &str,
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: ApprovalRequest,
+    decision: Option<ApprovalDecision>,
+) -> Result<ApprovalRecord, ApprovalError> {
     request.validate()?;
-    if request.tool_id != FIXED_BUILD_TOOL
+    if request.tool_id != tool
         || matches!(
             decision,
             Some(ApprovalDecision::Approve(
@@ -551,7 +591,8 @@ pub(crate) fn record_fixed_build(
     let now = Utc::now();
     let existing = records.get(&request.request_id);
     if let Some(current) = existing {
-        if !current.request.same_intent(&request)
+        if current.request.request_id != request.request_id
+            || !current.request.same_intent(&request)
             || current.request.created_at > now
             || current.resolved_at.is_some_and(|at| {
                 at < current.request.created_at || at >= current.request.expires_at || at > now
@@ -569,6 +610,13 @@ pub(crate) fn record_fixed_build(
         }
     }
     let record = match (existing, decision) {
+        (None, None)
+            if request.created_at > now
+                || request.expires_at - request.created_at != FIXED_BUILD_TTL =>
+        {
+            return Err(ApprovalError::Conflict);
+        }
+        (None, None) if request.expires_at <= now => return Err(ApprovalError::Terminal),
         (None, None) => ApprovalRecord::pending(request),
         (None, Some(_)) => return Err(ApprovalError::InvalidRequest("unknown request_id".into())),
         (Some(current), None)
@@ -603,7 +651,7 @@ pub(crate) fn record_fixed_build(
         }
         _ => return Err(ApprovalError::Terminal),
     };
-    append_verified_fixed_build(parent, verified, raw_lines, record, &mut FileApprovalIo)
+    append_verified_fixed(parent, verified, raw_lines, record, &mut FileApprovalIo)
 }
 
 /// Use the snapshot obtained under both locks. Reload after every attempt:
@@ -633,12 +681,49 @@ fn consume_fixed_build_with_io(
     request: &ApprovalRequest,
     io: &mut impl ApprovalIo,
 ) -> Result<ApprovalRecord, ApprovalError> {
-    let mut consumed = live_fixed_build(records, request)?.clone();
+    let grant = live_fixed_build(records, request)?;
+    consume_verified_fixed(parent, verified, raw_lines, grant, io)
+}
+
+pub(crate) fn consume_fixed_test(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+) -> Result<ApprovalRecord, ApprovalError> {
+    let grant = live_fixed_test(records, request)?;
+    consume_verified_fixed(parent, verified, raw_lines, grant, &mut FileApprovalIo)
+}
+
+fn consume_verified_fixed(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    grant: &ApprovalRecord,
+    io: &mut impl ApprovalIo,
+) -> Result<ApprovalRecord, ApprovalError> {
+    let mut consumed = grant.clone();
     consumed.status = ApprovalStatus::Consumed;
-    append_verified_fixed_build(parent, verified, raw_lines, consumed, io)
+    append_verified_fixed(parent, verified, raw_lines, consumed, io)
 }
 
 pub(crate) fn live_fixed_build<'a>(
+    records: &'a BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+) -> Result<&'a ApprovalRecord, ApprovalError> {
+    live_fixed(FIXED_BUILD_TOOL, records, request)
+}
+
+pub(crate) fn live_fixed_test<'a>(
+    records: &'a BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+) -> Result<&'a ApprovalRecord, ApprovalError> {
+    live_fixed(FIXED_TEST_TOOL, records, request)
+}
+
+fn live_fixed<'a>(
+    tool: &str,
     records: &'a BTreeMap<String, ApprovalRecord>,
     request: &ApprovalRequest,
 ) -> Result<&'a ApprovalRecord, ApprovalError> {
@@ -647,7 +732,7 @@ pub(crate) fn live_fixed_build<'a>(
         .get(&request.request_id)
         .ok_or_else(|| ApprovalError::InvalidRequest("unknown request_id".into()))?;
     let stored = &current.request;
-    if stored.tool_id != FIXED_BUILD_TOOL
+    if stored.tool_id != tool
         || stored.request_id != request.request_id
         || !stored.same_intent(request)
         || stored.expires_at - stored.created_at != FIXED_BUILD_TTL
@@ -667,7 +752,7 @@ pub(crate) fn live_fixed_build<'a>(
     Ok(current)
 }
 
-fn append_verified_fixed_build(
+fn append_verified_fixed(
     parent: &AuditParent,
     verified: &std::fs::Metadata,
     raw_lines: usize,

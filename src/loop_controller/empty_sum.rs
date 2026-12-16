@@ -10,12 +10,18 @@ use crate::workspace_read::read_verified_published_files;
 mod compiler;
 #[cfg(target_os = "linux")]
 mod runner;
+#[cfg(target_os = "linux")]
+mod test_executor;
+#[cfg(target_os = "linux")]
+mod testing;
 use chrono::Utc;
 #[cfg(target_os = "linux")]
 pub use runner::build;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
+#[cfg(target_os = "linux")]
+pub use testing::{test_stage, TestAction};
 
 const TARGET: &str = "src/totals.rs";
 const ORIGINAL: &str = "sha256:b4e2df7be1472b3ae67c4c13c781df7d861cd77de9e363a22715222f84f40ed5";

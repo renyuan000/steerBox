@@ -747,6 +747,109 @@ mod empty_sum_preflight {
         }
     }
 
+    fn assert_test_commands_refused(fixture: &Fixture, build_intent: &str, stage: &str) {
+        let root = fixture.workspace.path().canonicalize().unwrap();
+        let files = snapshot(&root);
+        let project = snapshot(fixture.project.path());
+        // No trusted test intent exists yet. Supply a well-formed, distinct digest.
+        let test_intent = digest("synthetic empty-sum test intent");
+        for (command, intent, decision) in [
+            ("preflight-empty-sum-test", build_intent, None),
+            ("request-empty-sum-test", test_intent.as_str(), None),
+            (
+                "decide-empty-sum-test",
+                test_intent.as_str(),
+                Some("approve-once"),
+            ),
+            (
+                "decide-empty-sum-test",
+                test_intent.as_str(),
+                Some("reject"),
+            ),
+            ("test-empty-sum", test_intent.as_str(), None),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+                .env_clear()
+                .current_dir(fixture.project.path())
+                .args(["dev", command])
+                .arg(fixture.config.config_path())
+                .arg("sum-fix")
+                .arg(&root)
+                .args([BUILD_KEY, intent])
+                .args(decision)
+                .output()
+                .unwrap();
+            let case = format!("{stage}: {command} {decision:?}");
+            assert_eq!(output.status.code(), Some(1), "{case}");
+            assert!(output.stdout.is_empty(), "{case}");
+            assert_eq!(snapshot(fixture.project.path()), project, "{case}");
+            assert_eq!(snapshot(&root), files, "{case}");
+        }
+    }
+
+    #[test]
+    fn test_commands_require_a_verified_build_receipt() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let (fixture, receipt) = publish(TARGET);
+        let intent = assert_ready(&fixture, &preflight(&fixture), &receipt);
+        let refused = |stage| assert_test_commands_refused(&fixture, &intent, stage);
+        refused("not built");
+
+        let pending = request_build(&fixture, &intent);
+        let root = fixture.workspace.path();
+        let approved =
+            build_approval(&fixture, root, BUILD_KEY, &intent, Some("approve-once")).unwrap();
+        assert_eq!(approved["status"], "approved");
+        assert_eq!(approved["scope"], "once");
+        refused("build approval only");
+
+        // Model a consumed build grant and an interrupted run without invoking the compiler.
+        let id = pending["approval_request_id"].as_str().unwrap();
+        let path = fixture.config.approvals_path();
+        let mut consumed = ApprovalStore::open(&path).latest(id).unwrap();
+        assert_eq!(consumed.status, ApprovalStatus::Approved);
+        consumed.status = ApprovalStatus::Consumed;
+        let mut ledger = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(ledger, "{}", serde_json::to_string(&consumed).unwrap()).unwrap();
+        drop(ledger);
+        assert!(ApprovalStore::inspect(&path).unwrap().contains(&consumed));
+
+        let dir = build_directory(&fixture, &intent);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let save = |status: &str, evidence: &Value| {
+            let path = dir.join(format!("{status}.json"));
+            fs::write(&path, evidence.to_string()).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let mut evidence = json!({
+            "schema": "empty-sum-v1:build-run:1",
+            "verification_key": BUILD_KEY,
+            "approval_request_id": id,
+            "build_intent_sha256": intent,
+            "build_intent": expected_intent(&fixture, &receipt),
+            "tests_authorized": false,
+            "tests_run": false,
+            "planned_at": chrono::Utc::now(),
+            "status": "planned",
+        });
+        save("planned", &evidence);
+        evidence["started_at"] = json!(chrono::Utc::now());
+        evidence["status"] = json!("started");
+        save("started", &evidence);
+        refused("missing built.json");
+
+        // Claim success with plausible artifact metadata but no corresponding programs.
+        evidence["status"] = json!("built");
+        evidence["completed_at"] = json!(chrono::Utc::now());
+        evidence["artifacts"] = json!({
+            "checks": {"path": "checks/program", "sha256": digest("checks"), "bytes": 6},
+            "probe": {"path": "probe/program", "sha256": digest("probe"), "bytes": 5},
+        });
+        save("built", &evidence);
+        refused("forged built.json");
+    }
+
     #[test]
     fn build_registration_and_once_decision_are_idempotent_without_execution() {
         let (fixture, intent) = published_build();

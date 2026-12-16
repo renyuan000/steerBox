@@ -1,0 +1,377 @@
+//! Verify the completed build and authorize exactly one isolated test suite.
+use super::runner::{create_private, same_directory, save};
+use super::{
+    build_request, compiler, digest, test_executor, with_intent, BuildIntent, PinnedApprovalLedger,
+    COMMENT, FIXED,
+};
+use crate::approval_contract::{
+    consume_fixed_test, live_fixed_test, record_fixed_test, ApprovalDecision, ApprovalRequest,
+    ApprovalScope, ApprovalStatus, FIXED_BUILD_TOOL, FIXED_BUILD_TTL, FIXED_TEST_TOOL,
+};
+use crate::recovery_input::{decode_strict, persist_build_file, read_build_file};
+use crate::workspace_read::read_single_link_regular_bounded;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use std::fs::{self, Metadata, Permissions};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+pub enum TestAction {
+    Preflight,
+    Request,
+    Decide(ApprovalDecision),
+    Run,
+}
+
+// Only calibrated binaries may run, even if a locally rewritten receipt
+// agrees with an unexpected executable. A toolchain change needs calibration.
+fn calibrated(version: &str) -> Option<[&'static str; 2]> {
+    match version {
+        COMMENT => Some([
+            "sha256:98b3e9db34fd3d6d9cc7475f5d77cccfcae44c87308211ac2d2b4870b162014e",
+            "sha256:d599ea08c653108bfb1f54b5d68ce22729390d3563b990412ccf970bbd9091c5",
+        ]),
+        FIXED => Some([
+            "sha256:d68d1766fdaad65e66686af01ab07e0552062268b56c96999fd8ed8b13c30697",
+            "sha256:b8b6cac8b5f3037e90785e690ffa5724454e0aed7b363a7ee07ea64621f0a451",
+        ]),
+        _ => None,
+    }
+}
+
+struct VerifiedBuild {
+    dir: PathBuf,
+    root: Metadata,
+    store: Metadata,
+    intent: Value,
+    sha256: String,
+    programs: [Vec<u8>; 2],
+}
+
+fn private_dir(path: &Path) -> Option<Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if meta.mode() & 0o7777 != 0o700 || meta.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    same_directory(path, &meta)?;
+    Some(meta)
+}
+
+fn program(dir: &Path, role: &str, expected: &str) -> Option<Vec<u8>> {
+    let folder = dir.join(role);
+    let root = private_dir(&folder)?;
+    let path = folder.join("program");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.mode() & 0o7777 != 0o700 {
+        return None;
+    }
+    let bytes = read_single_link_regular_bounded(&path, 32 * 1024 * 1024).ok()?;
+    same_directory(&folder, &root)?;
+    if crate::recovery_inspector::metadata_changed(&meta, &fs::symlink_metadata(path).ok()?) {
+        return None;
+    }
+    (digest(&bytes) == expected).then_some(bytes)
+}
+
+fn absent(path: &Path) -> Option<()> {
+    (fs::symlink_metadata(path).err()?.kind() == std::io::ErrorKind::NotFound).then_some(())
+}
+
+fn verify(
+    build: &BuildIntent,
+    ledger: &PinnedApprovalLedger<'_>,
+    key: &str,
+) -> Option<VerifiedBuild> {
+    let request = build_request(build, key, &build.sha256)?;
+    // A missing test directory cannot undo a recorded consumption, even
+    // when updated evaluators would yield a different intent digest.
+    if ledger
+        .records
+        .get(&format!("verify-{key}:test:approval"))
+        .is_some_and(|record| record.status == ApprovalStatus::Consumed)
+    {
+        return None;
+    }
+    let grant = ledger.records.get(&request.request_id)?;
+    let resolved = grant.resolved_at?;
+    if grant.request.request_id != request.request_id
+        || grant.status != ApprovalStatus::Consumed
+        || grant.scope != Some(ApprovalScope::Once)
+        || !grant.request.same_intent(&request)
+        || grant.request.expires_at - grant.request.created_at != FIXED_BUILD_TTL
+        || resolved < grant.request.created_at
+        || resolved >= grant.request.expires_at
+        || ledger.records.values().any(|other| {
+            other.request.tool_id == FIXED_BUILD_TOOL
+                && other.request.capability == request.capability
+                && other.request.request_id != request.request_id
+                && other.status == ApprovalStatus::Consumed
+        })
+    {
+        return None;
+    }
+    let dir = ledger
+        .runtime
+        .join(".steerbox")
+        .join(format!("build-{}", build.sha256.strip_prefix("sha256:")?));
+    let store = ledger.parent.directory_metadata().ok()?;
+    same_directory(dir.parent()?, &store)?;
+    let root = private_dir(&dir)?;
+    absent(&dir.join("uncertain.json"))?;
+    absent(&dir.join("test"))?;
+    let read = |name: &str| read_build_file(&dir.join(name)).ok();
+    let plan = read("planned.json")?;
+    let start = read("started.json")?;
+    let end = read("built.json")?;
+    let built: Value = decode_strict(&end).ok()?;
+    let time = |field: &str| built[field].as_str()?.parse::<DateTime<Utc>>().ok();
+    let planned = time("planned_at")?;
+    let started = time("started_at")?;
+    let completed = time("completed_at")?;
+    if planned < resolved
+        || planned >= grant.request.expires_at
+        || started < planned
+        || completed < started
+        || completed > Utc::now()
+    {
+        return None;
+    }
+    let mut expected = json!({
+        "schema": "empty-sum-v1:build-run:1", "verification_key": key,
+        "approval_request_id": request.request_id, "build_intent_sha256": build.sha256,
+        "build_intent": build.metadata, "tests_authorized": false, "tests_run": false,
+        "planned_at": planned, "status": "planned",
+    });
+    if decode_strict::<Value>(&plan).ok()? != expected {
+        return None;
+    }
+    expected["started_at"] = json!(started);
+    expected["status"] = json!("started");
+    if decode_strict::<Value>(&start).ok()? != expected {
+        return None;
+    }
+    let version = build.metadata["after_sha256"].as_str()?;
+    for (file, hash) in [
+        ("lib.rs", super::INTERFACE),
+        ("totals.rs", version),
+        ("checks.rs", super::CHECKS),
+        ("probe.rs", build.metadata["recipe"]["probe"].as_str()?),
+    ] {
+        if digest(&read(file)?) != hash {
+            return None;
+        }
+    }
+    let [checks, probe] = calibrated(version)?;
+    let programs = [
+        program(&dir, "checks", checks)?,
+        program(&dir, "probe", probe)?,
+    ];
+    expected["status"] = json!("built");
+    expected["completed_at"] = json!(completed);
+    expected["artifacts"] = json!({
+        "checks": {"path":"checks/program","bytes":programs[0].len(),"sha256":checks},
+        "probe": {"path":"probe/program","bytes":programs[1].len(),"sha256":probe},
+    });
+    if built != expected {
+        return None;
+    }
+    same_directory(&dir, &root)?;
+    same_directory(dir.parent()?, &store)?;
+    let intent = json!({
+        "schema": "empty-sum-v1:test:1", "project_id": build.project_id, "verification_key": key,
+        "build_intent_sha256": build.sha256, "build_approval_request_id": request.request_id,
+        "planned_sha256": digest(&plan), "started_sha256": digest(&start), "built_sha256": digest(&end),
+        "artifacts": built["artifacts"],
+        "executor_sha256": digest(include_bytes!("test_executor.rs")),
+        "oracle_sha256": build.metadata["recipe"]["oracle"],
+        "results_sha256": build.metadata["recipe"]["results"],
+    });
+    let sha256 = digest(&serde_json::to_vec(&intent).ok()?);
+    Some(VerifiedBuild {
+        dir,
+        root,
+        store,
+        programs,
+        intent,
+        sha256,
+    })
+}
+
+struct Execution {
+    dir: PathBuf,
+    stage: Metadata,
+    store: Metadata,
+    root: Metadata,
+    artifacts: [Metadata; 2],
+    evidence: Value,
+}
+
+fn prepare(
+    verified: VerifiedBuild,
+    ledger: PinnedApprovalLedger<'_>,
+    request: &ApprovalRequest,
+) -> Option<Execution> {
+    live_fixed_test(ledger.records, request).ok()?;
+    if !compiler::tools_match() {
+        return None;
+    }
+    let dir = verified.dir.join("test");
+    create_private(&dir)?;
+    let stage = private_dir(&dir)?;
+    let mut evidence = json!({
+        "schema":"empty-sum-v1:test-run:1", "approval_request_id":request.request_id,
+        "test_intent_sha256": verified.sha256, "test_intent":verified.intent,
+        "status":"planned", "planned_at":Utc::now(),
+    });
+    save(&dir, "planned.json", &evidence)?;
+    let stage_program = |role: &str, bytes: &[u8]| {
+        create_private(&dir.join(role))?;
+        let path = dir.join(role).join("program");
+        persist_build_file(&path, bytes).ok()?;
+        let file = fs::File::open(&path).ok()?;
+        file.set_permissions(Permissions::from_mode(0o700)).ok()?;
+        file.sync_all().ok()?;
+        let pinned = file.metadata().ok()?;
+        program(
+            &dir,
+            role,
+            verified.intent["artifacts"][role]["sha256"].as_str()?,
+        )?;
+        (!crate::recovery_inspector::metadata_changed(&pinned, &fs::symlink_metadata(path).ok()?))
+            .then_some(pinned)
+    };
+    let artifacts = [
+        stage_program("checks", &verified.programs[0])?,
+        stage_program("probe", &verified.programs[1])?,
+    ];
+    same_directory(verified.dir.parent()?, &verified.store)?;
+    same_directory(&verified.dir, &verified.root)?;
+    same_directory(&dir, &stage)?;
+    consume_fixed_test(
+        ledger.parent,
+        ledger.metadata,
+        ledger.raw_lines,
+        ledger.records,
+        request,
+    )
+    .ok()?;
+    evidence["status"] = json!("started");
+    evidence["started_at"] = json!(Utc::now());
+    save(&dir, "started.json", &evidence)?;
+    Some(Execution {
+        dir,
+        stage,
+        store: verified.store,
+        root: verified.root,
+        artifacts,
+        evidence,
+    })
+}
+
+enum Outcome {
+    Report(Value),
+    Execute(Box<Execution>),
+}
+
+pub fn test_stage(
+    config: &Path,
+    publication_key: &str,
+    workspace: &Path,
+    key: &str,
+    expected: &str,
+    action: TestAction,
+) -> Option<Value> {
+    if key == publication_key {
+        return None;
+    }
+    let outcome = with_intent(config, publication_key, workspace, |build, ledger, _| {
+        let verified = verify(&build, &ledger, key)?;
+        if matches!(action, TestAction::Preflight) {
+            return (expected == build.sha256).then(|| {
+                Outcome::Report(json!({
+                    "status":"ready_for_test_approval","tests_run":false,
+                    "test_intent":verified.intent,"test_intent_sha256":verified.sha256,
+                }))
+            });
+        }
+        if expected != verified.sha256 {
+            return None;
+        }
+        let now = Utc::now();
+        let session = format!("verify-{key}");
+        let request = ApprovalRequest::at(
+            format!("{session}:test:approval"),
+            build.project_id,
+            &session,
+            &session,
+            FIXED_TEST_TOOL,
+            format!("empty-sum-test-v1:{expected}"),
+            "metadata_only",
+            "Run the fixed empty-sum test suite and numerical probe in isolation",
+            now,
+            now + FIXED_BUILD_TTL,
+        )
+        .ok()?;
+        let decision = match action {
+            TestAction::Request => None,
+            TestAction::Decide(decision) => Some(decision),
+            TestAction::Run => {
+                return Some(Outcome::Execute(Box::new(prepare(
+                    verified, ledger, &request,
+                )?)))
+            }
+            TestAction::Preflight => return None,
+        };
+        let record = record_fixed_test(
+            ledger.parent,
+            ledger.metadata,
+            ledger.raw_lines,
+            ledger.records,
+            request,
+            decision,
+        )
+        .ok()?;
+        Some(Outcome::Report(json!({
+            "status": record.status, "scope":record.scope, "test_intent_sha256":expected,
+            "approval_request_id":record.request.request_id, "expires_at":record.request.expires_at,
+            "tests_run":false,
+        })))
+    })?;
+    match outcome {
+        Outcome::Report(report) => Some(report),
+        Outcome::Execute(exec) => finish(*exec),
+    }
+}
+
+fn finish(exec: Execution) -> Option<Value> {
+    let Execution {
+        dir,
+        stage,
+        store,
+        root,
+        artifacts,
+        mut evidence,
+    } = exec;
+    let check = || {
+        same_directory(dir.parent()?.parent()?, &store)?;
+        same_directory(dir.parent()?, &root)?;
+        same_directory(&dir, &stage)
+    };
+    check()?;
+    let result = test_executor::execute(&dir, &artifacts);
+    check()?;
+    let Some(result) = result else {
+        evidence["status"] = json!("uncertain");
+        save(&dir, "uncertain.json", &evidence)?;
+        return None;
+    };
+    evidence["status"] = json!("tested");
+    evidence["tests_run"] = json!(true);
+    evidence["completed_at"] = json!(Utc::now());
+    evidence["verdict"] = result["verdict"].clone();
+    evidence["test_exit"] = result["test_exit"].clone();
+    evidence["result"] = result;
+    save(&dir, "tested.json", &evidence)?;
+    Some(evidence)
+}

@@ -207,6 +207,24 @@ steerbox dev build-empty-sum "$config" "$publication_key" "$workspace" check-001
 目录已存在或同一意图已有消费记录时，换验证键也不能重跑。若缺少完整成功记录或存在 `uncertain.json`，
 保留目录与审批账本供人工对账，不要删除记录或自行启动产物。
 
+### 固定样例测试审批
+
+仅在上述构建成功后，在同一台已校准的 Linux 主机上沿用验证键。第一条传入构建摘要。
+核对返回的构建记录、产物和判定器引用后，后三条使用返回的完整 `test_intent_sha256`。
+
+```bash
+steerbox dev preflight-empty-sum-test "$config" "$publication_key" "$workspace" check-001 "$build_intent_sha256"
+steerbox dev request-empty-sum-test "$config" "$publication_key" "$workspace" check-001 "$test_intent_sha256"
+# 经人工核对后决定；拒绝时使用 reject 并停止。
+steerbox dev decide-empty-sum-test "$config" "$publication_key" "$workspace" check-001 "$test_intent_sha256" approve-once
+steerbox dev test-empty-sum "$config" "$publication_key" "$workspace" check-001 "$test_intent_sha256"
+```
+
+测试审批独立有效 15 分钟，仅限一次。测试目录位于构建目录的 `test/` 下。
+成功时输出 `tested/passed`，退出 0。确认空输入缺陷时输出 `tested/failed`，内部测试退出 101，
+CLI 退出 1。两者都写入 `tested.json`。只有退出码 1 而无完整结果时，不能认定复现了缺陷。
+中断后核对 `approval status` 和计划、启动、终态记录；缺失或有疑问时保留现场，不删除目录重跑。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回

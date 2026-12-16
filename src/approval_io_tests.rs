@@ -189,6 +189,146 @@ fn fixed_build_ledger(grant: &ApprovalRecord) -> Fixture {
 }
 
 #[test]
+fn fixed_test_approval_is_dedicated_and_consumable_only_once() {
+    let fixture = Fixture::approved_once();
+    let mut request = fixed_build_grant().request;
+    request.request_id = "synthetic-build:test:approval".into();
+    request.tool_id = FIXED_TEST_TOOL.into();
+    request.capability = format!("empty-sum-test-v1:sha256:{}", "b".repeat(64));
+    request.summary = "Run the fixed empty-sum tests in isolation".into();
+    let store = &fixture.store;
+    let record = |req: &ApprovalRequest, decision| {
+        let guard = store.lock_state().unwrap();
+        let file = guard.parent.open_read().unwrap().unwrap();
+        let lines = fs::read(&fixture.path)
+            .unwrap()
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        record_fixed_test(
+            &guard.parent,
+            &file.metadata().unwrap(),
+            lines,
+            &guard.records,
+            req.clone(),
+            decision,
+        )
+    };
+    store.submit(request.clone()).unwrap_err();
+    let mut invalid = request.clone();
+    invalid.expires_at += Duration::seconds(1);
+    record(&invalid, None).unwrap_err();
+    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+    let pending = record(&request, None).unwrap();
+    assert_eq!(pending.status, ApprovalStatus::Pending);
+    let before = fs::read(&fixture.path).unwrap();
+    for scope in [ApprovalScope::Task, ApprovalScope::Session] {
+        record(&request, Some(ApprovalDecision::Approve(scope))).unwrap_err();
+    }
+    let once = ApprovalDecision::Approve(ApprovalScope::Once);
+    for decision in [once.clone(), ApprovalDecision::Reject] {
+        store.resolve(&request.request_id, decision).unwrap_err();
+    }
+    assert_eq!(fs::read(&fixture.path).unwrap(), before);
+    let approved = record(&request, Some(once.clone())).unwrap();
+    assert_eq!(approved.status, ApprovalStatus::Approved);
+    assert_eq!(approved.scope, Some(ApprovalScope::Once));
+    let before = fs::read(&fixture.path).unwrap();
+    assert_eq!(record(&request, Some(once)).unwrap(), approved);
+    assert!(store
+        .check_policy::<ApprovalError>(request.clone(), || panic!("unexpected notification"))
+        .is_err());
+    store.consume(&request).unwrap_err();
+    {
+        let guard = store.lock_state().unwrap();
+        let file = guard.parent.open_read().unwrap().unwrap();
+        let verified = file.metadata().unwrap();
+        let records = &guard.records;
+        assert_eq!(live_fixed_test(records, &request).unwrap(), &approved);
+        live_fixed_build(records, &request).unwrap_err();
+        record_fixed_build(&guard.parent, &verified, 4, records, request.clone(), None)
+            .unwrap_err();
+        consume_fixed_build(&guard.parent, &verified, 4, records, &request).unwrap_err();
+        let mut changed = request.clone();
+        changed.capability.push('a');
+        consume_fixed_test(&guard.parent, &verified, 4, records, &changed).unwrap_err();
+        changed = request.clone();
+        changed.request_id.push_str("-other");
+        consume_fixed_test(&guard.parent, &verified, 4, records, &changed).unwrap_err();
+        assert_eq!(fs::read(&fixture.path).unwrap(), before);
+        let consumed = consume_fixed_test(&guard.parent, &verified, 4, records, &request).unwrap();
+        assert_eq!(consumed.status, ApprovalStatus::Consumed);
+        assert_eq!(consumed.resolved_at, approved.resolved_at);
+        let mut expected = before;
+        expected.extend_from_slice(&encoded_snapshot(&consumed).unwrap());
+        assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+    }
+    let after = fs::read(&fixture.path).unwrap();
+    let guard = store.lock_state().unwrap();
+    let file = guard.parent.open_read().unwrap().unwrap();
+    assert_eq!(
+        guard.records[&request.request_id].status,
+        ApprovalStatus::Consumed
+    );
+    consume_fixed_test(
+        &guard.parent,
+        &file.metadata().unwrap(),
+        5,
+        &guard.records,
+        &request,
+    )
+    .unwrap_err();
+    assert_eq!(fs::read(&fixture.path).unwrap(), after);
+}
+
+#[test]
+fn fixed_test_rejects_build_grants_and_invalid_test_grants() {
+    let build = fixed_build_grant();
+    let fixture = fixed_build_ledger(&build);
+    let guard = fixture.store.lock_state().unwrap();
+    let verified = guard
+        .parent
+        .open_read()
+        .unwrap()
+        .unwrap()
+        .metadata()
+        .unwrap();
+    live_fixed_build(&guard.records, &build.request).unwrap();
+    record_fixed_test(
+        &guard.parent,
+        &verified,
+        2,
+        &guard.records,
+        build.request.clone(),
+        None,
+    )
+    .unwrap_err();
+    consume_fixed_test(&guard.parent, &verified, 2, &guard.records, &build.request).unwrap_err();
+    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+
+    let mut test = build;
+    test.request.tool_id = FIXED_TEST_TOOL.into();
+    let request = test.request.clone();
+    let check = |grant: &ApprovalRecord| {
+        let records = BTreeMap::from([(request.request_id.clone(), grant.clone())]);
+        live_fixed_test(&records, &request).cloned()
+    };
+    assert_eq!(check(&test).unwrap(), test);
+    for scope in [ApprovalScope::Task, ApprovalScope::Session] {
+        let mut wide = test.clone();
+        wide.scope = Some(scope);
+        check(&wide).unwrap_err();
+    }
+    let mut bad_ttl = test.clone();
+    bad_ttl.request.expires_at += Duration::seconds(1);
+    check(&bad_ttl).unwrap_err();
+    test.request.created_at -= FIXED_BUILD_TTL;
+    test.request.expires_at -= FIXED_BUILD_TTL;
+    test.resolved_at = Some(test.request.created_at);
+    check(&test).unwrap_err();
+}
+
+#[test]
 fn fixed_build_consumes_once_and_rejects_stale_and_reloaded_replays() {
     let grant = fixed_build_grant();
     let fixture = fixed_build_ledger(&grant);

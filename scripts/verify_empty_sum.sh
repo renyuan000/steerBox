@@ -12,7 +12,7 @@ binary=$1
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 fixture=$scripts/../docs/fixtures/empty-sum-v1
 probe=1602a8ce634a9178553a80534fbefa3a368b5fa24954db008e9f66e2da49555a
-oracle=735dc3e21a378657f8f9c1fc0d063eeac6c3947ab7c405d004de0b8940136503
+oracle=21aadacabcb3afa505cb4bd44b18802bd24be336f1c1244d03386c63f2cff235
 checks=4b7edd3e9687758415a5f1aa210252a628633c9448a097e1b0d92b8ce58bb43b
 interface=7e7d116607bd088c29699dd06ee6b3e43f2247966844a392a205baed82464746
 original=b4e2df7be1472b3ae67c4c13c781df7d861cd77de9e363a22715222f84f40ed5
@@ -217,10 +217,16 @@ verify_build_status() {
 
 # Pin the evidence and staged inputs before registering a second verification key.
 product_snapshot() {
-    local dir=$1 file
+    local dir=$1 peer=${2:-} file
     local -a builds=("${dir%/*}"/build-*)
-    [[ ${#builds[@]} == 1 && ${builds[0]} == "$dir" &&
-       ! -L $dir && ! -L $dir/checks && ! -L $dir/probe &&
+    if [[ -n $peer ]]; then
+        [[ ${#builds[@]} == 2 &&
+           ( ( ${builds[0]} == "$dir" && ${builds[1]} == "$peer" ) ||
+             ( ${builds[0]} == "$peer" && ${builds[1]} == "$dir" ) ) ]] || return 1
+    else
+        [[ ${#builds[@]} == 1 && ${builds[0]} == "$dir" ]] || return 1
+    fi
+    [[ ! -L $dir && ! -L $dir/checks && ! -L $dir/probe &&
        ! -e $dir/uncertain.json && ! -L $dir/uncertain.json &&
        -s $dir/checks/program && -x $dir/checks/program &&
        -s $dir/probe/program && -x $dir/probe/program ]] || return 1
@@ -228,6 +234,231 @@ product_snapshot() {
         digest "$dir/$file" || return 1
         printf '\n'
     done
+}
+
+require_test_command_refusal() {
+    local rc=0 diagnostic
+    cli dev "$@" </dev/null >"$tmp/test-refused.stdout" 2>"$tmp/test-refused.stderr" || rc=$?
+    IFS= read -r diagnostic <"$tmp/test-refused.stderr" || fail product_test_refusal
+    [[ $rc == 1 && ! -s $tmp/test-refused.stdout &&
+       $diagnostic == 'steerbox: fixed test unavailable; inspect approval and test records before retry' ]] ||
+        fail product_test_refusal
+}
+
+require_product_test_refusal() {
+    require_test_command_refusal test-empty-sum "$@"
+}
+
+# Faults are injected only into this script's disposable synthetic project.
+verify_test_interruption() {
+    local dir=$1 build=$2 phase=$3
+    shift 3
+    local store=$runtime/.steerbox saved=$runtime/saved-$phase before after
+    local -a identity=("${@:1:4}")
+    case $phase in
+        changed)
+            mv -- "$dir/probe/program" "$saved"
+            cp -- "$saved" "$dir/probe/program"
+            printf x >>"$dir/probe/program"
+            ;;
+        interrupted)
+            mkdir "$dir/test"
+            printf '{"status":"planned"' >"$dir/test/planned.json"
+            ;;
+        orphaned) mv -- "$dir/test" "$saved" ;;
+        *) fail unexpected_test_fault ;;
+    esac
+    before=$(test_fault_snapshot "$store") || fail fault_snapshot
+    require_test_command_refusal preflight-empty-sum-test "${identity[@]}" "$build"
+    require_test_command_refusal request-empty-sum-test "$@"
+    require_test_command_refusal decide-empty-sum-test "$@" approve-once
+    require_test_command_refusal decide-empty-sum-test "$@" reject
+    require_product_test_refusal "$@"
+    after=$(test_fault_snapshot "$store") || fail fault_snapshot
+    [[ $before == "$after" ]] || fail fault_changed_history
+    case $phase in
+        changed) mv -- "$saved" "$dir/probe/program" ;;
+        interrupted) mv -- "$dir/test" "$saved" ;;
+        orphaned) mv -- "$saved" "$dir/test" ;;
+    esac
+}
+
+test_fault_snapshot() {
+    find "$1" -printf '%P %y %m %i %s %l\n' | sort || return 1
+    find "$1" -type f -exec sha256sum -- {} + | sort
+}
+
+test_snapshot() {
+    local dir=$1 file
+    [[ ! -L $dir && ! -L $dir/checks && ! -L $dir/probe &&
+       ! -e $dir/uncertain.json && ! -L $dir/uncertain.json &&
+       -x $dir/checks/program && -x $dir/probe/program ]] || return 1
+    for file in planned.json started.json tested.json checks/program probe/program; do
+        digest "$dir/$file" || return 1
+        printf '\n'
+    done
+}
+
+verify_product_test() {
+    local config=$1 label=$2 run=$3 key=$4 build_intent=$5 source=$6 test_exit=$7 peer=${8:-}
+    local ledger=$runtime/.steerbox/approvals.jsonl events=$runtime/.steerbox/events.jsonl
+    local dir=$runtime/.steerbox/build-${build_intent#sha256:}
+    local task=verify-$key id=verify-$key:test:approval
+    local preflight=$tmp/product-test-preflight pending=$tmp/product-test-pending
+    local before=$tmp/product-test-ledger-before approved=$tmp/product-test-ledger-approved
+    local receipt=$tmp/product-test-result errors=$tmp/product-test-errors
+    local events_hash build_snapshot test_intent canonical hash snapshot rc=0 cli_exit=0 verdict=passed diagnostic
+    local plan_hash start_hash built_hash executor_hash oracle_hash results_hash suite_hash pending_hash
+    local -a args=("$config" "$label" "$run" "$key")
+
+    if [[ $test_exit == 101 ]]; then
+        cli_exit=1 verdict=failed
+    fi
+    events_hash=$(digest "$events") || fail product_test_history
+    build_snapshot=$(product_snapshot "$dir" "$peer") || fail product_test_build
+    plan_hash=$(digest "$dir/planned.json") || fail product_test_build
+    start_hash=$(digest "$dir/started.json") || fail product_test_build
+    built_hash=$(digest "$dir/built.json") || fail product_test_build
+    executor_hash=$(digest "$scripts/../src/loop_controller/empty_sum/test_executor.rs") || fail product_test_recipe
+    oracle_hash=$(digest "$scripts/check_empty_sum_oracle.sh") || fail product_test_recipe
+    results_hash=$(digest "$scripts/check_empty_sum_results.sh") || fail product_test_recipe
+    suite_hash=$(digest "$tmp/$label-out/rows") || fail product_test_suite
+    cp -- "$ledger" "$before" || fail product_test_history
+    verify_inputs "$run" "$source"
+    [[ ! -e $dir/test && ! -L $dir/test ]] || fail product_test_preflight
+    cli dev preflight-empty-sum-test "${args[@]}" "$build_intent" </dev/null >"$preflight" || fail product_test_preflight
+    canonical=$(jq -ecsS 'select(length == 1) | .[0].test_intent | objects' "$preflight") || fail product_test_intent
+    hash=$(printf '%s' "$canonical" | sha256sum) || fail product_test_intent
+    test_intent=sha256:${hash%% *}
+    jq -es --arg key "$key" --arg project "${runtime##*/}" --arg build "$build_intent" \
+        --arg planned "sha256:$plan_hash" --arg started "sha256:$start_hash" --arg built_hash "sha256:$built_hash" \
+        --arg executor "sha256:$executor_hash" --arg oracle "sha256:$oracle_hash" --arg results "sha256:$results_hash" \
+        --arg intent "$test_intent" --slurpfile built "$dir/built.json" '
+        length == 1 and (.[0] | .status == "ready_for_test_approval" and .tests_run == false
+            and .test_intent_sha256 == $intent and (.test_intent |
+                .schema == "empty-sum-v1:test:1" and .project_id == $project and .verification_key == $key
+                and .build_intent_sha256 == $build and .build_approval_request_id == ("verify-" + $key + ":build:approval")
+                and .planned_sha256 == $planned and .started_sha256 == $started and .built_sha256 == $built_hash
+                and .executor_sha256 == $executor and .oracle_sha256 == $oracle and .results_sha256 == $results
+                and ($built | length == 1) and (.artifacts | type == "object") and .artifacts == $built[0].artifacts))
+    ' "$preflight" >/dev/null || fail product_test_intent
+
+    args+=("$test_intent")
+    require_product_test_refusal "${args[@]}"
+    [[ ! -e $dir/test && ! -L $dir/test && $(digest "$events") == "$events_hash" &&
+       $(product_snapshot "$dir" "$peer") == "$build_snapshot" ]] && cmp -s -- "$before" "$ledger" ||
+        fail product_test_history
+    verify_inputs "$run" "$source"
+
+    cli dev request-empty-sum-test "${args[@]}" </dev/null >"$pending" || fail product_test_request
+    jq -es --arg id "$id" --arg intent "$test_intent" '
+        length == 1 and (.[0] | .approval_request_id == $id and .test_intent_sha256 == $intent
+            and .status == "pending" and has("scope") and .scope == null and .tests_run == false
+            and (.expires_at | type == "string" and length > 0))
+    ' "$pending" >/dev/null || fail product_test_pending
+    jq -es --arg id "$id" --slurpfile before "$before" '
+        .[:-1] == $before and (.[-1] | .request.request_id == $id and .status == "pending"
+            and has("scope") and .scope == null and .resolved_at == null)
+    ' "$ledger" >/dev/null || fail product_test_pending
+    pending_hash=$(digest "$ledger") || fail product_test_pending
+    [[ ! -e $dir/test && ! -L $dir/test ]] || fail product_test_pending
+    require_product_test_refusal "${args[@]}"
+    [[ ! -e $dir/test && ! -L $dir/test && $(digest "$ledger") == "$pending_hash" &&
+       $(digest "$events") == "$events_hash" && $(product_snapshot "$dir" "$peer") == "$build_snapshot" ]] ||
+        fail product_test_pending
+    verify_inputs "$run" "$source"
+
+    cli dev decide-empty-sum-test "${args[@]}" approve-once </dev/null |
+        jq -es --slurpfile pending "$pending" '
+            . == [($pending[0] | .status = "approved" | .scope = "once")]
+        ' >/dev/null || fail product_test_decision
+    jq -es --arg id "$id" --arg task "$task" --arg project "${runtime##*/}" --arg intent "$test_intent" \
+        --slurpfile before "$before" --slurpfile pending "$pending" '
+        .[:-2] == $before and (.[-2:] as [$asked, $grant] |
+            $asked.status == "pending" and $asked.scope == null and $asked.resolved_at == null
+            and $grant.status == "approved" and $grant.scope == "once"
+            and $asked.request == $grant.request
+            and ($grant.request | .request_id == $id and .project_id == $project
+                and .task_run_id == $task and .session_id == $task and .tool_id == "test_empty_sum_v1"
+                and .capability == ("empty-sum-test-v1:" + $intent) and .expires_at == $pending[0].expires_at))
+    ' "$ledger" >/dev/null || fail product_test_binding
+    [[ ! -e $dir/test && ! -L $dir/test && $(digest "$events") == "$events_hash" &&
+       $(product_snapshot "$dir" "$peer") == "$build_snapshot" ]] || fail product_test_history
+    cp -- "$ledger" "$approved" || fail product_test_history
+    verify_inputs "$run" "$source"
+    if [[ $label == fixed ]]; then
+        verify_test_interruption "$dir" "$build_intent" changed "${args[@]}"
+        verify_test_interruption "$dir" "$build_intent" interrupted "${args[@]}"
+    fi
+
+    cli dev test-empty-sum "${args[@]}" </dev/null >"$receipt" 2>"$errors" || rc=$?
+    [[ $rc == "$cli_exit" ]] || fail product_test_execution
+    if [[ $verdict == failed ]]; then
+        IFS= read -r diagnostic <"$errors" || fail product_test_execution
+        [[ $diagnostic == 'steerbox: fixed functional verification failed' ]] || fail product_test_execution
+    else
+        [[ ! -s $errors ]] || fail product_test_execution
+    fi
+    snapshot=$(test_snapshot "$dir/test") || fail product_test_evidence
+    # Hash exact probe bytes, including the LF on success and no bytes on panic.
+    local empty_exit=0 empty_stdout=$'0\n' stdout
+    local -a outputs=()
+    if [[ $label == comment ]]; then
+        empty_exit=42 empty_stdout=''
+    fi
+    for stdout in "$empty_stdout" $'7\n' $'2147483650\n' $'-9\n' $'0\n'; do
+        hash=$(printf '%s' "$stdout" | sha256sum) || fail product_test_probe
+        outputs+=("sha256:${hash%% *}")
+    done
+    jq -es --arg id "$id" --arg intent "$test_intent" --argjson expected "$canonical" \
+        --arg suite "sha256:$suite_hash" --argjson empty_exit "$empty_exit" \
+        --arg empty_hash "${outputs[0]}" --arg singleton "${outputs[1]}" --arg mixed "${outputs[2]}" \
+        --arg negatives "${outputs[3]}" --arg zero "${outputs[4]}" \
+        --slurpfile planned "$dir/test/planned.json" --slurpfile started "$dir/test/started.json" \
+        --arg verdict "$verdict" --argjson exit "$test_exit" --slurpfile tested "$dir/test/tested.json" '
+        def probe($name; $args; $code; $hash):
+            {case: $name, argv: $args, exit: $code, stdout_sha256: $hash};
+        def timestamp: type == "string" and length > 0;
+        length == 1 and . == $tested and (.[0] |
+            .status == "tested" and .tests_run == true and .approval_request_id == $id
+            and .test_intent_sha256 == $intent and .test_intent == $expected
+            and .schema == "empty-sum-v1:test-run:1"
+            and (.planned_at | timestamp) and (.started_at | timestamp) and (.completed_at | timestamp)
+            and $planned == [{schema, approval_request_id, test_intent_sha256, test_intent,
+                              planned_at, status: "planned"}]
+            and $started == [($planned[0] + {started_at, status: "started"})]
+            and .verdict == $verdict and .test_exit == $exit
+            and .result.verdict == $verdict and .result.test_exit == $exit
+            and .result.suite_sha256 == $suite and .result.probes == [
+                probe("empty"; []; $empty_exit; $empty_hash),
+                probe("singleton"; ["7"]; 0; $singleton),
+                probe("mixed_signs"; ["2147483647", "5", "-2"]; 0; $mixed),
+                probe("negatives"; ["-7", "-2"]; 0; $negatives),
+                probe("nonempty_zero"; ["-9", "9"]; 0; $zero)
+            ])
+    ' "$receipt" >/dev/null || fail product_test_evidence
+    [[ $(digest "$dir/test/checks/program") == "$(digest "$dir/checks/program")" &&
+       $(digest "$dir/test/probe/program") == "$(digest "$dir/probe/program")" ]] || fail product_test_artifact
+    jq -es --slurpfile approved "$approved" '
+        . == ($approved + [($approved[-1] | .status = "consumed")])
+    ' "$ledger" >/dev/null || fail product_test_consumption
+    cli approval status "$config" </dev/null |
+        jq -es --arg id "$id" --arg task "$task" '
+            length == 1 and (.[0] | type == "array" and
+                ([.[] | select(.request_id == $id) | [.task_run_id, .tool_id, .status, .effective_status]]
+                 == [[$task, "test_empty_sum_v1", "consumed", "consumed"]]))
+        ' >/dev/null || fail product_test_consumption
+
+    hash=$(digest "$ledger") || fail product_test_history
+    require_product_test_refusal "${args[@]}"
+    if [[ $label == fixed ]]; then
+        verify_test_interruption "$dir" "$build_intent" orphaned "${args[@]}"
+        printf 'empty_sum_test_faults=passed changed=rejected interrupted=rejected orphaned=rejected\n'
+    fi
+    [[ $(digest "$ledger") == "$hash" && $(digest "$events") == "$events_hash" &&
+       $(product_snapshot "$dir" "$peer") == "$build_snapshot" &&
+       $(test_snapshot "$dir/test") == "$snapshot" ]] || fail product_test_history
+    verify_inputs "$run" "$source"
 }
 
 verify_build_approvals() {
@@ -303,6 +534,26 @@ verify_build_approvals() {
         verify_inputs "$run" "$fixed"
     done
     printf 'empty_sum_product_build=passed input=synthetic tests_run=false replay=rejected\n'
+
+    verify_product_test "$config" "$label" "$run" "$key" "$intent" "$fixed" 0
+
+    local comment_key=calibration-comment comment_run=$tmp/comment comment_intent comment_dir
+    comment_intent=$(verify_preflight comment "$comment_run" "$comment") || fail product_comment_preflight
+    [[ $comment_intent != "$intent" ]] || fail product_comment_preflight
+    local -a comment_args=("$config" comment "$comment_run" "$comment_key" "$comment_intent")
+    verify_build_decision "${comment_args[@]}" approve-once
+    cli dev build-empty-sum "${comment_args[@]}" </dev/null >"$tmp/product-comment-build" || fail product_comment_build
+    comment_dir=$runtime/.steerbox/build-${comment_intent#sha256:}
+    jq -es --arg key "$comment_key" --arg intent "$comment_intent" --slurpfile built "$comment_dir/built.json" '
+        length == 1 and . == $built and (.[0] | .status == "built" and .verification_key == $key
+            and .approval_request_id == ("verify-" + $key + ":build:approval") and .build_intent_sha256 == $intent
+            and .tests_authorized == false and .tests_run == false)
+    ' "$tmp/product-comment-build" >/dev/null || fail product_comment_build_evidence
+    verify_product_test "${comment_args[@]}" "$comment" 101 "$build_dir"
+    [[ $(digest "$events") == "$events_hash" &&
+       $(product_snapshot "$build_dir" "$comment_dir") == "$snapshot" ]] || fail product_build_history
+    verify_inputs "$tmp/fixed" "$fixed"
+    printf 'empty_sum_product_test=passed input=synthetic tests_run=true fixed_test_exit=0 comment_test_exit=101 replay=rejected\n'
 }
 
 run_case() {
@@ -386,5 +637,5 @@ run_case fixed "$fixed" fixed
 verify_inputs "$fixture" "$original"
 printf 'empty_sum_calibration=passed autonomous_deliveries=0\n'
 
-# Product build acceptance follows the independent external calibration.
+# Product build and test acceptance follow the independent external calibration.
 verify_build_approvals

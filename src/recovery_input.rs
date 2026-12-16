@@ -6,6 +6,10 @@ mod io;
 pub(crate) fn persist_build_file(path: &Path, bytes: &[u8]) -> Result<(), RecoveryInputError> {
     io::persist_new(path, bytes)
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn read_build_file(path: &Path) -> Result<Vec<u8>, RecoveryInputError> {
+    io::read_private(path, RECORD_CAP)
+}
 pub mod markdown;
 mod reconcile;
 mod validation;
