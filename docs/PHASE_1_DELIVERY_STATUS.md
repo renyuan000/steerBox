@@ -1,10 +1,22 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-16 已发布源码只读复验
+
+[单文件与整组复验](../README.md#只读复验已发布的源码)核对选定发布的事件、已消费的一次性审批、工作区身份和当前文件。
+成功返回原验证事件引用和 `tests_run=false`。字节相等不能证明最后写入者或功能正确。
+
+- 提交 `8522363` 前的工作树全量离线测试 119 组、2,078 项通过，0 失败、0 忽略。格式和全目标 Clippy 检查通过。
+- 从该提交执行 `bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`，
+  退出码 0，`local_install=passed`。安装版分别复验单文件和整组发布，目标变化时拒绝；运行历史和工作区内容保持不变。
+  固定样例仍为手写补丁，`empty_sum_calibration=passed autonomous_deliveries=0`，计费数据为合成数据。
+
 ## 2026-12-16 进程外数值核对
 
 [固定源码校准](PHASE_1_VALIDATION_PLAN.md#固定源码隔离校准)在保留原测试的同时独立核对五组输入。
 工作树调试版 CLI 验证三份固定样例：原版和仅注释版均在空输入触发 panic，参考修复五项返回值正确。
 判定器的合成用例覆盖伪造测试输出、错误数值和整组漏项。补丁仍为手写，尚未验收模型自主修复。
+主代理在本地提交 `00d168f` 上对**手写样例**执行 `bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`，
+退出码为 `0`。离线合成校准输出 `empty_sum_oracle=passed input=synthetic`，三份证据均复算通过，最终输出 `local_install=passed`。
 
 ## 2026-12-16 发布证据与隔离校准
 
