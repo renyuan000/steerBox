@@ -205,6 +205,34 @@ fn apply_source_writes_exact_candidate_and_records_metadata_only() {
     assert!(sequence("source_patch_authorized") < sequence("file_change_recorded"));
     assert!(sequence("file_change_recorded") < sequence("source_bytes_verified"));
     assert!(sequence("source_bytes_verified") < sequence("loop_completed"));
+    let verified = &events[sequence("source_bytes_verified")];
+    assert_eq!(verified.payload["tests_run"], false);
+    let verification = &verified.payload["verification_result"];
+    assert_eq!(verification, &result["verification_result"]);
+    assert_eq!(
+        verification["verification_id"],
+        "loop-sum-fix:step-1:source_bytes"
+    );
+    assert_eq!(verification["task_id"], "task-sum-fix");
+    assert_eq!(verification["task_run_id"], "task-sum-fix");
+    assert_eq!(
+        verification["attempt_id"],
+        verified.attempt_id.as_deref().unwrap()
+    );
+    assert_eq!(verification["check_type"], "source_bytes");
+    assert_eq!(
+        verification["command_or_evaluator_ref"],
+        "source_readback_v1"
+    );
+    assert_eq!(verification["status"], "passed");
+    assert_eq!(verification["artifact_refs"], json!([digest(CANDIDATE)]));
+    let timestamp = |key: &str| {
+        chrono::DateTime::parse_from_rfc3339(verification[key].as_str().unwrap()).unwrap()
+    };
+    assert!(timestamp("started_at") <= timestamp("finished_at"));
+    for key in ["exit_code", "output_summary", "failure_category"] {
+        assert!(verification.get(key).is_none(), "{key} must be omitted");
+    }
     assert!(!events
         .iter()
         .any(|e| e.event_type == "model_action_verified"));

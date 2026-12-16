@@ -492,12 +492,34 @@ reject_source() {
 }
 reject_source wrong-approval "$source_before" 'source patch or approved version does not match'
 apply_source install-source "$source_after" >"$tmp/applied.json"
-jq -es --arg before "$source_before" --arg after "$source_after" '
-    length == 1 and (.[0] | .status == "applied" and .written == true
+jq -es --arg before "$source_before" --arg after "$source_after" \
+    --slurpfile events "$dev_runtime/.steerbox/events.jsonl" '
+    ($events | map(select(.loop_run_id == "loop-install-source"))) as $run
+    | ($run | map(select(.event_type == "source_patch_authorized"))) as $auth
+    | ($run | map(select(.event_type == "source_bytes_verified"))) as $verified
+    | .[0].verification_result as $result
+    | length == 1 and (.[0] | .status == "applied" and .written == true
         and .bytes_verified == true and .tests_run == false
         and .before_sha256 == $before and .after_sha256 == $after
         and .loop_run_id == "loop-install-source" and .task_run_id == "task-install-source")
-' "$tmp/applied.json" >/dev/null || fail 'unexpected source publication result'
+    and ($auth | length == 1) and ($verified | length == 1)
+    and $auth[0].sequence_no < $verified[0].sequence_no
+    and $auth[0].task_run_id == $verified[0].task_run_id
+    and $auth[0].attempt_id == $verified[0].attempt_id
+    and $auth[0].payload.verification_required == "source_readback_v1"
+    and $auth[0].payload.after_sha256 == $after
+    and ($verified[0] | .task_run_id == "task-install-source"
+        and .attempt_id == "loop-install-source:attempt:1"
+        and .payload.after_sha256 == $after and .payload.tests_run == false
+        and .payload.verification_result == $result)
+    and ($result | .verification_id == "loop-install-source:step-1:source_bytes"
+        and .task_id == "task-install-source" and .task_run_id == "task-install-source"
+        and .attempt_id == "loop-install-source:attempt:1"
+        and .artifact_refs == [$after] and .check_type == "source_bytes"
+        and .command_or_evaluator_ref == "source_readback_v1" and .status == "passed"
+        and (.started_at | type == "string") and (.finished_at | type == "string")
+        and (has("exit_code") or has("output_summary") or has("failure_category") | not))
+' "$tmp/applied.json" >/dev/null 2>&1 || fail 'unexpected source publication result'
 printf 'fn value() -> i32 { 2 }\n' | cmp -s - "$tmp/preview/src/value.rs" || fail 'unexpected published source bytes'
 # Restore only the fixture bytes so a stale source digest cannot mask run-key reuse.
 cp -- "$tmp/preview-before/src/value.rs" "$tmp/preview/src/value.rs"

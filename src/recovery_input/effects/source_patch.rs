@@ -1,5 +1,6 @@
 //! One local publication per run. File change precedes the independent byte check.
 use super::*;
+use crate::domain::{VerificationResult, VerificationStatus};
 use crate::recovery_input::reconcile::same_call_context;
 use sha2::{Digest, Sha256};
 
@@ -69,6 +70,10 @@ pub(super) fn matches_history(
         || policy.payload["side_effect_class"] != "workspace_write"
         || auth.attempt_id.is_none()
         || auth.payload["approval_request_id"] != request_id
+        || auth
+            .payload
+            .get("verification_required")
+            .is_some_and(|v| v != "source_readback_v1")
         || !valid_intent(state, auth, grant)
         || (approvals.is_some() && grant.is_none())
         || step_end.is_some_and(|end| {
@@ -106,10 +111,48 @@ pub(super) fn matches_history(
         *pending = true;
         return change.is_none() || status != Some("failed");
     };
-    change.is_some()
+    change.is_some_and(|change| valid_readback(state, auth, change, end))
         && status.is_none_or(|s| s == "completed")
         && end.payload["tests_run"] == false
         && end.payload["after_sha256"] == auth.payload["after_sha256"]
+}
+
+fn valid_readback(
+    state: &RecoveryState,
+    auth: &EventEnvelope,
+    change: &EventEnvelope,
+    end: &EventEnvelope,
+) -> bool {
+    let Some(value) = end.payload.get("verification_result") else {
+        // Legacy publishers recorded neither the requirement nor a structured result.
+        return auth.payload.get("verification_required").is_none();
+    };
+    if !value.is_object() {
+        return false;
+    }
+    let Ok(result) = serde_json::from_value::<VerificationResult>(value.clone()) else {
+        return false;
+    };
+    let task = &state.task_run;
+    auth.payload["verification_required"] == result.command_or_evaluator_ref
+        && result.verification_id == format!("{}:step-1:source_bytes", state.loop_run.loop_run_id)
+        && result.task_id == task.task_id
+        && result.task_run_id == task.task_run_id
+        && Some(&result.attempt_id) == end.attempt_id.as_ref()
+        && Some(&result.attempt_id) == task.current_attempt_id.as_ref()
+        && result.check_type == "source_bytes"
+        && result.command_or_evaluator_ref == "source_readback_v1"
+        && result.status == VerificationStatus::Passed
+        && result.artifact_refs.len() == 1
+        && auth.payload["after_sha256"] == result.artifact_refs[0]
+        && chrono::DateTime::parse_from_rfc3339(&change.occurred_at)
+            .is_ok_and(|at| at <= result.started_at)
+        && result.started_at <= result.finished_at
+        && chrono::DateTime::parse_from_rfc3339(&end.occurred_at)
+            .is_ok_and(|at| result.finished_at <= at)
+        && !["exit_code", "output_summary", "failure_category"]
+            .iter()
+            .any(|key| value.get(key).is_some())
 }
 
 fn valid_intent(
@@ -302,6 +345,108 @@ mod tests {
         });
         f.check("second", RecoveryVerdict::PendingAudit);
         f.check("first", RecoveryVerdict::AuditReconciliationRequired);
+    }
+
+    #[test]
+    fn source_verification_result_must_match_the_run_and_published_bytes() {
+        let f = Fixture::new();
+        let check = |result: Option<Value>, expected| {
+            f.mutate(f.config.events_path(), |rows| {
+                let event = rows
+                    .iter_mut()
+                    .find(|r| {
+                        r["loop_run_id"] == "loop-first"
+                            && r["event_type"] == "source_bytes_verified"
+                    })
+                    .unwrap();
+                let payload = event["payload"].as_object_mut().unwrap();
+                if let Some(result) = result {
+                    payload.insert("verification_result".into(), result);
+                } else {
+                    payload.remove("verification_result");
+                }
+            });
+            f.check("first", expected);
+        };
+        let before = format!("sha256:{:x}", Sha256::digest(b"fn old() {}"));
+        let after = format!("sha256:{:x}", Sha256::digest(b"fn new() {}"));
+        let valid = fs::read_to_string(f.config.events_path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|r| {
+                r["loop_run_id"] == "loop-first" && r["event_type"] == "source_bytes_verified"
+            })
+            .unwrap()["payload"]["verification_result"]
+            .clone();
+        check(
+            Some(valid.clone()),
+            RecoveryVerdict::AuditReconciliationRequired,
+        );
+        for field in valid.as_object().unwrap().keys() {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            check(Some(missing), RecoveryVerdict::InconsistentState);
+        }
+        for (field, value) in [
+            ("verification_id", json!("loop-second:step-1:source_bytes")),
+            ("task_id", json!("task-second")),
+            ("task_run_id", json!("task-second")),
+            ("attempt_id", json!("loop-second:attempt:1")),
+            ("check_type", json!("source_tests")),
+            ("command_or_evaluator_ref", json!("source_readback_v2")),
+            ("status", json!("failed")),
+            ("artifact_refs", json!([before])),
+            ("artifact_refs", json!([after, before])),
+            ("started_at", json!("invalid")),
+            ("finished_at", json!("invalid")),
+            ("started_at", json!("2000-01-01T00:00:00Z")),
+            ("finished_at", json!("2099-01-01T00:00:00Z")),
+            ("exit_code", Value::Null),
+            ("unrecognized", json!(true)),
+            ("exit_code", json!(0)),
+            ("output_summary", json!("ok")),
+            ("failure_category", json!("mismatch")),
+        ] {
+            let mut changed = valid.clone();
+            changed[field] = value;
+            check(Some(changed), RecoveryVerdict::InconsistentState);
+        }
+        check(Some(Value::Null), RecoveryVerdict::InconsistentState);
+        check(Some(json!([])), RecoveryVerdict::InconsistentState);
+        check(
+            Some(json!([
+                valid["verification_id"],
+                valid["task_id"],
+                valid["task_run_id"],
+                valid["attempt_id"],
+                valid["check_type"],
+                valid["command_or_evaluator_ref"],
+                valid["status"],
+                null,
+                null,
+                valid["artifact_refs"],
+                null,
+                valid["started_at"],
+                valid["finished_at"]
+            ])),
+            RecoveryVerdict::InconsistentState,
+        );
+        check(None, RecoveryVerdict::InconsistentState);
+        f.mutate(f.config.events_path(), |rows| {
+            let auth = rows
+                .iter_mut()
+                .find(|r| {
+                    r["loop_run_id"] == "loop-first" && r["event_type"] == "source_patch_authorized"
+                })
+                .unwrap();
+            auth["payload"]
+                .as_object_mut()
+                .unwrap()
+                .remove("verification_required");
+        });
+        f.check("first", RecoveryVerdict::AuditReconciliationRequired);
+        check(Some(valid), RecoveryVerdict::InconsistentState);
     }
 
     #[test]

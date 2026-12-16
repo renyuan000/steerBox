@@ -1,6 +1,7 @@
 //! Operator-only source publication. No model, shell, or provider tool registration.
 use super::*;
 use crate::approval_contract::{ApprovalDecision, ApprovalScope};
+use crate::domain::{VerificationResult, VerificationStatus};
 use crate::runtime_config::RuntimeConfig;
 use crate::tool_executor::source_patch::{prepare, PreparedPatch};
 use crate::tool_registry::{SideEffectClass, ToolProfile};
@@ -122,36 +123,39 @@ pub fn apply_once(
     controller.bind_workspace_root(publication.root.clone());
     let mut started = false;
     let mut audit_incomplete = false;
-    if let Err(error) = publication.execute(
-        &config,
-        &mut controller,
-        &mut started,
-        &mut audit_incomplete,
-    ) {
-        let state = if started {
-            "check workspace and history before any further write"
-        } else {
-            "not published"
-        };
-        audit_incomplete |= matches!(
-            error,
-            LoopControllerError::EventLog(_)
-                | LoopControllerError::EventEnvelope(_)
-                | LoopControllerError::ToolCallStore(_)
-                | LoopControllerError::AuditStore(_)
-                | LoopControllerError::ApprovalContract(_)
-                | LoopControllerError::PolicyGate(_)
-                | LoopControllerError::UserCommandInbox(_)
-        );
-        audit_incomplete |= controller.close_failed_run(state).is_err();
-        return Err(ApplyError::Stopped {
-            reason: error.stop_audit_summary(),
-            state,
-            audit_incomplete,
-        });
-    }
+    let verification_result = publication
+        .execute(
+            &config,
+            &mut controller,
+            &mut started,
+            &mut audit_incomplete,
+        )
+        .map_err(|error| {
+            let state = if started {
+                "check workspace and history before any further write"
+            } else {
+                "not published"
+            };
+            audit_incomplete |= matches!(
+                error,
+                LoopControllerError::EventLog(_)
+                    | LoopControllerError::EventEnvelope(_)
+                    | LoopControllerError::ToolCallStore(_)
+                    | LoopControllerError::AuditStore(_)
+                    | LoopControllerError::ApprovalContract(_)
+                    | LoopControllerError::PolicyGate(_)
+                    | LoopControllerError::UserCommandInbox(_)
+            );
+            audit_incomplete |= controller.close_failed_run(state).is_err();
+            ApplyError::Stopped {
+                reason: error.stop_audit_summary(),
+                state,
+                audit_incomplete,
+            }
+        })?;
     Ok(
         json!({"status":"applied","written":true,"bytes_verified":true,"tests_run":false,
+        "verification_result":verification_result,
         "before_sha256":before,"after_sha256":approved_after,"loop_run_id":loop_id,"task_run_id":task_id}),
     )
 }
@@ -232,7 +236,7 @@ impl Publication<'_> {
         c: &mut ReadOnlyLoopController,
         started: &mut bool,
         audit_incomplete: &mut bool,
-    ) -> Result<(), LoopControllerError> {
+    ) -> Result<VerificationResult, LoopControllerError> {
         c.prepare_action()?;
         let mut registry = ToolRegistry::new();
         registry
@@ -265,21 +269,22 @@ impl Publication<'_> {
             json!({"phase":"act","step_no":step.step_no}),
             c.task_run.current_attempt_id.clone(),
         )?;
-        if let Err(error) = self.publish(config, c, &registry, started, audit_incomplete) {
-            step.fail("source publication failed");
-            *audit_incomplete |= append_step_event(
-                &mut c.event_log,
-                &c.goal,
-                &c.loop_run,
-                &step,
-                "step_failed",
-                "step-1:failed",
-                json!({"summary": step.summary}),
-                c.task_run.current_attempt_id.clone(),
-            )
-            .is_err();
-            return Err(error);
-        }
+        let verification = self
+            .publish(config, c, &registry, started, audit_incomplete)
+            .inspect_err(|_| {
+                step.fail("source publication failed");
+                *audit_incomplete |= append_step_event(
+                    &mut c.event_log,
+                    &c.goal,
+                    &c.loop_run,
+                    &step,
+                    "step_failed",
+                    "step-1:failed",
+                    json!({"summary": step.summary}),
+                    c.task_run.current_attempt_id.clone(),
+                )
+                .is_err();
+            })?;
         let summary = "source bytes verified; tests not run";
         c.record_attempt_verification("bytes_verified_tests_not_run");
         step.complete(summary);
@@ -295,7 +300,7 @@ impl Publication<'_> {
             c.task_run.current_attempt_id.clone(),
         )?;
         c.complete()?;
-        Ok(())
+        Ok(verification)
     }
 
     fn publish(
@@ -305,7 +310,7 @@ impl Publication<'_> {
         registry: &ToolRegistry,
         started: &mut bool,
         audit_incomplete: &mut bool,
-    ) -> Result<(), LoopControllerError> {
+    ) -> Result<VerificationResult, LoopControllerError> {
         self.authorize(config, c, registry)?;
         let before = workspace_content_hash(self.relative, self.patch.source.as_bytes());
         let after = workspace_content_hash(self.relative, self.patch.candidate.as_bytes());
@@ -369,6 +374,7 @@ impl Publication<'_> {
                     "action_id":"source-step-1","workspace_root_hash":self.root}),
             )?;
             // Reopen with the same FD, link, size and digest rules as preparation.
+            let started_at = chrono::Utc::now();
             let actual = crate::tool_executor::read_authorized_source(
                 &self.workspace.join(self.relative),
                 &self.patch.after_sha256,
@@ -378,6 +384,25 @@ impl Publication<'_> {
             {
                 return Err(rejected());
             }
+            let finished_at = chrono::Utc::now();
+            if finished_at < started_at {
+                return Err(rejected());
+            }
+            let verification = VerificationResult {
+                verification_id: format!("{}:{STEP}:source_bytes", c.loop_run.loop_run_id),
+                task_id: c.task_run.task_id.clone(),
+                task_run_id: c.task_run.task_run_id.clone(),
+                attempt_id: c.current_attempt_id().ok_or_else(rejected)?.into(),
+                check_type: "source_bytes".into(),
+                command_or_evaluator_ref: "source_readback_v1".into(),
+                status: VerificationStatus::Passed,
+                exit_code: None,
+                output_summary: None,
+                artifact_refs: vec![self.patch.after_sha256.clone()],
+                failure_category: None,
+                started_at,
+                finished_at,
+            };
             boundary.checkpoint_id = "step-1:checkpoint:after-write".into();
             boundary.diff_boundary = format!("before={before};after={after}");
             boundary.recoverability = "verified_local_workspace_restore_or_escalate".into();
@@ -387,11 +412,12 @@ impl Publication<'_> {
                 "source_bytes_verified",
                 "step-1:bytes_verified",
                 json!({"tool_id":TOOL,"after_sha256":self.patch.after_sha256,"tests_run":false,
+                    "verification_result":verification,
                     "action_id":"source-step-1","path":self.relative,"workspace_root_hash":self.root}),
             )?;
-            Ok(())
+            Ok(verification)
         })();
-        if let Err(error) = result {
+        let verification = result.inspect_err(|_| {
             if *started {
                 *audit_incomplete |= c
                     .append_workspace_recovery_required(
@@ -421,12 +447,11 @@ impl Publication<'_> {
                     "source publication interrupted",
                 )
                 .is_err();
-            return Err(error);
-        }
+        })?;
         let summary = "source bytes verified; tests not run";
         c.record_tool_audit(registry, TOOL, STEP, "completed", summary)?;
         c.record_tool_call_record(registry, TOOL, STEP, &call, "completed", summary)?;
-        Ok(())
+        Ok(verification)
     }
 
     fn authorize(
@@ -486,6 +511,7 @@ impl Publication<'_> {
         }
         c.append_model_event("source_patch_authorized", "step-1:authorized",
             json!({"approval_request_id":approval.request_id,"workspace_root_hash":self.root,
+            "verification_required":"source_readback_v1",
             "path":self.relative,"before_sha256":self.before,"after_sha256":self.patch.after_sha256}))?;
         Ok(())
     }

@@ -106,6 +106,10 @@ steerbox dev apply-source "$config" fix-001 "$workspace" "$relative" "$before" -
 成功返回 `written=true`、`bytes_verified=true`、`tests_run=false`。只确认写后字节与批准内容一致，
 没有调用模型、编译或运行测试。命令行标志代表本地调用者的明确授权，不提供独立的人类身份认证。
 
+成功输出的 `verification_result` 与同一运行的 `source_bytes_verified` 事件对应。
+`check_type=source_bytes`、`status=passed` 表示本次回读通过，`artifact_refs` 是批准后文件的完整字节摘要。
+按 `verification_id` 和 `attempt_id` 核对这次检查；判断缺陷是否修复仍须独立执行功能测试。
+
 检查点只记录文件和版本边界，不保存原文。改名发布不保证与其他写入者互斥。
 出现 `check workspace`、审计不完整、进程中断或未收到结果时，文件可能已经改变。
 先人工核对实际文件、审批及运行历史，不能更换运行键盲目重试。没有自动回滚或断点续写。
