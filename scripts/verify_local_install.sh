@@ -609,17 +609,33 @@ printf 'source_apply_set=passed wrong_run_key=rejected bytes_verified=true tests
 if [[ $calibrate == true ]]; then
     env -i PATH=/usr/bin:/bin bash "$repo/scripts/test_empty_sum_results.sh"
     env -i PATH=/usr/bin:/bin bash "$repo/scripts/test_empty_sum_publication.sh"
+    env -i PATH=/usr/bin:/bin bash "$repo/scripts/test_empty_sum_oracle.sh"
     sum_log="$tmp/empty-sum.out"
     env -i PATH=/usr/bin:/bin bash "$repo/scripts/verify_empty_sum.sh" "$binary" "${@:2}" | tee "$sum_log"
     sum_manifest="$tmp/empty-sum-deliveries.jsonl"
     awk '/^\{/ {print}' "$sum_log" >"$sum_manifest"
-    for label in comment fixed; do
+    for label in original comment fixed; do
         report=$(awk -v target="case=$label" '$1 == target {
             for (i=2; i<=NF; i++) if ($i ~ /^report=/) print substr($i, 8)
         }' "$sum_log")
         [[ $report =~ ^[a-f0-9]{64}$ ]] || fail 'missing or duplicate sum report'
-        jq -es --arg run "task-$label" --arg ref "sha256:$report" '
-            length == 2 and ([.[] | select(.task_run_ids[-1] == $run) | .evidence_ref] == [$ref])
+        evidence="$tmp/$label.evidence"
+        awk -v prefix="evidence=$label " 'index($0,prefix)==1 {print substr($0,length(prefix)+1)}' "$sum_log" >"$evidence"
+        actual=$(sha256sum <"$evidence")
+        [[ ${actual%% *} == "$report" ]] || fail 'sum evidence digest mismatch'
+        grep -q "^empty_sum_external_v1 case=$label " "$evidence" || fail 'sum evidence label mismatch'
+        tail -n 5 "$evidence" >"$tmp/$label.rows"
+        expected=defect
+        outcome=failed
+        if [[ $label == fixed ]]; then
+            expected=fixed
+            outcome=accepted
+        fi
+        bash "$repo/scripts/check_empty_sum_oracle.sh" --suite "$expected" "$tmp/$label.rows" ||
+            fail 'sum external result mismatch'
+        [[ $label != original ]] || continue
+        jq -es --arg run "task-$label" --arg ref "sha256:$report" --arg outcome "$outcome" '
+            length == 2 and ([.[] | select(.task_run_ids[-1] == $run) | [.evidence_ref,.outcome]] == [[$ref,$outcome]])
         ' "$sum_manifest" >/dev/null || fail 'sum delivery does not match test report'
     done
     sum_test=reconcile::bills::installed_empty_sum_delivery_cost

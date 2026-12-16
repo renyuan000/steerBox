@@ -40,6 +40,7 @@ bash scripts/verify_local_install.sh --committed
 ```sh
 bash scripts/test_empty_sum_results.sh
 bash scripts/test_empty_sum_publication.sh
+bash scripts/test_empty_sum_oracle.sh
 bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once
 ```
 
@@ -50,6 +51,18 @@ bash scripts/verify_local_install.sh --committed --authorize-build once --author
 回执的事件 ID、序号和完整验证结果应与日志一致。缺失、冲突或复用其他运行的证据时拒绝校准。
 核对全局事件 ID 唯一、序号递增、回读起止时间有效，以及回读后同运行没有新的变更记录。
 该检查仅用于固定摘要的可信样例。它不能鉴别回执和日志被同时伪造，也不能据此接受任意候选程序自行打印的测试结果。
+
+每版分别编译原测试和[数值驱动](../scripts/empty_sum_probe.rs)，编译目录独立。数值驱动看不到
+`checks.rs`，五次独立进程分别从参数取得一组整数，通过公开接口求和。宿主在进程外
+[逐字节检查](../scripts/check_empty_sum_oracle.sh)规范十进制值和单个换行，拒绝 stderr、额外输出或异常退出。
+仅在原版及注释版复现缺陷时，空输入应触发驱动捕获的 panic（退出 42、双流为空），记为缺陷。
+宿主按顺序核对五组实际参数、退出码和判定，漏项、重复、同和异参或与原测试不一致均中止验收。
+
+`transcript` 是原 libtest 输出摘要。`report` 现指组合证据摘要：取相同版本的所有
+`evidence=<版本> ` 行，逐行去掉这个前缀，保留顺序和每行末尾的 LF，计算 SHA-256。
+证据含项目、输入版本、两种驱动与产物、判定器、原测试结果和五次外部核对；发布版本另含运行、
+尝试、事件 ID 和序号、工作区摘要及改前改后版本。安装验收复算三份摘要，重查五项并对照两份计费清单。
+这些输出支持复算，不能替代独立持久化的产品验证记录。
 
 2026-12-16，提交 `a30d721` 的本地安装版，23 个合成结果检查用例及三组隔离校准通过：
 
@@ -79,7 +92,7 @@ bash scripts/verify_local_install.sh --committed --authorize-build once --author
 当前仅针对这台 Linux x86_64 主机的可信工具链。脚本固定系统 rustc 1.75.0 和 bwrap 的文件摘要，
 编译和测试分别使用无网命名空间，每次限时 20 秒，进程 CPU 上限分别为 10 和 3 秒，地址空间上限为 2 GiB 和 256 MiB。
 系统库和链接器仍依赖可信主机。隔离或工具检查失败即停止，不回退到宿主执行。
-校准只接受已知摘要的手写样例。未提供任意模型候选的执行权限、进程组总资源配额或独立于候选进程的结果认证。
+校准只接受已知摘要的手写样例。进程外核对只证明固定输入的返回值，未提供任意模型候选的执行权限或进程组总资源配额。
 
 ## 受控源码发布与对账
 

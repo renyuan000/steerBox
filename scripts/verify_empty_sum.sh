@@ -11,6 +11,8 @@ fi
 binary=$1
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 fixture=$scripts/../docs/fixtures/empty-sum-v1
+probe=1602a8ce634a9178553a80534fbefa3a368b5fa24954db008e9f66e2da49555a
+oracle=735dc3e21a378657f8f9c1fc0d063eeac6c3947ab7c405d004de0b8940136503
 checks=4b7edd3e9687758415a5f1aa210252a628633c9448a097e1b0d92b8ce58bb43b
 interface=7e7d116607bd088c29699dd06ee6b3e43f2247966844a392a205baed82464746
 original=b4e2df7be1472b3ae67c4c13c781df7d861cd77de9e363a22715222f84f40ed5
@@ -37,6 +39,8 @@ verify_inputs() {
 }
 
 verify_inputs "$fixture" "$original"
+[[ $(digest "$scripts/empty_sum_probe.rs") == "$probe" &&
+   $(digest "$scripts/check_empty_sum_oracle.sh") == "$oracle" ]] || fail evaluator_version
 [[ $(digest /usr/bin/rustc) == 30f44b1c46d23f193558f3b7e31f2ac1cead33c076f72d9dc6efcb2800d2d327 ]] || fail rustc
 [[ $(digest /usr/bin/bwrap) == e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71 ]] || fail bwrap
 tmp=$(mktemp -d /tmp/steerbox-sum-XXXXXXXX)
@@ -53,6 +57,10 @@ trap 'exit 143' TERM
 mkdir -p /temp/steerbox
 runtime=$(mktemp -d /temp/steerbox/check-sum-XXXXXXXX)
 mkdir "$tmp/home"
+cp -- "$scripts/empty_sum_probe.rs" "$tmp/probe.rs"
+cp -- "$scripts/check_empty_sum_oracle.sh" "$tmp/oracle.sh"
+[[ $(digest "$tmp/oracle.sh") == "$oracle" ]] || fail oracle_version
+[[ $(digest "$tmp/probe.rs") == "$probe" ]] || fail probe_version
 cd "$tmp"
 cli() {
     env -i PATH="$PATH" HOME="$tmp/home" "$binary" "$@"
@@ -66,8 +74,45 @@ isolate=(/usr/bin/bwrap --unshare-all --unshare-user --disable-userns --assert-u
     --symlink usr/lib /lib --symlink usr/lib64 /lib64)
 limits=(env -i PATH="$PATH" timeout -k 1 20 /usr/bin/prlimit --core=0 --nofile=128)
 
+# Each build sees one driver only. The numerical probe cannot read checks.rs.
+build() {
+    local driver=$1 source=$2 rc=0
+    shift 2
+    mkdir "$output/$driver"
+    "${limits[@]}" --cpu=10 --as=2147483648 --fsize=33554432 -- \
+        "${isolate[@]}" --setenv PATH /usr/bin --dev /dev --proc /proc --size 67108864 --tmpfs /tmp \
+        --ro-bind /usr/bin/rustc /usr/bin/rustc --ro-bind /usr/bin/gcc-13 /usr/bin/cc \
+        --ro-bind /usr/bin/ld /usr/bin/ld --ro-bind /usr/libexec/gcc /usr/libexec/gcc \
+        --ro-bind "$source" "/src-check/$driver.rs" \
+        --ro-bind "$run/src/lib.rs" /src-check/src/lib.rs \
+        --ro-bind "$run/src/totals.rs" /src-check/src/totals.rs \
+        --bind "$output/$driver" /out --chdir /src-check --remount-ro / -- \
+        /usr/bin/rustc --edition=2021 "$@" "$driver.rs" -o /out/program \
+        </dev/null >"$tmp/build.stdout" 2>"$tmp/build.stderr" || rc=$?
+    if (( rc != 0 )); then
+        printf 'case=%s driver=%s build_exit=%d tests=skipped\n' "$label" "$driver" "$rc" >&2
+        if grep -q '^error' "$tmp/build.stderr"; then
+            fail build failed
+        fi
+        fail build
+    fi
+    [[ -x $output/$driver/program ]] || fail artifact
+}
+
+probe_value() {
+    local name=$1 rc=0 verdict
+    shift
+    "${limits[@]}" --cpu=3 --as=268435456 --fsize=65536 -- \
+        "${isolate[@]}" --ro-bind "$output/probe/program" /out/probe --remount-ro / -- \
+        /out/probe "$@" </dev/null >"$tmp/value" 2>"$tmp/probe-errors" || rc=$?
+    verdict=$(bash "$tmp/oracle.sh" "$name" "$rc" "$tmp/value" "$tmp/probe-errors") ||
+        fail probe_result evidence_invalid
+    printf '%s exit=%s verdict=%s argv=%s\n' "$name" "$rc" "$verdict" "$*" >>"$output/rows"
+}
+
 run_case() {
     local label=$1 expected=$2 mode=$3 run=$tmp/$1 output=$tmp/$1-out rc=0 artifact observed
+    local probe_artifact transcript report
     mkdir -p "$run/src" "$output"
     cp -- "$fixture/checks.rs" "$run/"
     cp -- "$fixture/src/lib.rs" "$fixture/src/totals.rs" "$run/src/"
@@ -80,29 +125,14 @@ run_case() {
             "sha256:$original" "sha256:$expected" || fail publication
     fi
     verify_inputs "$run" "$expected"
-    "${limits[@]}" --cpu=10 --as=2147483648 --fsize=33554432 -- \
-        "${isolate[@]}" --setenv PATH /usr/bin --dev /dev --proc /proc --size 67108864 --tmpfs /tmp \
-        --ro-bind /usr/bin/rustc /usr/bin/rustc --ro-bind /usr/bin/gcc-13 /usr/bin/cc \
-        --ro-bind /usr/bin/ld /usr/bin/ld --ro-bind /usr/libexec/gcc /usr/libexec/gcc \
-        --ro-bind "$run/checks.rs" /src-check/checks.rs \
-        --ro-bind "$run/src/lib.rs" /src-check/src/lib.rs \
-        --ro-bind "$run/src/totals.rs" /src-check/src/totals.rs \
-        --bind "$output" /out --chdir /src-check --remount-ro / -- \
-        /usr/bin/rustc --edition=2021 --test checks.rs -o /out/checks \
-        </dev/null >"$tmp/build.stdout" 2>"$tmp/build.stderr" || rc=$?
-    if (( rc != 0 )); then
-        printf 'case=%s build_exit=%d tests=skipped\n' "$label" "$rc" >&2
-        if grep -q '^error' "$tmp/build.stderr"; then
-            fail build failed
-        fi
-        fail build
-    fi
-    artifact=$(digest "$output/checks") || fail artifact
-    [[ -x $output/checks ]] || fail artifact
+    build checks "$run/checks.rs" --test
+    build probe "$tmp/probe.rs"
+    artifact=$(digest "$output/checks/program") || fail artifact
+    probe_artifact=$(digest "$output/probe/program") || fail probe_artifact
     "${limits[@]}" --cpu=3 --as=268435456 --fsize=65536 -- \
-        "${isolate[@]}" --ro-bind "$output/checks" /out/checks --remount-ro / -- \
+        "${isolate[@]}" --ro-bind "$output/checks/program" /out/checks --remount-ro / -- \
         /out/checks --test-threads=1 </dev/null >"$tmp/results" 2>"$tmp/errors" || rc=$?
-    [[ ! -s $tmp/errors && $(digest "$output/checks") == "$artifact" ]] || fail test_execution
+    [[ ! -s $tmp/errors && $(digest "$output/checks/program") == "$artifact" ]] || fail test_execution
     case $rc in
         0) observed=fixed ;;
         101) observed=defect ;;
@@ -110,9 +140,29 @@ run_case() {
     esac
     bash "$scripts/check_empty_sum_results.sh" "$observed" "$rc" "$tmp/results" >"$tmp/outcomes" ||
         fail test_evidence evidence_invalid
+    transcript=$(digest "$tmp/results") || fail report
+    printf 'empty_sum_external_v1 case=%s project=%s source=%s interface=%s checks=%s probe=%s oracle=%s\n' \
+        "$label" "${runtime##*/}" "$expected" "$interface" "$checks" "$probe" "$oracle" >"$output/evidence"
+    printf 'artifact=%s probe_artifact=%s test_exit=%s transcript=%s\n' \
+        "$artifact" "$probe_artifact" "$rc" "$transcript" >>"$output/evidence"
+    if [[ $label != original ]]; then
+        jq -ec --slurpfile events "$runtime/.steerbox/events.jsonl" '
+            . as $receipt | $events[] | select(.event_id == $receipt.verification_event_id)
+            | [.loop_run_id,.task_run_id,.attempt_id,.event_id,.sequence_no,.payload.workspace_root_hash,
+               .payload.path,$receipt.before_sha256,$receipt.after_sha256]
+        ' "$tmp/$label.receipt" >>"$output/evidence" || fail publication_binding
+    fi
+    probe_value empty
+    probe_value singleton 7
+    probe_value mixed_signs 2147483647 5 -2
+    probe_value negatives -7 -2
+    probe_value nonempty_zero -9 9
+    [[ $(digest "$output/probe/program") == "$probe_artifact" ]] || fail probe_artifact
+    bash "$tmp/oracle.sh" --suite "$observed" "$output/rows" || fail inconsistent_verdict evidence_invalid
+    cat "$output/rows" >>"$output/evidence"
     verify_inputs "$run" "$expected"
-    local report
-    report=$(digest "$tmp/results") || fail report
+    report=$(digest "$output/evidence") || fail report
+    awk -v key="$label" '{print "evidence=" key " " $0}' "$output/evidence"
     printf 'case=%s source=%s artifact=%s build_exit=0 test_exit=%d observed=%s report=%s ' \
         "$label" "$expected" "$artifact" "$rc" "$observed" "$report"
     paste -sd ' ' "$tmp/outcomes"
