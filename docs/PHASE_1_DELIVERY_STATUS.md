@@ -1,5 +1,19 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-16 安装版隔离构建与取消验证
+
+`0367632` 的 [dev build-empty-sum](PHASE_1_VALIDATION_PLAN.md#产品内固定构建) 直接使用复核过的源码快照，
+消费本次一次性批准，分别隔离编译测试程序和数值探针。提交前离线专项 10 组共 369 项通过，格式和全目标 Clippy 通过。
+工作树一轮校准在修改脚本后、重新编译前被预检拒绝。重编后通过。
+
+从该提交执行 `bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`，
+退出码 0，`local_install=passed`、`empty_sum_product_build=passed input=synthetic tests_run=false replay=rejected`。
+安装脚本核对两个产物及三份构建记录，原键及另一获批键重放均被拒绝，后一批准未消费。仅验证固定手写补丁；
+产品内测试批准、独立执行和判定、中断后人工对账、真实模型自主修复尚未验收。
+
+`2d695b7` 的[备用传输取消回归](../tests/provider_fallback_run.rs)在首笔合成 Chat 503 返回前提交取消。
+只有首笔传输发生，重建状态为已取消，首笔用量未知，关联的合成费用 37 纳美元仍计入任务。
+
 ## 2026-12-16 固定样例构建审批
 
 `3342457` 的[构建审批 CLI](PHASE_1_VALIDATION_PLAN.md#构建审批-cli)支持登记、一次批准或拒绝。登记和决定复用发布复验的锁与账本身份。
