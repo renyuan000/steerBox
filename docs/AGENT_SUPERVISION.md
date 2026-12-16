@@ -21,13 +21,17 @@
 
 ```text
 steerbox agent status <config.json> <heartbeat_timeout_ms>
+steerbox agent inbox <config.json>
 steerbox agent notices <config.json> <heartbeat_timeout_ms> <interval_ms>
 steerbox agent result <config.json> <task_id> <attempt_id>
 ```
 
 Main 先读 status 全量恢复，再持续消费 notices 的 JSON 行；定期重新全量核对。每帧按任务列出排队、
 阻塞、失联和未签收交付，不带账户、结果引用或正文。result 只返回引用，不隐式签收。只要结果仍待签收，
-重启通知进程后仍会报告。暂停不解除，取消后副作用不明仍告警。空帧不代表没有待审任务。
+重启通知进程后仍会报告。`agent inbox` 一次列出 result_ready/received 的未验收交付，
+即使暂停、待审批、取消或副作用不明也会保留，并显式投影这些阻塞标志；它只返回任务/代理/尝试引用、
+阶段和状态，不返回结果、账户、供应商或审批正文。它不等于证据验收，也不授权重派或重做。
+暂停不解除，取消后副作用不明仍告警。空帧不代表没有待审任务。
 这是按间隔读取的当前状态，不是完整事件流；快照缺失与未登记都可能返回空集合，不能作为清账证据。
 
 **下一道验收门禁（未实现）：** 派单意图、产物和通知需由可回放账本关联，带执行代次、父尝试、
@@ -116,6 +120,7 @@ Main 自身依赖不可用时仅排队诊断，不循环启动付费会话。Mai
 宿主通过 [WatchStore](../src/agent_watch_store.rs) 注册任务并写入心跳、暂停、余额等待等状态。项目快照位于 `config.events_path().with_file_name("agent-watch.json")`。[CLI](../src/main.rs) 只读快照，缺失时报告空任务列表。
 
 - `steerbox agent status <config.json> <heartbeat_timeout_ms>` 输出一次 JSON 任务数组。
+- `steerbox agent inbox <config.json>` 从持久监管快照读取未验收交付；缺失或损坏快照时报错，不伪装成空队列；不写运行态数据。
 - `steerbox agent watch <config.json> <heartbeat_timeout_ms> <interval_ms>` 立即输出首帧，随后按间隔重读快照。每行 JSON 包含 `observed_at_ms` 和 `tasks`，读取失败时以 `error: "snapshot_unavailable"` 代替任务列表并继续轮询。
 
 心跳超时须大于 0，报告间隔为 100 至 86400000 毫秒。运行中任务和已领取但未确认的任务超时后会标记 `lost`。报告器不探测进程、查询余额、领取唤醒或派发任务。见[离线集成测试](../tests/agent_watch_store.rs)。

@@ -328,6 +328,23 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 return Err(Box::new(recovery_inspect_cli::FindingsReported));
             }
         }
+        (Some("agent"), Some("inbox")) => {
+            let path = args.next().ok_or("missing config path")?;
+            if args.next().is_some() {
+                return Err("invalid agent inbox arguments".into());
+            }
+            let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
+            let store = WatchStore::new(config.events_path().with_file_name("agent-watch.json"));
+            let now_ms = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis(),
+            )?;
+            let items = store
+                .inbox(now_ms)
+                .map_err(|_| "agent inbox snapshot unavailable")?;
+            println!("{}", serde_json::json!({"items":items}));
+        }
         (Some("agent"), Some("result")) => {
             let path = args.next().ok_or("missing config path")?;
             let task = args.next().ok_or("missing task id")?;
@@ -1451,6 +1468,7 @@ fn print_usage() {
     eprintln!("  steerbox execution verify-markdown <config.json> <loop_run_id> <task_run_id> <absolute-workspace> <relative-path>");
     eprintln!("  steerbox execution diagnose-markdown <same arguments as verify-markdown>");
     eprintln!("  steerbox agent status <config.json> <heartbeat_timeout_ms>");
+    eprintln!("  steerbox agent inbox <config.json>");
     eprintln!("  steerbox agent watch <config.json> <heartbeat_timeout_ms> <interval_ms>");
     eprintln!("  steerbox agent notices <config.json> <heartbeat_timeout_ms> <interval_ms>");
     eprintln!("  steerbox agent result <config.json> <task_id> <attempt_id>");

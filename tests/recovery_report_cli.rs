@@ -669,6 +669,163 @@ fn killed_worker_leaves_pause_and_unsettled_model_request_visible() {
     );
 }
 
+struct KillOnDrop(Option<std::process::Child>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn wait_for_killed_child(command: &mut Command) -> Output {
+    use std::time::{Duration, Instant};
+
+    let child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = KillOnDrop(Some(child));
+    let started = Instant::now();
+    loop {
+        if child.0.as_mut().unwrap().try_wait().unwrap().is_some() {
+            return child.0.take().unwrap().wait_with_output().unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "synthetic child exceeded its timeout"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn delegation_snapshot_survives_writer_sigkill_and_cold_start() {
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+
+    const CHILD: &str = "STEERBOX_SYNTHETIC_DELEGATION_CRASH";
+    const PHASE: &str = "STEERBOX_SYNTHETIC_DELEGATION_PHASE";
+    const STATE_DURABLE: &[u8] = b"\nSTEERBOX_SYNTHETIC_STATE_DURABLE\n";
+
+    if std::env::var_os(CHILD).is_some() {
+        let phase = std::env::var(PHASE).unwrap();
+        let config = RuntimeConfig::load("config.json").unwrap();
+        let watches = WatchStore::new(config.events_path().with_file_name("agent-watch.json"));
+        let watch = AgentWatch::queued(
+            "private-worker",
+            "private-delegated-task",
+            "private-delegated-attempt",
+            "private-provider",
+            "private-account",
+            1,
+        )
+        .unwrap();
+        watches.register(watch).unwrap();
+        watches
+            .update("private-delegated-task", |watch| {
+                watch.start_attempt("private-delegated-attempt", 2)
+            })
+            .unwrap();
+        watches
+            .update("private-delegated-task", |watch| {
+                watch.submit_result("private-delegated-attempt", "private-result", 3)
+            })
+            .unwrap();
+        if phase != "result_ready" {
+            watches
+                .update("private-delegated-task", |watch| {
+                    watch.receive_result("private-delegated-attempt", "private-result", 4)
+                })
+                .unwrap();
+        }
+        if phase == "accepted" {
+            watches
+                .update("private-delegated-task", |watch| {
+                    watch.accept_result(
+                        "private-delegated-attempt",
+                        "private-result",
+                        "private-review",
+                        5,
+                    )
+                })
+                .unwrap();
+        }
+
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(STATE_DURABLE).unwrap();
+        stdout.flush().unwrap();
+        // SAFETY: SIGKILL targets only this disposable synthetic writer after sync returns.
+        unsafe { libc::raise(libc::SIGKILL) };
+        panic!("child unexpectedly survived");
+    }
+
+    for phase in ["result_ready", "received", "accepted"] {
+        let project = Project::new();
+        project.history(&["loop_started", "loop_completed"], true);
+        let baseline = project.report(&[], 0);
+        assert_eq!(baseline["review_required"], false);
+
+        let output = wait_for_killed_child(
+            Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env(CHILD, "1")
+                .env(PHASE, phase)
+                .current_dir(project.root.path())
+                .args([
+                    "--exact",
+                    "delegation_snapshot_survives_writer_sigkill_and_cold_start",
+                    "--nocapture",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+        assert!(output
+            .stdout
+            .windows(STATE_DURABLE.len())
+            .any(|window| window == STATE_DURABLE));
+        let expected_exit = if phase == "accepted" { 0 } else { 2 };
+        let config = project.config.config_path();
+        let args = [config.to_str().unwrap(), TIMEOUT, "1"];
+        let after = project.invoke(&args, expected_exit);
+        let after_again = project.invoke(&args, expected_exit);
+        let report: Value = serde_json::from_slice(&after.stdout).unwrap();
+        let repeated: Value = serde_json::from_slice(&after_again.stdout).unwrap();
+        assert_eq!(report, repeated, "{phase}: repeated report changed");
+        assert_eq!(report["review_required"], phase != "accepted");
+        assert_eq!(report["execution_resumed"], false);
+        assert_eq!(report["resume_authorized"], false);
+        assert_eq!(report["sources"]["agents"], "complete");
+        assert_eq!(report["sources"]["state"], "matches");
+        assert_loop(&report, "completed", 2);
+        let agents = report["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 1);
+        let agent = &agents[0];
+        assert_refs(agent, &["task_ref", "attempt_ref"]);
+        assert_eq!(agent["phase"], phase);
+        assert_eq!(
+            agent["status"],
+            if phase == "accepted" {
+                "completed"
+            } else {
+                "awaiting_review"
+            }
+        );
+        assert_eq!(agent["lost"], false);
+        assert_eq!(agent["paused"], false);
+        assert_eq!(agent["side_effect_unknown"], false);
+        if phase == "received" {
+            assert_eq!(report["review_required"], true);
+            assert_eq!(agent["phase"], "received");
+        }
+    }
+}
+
 #[test]
 fn invalid_arguments_exit_one() {
     let project = Project::new();

@@ -4,6 +4,7 @@
 
 ```sh
 cargo test --offline --locked --jobs 2 --test recovery_report_cli -- --test-threads=1
+cargo test --offline --locked --jobs 2 --test agent_watch_store -- --test-threads=1
 cargo test --offline --locked --jobs 2 --lib --bin steerbox --test recovery_input --test recovery_tool_calls --test recovery_rebuild_cli --test event_log_recovery
 ```
 
@@ -12,6 +13,9 @@ cargo test --offline --locked --jobs 2 --lib --bin steerbox --test recovery_inpu
 验证主日志缺失时仍可观察已消费审批和委托，拒绝把坏尾、命令冲突、链接日志、
 缺失或跨循环错配的编辑副作用判为正常。无真实模型请求。另需在获准的可丢弃虚拟机上演练断电，
 以故障域外保存的确认序列核查真实丢失和重复，进程强杀不能替代该验收。
+子代理委托回归还需覆盖 result_ready、received、accepted 的子进程强杀与重复只读报告；
+`steerbox agent inbox <config.json>` 只列出未验收交付，暂停、审批等待、取消和副作用未知标志须保留，
+缺失或损坏快照不得被呈现为空收件箱。它不授权续跑或重派。
 
 ## 源码只读边界
 

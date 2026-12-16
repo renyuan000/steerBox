@@ -460,6 +460,189 @@ fn cli_reports(config: &RuntimeConfig, timeout: u64) -> Vec<WatchReport> {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn agent_inbox(config: &RuntimeConfig, extra_args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .args(["agent", "inbox"])
+        .arg(config.config_path())
+        .args(extra_args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn agent_inbox_cli_rejects_missing_corrupt_and_extra_arguments_without_writes() {
+    let (_dir, config) = cli_project();
+    config.write_json(config.config_path()).unwrap();
+    let data_root_entries = || {
+        let mut entries: Vec<_> = fs::read_dir(&config.data_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        entries
+    };
+    let initial_entries = data_root_entries();
+    let snapshot = config.events_path().with_file_name("agent-watch.json");
+
+    for extra_args in [&[][..], &["unexpected"][..]] {
+        let output = agent_inbox(&config, extra_args);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(data_root_entries(), initial_entries);
+        assert!(!snapshot.exists());
+        assert!(!snapshot.parent().unwrap().exists());
+    }
+
+    fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+    fs::write(&snapshot, b"{").unwrap();
+    let before = fs::read(&snapshot).unwrap();
+    let parent_entries = || {
+        let mut entries: Vec<_> = fs::read_dir(snapshot.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        entries
+    };
+    let initial_parent_entries = parent_entries();
+    let output = agent_inbox(&config, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(fs::read(&snapshot).unwrap(), before);
+    assert_eq!(parent_entries(), initial_parent_entries);
+}
+
+#[test]
+fn agent_inbox_cli_projects_pending_results_across_restart() {
+    let (_dir, config) = cli_project();
+    config.write_json(config.config_path()).unwrap();
+    let path = config.events_path().with_file_name("agent-watch.json");
+    let store = WatchStore::new(&path);
+    let cases = [
+        ("j", "worker", "accepted"),
+        ("i", "worker", "received"),
+        ("h", "worker-two", "ready"),
+        ("g", "worker", "paused_approval"),
+        ("f", "worker", "unknown"),
+        ("e", "worker", "cancelled"),
+        ("d", "worker", "approval"),
+        ("c", "worker", "paused"),
+        ("b", "worker", "received"),
+        ("a", "worker", "ready"),
+    ];
+    for (task, agent, state) in cases {
+        let attempt = format!("attempt-{task}");
+        let result = format!("private-result-{task}");
+        store
+            .register(
+                AgentWatch::queued(
+                    agent,
+                    task,
+                    &attempt,
+                    &format!("private-provider-{task}"),
+                    &format!("private-account-{task}"),
+                    1,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        store
+            .update(task, |watch| watch.start_attempt(&attempt, 2))
+            .unwrap();
+        store
+            .update(task, |watch| watch.submit_result(&attempt, &result, 3))
+            .unwrap();
+        match state {
+            "ready" => {}
+            "received" => store
+                .update(task, |watch| watch.receive_result(&attempt, &result, 4))
+                .unwrap(),
+            "paused" => store.update(task, |watch| watch.pause(4)).unwrap(),
+            "approval" => {
+                store
+                    .update(task, |watch| watch.receive_result(&attempt, &result, 4))
+                    .unwrap();
+                store
+                    .update(task, |watch| {
+                        watch.wait_for_approval(&format!("private-approval-{task}"), 5)
+                    })
+                    .unwrap();
+            }
+            "cancelled" => store.update(task, |watch| watch.cancel(4)).unwrap(),
+            "unknown" => {
+                store
+                    .update(task, |watch| watch.receive_result(&attempt, &result, 4))
+                    .unwrap();
+                store
+                    .update(task, |watch| watch.mark_side_effect_unknown(5))
+                    .unwrap();
+            }
+            "paused_approval" => {
+                store
+                    .update(task, |watch| watch.receive_result(&attempt, &result, 4))
+                    .unwrap();
+                store.update(task, |watch| watch.pause(5)).unwrap();
+                store
+                    .update(task, |watch| {
+                        watch.wait_for_approval(&format!("private-approval-{task}"), 6)
+                    })
+                    .unwrap();
+            }
+            "accepted" => {
+                store
+                    .update(task, |watch| watch.receive_result(&attempt, &result, 4))
+                    .unwrap();
+                store
+                    .update(task, |watch| {
+                        watch.accept_result(&attempt, &result, &format!("private-review-{task}"), 5)
+                    })
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+    }
+    drop(store);
+    let snapshot_before = fs::read(&path).unwrap();
+
+    let first = agent_inbox(&config, &[]);
+    assert!(first.status.success(), "{first:?}");
+    let expected = serde_json::json!({
+        "items": [
+            {"task_id":"a","agent_id":"worker","attempt_id":"attempt-a","phase":"result_ready","status":"awaiting_review","paused":false,"side_effect_unknown":false,"waiting_for_approval":false},
+            {"task_id":"b","agent_id":"worker","attempt_id":"attempt-b","phase":"received","status":"awaiting_review","paused":false,"side_effect_unknown":false,"waiting_for_approval":false},
+            {"task_id":"c","agent_id":"worker","attempt_id":"attempt-c","phase":"result_ready","status":"paused","paused":true,"side_effect_unknown":false,"waiting_for_approval":false},
+            {"task_id":"d","agent_id":"worker","attempt_id":"attempt-d","phase":"received","status":"waiting_for_approval","paused":false,"side_effect_unknown":false,"waiting_for_approval":true},
+            {"task_id":"e","agent_id":"worker","attempt_id":"attempt-e","phase":"result_ready","status":"cancelled","paused":false,"side_effect_unknown":false,"waiting_for_approval":false},
+            {"task_id":"f","agent_id":"worker","attempt_id":"attempt-f","phase":"received","status":"side_effect_unknown","paused":false,"side_effect_unknown":true,"waiting_for_approval":false},
+            {"task_id":"g","agent_id":"worker","attempt_id":"attempt-g","phase":"received","status":"paused","paused":true,"side_effect_unknown":false,"waiting_for_approval":true},
+            {"task_id":"h","agent_id":"worker-two","attempt_id":"attempt-h","phase":"result_ready","status":"awaiting_review","paused":false,"side_effect_unknown":false,"waiting_for_approval":false},
+            {"task_id":"i","agent_id":"worker","attempt_id":"attempt-i","phase":"received","status":"awaiting_review","paused":false,"side_effect_unknown":false,"waiting_for_approval":false}
+        ]
+    });
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&first.stdout).unwrap(),
+        expected
+    );
+    let stdout = String::from_utf8(first.stdout.clone()).unwrap();
+    for private_field in [
+        "private-result-",
+        "private-review-",
+        "private-account-",
+        "private-provider-",
+        "private-approval-",
+    ] {
+        assert!(!stdout.contains(private_field), "private field leaked");
+    }
+
+    let reopened_store = WatchStore::new(&path);
+    assert_eq!(reopened_store.reports(10, 100).unwrap().len(), 10);
+    let second = agent_inbox(&config, &[]);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(second.stdout, first.stdout);
+    assert_eq!(fs::read(&path).unwrap(), snapshot_before);
+}
+
 #[test]
 fn agent_status_cli_missing_snapshot_returns_empty_array_without_creating_state() {
     let (_dir, config) = cli_project();
