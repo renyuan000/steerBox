@@ -137,6 +137,7 @@ steerbox dev apply-source-set "$config" fix-002 "$workspace" --approve-once "$ap
 仍须保持工作区独占。逐个读取无法提供整组文件的原子快照。写后核对失败时，按命令提示核对现场和审计记录。
 
 成功输出的 `verification_result` 与同一运行的 `source_bytes_verified` 事件对应。
+用 `verification_event_id` 和 `verification_sequence` 定位该项目日志中的实际事件。跨运行时同名事件可能带有运行前缀。
 `check_type=source_bytes`、`status=passed` 表示本次回读通过，`artifact_refs` 是批准后文件的完整字节摘要。
 按 `verification_id` 和 `attempt_id` 核对这次检查；判断缺陷是否修复仍须独立执行功能测试。
 

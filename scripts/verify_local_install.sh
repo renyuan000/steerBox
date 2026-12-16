@@ -258,6 +258,27 @@ diff -qr -- "$tmp/before" "$runtime" || fail 'preflight changed runtime files'
 [[ -f $tmp/workspace/README.md && ! -s $tmp/workspace/README.md ]] || fail 'preflight changed README.md'
 printf '%s\n' "$result"
 
+# Check the same source scope before any command or run history is created.
+source_scope=("$config" "$project" goal-source-check loop-source-check task-source-check
+    relay-chat "Inspect the synthetic function" "The fixture contains one Rust file."
+    --workspace "$tmp/preview" --max-iterations 2
+    --share-source-with synthetic-relay --source src/value.rs "$source_before")
+result=$(cli loop preflight-readonly "${source_scope[@]}" 2>"$tmp/err") || fail 'source preflight failed'
+[[ ! -s $tmp/err && $result == 'preflight=passed scope=source-readonly credentials=not_checked transport=not_checked history=not_checked' ]] \
+    || fail 'unexpected source preflight output'
+diff -qr -- "$tmp/before" "$runtime" || fail 'source preflight changed runtime files'
+diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail 'source preflight changed workspace'
+
+status=0
+cli loop provider-readonly "${source_scope[@]}" >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 && ! -s $tmp/out ]] || fail 'expected provider-readonly to reject source inspection'
+[[ $(head -n 1 "$tmp/err") == 'steerbox: source inspection is available only in preflight-readonly' ]] \
+    || fail 'wrong source inspection rejection reason'
+diff -qr -- "$tmp/before" "$runtime" || fail 'rejected source inspection changed runtime files'
+diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail 'rejected source inspection changed workspace'
+printf '%s\n' "$result"
+printf 'source_provider_readonly=rejected history=unchanged workspace=unchanged\n'
+
 # Queue before the loop exists. Keep credential resolution disabled.
 cli config profiles "$config" | jq -e '
     length == 1 and .[0].model_id == "relay-chat" and .[0].credential_ref_configured == true
@@ -510,6 +531,10 @@ jq -es --arg before "$source_before" --arg after "$source_after" \
         and .before_sha256 == $before and .after_sha256 == $after
         and .loop_run_id == "loop-install-source" and .task_run_id == "task-install-source")
     and ($auth | length == 1) and ($verified | length == 1)
+    and (.[0].verification_event_id | type == "string" and length > 0)
+    and (.[0].verification_sequence | type == "number" and . > 0 and floor == .)
+    and .[0].verification_event_id == $verified[0].event_id
+    and .[0].verification_sequence == $verified[0].sequence_no
     and $auth[0].sequence_no < $verified[0].sequence_no
     and $auth[0].task_run_id == $verified[0].task_run_id
     and $auth[0].attempt_id == $verified[0].attempt_id
@@ -563,8 +588,16 @@ diff -qr -- "$tmp/dev-before-source-set" "$dev_runtime" || fail 'source set reje
 
 apply_source_set "$set_key" >"$tmp/applied-source-set.json"
 jq -es --arg approval "$set_approval" --arg before "$source_before" --arg after "$source_after" \
+    --slurpfile events "$dev_runtime/.steerbox/events.jsonl" \
     --arg key "$set_key" '
-    length == 1 and (.[0] | .status == "applied" and .written == true
+    ($events | map(select(.loop_run_id == ("loop-" + $key) and .event_type == "source_bytes_verified"))) as $verified
+    | length == 1 and ($verified | length == 1)
+    and (.[0].verification_event_id | type == "string" and length > 0)
+    and (.[0].verification_sequence | type == "number" and . > 0 and floor == .)
+    and .[0].verification_event_id == $verified[0].event_id
+    and .[0].verification_sequence == $verified[0].sequence_no
+    and .[0].verification_result == $verified[0].payload.verification_result
+    and (.[0] | .status == "applied" and .written == true
         and .bytes_verified == true and .tests_run == false and .approval_sha256 == $approval
         and .before_sha256 == $before and .after_sha256 == $after
         and .loop_run_id == ("loop-" + $key) and .task_run_id == ("task-" + $key))

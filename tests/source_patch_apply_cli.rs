@@ -370,7 +370,12 @@ fn post_write_event_exhaustion_never_reports_clean_audit_or_retries() {
         .unwrap()
         .read_all()
         .unwrap();
-    for kind in ["file_change_recorded", "step_completed", "loop_completed"] {
+    for kind in [
+        "file_change_recorded",
+        "source_bytes_verified",
+        "step_completed",
+        "loop_completed",
+    ] {
         let fixture = Fixture::new();
         let path = fixture.config.events_path();
         EventLog::open(&path).unwrap();
@@ -629,6 +634,52 @@ impl Fixture {
         assert_rejected(self.run_set(workspace, key, Some(approval), sources, decision));
         assert_eq!(snapshot(workspace), original);
         assert_eq!(snapshot(self.project.path()), history);
+    }
+}
+
+#[test]
+fn source_publication_receipts_match_persisted_verification_events_across_runs() {
+    let fixture = Fixture::new();
+    let first = fixture.apply();
+    assert!(first.status.success(), "{first:?}");
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    seed_workspace(root);
+    seed_units(root);
+    let decision = source_decision(REPLACEMENT);
+    let review = fixture.run_set(root, "second", None, SOURCES, &decision);
+    assert!(review.status.success(), "{review:?}");
+    let proposal: Value = serde_json::from_slice(&review.stdout).unwrap();
+    let approval = proposal["approval_sha256"].as_str().unwrap();
+    let second = fixture.run_set(root, "second", Some(approval), SOURCES, &decision);
+    assert!(second.status.success(), "{second:?}");
+
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    for (output, run, stored_id) in [
+        (first, "loop-sum-fix", "step-1:bytes_verified"),
+        (
+            second,
+            "loop-second",
+            "@loop:loop-second:step-1:bytes_verified",
+        ),
+    ] {
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["loop_run_id"], run);
+        let mut matches = events.iter().filter(|event| {
+            event.loop_run_id.as_deref() == Some(run) && event.event_type == "source_bytes_verified"
+        });
+        let verified = matches.next().expect("missing source verification event");
+        assert!(matches.next().is_none(), "duplicate verification for {run}");
+        assert_eq!(verified.event_id, stored_id);
+        assert_eq!(receipt["verification_event_id"], verified.event_id);
+        assert_eq!(
+            receipt["verification_sequence"],
+            verified.sequence_no.unwrap()
+        );
     }
 }
 

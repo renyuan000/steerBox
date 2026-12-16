@@ -5437,6 +5437,16 @@ impl ReadOnlyLoopController {
         event_id: &str,
         payload: serde_json::Value,
     ) -> Result<u64, LoopControllerError> {
+        self.append_model_event_with_id(event_type, event_id, payload)
+            .map(|(_, sequence)| sequence)
+    }
+
+    fn append_model_event_with_id(
+        &mut self,
+        event_type: &str,
+        event_id: &str,
+        payload: serde_json::Value,
+    ) -> Result<(String, u64), LoopControllerError> {
         let result = self.append_model_event_inner(event_type, event_id, payload);
         if result.is_err() {
             self.block_reported_token_budget_for_audit();
@@ -5455,7 +5465,7 @@ impl ReadOnlyLoopController {
         event_type: &str,
         event_id: &str,
         payload: serde_json::Value,
-    ) -> Result<u64, LoopControllerError> {
+    ) -> Result<(String, u64), LoopControllerError> {
         let stored_id = match event_type {
             "tool_call_requested"
             | "tool_call_completed"
@@ -5515,7 +5525,7 @@ impl ReadOnlyLoopController {
                 self.task_run.object_version += 1;
             }
         }
-        Ok(sequence)
+        Ok((stored_id, sequence))
     }
 
     pub fn status(&self) -> LoopStatus {

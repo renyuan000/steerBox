@@ -44,6 +44,12 @@ struct VersionSet<'a> {
     approval: String,
 }
 
+struct RecordedVerification {
+    result: VerificationResult,
+    event_id: String,
+    sequence: u64,
+}
+
 #[cfg(unix)]
 fn workspace_identity(workspace: &Path) -> Result<String, ApplyError> {
     use std::os::unix::fs::MetadataExt;
@@ -259,7 +265,7 @@ fn publish_once(
     controller.bind_workspace_root(publication.root.clone());
     let mut started = false;
     let mut audit_incomplete = false;
-    let verification_result = publication
+    let verified = publication
         .execute(
             &config,
             &mut controller,
@@ -290,7 +296,8 @@ fn publish_once(
             }
         })?;
     let mut result = json!({"status":"applied","written":true,"bytes_verified":true,"tests_run":false,
-        "verification_result":verification_result,
+        "verification_result":verified.result,
+        "verification_event_id":verified.event_id,"verification_sequence":verified.sequence,
         "before_sha256":publication.before,"after_sha256":publication.patch.after_sha256,
         "loop_run_id":loop_id,"task_run_id":task_id});
     if let Some(scope) = publication.scope {
@@ -375,7 +382,7 @@ impl Publication<'_> {
         c: &mut ReadOnlyLoopController,
         started: &mut bool,
         audit_incomplete: &mut bool,
-    ) -> Result<VerificationResult, LoopControllerError> {
+    ) -> Result<RecordedVerification, LoopControllerError> {
         c.prepare_action()?;
         let mut registry = ToolRegistry::new();
         registry
@@ -449,7 +456,7 @@ impl Publication<'_> {
         registry: &ToolRegistry,
         started: &mut bool,
         audit_incomplete: &mut bool,
-    ) -> Result<VerificationResult, LoopControllerError> {
+    ) -> Result<RecordedVerification, LoopControllerError> {
         self.authorize(config, c, registry)?;
         let before = workspace_content_hash(self.relative, self.patch.source.as_bytes());
         let after = workspace_content_hash(self.relative, self.patch.candidate.as_bytes());
@@ -563,14 +570,18 @@ impl Publication<'_> {
             boundary.recoverability = "verified_local_workspace_restore_or_escalate".into();
             boundary.created_at = chrono::Utc::now().to_rfc3339();
             checkpoints.append(&boundary)?;
-            c.append_model_event(
+            let (event_id, sequence) = c.append_model_event_with_id(
                 "source_bytes_verified",
                 "step-1:bytes_verified",
                 json!({"tool_id":TOOL,"after_sha256":self.patch.after_sha256,"tests_run":false,
                     "verification_result":verification,
                     "action_id":"source-step-1","path":self.relative,"workspace_root_hash":self.root}),
             )?;
-            Ok(verification)
+            Ok(RecordedVerification {
+                result: verification,
+                event_id,
+                sequence,
+            })
         })();
         let verification = result.inspect_err(|_| {
             if *started {
