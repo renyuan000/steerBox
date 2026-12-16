@@ -649,6 +649,200 @@ fn real_http_source_proposal_cli_publishes_only_once_after_verified_read() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn real_http_source_proposal_cli_searches_then_reads_before_proposing() {
+    use crate::provider_readonly_cli::proposal;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const TARGET: &str = "src/value.rs";
+    const SOURCE: &str = "fn private_value() -> i32 { 107 }\n";
+    let version = format!("sha256:{}", source_sha256(SOURCE.as_bytes()));
+    let decision = json!({
+        "decision":"complete_loop", "summary":"private-summary", "action":{
+            "schema_version":1,"action_id":"fix","tool_id":"propose_source_patch",
+            "parameters":{"path":TARGET,"expected":"{ 107 }","replacement":"{ 208 }"},
+            "path_scope":{"root":"/workspace","allowed_paths":[TARGET]},
+            "verification":{"verifier_tool_id":"preview_source","parameters":{"path":TARGET}}
+        }
+    });
+    let decision_text = decision.to_string();
+    let decision_hash = format!("sha256:{}", source_sha256(decision_text.as_bytes()));
+
+    for protocol in PROTOCOLS {
+        let mut fixture = prepare_fixture(protocol);
+        let source = fixture.workspace.join(TARGET);
+        fs::create_dir(source.parent().unwrap()).unwrap();
+        fs::write(&source, SOURCE).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        let original = snapshot(&fixture.workspace);
+        let identity = fs::metadata(&source).unwrap();
+        let original_mode = identity.mode() & 0o7777;
+
+        let search = json!({
+            "decision":"continue_observation", "summary":"Locate authorized source text", "action":{
+                "schema_version":1,"action_id":"search","tool_id":"rg_fixed",
+                "parameters":{"path":TARGET,"query":"private_value","expected_sha256":version},
+                "path_scope":{"root":fixture.workspace,"allowed_paths":[TARGET]},
+                "verification":{"verifier_tool_id":"file_write_verification",
+                    "parameters":{"path":TARGET,"expected_sha256":version}}
+            }
+        });
+        let read = json!({
+            "decision":"continue_observation", "summary":"Read selected source", "action":{
+                "schema_version":1,"action_id":"read","tool_id":"read_file",
+                "parameters":{"path":TARGET},
+                "path_scope":{"root":fixture.workspace,"allowed_paths":[TARGET]},
+                "verification":{"verifier_tool_id":"file_write_verification",
+                    "parameters":{"path":TARGET,"expected_sha256":version}}
+            }
+        });
+        let server = LocalServer::scripted(
+            vec![
+                wire_response(protocol, search, false),
+                wire_response(protocol, read, false),
+                wire_response(protocol, decision.clone(), false),
+            ],
+            false,
+        );
+        configure_http(&mut fixture, &server.endpoint);
+
+        let mut args = http_args(&fixture);
+        args.truncate(8);
+        args.extend([
+            "--workspace".into(),
+            fixture.workspace.display().to_string(),
+            "--max-iterations".into(),
+            "3".into(),
+            "--share-source-with".into(),
+            fixture.config.model_profiles[0].provider.clone(),
+            "--source".into(),
+            TARGET.into(),
+            version.clone(),
+            "--credential-source".into(),
+            "env".into(),
+        ]);
+        let private_dir = tempfile::tempdir().unwrap();
+        let private = private_dir.path().canonicalize().unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut authorized = args.clone();
+        authorized.extend(["--proposal-dir".into(), private.display().to_string()]);
+        let preflight = proposal::preflight(authorized.clone().into_iter()).unwrap();
+        let plan: Value = serde_json::from_str(&preflight).unwrap();
+        let authorization = plan["authorization_sha256"].as_str().unwrap();
+        assert_eq!(server.request_count(), 0);
+        assert!(snapshot(&private).is_empty());
+        authorized.extend(["--authorize-proposal".into(), authorization.into()]);
+
+        let result = proposal::run_with(authorized.into_iter(), SyntheticCredential).unwrap();
+        let report: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(report["status"], "proposed");
+        assert_eq!(report["written"], false);
+        assert_eq!(report["tests_run"], false);
+        assert_eq!(report["iterations"], 3);
+        assert_eq!(report["decision_sha256"], decision_hash);
+        assert!(!result.contains("private_value"));
+        assert!(!result.contains("{ 107 }"));
+        assert!(!result.contains("{ 208 }"));
+        assert_eq!(
+            fs::read(private.join("proposal.json")).unwrap(),
+            decision_text.as_bytes()
+        );
+
+        let calls = ModelCallStore::open(fixture.config.model_calls_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.tool_call_count)
+                .collect::<Vec<_>>(),
+            [2, 2, 0]
+        );
+        assert_eq!(server.request_count(), 3);
+        assert_state(&fixture, LoopStatus::Completed, true);
+
+        let events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let tools = events
+            .iter()
+            .filter(|event| event.event_type == "tool_call_requested")
+            .map(|event| event.payload["tool_id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tools,
+            [
+                "rg_fixed",
+                "file_write_verification",
+                "read_file",
+                "file_write_verification"
+            ]
+        );
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        for request in &requests {
+            assert_wire_request(request, protocol);
+        }
+        let initial_request = requests[0].1.to_string();
+        assert!(!initial_request.contains("private_value"));
+        assert!(!initial_request.contains(SOURCE.trim_end()));
+        assert!(!initial_request.contains("{ 107 }"));
+        let search_payload = user_payload(&requests[1].1, protocol);
+        let search_observation: Value =
+            serde_json::from_str(search_payload["observation"].as_str().unwrap()).unwrap();
+        assert_eq!(search_observation["tool_id"], "rg_fixed");
+        assert_eq!(
+            search_observation["action_output"]["result"]["matches"],
+            json!([{"line":1,"text":SOURCE.trim_end(),"line_truncated":false}])
+        );
+        assert_eq!(
+            search_observation["verification_output"]["result"]["expected_sha256"],
+            version
+        );
+        let read_payload = user_payload(&requests[2].1, protocol);
+        let read_observation: Value =
+            serde_json::from_str(read_payload["observation"].as_str().unwrap()).unwrap();
+        assert_eq!(read_observation["tool_id"], "read_file");
+        assert_eq!(
+            read_observation["action_output"]["result"]["content"],
+            SOURCE
+        );
+        assert_eq!(
+            read_observation["verification_output"]["result"]["expected_sha256"],
+            version
+        );
+
+        assert_eq!(snapshot(&fixture.workspace), original);
+        let current = fs::metadata(&source).unwrap();
+        assert_eq!(current.ino(), identity.ino());
+        assert_eq!(current.modified().unwrap(), identity.modified().unwrap());
+        assert_eq!(current.mode() & 0o7777, original_mode);
+        for bytes in snapshot(&fixture.config.data_root.join(".steerbox"))
+            .values()
+            .flatten()
+        {
+            let text = String::from_utf8_lossy(bytes);
+            for secret_or_source in [
+                "private_value",
+                "{ 107 }",
+                "{ 208 }",
+                "private-summary",
+                AUTH,
+            ] {
+                assert!(
+                    !text.contains(secret_or_source),
+                    "durable leak: {secret_or_source}"
+                );
+            }
+        }
+    }
+}
+
 fn prepare_fixture(protocol: &str) -> Fixture {
     let mut fixture = Fixture::new(protocol == ANTHROPIC_MESSAGES_PROTOCOL);
     let workspace = fixture.workspace.with_file_name("开发 workspace");
