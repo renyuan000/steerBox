@@ -18,6 +18,42 @@ impl fmt::Display for FindingsReported {
 
 impl Error for FindingsReported {}
 
+pub(super) fn compare_proposal(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    const INVALID: &str = "invalid recovery compare-proposal arguments";
+    let args: Vec<_> = args.take(6).collect();
+    let [events, loop_id, task, directory, options @ ..] = args.as_slice() else {
+        return Err(INVALID.into());
+    };
+    if args.iter().any(|s| s.is_empty() || s.starts_with('-')) {
+        return Err(INVALID.into());
+    }
+    let scope = match options {
+        [] => None,
+        [hash]
+            if hash.strip_prefix("sha256:").is_some_and(|s| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            }) =>
+        {
+            Some(hash.as_str())
+        }
+        _ => return Err(INVALID.into()),
+    };
+    let (report, review) = steerbox::recovery_input::proposal::compare_proposal(
+        Path::new(events),
+        loop_id,
+        task,
+        Path::new(directory),
+        scope,
+    )?;
+    writeln!(io::stdout().lock(), "{report}")?;
+    if review {
+        return Err(Box::new(FindingsReported));
+    }
+    Ok(())
+}
+
 pub(super) fn compare_markdown(args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     use steerbox::recovery_input::markdown::{compare, compare_with_snapshot};
     let args: Vec<_> = args.take(10).collect();

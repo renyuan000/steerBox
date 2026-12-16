@@ -428,8 +428,21 @@ impl<'a> WorkspaceEditActionRuntime<'a> {
 
 type CompletionCheck<'a> = dyn Fn() -> Result<(), ModelAdapterError> + 'a;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReadOnlyCompletion<'a> {
+    pub stage: Option<&'a dyn Fn() -> Result<StagedDecision, ModelAdapterError>>,
+    pub check: Option<&'a CompletionCheck<'a>>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct StagedDecision {
+    pub decision_sha256: String,
+    pub byte_count: usize,
+    pub authorization_ref: Option<String>,
+}
+
 enum ResolvedModelActionRuntime<'a> {
-    ReadOnly(&'a ModelActionRuntime<'a>, &'a CompletionCheck<'a>),
+    ReadOnly(&'a ModelActionRuntime<'a>, ReadOnlyCompletion<'a>),
     WorkspaceEdit(&'a WorkspaceEditActionRuntime<'a>),
     MarkdownDraft(&'a WorkspaceEditActionRuntime<'a>),
 }
@@ -2312,7 +2325,10 @@ impl ReadOnlyLoopController {
             pack,
             route,
             step_id,
-            Some(ResolvedModelActionRuntime::ReadOnly(runtime, &|| Ok(()))),
+            Some(ResolvedModelActionRuntime::ReadOnly(
+                runtime,
+                ReadOnlyCompletion::default(),
+            )),
             true,
         )
         .map(|outcome| outcome.decision)
@@ -2385,7 +2401,7 @@ impl ReadOnlyLoopController {
             route,
             runtime,
             max_iterations,
-            &|| Ok(()),
+            ReadOnlyCompletion::default(),
         )
     }
 
@@ -2400,7 +2416,7 @@ impl ReadOnlyLoopController {
         route: &RouteDecision,
         runtime: &ModelActionRuntime<'_>,
         max_iterations: u32,
-        check: &CompletionCheck<'_>,
+        completion: ReadOnlyCompletion<'_>,
     ) -> Result<ResolvedModelLoopOutcome, LoopControllerError> {
         validate_resolved_request_binding(&request, pack, &self.goal, &self.loop_run)?;
         if max_iterations == 0 {
@@ -2430,7 +2446,7 @@ impl ReadOnlyLoopController {
                 &current_pack,
                 route,
                 step_id.clone(),
-                Some(ResolvedModelActionRuntime::ReadOnly(runtime, check)),
+                Some(ResolvedModelActionRuntime::ReadOnly(runtime, completion)),
                 true,
             ) {
                 Ok(outcome) => outcome,
@@ -3115,6 +3131,26 @@ impl ReadOnlyLoopController {
             });
         // Stop before usage settlement, progress callbacks, tools and verification.
         let latency_ms = u64::try_from(adapter_started.elapsed().as_millis()).ok();
+        // Private staging is local I/O, not provider latency. No successful call
+        // record or progress callback may precede it. Preserve usage on failure.
+        let mut staged = None;
+        let proposal = proposal.and_then(|reply| {
+            if complete_loop && reply.response.decision == ModelDecision::CompleteLoop {
+                if let Some(ResolvedModelActionRuntime::ReadOnly(_, hooks)) = &action_runtime {
+                    if let Some(stage) = hooks.stage {
+                        staged = Some(stage().map_err(|error| {
+                            ResolvedCallFailure::after_response(
+                                error,
+                                &reply.input_context_hash,
+                                &reply.provider_response,
+                                pack.model_name(),
+                            )
+                        })?);
+                    }
+                }
+            }
+            Ok(reply)
+        });
         let reported_model_differs = match &proposal {
             Ok(response) => {
                 let reported = &response.provider_response.model;
@@ -3591,21 +3627,25 @@ impl ReadOnlyLoopController {
             return Err(error);
         }
         let decision = resolved.response.decision;
+        let mut completed = json!({
+            "model_call_id": model_call_id,
+            "provider_id": record.provider_id,
+            "endpoint_id": record.endpoint_id,
+            "model_id": record.model_id,
+            "route_decision_id": record.route_decision_id,
+            "resolved_prompt_pack_id": record.resolved_prompt_pack_id,
+            "input_context_hash": record.input_context_hash,
+            "output_artifact_ref": output_artifact_ref,
+            "decision": decision,
+            "summary": resolved.response.summary,
+        });
+        if let Some(receipt) = staged {
+            completed["staged_proposal"] = json!(receipt);
+        }
         self.append_model_event(
             "model_call_completed",
             &format!("{step_id}:model_completed"),
-            json!({
-                "model_call_id": model_call_id,
-                "provider_id": record.provider_id,
-                "endpoint_id": record.endpoint_id,
-                "model_id": record.model_id,
-                "route_decision_id": record.route_decision_id,
-                "resolved_prompt_pack_id": record.resolved_prompt_pack_id,
-                "input_context_hash": record.input_context_hash,
-                "output_artifact_ref": output_artifact_ref,
-                "decision": decision,
-                "summary": resolved.response.summary,
-            }),
+            completed,
         )?;
         // Pure observation also carries advisory review responses; those have
         // their own handoff policy and must not generate a second notification.
@@ -3646,8 +3686,8 @@ impl ReadOnlyLoopController {
             None,
         )?;
         if complete_loop && decision == ModelDecision::CompleteLoop {
-            if let Some(ResolvedModelActionRuntime::ReadOnly(_, check)) = action_runtime {
-                self.complete_with_check(check)?;
+            if let Some(ResolvedModelActionRuntime::ReadOnly(_, hooks)) = action_runtime {
+                self.complete_with_check(hooks.check.unwrap_or(&|| Ok(())))?;
             } else {
                 self.complete()?;
             }
@@ -6509,6 +6549,9 @@ fn model_call_failure_metadata(error: &ModelAdapterError) -> (&'static str, &'st
         ModelAdapterError::EmptyModelId | ModelAdapterError::EmptyObjective => {
             ("provider_request", "invalid_request")
         }
+        ModelAdapterError::ResolvedBindingMismatch {
+            field: "proposal_destination",
+        } => ("local_delivery", "proposal_staging_failed"),
         ModelAdapterError::ResolvedBindingMismatch { .. } => {
             ("provider_request", "binding_mismatch")
         }

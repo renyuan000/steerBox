@@ -1,3 +1,5 @@
+pub(crate) mod proposal;
+
 use crate::CliCredentialResolver;
 use std::{
     error::Error,
@@ -41,7 +43,14 @@ impl Arguments {
     }
 }
 
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static str> {
+fn parse(args: impl Iterator<Item = String>) -> Result<Arguments, &'static str> {
+    parse_scope(args, None)
+}
+
+fn parse_scope(
+    mut args: impl Iterator<Item = String>,
+    mut proposal: Option<&mut proposal::Options>,
+) -> Result<Arguments, &'static str> {
     let config_path = args.next().ok_or(INVALID)?;
     let request = ProviderRunRequest {
         project_id: args.next().ok_or(INVALID)?,
@@ -113,6 +122,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
             }
             "--credential-source" if credentials.is_none() && value == "env" => {
                 credentials = Some(CliCredentialResolver::Environment);
+            }
+            "--proposal-dir" | "--authorize-proposal" => {
+                proposal.as_deref_mut().ok_or(INVALID)?.set(&flag, value)?;
             }
             _ => return Err(INVALID),
         }

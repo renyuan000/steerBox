@@ -12,9 +12,10 @@ pub(crate) fn read_build_file(path: &Path) -> Result<Vec<u8>, RecoveryInputError
     io::read_private(path, RECORD_CAP)
 }
 pub mod markdown;
+pub mod proposal;
 mod reconcile;
 mod validation;
-pub(crate) use validation::decode as decode_strict;
+pub(crate) use validation::{decode as decode_strict, UniqueJson};
 
 use crate::domain::{GoalContract, LoopRun, NoProgressTracker, TaskRun};
 use crate::model_call_store::ModelCallStore;

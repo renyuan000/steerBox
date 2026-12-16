@@ -340,7 +340,7 @@ impl Script {
             json!({"id":format!("response-{index}"),"type":"message","role":"assistant","model":"fixture-model",
                 "content":[{"type":"text","text":content}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}})
         } else {
-            json!({"id":format!("response-{index}"),"model":"fixture-model","choices":[{"message":{"content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})
+            json!({"id":format!("response-{index}"),"model":"fixture-model","choices":[{"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})
         };
         TransportResponse::body(200, response.to_string())
     }
@@ -1048,6 +1048,334 @@ fn assert_stale_proposal_withheld_after_completion(path: &str) {
             assert!(outcome.source_proposal_decision().is_none());
             panic!("{provider}: stale scope accepted for {path}");
         }
+    }
+}
+
+#[test]
+fn private_staging_failure_keeps_usage_and_changed_pending_blocks_completion() {
+    use std::os::unix::fs::PermissionsExt;
+    use steerbox::recovery_input::proposal::ProposalDestination;
+
+    struct Interfere(PathBuf, bool);
+    impl ProgressSink for Interfere {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Model
+                && event.status == ProgressStatus::Completed
+                && (!self.1 || self.0.exists())
+            {
+                fs::write(&self.0, b"other").unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    for after_stage in [false, true] {
+        let fixture = Fixture::new();
+        let (prepared, mut script) = prepare_sum_source(&fixture, "openai-compatible", 2, true);
+        script.responses[1] = sum_proposal(SUM_TARGET);
+        let out = tempfile::tempdir().unwrap();
+        fs::set_permissions(out.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let pending = out.path().join(".proposal.pending");
+        let destination =
+            ProposalDestination::prepare(out.path(), &fixture.workspace, fixture.directory.path())
+                .unwrap();
+        let result = prepared
+            .with_proposal_destination(Arc::new(destination))
+            .unwrap()
+            .run_with_transport(
+                &script,
+                fixture.events(),
+                fixture.calls(),
+                Interfere(pending.clone(), after_stage),
+            );
+        assert!(result.is_err());
+        assert_eq!(script.calls.get(), 2);
+        assert_eq!(fs::read(pending).unwrap(), b"other");
+        assert!(!out.path().join("proposal.json").exists());
+        let calls = fixture.calls().read_all().unwrap();
+        let failures = fixture.calls().read_failures().unwrap();
+        assert_eq!(calls.len() + failures.len(), 2);
+        if after_stage {
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].reported_total_tokens, Some(5));
+        } else {
+            assert_eq!(failures.len(), 1);
+            let failure = &failures[0];
+            assert_eq!(failure.failure_stage, "local_delivery");
+            assert_eq!(failure.failure_class, "proposal_staging_failed");
+            assert_eq!(
+                (failure.input_tokens, failure.output_tokens),
+                (Some(3), Some(2))
+            );
+            assert_eq!(failure.reported_total_tokens, Some(5));
+        }
+        let events = fixture.events().read_all().unwrap();
+        assert!(!events.iter().any(|e| e.event_type == "loop_completed"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event_type == "loop_failed")
+                .count(),
+            1
+        );
+        assert_private_sum_run(&fixture, &format!("{result:?}"), 1);
+    }
+}
+
+#[test]
+fn killed_at_completion_keeps_private_proposal_without_claiming_delivery() {
+    use std::os::unix::{fs::MetadataExt, fs::PermissionsExt, process::ExitStatusExt};
+    use std::rc::Rc;
+    use steerbox::recovery_input::proposal::ProposalDestination;
+
+    const CHILD: &str = "STEERBOX_PROPOSAL_KILL_CHILD";
+    struct KillAtCompletion {
+        subject: ProgressSubject,
+        remaining: usize,
+        script: Rc<Script>,
+    }
+    impl ProgressSink for KillAtCompletion {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == self.subject && event.status == ProgressStatus::Completed {
+                self.remaining -= 1;
+                if self.remaining == 0 {
+                    assert_eq!(self.script.calls.get(), 2);
+                    // SAFETY: terminate only this isolated test process.
+                    unsafe { libc::raise(libc::SIGKILL) };
+                }
+            }
+            Ok(())
+        }
+    }
+
+    if let Ok(point) = std::env::var(CHILD) {
+        let (subject, remaining) = match point.as_str() {
+            "model" => (ProgressSubject::Model, 2),
+            "step" => (ProgressSubject::Step, 2),
+            "loop" => (ProgressSubject::Loop, 1),
+            _ => panic!("unexpected completion point"),
+        };
+        let root = std::env::current_dir().unwrap();
+        let mut fixture = Fixture::new();
+        let workspace = root.join("workspace");
+        fs::rename(&fixture.workspace, &workspace).unwrap();
+        fixture.workspace = workspace;
+        let (prepared, mut script) = prepare_sum_source(&fixture, "openai-compatible", 2, true);
+        script.responses[1] = sum_proposal(SUM_TARGET);
+        let script = Rc::new(script);
+        let data = PathBuf::from(std::env::var_os("STEERBOX_PROPOSAL_KILL_DATA").unwrap());
+        let destination =
+            ProposalDestination::prepare(&root.join("out"), &fixture.workspace, &data)
+                .unwrap()
+                .with_authorization_reference(&source_digest("synthetic-scope"));
+        let _ = prepared
+            .with_proposal_destination(Arc::new(destination))
+            .unwrap()
+            .run_with_transport(
+                script.as_ref(),
+                EventLog::open(data.join("events.jsonl")).unwrap(),
+                ModelCallStore::open(data.join("calls.jsonl")).unwrap(),
+                KillAtCompletion {
+                    subject,
+                    remaining,
+                    script: Rc::clone(&script),
+                },
+            );
+        panic!("expected termination in completion notification");
+    }
+
+    for (point, last_event, completed_steps, completed_loops) in [
+        ("model", "model_call_completed", 1, 0),
+        ("step", "step_completed", 2, 0),
+        ("loop", "loop_completed", 2, 1),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        let fixture = Fixture {
+            directory: tempfile::tempdir_in(root.path()).unwrap(),
+            workspace: root.path().join("workspace"),
+        };
+        let data = fixture.directory.path();
+        fs::create_dir(&out).unwrap();
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .current_dir(root.path())
+            .env_clear()
+            .env(CHILD, point)
+            .env("STEERBOX_PROPOSAL_KILL_DATA", data)
+            .env("TMPDIR", root.path())
+            .args([
+                "--exact",
+                "killed_at_completion_keeps_private_proposal_without_claiming_delivery",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.signal(),
+            Some(libc::SIGKILL),
+            "{point}: {child:?}"
+        );
+
+        let events = fixture.events().read_all().unwrap();
+        assert_eq!(events.last().unwrap().event_type, last_event, "{point}");
+        let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+        assert_eq!(count("model_call_started"), 2);
+        assert_eq!(count("model_call_completed"), 2);
+        assert_eq!(count("step_completed"), completed_steps);
+        assert_eq!(count("loop_completed"), completed_loops);
+        // Even the loop callback precedes the runner's final stop audit.
+        assert_eq!(count("resolved_loop_stopped"), 0);
+        assert_eq!(count("loop_stop_condition"), 0);
+        let state = StateStore::rebuild(&events).unwrap();
+        let step = state.step("loop", "step-1:loop:2").unwrap();
+        assert_eq!(
+            state.step("loop", "step-1").unwrap().status,
+            LoopStepStatus::Completed
+        );
+        assert_eq!(
+            step.status,
+            if completed_steps == 2 {
+                LoopStepStatus::Completed
+            } else {
+                LoopStepStatus::Running
+            }
+        );
+        assert_eq!(
+            state.loop_run("loop").unwrap().status,
+            if completed_loops == 1 {
+                LoopStatus::Completed
+            } else {
+                LoopStatus::Running
+            }
+        );
+
+        let store = fixture.calls();
+        let calls = store.read_all().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(store.read_failures().unwrap().is_empty());
+        assert_ne!(calls[0].model_call_id, calls[1].model_call_id);
+        assert_eq!((calls[0].tool_call_count, calls[1].tool_call_count), (2, 0));
+        let completed = events
+            .iter()
+            .filter(|e| e.event_type == "model_call_completed");
+        for (call, event) in calls.iter().zip(completed) {
+            assert_eq!(event.payload["model_call_id"], call.model_call_id);
+            assert!(call.error_class.is_none());
+            assert_eq!((call.input_tokens, call.output_tokens), (Some(3), Some(2)));
+            assert_eq!(call.reported_total_tokens, Some(5));
+        }
+
+        assert_private_sum_run(&fixture, "", 1);
+        assert_eq!(count("source_patch_authorized"), 0);
+        assert_eq!(count("file_change_recorded"), 0);
+        assert_eq!(count("policy_decision"), 2);
+        for policy in events.iter().filter(|e| e.event_type == "policy_decision") {
+            assert_eq!(policy.payload["side_effect_class"], "none");
+        }
+        let pending = out.join(".proposal.pending");
+        let meta = fs::symlink_metadata(&pending).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(
+            fs::read(&pending).unwrap(),
+            sum_proposal(SUM_TARGET).to_string().as_bytes()
+        );
+        assert!(ProposalDestination::prepare(&out, &fixture.workspace, data).is_err());
+        assert!(!out.join("proposal.json").exists(), "{point}");
+
+        let original_log = fs::read(fixture.events_path()).unwrap();
+        let compare = |task: &str, scope: Option<&str>, exit| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+            command
+                .env_clear()
+                .args(["recovery", "compare-proposal"])
+                .arg(fixture.events_path())
+                .args(["loop", task])
+                .arg(&out);
+            if let Some(scope) = scope {
+                command.arg(source_digest(scope));
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(exit), "{output:?}");
+            if exit == 1 {
+                assert!(output.stdout.is_empty());
+                return Value::Null;
+            }
+            assert!(output.stderr.is_empty());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["delivery_confirmed"], false);
+            assert_eq!(report["resume_authorized"], false);
+            assert_eq!(report["review_required"], exit == 2);
+            assert_eq!(report["loop_completed"], completed_loops == 1);
+            assert_private_sum_audit(&fixture, &report.to_string(), 1);
+            report
+        };
+        let report = compare("task", Some("synthetic-scope"), 2);
+        assert_eq!(report["state"], "pending_only");
+        assert_eq!(report["content_match"], true);
+        assert_eq!(report["scope_match"], true);
+        assert!(!String::from_utf8_lossy(&original_log).contains(&source_digest("synthetic-scope")));
+        assert!(!out.join("proposal.json").exists());
+        compare("other-task", None, 1);
+        if point == "loop" {
+            let target = out.join("proposal.json");
+            fs::hard_link(&pending, &target).unwrap();
+            let report = compare("task", None, 2);
+            assert_eq!(report["state"], "dual_name");
+            assert_eq!(report["content_match"], true);
+            assert!(report["scope_match"].is_null());
+            assert_eq!(target.metadata().unwrap().nlink(), 2);
+            fs::remove_file(&pending).unwrap();
+            assert_eq!(
+                compare("task", Some("synthetic-scope"), 0)["state"],
+                "final_only"
+            );
+            assert_eq!(compare("task", Some("other"), 2)["scope_match"], false);
+            for mismatch in ["model_call_id", "attempt_id", "missing_receipt"] {
+                let mut changed = events.clone();
+                let last = changed
+                    .iter_mut()
+                    .find(|e| e.payload.get("staged_proposal").is_some())
+                    .unwrap();
+                match mismatch {
+                    "model_call_id" => {
+                        last.payload["model_call_id"] = json!(calls[0].model_call_id)
+                    }
+                    "attempt_id" => last.attempt_id = Some("different-attempt".into()),
+                    _ => {
+                        last.payload
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("staged_proposal");
+                    }
+                }
+                let altered_log = root.path().join("altered.jsonl");
+                let mut encoded = Vec::new();
+                for event in changed {
+                    serde_json::to_writer(&mut encoded, &event).unwrap();
+                    encoded.push(b'\n');
+                }
+                fs::write(&altered_log, encoded).unwrap();
+                let comparison = steerbox::recovery_input::proposal::compare_proposal(
+                    &altered_log,
+                    "loop",
+                    "task",
+                    &out,
+                    None,
+                );
+                if mismatch == "missing_receipt" {
+                    let (report, review) = comparison.unwrap();
+                    assert!(review && report["content_match"].is_null());
+                } else {
+                    assert!(comparison.is_err(), "{mismatch}");
+                }
+            }
+            fs::write(&target, b"{}").unwrap();
+            assert_eq!(compare("task", None, 2)["content_match"], false);
+            assert_eq!(fs::read(target).unwrap(), b"{}");
+        }
+        assert_eq!(fs::read(fixture.events_path()).unwrap(), original_log);
     }
 }
 

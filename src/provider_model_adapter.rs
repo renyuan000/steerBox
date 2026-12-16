@@ -137,6 +137,27 @@ pub struct ResolvedCallFailure {
 }
 
 impl ResolvedCallFailure {
+    pub(crate) fn after_parse_error(
+        hash: &str,
+        usage: crate::provider_adapter::ProviderUsage,
+    ) -> Self {
+        Self {
+            cause: ModelAdapterError::Provider {
+                class: crate::provider_adapter::ProviderErrorClass::ResponseParse,
+            },
+            evidence: Some(Box::new(ResolvedCallEvidence {
+                input_context_hash: hash.to_owned(),
+                reported_model_differs: false,
+                input_tokens: usage.prompt_tokens,
+                output_tokens: usage.completion_tokens,
+                reported_total_tokens: usage.total_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                cache_write_tokens: usage.cache_write_tokens,
+                finish_reason: None,
+            })),
+        }
+    }
+
     pub(crate) fn after_wire_rejection(
         input_context_hash: &str,
         evidence: crate::provider_adapter::GenerationRejectionEvidence,
@@ -262,6 +283,10 @@ pub struct ProviderModelAdapter<T: ProviderTransport> {
 }
 
 impl<T: ProviderTransport> ProviderModelAdapter<T> {
+    pub(crate) fn require_single_assistant_reply(&mut self) {
+        self.provider.require_single_assistant_reply();
+    }
+
     pub fn new(provider: OpenAiCompatibleAdapter<T>, auth_ref: Option<String>) -> Self {
         Self {
             provider,
@@ -384,21 +409,7 @@ impl<T: ProviderTransport> ProviderModelAdapter<T> {
                     ResolvedCallFailure::after_wire_rejection(&input_context_hash, evidence)
                 }
                 crate::provider_adapter::ProviderAdapterError::ResponseParseWithUsage(usage) => {
-                    ResolvedCallFailure {
-                        cause: ModelAdapterError::Provider {
-                            class: crate::provider_adapter::ProviderErrorClass::ResponseParse,
-                        },
-                        evidence: Some(Box::new(ResolvedCallEvidence {
-                            input_context_hash: input_context_hash.clone(),
-                            reported_model_differs: false,
-                            input_tokens: usage.prompt_tokens,
-                            output_tokens: usage.completion_tokens,
-                            reported_total_tokens: usage.total_tokens,
-                            cache_read_tokens: usage.cache_read_tokens,
-                            cache_write_tokens: usage.cache_write_tokens,
-                            finish_reason: None,
-                        })),
-                    }
+                    ResolvedCallFailure::after_parse_error(&input_context_hash, *usage)
                 }
                 error => ResolvedCallFailure::new(ModelAdapterError::Provider {
                     class: error.class(),

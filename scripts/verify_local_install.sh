@@ -279,6 +279,40 @@ diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail 'rejected source inspec
 printf '%s\n' "$result"
 printf 'source_provider_readonly=rejected history=unchanged workspace=unchanged\n'
 
+# Check the installed proposal commands without passing the preflight digest to execution.
+proposal_dir="$tmp/private-proposal"
+mkdir -m 700 -- "$proposal_dir"
+proposal_scope=("${source_scope[@]}" --proposal-dir "$proposal_dir" --credential-source env)
+check_proposal_unchanged() {
+    local entries
+    [[ -d $proposal_dir && ! -L $proposal_dir ]] || fail 'source proposal directory replaced'
+    entries=$(ls -A -- "$proposal_dir") || fail 'cannot inspect source proposal directory'
+    [[ -z $entries ]] || fail 'unexpected private proposal files'
+    diff -qr -- "$tmp/before" "$runtime" || fail 'source proposal check changed runtime files'
+    diff -qr -- "$tmp/preview-before" "$tmp/preview" || fail 'source proposal check changed workspace'
+}
+cli loop preflight-source-proposal "${proposal_scope[@]}" 2>"$tmp/err" | jq -es --arg source "$source_before" '
+    .[0].authorization_sha256 as $digest
+    | ($digest | type == "string" and length == 71 and test("^sha256:[0-9a-f]{64}$"))
+      and $digest != $source
+      and . == [{status:"ready", authorization_sha256:$digest, max_calls:2, source_files:1,
+                 reported_token_limit:null, credentials_checked:false, history_checked:false,
+                 network_used:false, workspace_write_authorized:false}]
+' >/dev/null || fail 'unexpected source proposal preflight result'
+[[ ! -s $tmp/err ]] || fail 'unexpected source proposal preflight diagnostics'
+check_proposal_unchanged
+
+status=0
+cli loop provider-source-proposal "${proposal_scope[@]}" >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 && ! -s $tmp/out ]] || fail 'expected rejection without source proposal authorization'
+[[ $(head -n 1 "$tmp/err") == 'steerbox: matching source proposal authorization required' ]] \
+    || fail 'wrong missing source proposal authorization error'
+if grep -Eq 'fn value|src/value[.]rs|sha256:[0-9a-f]{64}' "$tmp/err"; then
+    fail 'source proposal rejection exposed source or digest'
+fi
+check_proposal_unchanged
+printf 'source_proposal_preflight=passed missing_authorization=rejected private_files=0 history=unchanged workspace=unchanged\n'
+
 # Queue before the loop exists. Keep credential resolution disabled.
 cli config profiles "$config" | jq -e '
     length == 1 and .[0].model_id == "relay-chat" and .[0].credential_ref_configured == true

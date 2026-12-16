@@ -329,6 +329,326 @@ fn real_http_source_proposal_reviews_only_complete_strict_readonly_actions() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn real_http_source_proposal_cli_publishes_only_once_after_verified_read() {
+    use crate::provider_readonly_cli::proposal;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        Valid,
+        Truncated,
+        WrongModel,
+        EmptyModel,
+        InvalidModelType,
+        NonAssistant,
+        MissingRole,
+        MultipleChoices,
+        MixedDelta,
+        MissingUsage,
+        PartialUsage,
+        ConflictingUsage,
+    }
+
+    const TARGET: &str = "src/value.rs";
+    const SOURCE: &str = "fn private_value() -> i32 { 107 }\n";
+    let version = format!("sha256:{}", source_sha256(SOURCE.as_bytes()));
+    // Keep noncanonical whitespace to catch reserialization or a trailing newline.
+    let decision = r#"{"decision":"complete_loop", "summary":"private-proposal", "action":{
+        "schema_version":1,"action_id":"fix","tool_id":"propose_source_patch",
+        "parameters":{"path":"src/value.rs","expected":"{ 107 }","replacement":"{ 208 }"},
+        "path_scope":{"root":"/workspace","allowed_paths":["src/value.rs"]},
+        "verification":{"verifier_tool_id":"preview_source","parameters":{"path":"src/value.rs"}}
+    }}"#;
+    let digest = format!("sha256:{}", source_sha256(decision.as_bytes()));
+    let assert_public = |text: &str| {
+        for marker in [
+            AUTH,
+            "private_value",
+            "{ 107 }",
+            "{ 208 }",
+            "private-read",
+            "private-proposal",
+            "private-wrong-model",
+            "private-delta",
+            "synthetic hidden objective",
+            "synthetic hidden observation",
+        ] {
+            assert!(!text.contains(marker), "private proposal data leaked");
+        }
+    };
+
+    for protocol in PROTOCOLS {
+        let mut cases = vec![(Case::Valid, 2usize), (Case::Truncated, 2)];
+        cases.extend([(Case::InvalidModelType, 1), (Case::InvalidModelType, 2)]);
+        if protocol == OPENAI_COMPATIBLE_CHAT_PROTOCOL {
+            for case in [
+                Case::WrongModel,
+                Case::EmptyModel,
+                Case::NonAssistant,
+                Case::MissingRole,
+                Case::MultipleChoices,
+                Case::MixedDelta,
+                Case::MissingUsage,
+                Case::PartialUsage,
+                Case::ConflictingUsage,
+            ] {
+                cases.extend([(case, 1), (case, 2)]);
+            }
+        }
+        for (case, expected_requests) in cases {
+            let mut fixture = prepare_fixture(protocol);
+            let source = fixture.workspace.join(TARGET);
+            fs::create_dir(source.parent().unwrap()).unwrap();
+            fs::write(&source, SOURCE).unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+            let original = snapshot(&fixture.workspace);
+            let identity = fs::metadata(&source).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let private = dir.path().canonicalize().unwrap();
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = private.join("proposal.json");
+            let read = json!({
+                "decision":"continue_observation","summary":"private-read","action":{
+                    "schema_version":1,"action_id":"inspect","tool_id":"read_file",
+                    "parameters":{"path":TARGET},
+                    "path_scope":{"root":fixture.workspace,"allowed_paths":[TARGET]},
+                    "verification":{"verifier_tool_id":"file_write_verification",
+                        "parameters":{"path":TARGET,"expected_sha256":version}}
+                }
+            });
+            let mut bodies = vec![
+                wire_response(protocol, read, false),
+                wire_text_response(protocol, decision, case == Case::Truncated),
+            ];
+            // Corrupt only the selected reply, keeping the other valid to expose retries.
+            let reply = &mut bodies[expected_requests - 1];
+            let mut wire: Value = serde_json::from_str(reply).unwrap();
+            match case {
+                Case::Valid | Case::Truncated => (),
+                Case::WrongModel => wire["model"] = json!("private-wrong-model"),
+                Case::EmptyModel => wire["model"] = json!(""),
+                Case::InvalidModelType => wire["model"] = json!(false),
+                Case::NonAssistant => wire["choices"][0]["message"]["role"] = json!("user"),
+                Case::MissingRole => assert!(wire["choices"][0]["message"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("role")
+                    .is_some()),
+                Case::MultipleChoices => {
+                    let other = wire["choices"][0].clone();
+                    wire["choices"].as_array_mut().unwrap().push(other);
+                }
+                Case::MixedDelta => {
+                    wire["choices"][0]["delta"] = json!({"content":"private-delta"});
+                }
+                Case::MissingUsage => {
+                    assert!(wire.as_object_mut().unwrap().remove("usage").is_some())
+                }
+                Case::PartialUsage => assert!(wire["usage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("completion_tokens")
+                    .is_some()),
+                Case::ConflictingUsage => wire["usage"]["total_tokens"] = json!(9),
+            }
+            *reply = wire.to_string();
+            let server = LocalServer::scripted(bodies, false);
+            configure_http(&mut fixture, &server.endpoint);
+            let mut args = http_args(&fixture);
+            args.truncate(8); // Keep only the shared positional arguments.
+            args.extend([
+                "--workspace".into(),
+                fixture.workspace.display().to_string(),
+                "--max-iterations".into(),
+                "2".into(),
+                "--share-source-with".into(),
+                fixture.config.model_profiles[0].provider.clone(),
+                "--source".into(),
+                TARGET.into(),
+                version.clone(),
+                "--credential-source".into(),
+                "env".into(),
+            ]);
+            let authorize = |directory: &Path| {
+                let mut scope = args.clone();
+                scope.extend(["--proposal-dir".into(), directory.display().to_string()]);
+                let preflight = proposal::preflight(scope.clone().into_iter()).unwrap();
+                assert_public(&preflight);
+                let plan: Value = serde_json::from_str(&preflight).unwrap();
+                let authorization = plan["authorization_sha256"].as_str().unwrap();
+                scope.extend(["--authorize-proposal".into(), authorization.into()]);
+                scope
+            };
+            let before = snapshot(&fixture.config.data_root);
+            let authorized = authorize(&private);
+            assert_eq!(server.request_count(), 0);
+            assert_eq!(snapshot(&fixture.config.data_root), before);
+            assert!(snapshot(&private).is_empty());
+            let run = |cli_args: Vec<String>| {
+                proposal::run_with(cli_args.into_iter(), SyntheticCredential)
+            };
+            let result = run(authorized.clone());
+            assert_eq!(
+                server.request_count(),
+                expected_requests,
+                "{protocol}: {case:?}"
+            );
+            let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+            let calls = store.read_all().unwrap();
+            let failures = store.read_failures().unwrap();
+            assert_eq!(calls.len() + failures.len(), expected_requests);
+            assert_eq!(failures.len(), usize::from(case != Case::Valid));
+            if expected_requests == 2 {
+                let first = &calls[0];
+                assert_eq!(first.model_id, LOCAL_MODEL_ID);
+                assert_eq!(first.verification_status, "passed");
+                assert_eq!(first.tool_call_count, 2);
+                assert_eq!(
+                    (first.input_tokens, first.output_tokens),
+                    (Some(3), Some(2))
+                );
+            }
+            if case != Case::Valid {
+                assert_public(&result.unwrap_err().to_string());
+                assert!(snapshot(&private).is_empty());
+                assert_state(&fixture, LoopStatus::Failed, false);
+                let failure = &failures[0];
+                assert_eq!(failure.model_id, LOCAL_MODEL_ID);
+                assert!(failure.input_context_hash.is_some());
+                assert!(failure.output_artifact_ref.is_none());
+                if case == Case::InvalidModelType {
+                    assert_eq!(failure.failure_class, "response_parse");
+                }
+                let expected_usage = match case {
+                    Case::NonAssistant
+                    | Case::MissingRole
+                    | Case::MultipleChoices
+                    | Case::MixedDelta => {
+                        assert_eq!(failure.failure_class, "response_parse");
+                        (Some(3), Some(2), Some(5))
+                    }
+                    Case::MissingUsage => (None, None, None),
+                    Case::PartialUsage => (Some(3), None, Some(5)),
+                    Case::ConflictingUsage => (Some(3), Some(2), Some(9)),
+                    _ if protocol == ANTHROPIC_MESSAGES_PROTOCOL => (Some(3), Some(2), None),
+                    _ => (Some(3), Some(2), Some(5)),
+                };
+                assert_eq!(
+                    (
+                        failure.input_tokens,
+                        failure.output_tokens,
+                        failure.reported_total_tokens
+                    ),
+                    expected_usage,
+                    "{protocol}: {case:?} at step {expected_requests}"
+                );
+                let events = EventLog::open(fixture.config.events_path())
+                    .unwrap()
+                    .read_all()
+                    .unwrap();
+                let tools: Vec<_> = events
+                    .iter()
+                    .filter(|event| event.event_type == "tool_call_requested")
+                    .map(|event| event.payload["tool_id"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    tools,
+                    ["read_file", "file_write_verification"].repeat(expected_requests - 1)
+                );
+            } else {
+                let summary = result.unwrap();
+                assert_public(&summary);
+                let report: Value = serde_json::from_str(&summary).unwrap();
+                assert_eq!(report["status"], "proposed");
+                assert_eq!(report["written"], false);
+                assert_eq!(report["tests_run"], false);
+                assert_eq!(report["decision_sha256"], digest);
+                assert_eq!(report["iterations"], 2);
+                assert_eq!(fs::read(&output).unwrap(), decision.as_bytes());
+                assert_eq!(fs::metadata(&output).unwrap().mode() & 0o777, 0o600);
+                assert_state(&fixture, LoopStatus::Completed, true);
+                assert_eq!(calls[1].tool_call_count, 0);
+
+                let history = snapshot(&fixture.config.data_root);
+                let projection = fs::metadata(fixture.config.state_path()).unwrap();
+                let (verified, review) = steerbox::recovery_input::proposal::compare_proposal(
+                    &fixture.config.events_path(),
+                    &args[3],
+                    &args[4],
+                    &private,
+                    Some(authorized.last().unwrap()),
+                )
+                .unwrap();
+                assert!(!review);
+                assert_eq!(verified["scope_match"], true);
+                assert_eq!(verified["decision_sha256"], digest);
+                assert_eq!(verified["content_match"], true);
+                assert_public(&verified.to_string());
+                let published = snapshot(&private);
+                assert_eq!(published.len(), 1);
+                assert_public(&run(authorized).unwrap_err().to_string());
+                assert_eq!(snapshot(&fixture.config.data_root), history);
+
+                // A fresh destination rules out refusal solely because proposal.json exists.
+                let retry = tempfile::tempdir().unwrap();
+                let fresh = retry.path().canonicalize().unwrap();
+                fs::set_permissions(&fresh, fs::Permissions::from_mode(0o700)).unwrap();
+                assert_eq!(
+                    run(authorize(&fresh)).unwrap_err().to_string(),
+                    "source proposal identity already used"
+                );
+                assert_eq!(snapshot(&fixture.config.data_root), history);
+                let after = fs::metadata(fixture.config.state_path()).unwrap();
+                assert_eq!(
+                    (after.dev(), after.ino()),
+                    (projection.dev(), projection.ino())
+                );
+                assert_eq!(server.request_count(), 2);
+                assert!(snapshot(&fresh).is_empty());
+                assert_eq!(snapshot(&private), published);
+            }
+
+            let requests = server.finish();
+            assert_eq!(requests.len(), expected_requests);
+            for request in &requests {
+                assert_wire_request(request, protocol);
+            }
+            let first = &requests[0].1;
+            assert!(!first.to_string().contains("private_value"));
+            assert_eq!(
+                user_payload(first, protocol)["context_package"]["source_files"],
+                json!([{"path":TARGET,"expected_sha256":version}])
+            );
+            if expected_requests == 2 {
+                let second = user_payload(&requests[1].1, protocol);
+                let observation: Value =
+                    serde_json::from_str(second["observation"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    observation["action_output"]["result"],
+                    json!({"tool_id":"read_file","path":TARGET,"content":SOURCE,"executed":true})
+                );
+                let verified = &observation["verification_output"]["result"];
+                assert_eq!(verified["path"], TARGET);
+                assert_eq!(verified["expected_sha256"], version);
+                assert_eq!(verified["actual_sha256"], version);
+                assert_eq!(verified["verified"], true);
+            }
+            assert_eq!(snapshot(&fixture.workspace), original);
+            let current = fs::metadata(&source).unwrap();
+            assert_eq!(current.ino(), identity.ino());
+            assert_eq!(current.modified().unwrap(), identity.modified().unwrap());
+            for bytes in snapshot(&fixture.config.data_root.join(".steerbox"))
+                .values()
+                .flatten()
+            {
+                assert_public(&String::from_utf8_lossy(bytes));
+            }
+        }
+    }
+}
+
 fn prepare_fixture(protocol: &str) -> Fixture {
     let mut fixture = Fixture::new(protocol == ANTHROPIC_MESSAGES_PROTOCOL);
     let workspace = fixture.workspace.with_file_name("开发 workspace");

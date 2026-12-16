@@ -85,6 +85,45 @@ steerbox loop preflight-readonly "$config" "$project" goal-check loop-check task
 宿主从 `outcome.source_proposal_decision()` 取得含源码的原始决策，私下交给下方 `review-source-set` 审查，
 沿用请求前的完整清单。不要记录正文。此入口仅支持注入传输，提案不授予写入或测试权限。
 
+### 授权生成源码提案
+
+正式命令单独授权。仅使用自己核对过的配置，尤其是中转 HTTPS 地址、协议、模型别名、环境变量引用和费用。
+首轮会发送任务、观察、工作区绝对路径、文件名和摘要；后续请求可发送已验证的源码正文。
+不要使用未审查的仓库配置，也不要将预检输出自动转成授权。摘要绑定请求范围，不证明中转的上游身份。
+
+先准备持久的私有目录 `$out`（绝对路径，当前用户所有，权限 0700，支持硬链接，在工作区和项目数据目录之外）。
+下面是 Bash 示例，沿用上面的配置和样例。每次新任务使用独立的 loop 和 task 标识。
+
+```bash
+scope=("$config" "$project" goal-sum loop-sum-1 task-sum-1 "$model"
+    'Propose a fix for empty input' 'Inspect sum' --workspace "$workspace" --max-iterations 2
+    --share-source-with "$provider" --source src/totals.rs "sha256:${before%% *}"
+    --proposal-dir "$out" --credential-source env)
+steerbox loop preflight-source-proposal "${scope[@]}"
+```
+
+预检不联网、不解析凭据、不检查历史。确认外发范围和费用后，单独将本次 `authorization_sha256` 赋给
+`approval`。以下命令**会调用供应商，可能收费**，示例最多两次请求，不切换模型、不自动重试：
+
+```bash
+steerbox loop provider-source-proposal "${scope[@]}" --authorize-proposal "$approval"
+```
+
+成功时 `status=proposed`，工作区未改，未运行测试。私有原始决策在 `$out/proposal.json`（0600），
+核对 `decision_sha256` 后可作为下方审查命令的输入。配置、版本、目录或请求范围变化须重新预检。
+若异常中断、出现 `.proposal.pending` 或交付未确认，保留两个文件的现场，先查 `recovery report` 和账单。
+循环完成不代表私有提案已交付；报告不检查外部提案目录。不要更换标识重发或把暂存文件直接用于审批。
+
+旧写入者停止后，用初始化时显示的事件日志路径 `$events` 和原标识进行离线核对：
+
+~~~bash
+steerbox recovery compare-proposal "$events" loop-sum-1 task-sum-1 "$out" "$approval"
+~~~
+
+末尾的原授权摘要可省略，此时 `scope_match=null`。退出码 0 只表示正式文件独存、循环完成、内容与暂存回执
+一致且提供的摘要未发现错配；2 表示仍需复核，1 表示无法安全核对。命令不输出正文、不发布文件、不重发请求，
+也不授予恢复或写入权限。参见[异常停机核对步骤](docs/CRASH_RECOVERY_BOUNDARIES.md#源码提案断点核对)。
+
 ### 离线审查源码提案
 
 沿用上例的 `workspace` 和 `before`。将**未经重新序列化**的决策 JSON 作为标准输入，不能先经过会合并重复键的工具。

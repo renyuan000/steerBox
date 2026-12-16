@@ -1798,7 +1798,7 @@ fn run_source_proposal(
             let response = match self.protocol {
                 OPENAI_COMPATIBLE_CHAT_PROTOCOL => json!({
                     "id":format!("response-{turn}"), "model":"fixture-model",
-                    "choices":[{"message":{"content":content},"finish_reason":"stop"}],
+                    "choices":[{"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
                     "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}
                 }),
                 OPENAI_RESPONSES_PROTOCOL => {

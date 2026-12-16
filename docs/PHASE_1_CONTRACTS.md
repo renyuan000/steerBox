@@ -167,6 +167,12 @@ loop_completed
 loop_failed
 ~~~
 
+限定源码提案的 `model_call_completed` 可附 `staged_proposal`，记录原始决策的 `decision_sha256`、
+`byte_count` 及域分离的 `authorization_ref`（无 CLI 绑定时为空），不得记录正文、授权参数或私有目录。
+仅在暂存文件及目录同步后记录。用事件所属任务、循环、Attempt 和调用 ID 关联，不改变历史事件的必填字段。
+暂存失败按 `local_delivery/proposal_staging_failed` 保留已知用量；模型计时不包含暂存耗时。
+暂存、循环完成、状态投影、私有文件发布及后续写入授权是独立事实。缺少回执不得推断交付或安全重试。
+
 ## 四、核心对象关系
 
 ### 1. Goal / Loop / TaskRun

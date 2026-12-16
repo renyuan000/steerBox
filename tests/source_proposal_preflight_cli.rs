@@ -1,0 +1,420 @@
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::ErrorKind,
+    net::TcpListener,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+use tempfile::TempDir;
+
+const PREFLIGHT: &str = "preflight-source-proposal";
+const EXECUTE: &str = "provider-source-proposal";
+const AUTH: &str = "STEERBOX_SYNTHETIC_PROPOSAL_AUTH";
+const OTHER_AUTH: &str = "STEERBOX_SYNTHETIC_ALTERNATE_AUTH";
+const FILE: &str = "src/private_input.rs";
+const SOURCE: &str = "fn private_source_marker() {}\n";
+
+fn digest(text: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
+}
+
+// Include directories so even a transient history file can change the snapshot.
+type Snapshot = BTreeMap<PathBuf, (u64, u32, i64, i64, Vec<u8>)>;
+
+fn snapshot(path: &Path, entries: &mut Snapshot) {
+    let meta = fs::symlink_metadata(path).unwrap();
+    let bytes = if meta.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            snapshot(&entry.unwrap().path(), entries);
+        }
+        Vec::new()
+    } else {
+        assert!(meta.is_file());
+        fs::read(path).unwrap()
+    };
+    entries.insert(
+        path.into(),
+        (
+            meta.ino(),
+            meta.mode(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            bytes,
+        ),
+    );
+}
+
+struct Fixture {
+    data: TempDir,
+    root: TempDir,
+    listeners: [TcpListener; 2],
+}
+
+impl Fixture {
+    fn new() -> Self {
+        fs::create_dir_all("/temp/steerbox").unwrap();
+        let f = Self {
+            data: tempfile::Builder::new()
+                .prefix("proposal-")
+                .tempdir_in("/temp/steerbox")
+                .unwrap(),
+            root: tempfile::tempdir().unwrap(),
+            listeners: [0, 1].map(|_| {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                listener
+            }),
+        };
+        for path in [
+            f.data.path().join(".steerbox"),
+            f.workspace(),
+            f.workspace().join("src"),
+            f.output(),
+        ] {
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        f.write_source(FILE, SOURCE);
+        f.configure(&f.config(0));
+        f
+    }
+
+    fn workspace(&self) -> PathBuf {
+        self.root.path().join("workspace")
+    }
+
+    fn write_source(&self, relative: &str, source: &str) {
+        let path = self.workspace().join(relative);
+        fs::write(&path, source).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn output(&self) -> PathBuf {
+        self.root.path().join("private-output")
+    }
+
+    fn config(&self, index: usize) -> Value {
+        let data = self.data.path();
+        json!({
+            "schema_version": 1, "project_ref": data.file_name().unwrap().to_str().unwrap(),
+            "data_root": data, "model_profiles": [{
+                "model_id": "synthetic-model", "provider": "openai",
+                "endpoint_protocol": "openai-compatible-chat",
+                "endpoint": format!("https://{}/v1", self.listeners[index].local_addr().unwrap()),
+                "auth_ref": format!("env:{AUTH}"), "capabilities": ["text"]
+            }]
+        })
+    }
+
+    fn configure(&self, config: &Value) {
+        let path = self.data.path().join("config.json");
+        fs::write(&path, config.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn args(&self) -> Vec<String> {
+        [
+            self.data.path().join("config.json").to_str().unwrap(),
+            "project",
+            "goal",
+            "proposal-loop",
+            "proposal-task",
+            "synthetic-model",
+            "private-objective",
+            "private-observation",
+            "--workspace",
+            self.workspace().to_str().unwrap(),
+            "--max-iterations",
+            "2",
+            "--share-source-with",
+            "openai",
+            "--source",
+            FILE,
+            &digest(SOURCE),
+            "--proposal-dir",
+            self.output().to_str().unwrap(),
+            "--credential-source",
+            "env",
+        ]
+        .map(String::from)
+        .into()
+    }
+
+    fn state(&self) -> Snapshot {
+        let mut entries = Snapshot::new();
+        snapshot(self.root.path(), &mut entries);
+        snapshot(self.data.path(), &mut entries);
+        entries
+    }
+
+    fn invoke(&self, mode: &str, args: &[String]) -> Output {
+        let before = self.state();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+        cmd.env_clear()
+            .current_dir(self.root.path())
+            .args(["loop", mode])
+            .args(args);
+        if mode == EXECUTE {
+            // A missing environment variable must not mask a bypassed gate.
+            cmd.env(AUTH, "synthetic-local-only");
+            cmd.env(OTHER_AUTH, "synthetic-local-only-alternate");
+        }
+        let out = cmd.output().unwrap();
+        for listener in &self.listeners {
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
+        assert_eq!(self.state(), before);
+        for stream in [&out.stdout, &out.stderr] {
+            let text = std::str::from_utf8(stream).unwrap();
+            for marker in [
+                "private-",
+                "private_",
+                "127.0.0.1",
+                AUTH,
+                OTHER_AUTH,
+                "synthetic-local-only",
+                self.data.path().to_str().unwrap(),
+                self.root.path().to_str().unwrap(),
+            ] {
+                assert!(!text.contains(marker), "disclosed {marker}");
+            }
+        }
+        out
+    }
+
+    fn ready(&self, args: &[String]) -> String {
+        let out = self.invoke(PREFLIGHT, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(summary["status"], "ready");
+        let limit = args
+            .iter()
+            .position(|arg| arg == "--max-iterations")
+            .unwrap();
+        assert_eq!(
+            summary["max_calls"],
+            args[limit + 1].parse::<u32>().unwrap()
+        );
+        let approval = summary["authorization_sha256"].as_str().unwrap();
+        let hex = approval.strip_prefix("sha256:").unwrap();
+        assert_eq!(hex.len(), 64);
+        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        approval.into()
+    }
+
+    fn reject(&self, mode: &str, args: &[String]) -> String {
+        let out = self.invoke(mode, args);
+        assert_eq!(out.status.code(), Some(1), "{mode} {args:?}");
+        assert!(out.stdout.is_empty());
+        let error = std::str::from_utf8(&out.stderr)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        assert_ne!(error, "steerbox: unsupported command");
+        assert!(!error.contains("sha256:"), "{error}");
+        error.to_owned()
+    }
+
+    fn stale(&self, args: &[String], approval: &str) -> String {
+        let mut execution = args.to_vec();
+        execution.extend(["--authorize-proposal".into(), approval.into()]);
+        self.reject(EXECUTE, &execution)
+    }
+
+    fn assert_drift(&self, args: &[String], approval: &str, field: &str) {
+        assert_ne!(self.ready(args), approval, "unbound field: {field}");
+        assert_eq!(
+            self.stale(args, approval),
+            "steerbox: matching source proposal authorization required",
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn offline_preflight_is_repeatable_and_execution_requires_explicit_approval() {
+    let f = Fixture::new();
+    let args = f.args();
+    let approval = f.ready(&args);
+    assert_eq!(f.ready(&args), approval);
+    f.reject(EXECUTE, &args);
+    f.stale(&args, "sha256:bad");
+    f.stale(&args, &digest("unrelated"));
+    let mut authorized = args;
+    authorized.extend(["--authorize-proposal".into(), approval]);
+    f.reject(PREFLIGHT, &authorized);
+}
+
+#[test]
+fn switching_endpoints_for_the_same_provider_invalidates_approval() {
+    let f = Fixture::new();
+    let args = f.args();
+    let approval = f.ready(&args);
+    f.configure(&f.config(1));
+    f.assert_drift(&args, &approval, "endpoint");
+}
+
+#[test]
+fn approval_binds_changes_to_an_unselected_profile() {
+    let f = Fixture::new();
+    let args = f.args();
+    let mut config = f.config(0);
+    let selected = config["model_profiles"][0].clone();
+    let mut other = selected.clone();
+    other["model_id"] = json!("synthetic-other");
+    config["model_profiles"] = json!([selected, other]);
+    f.configure(&config);
+    let approval = f.ready(&args);
+
+    config["model_profiles"][1]["wire_model"] = json!("private-other-alias");
+    f.configure(&config);
+    f.assert_drift(&args, &approval, "unselected profile");
+}
+
+#[test]
+fn approval_binds_credential_reference_wire_alias_protocol_and_budget() {
+    let f = Fixture::new();
+    let args = f.args();
+    let approval = f.ready(&args);
+    for (field, value) in [
+        ("auth_ref", json!(format!("env:{OTHER_AUTH}"))),
+        ("wire_model", json!("private-wire-alias")),
+        ("endpoint_protocol", json!("openai-responses")),
+        ("reported_token_limit", json!(4096)),
+    ] {
+        let mut config = f.config(0);
+        if field == "reported_token_limit" {
+            config[field] = value;
+        } else {
+            config["model_profiles"][0][field] = value;
+        }
+        f.configure(&config);
+        f.assert_drift(&args, &approval, field);
+    }
+}
+
+#[test]
+fn production_cli_rejects_loopback_http_before_authorization() {
+    let f = Fixture::new();
+    let mut args = f.args();
+    let approval = f.ready(&args);
+    let mut config = f.config(0);
+    config["model_profiles"][0]["endpoint"] = json!(format!(
+        "http://{}/v1",
+        f.listeners[0].local_addr().unwrap()
+    ));
+    f.configure(&config);
+
+    let refused = "steerbox: source proposal scope refused";
+    assert_eq!(f.reject(PREFLIGHT, &args), refused);
+    args.extend(["--authorize-proposal".into(), approval]);
+    assert_eq!(f.reject(EXECUTE, &args), refused);
+}
+
+#[test]
+fn approval_binds_the_private_output_directory() {
+    let f = Fixture::new();
+    let mut args = f.args();
+    let approval = f.ready(&args);
+    let other = f.root.path().join("private-alternate");
+    fs::create_dir(&other).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+    args[18] = other.display().to_string();
+    f.assert_drift(&args, &approval, "proposal directory");
+}
+
+#[test]
+fn approval_binds_request_and_each_source_version() {
+    let f = Fixture::new();
+    let args = f.args();
+    let approval = f.ready(&args);
+    for (index, value) in [
+        (4, "private-new-task"),
+        (6, "private-new-goal"),
+        (7, "private-new-context"),
+        (11, "16"),
+    ] {
+        let mut changed = args.clone();
+        changed[index] = value.into();
+        f.assert_drift(&changed, &approval, value);
+    }
+    let mut pair = args;
+    let path = "src/private_second.rs";
+    f.write_source(path, SOURCE);
+    pair.splice(17..17, ["--source".into(), path.into(), digest(SOURCE)]);
+    let both = f.ready(&pair);
+    assert_ne!(both, approval);
+    f.stale(&pair, &approval);
+    let changed = "fn private_changed() {}\n";
+    f.write_source(path, changed);
+    f.reject(PREFLIGHT, &pair);
+    f.stale(&pair, &both);
+    pair[19] = digest(changed);
+    assert_ne!(f.ready(&pair), both);
+    f.stale(&pair, &both);
+}
+
+#[test]
+fn scope_flags_are_required_and_bounded() {
+    let f = Fixture::new();
+    let args = f.args();
+    let approval = f.ready(&args);
+    for range in [8..10, 10..12, 12..14, 14..17, 17..19, 19..21] {
+        let mut missing = args.clone();
+        missing.drain(range);
+        f.reject(PREFLIGHT, &missing);
+        f.stale(&missing, &approval);
+    }
+    for (index, value) in [
+        (9, "workspace"),
+        (11, "1"),
+        (11, "17"),
+        (13, "wrong-provider"),
+        (15, "../private_input.rs"),
+        (16, "sha256:bad"),
+        (20, "file"),
+    ] {
+        let mut invalid = args.clone();
+        invalid[index] = value.into();
+        f.reject(PREFLIGHT, &invalid);
+        f.stale(&invalid, &approval);
+    }
+}
+
+#[test]
+fn output_requires_a_private_external_directory_and_absent_fixed_target() {
+    let f = Fixture::new();
+    let mut args = f.args();
+    let approval = f.ready(&args);
+    let reject = |args: &[String]| {
+        f.reject(PREFLIGHT, args);
+        f.stale(args, &approval);
+    };
+    for dir in [
+        PathBuf::from("private-output"),
+        f.root.path().join("missing"),
+        f.workspace(),
+        f.data.path().to_owned(),
+    ] {
+        args[18] = dir.display().to_string();
+        reject(&args);
+    }
+    args[18] = f.output().display().to_string();
+    fs::set_permissions(f.output(), fs::Permissions::from_mode(0o750)).unwrap();
+    reject(&args);
+    fs::set_permissions(f.output(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(f.output().join("proposal.json"), "private-existing").unwrap();
+    reject(&args);
+}

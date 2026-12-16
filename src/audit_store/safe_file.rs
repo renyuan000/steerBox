@@ -262,6 +262,25 @@ impl AuditParent {
             .map_err(|error| io_error("exclusive file create", error))
     }
 
+    /// Publish a synced sibling without replacing an existing destination.
+    pub(crate) fn link_from(&self, source: &std::ffi::OsStr) -> io::Result<()> {
+        let source = self.sibling(source)?;
+        // SAFETY: both names are validated basenames relative to the same live FD.
+        let result = unsafe {
+            libc::linkat(
+                self.directory.as_raw_fd(),
+                source.name.as_ptr(),
+                self.directory.as_raw_fd(),
+                self.name.as_ptr(),
+                0,
+            )
+        };
+        if result < 0 {
+            return Err(io_error("file publication", io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
     /// Replace this entry from a basename in this same pinned directory.
     pub(crate) fn rename_from(&self, source: &std::ffi::OsStr) -> io::Result<()> {
         let source = self.sibling(source)?;

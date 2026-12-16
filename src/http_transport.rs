@@ -67,6 +67,13 @@ impl CredentialResolver for EnvironmentCredentialResolver {
     }
 }
 
+/// Validate an environment reference without consulting the process environment.
+pub fn valid_environment_reference(reference: &str) -> bool {
+    reference
+        .strip_prefix("env:")
+        .is_some_and(is_valid_environment_name)
+}
+
 fn is_valid_environment_name(name: &str) -> bool {
     let mut characters = name.chars();
     matches!(characters.next(), Some(character) if character == '_' || character.is_ascii_alphabetic())

@@ -81,6 +81,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     match (args.next().as_deref(), args.next().as_deref()) {
         (Some("recovery"), Some("inspect")) => recovery_inspect_cli::run(args)?,
         (Some("recovery"), Some("report")) => recovery_report_cli::run(args)?,
+        (Some("recovery"), Some("compare-proposal")) => {
+            recovery_inspect_cli::compare_proposal(args)?
+        }
         (Some("recovery"), Some("rebuild-state")) => {
             let path = args.next().ok_or("missing config path")?;
             if args.next().as_deref() != Some("--apply") || args.next().is_some() {
@@ -762,6 +765,12 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("loop"), Some("provider-readonly")) => {
             println!("{}", provider_readonly_cli::run(args)?);
         }
+        (Some("loop"), Some("preflight-source-proposal")) => {
+            println!("{}", provider_readonly_cli::proposal::preflight(args)?);
+        }
+        (Some("loop"), Some("provider-source-proposal")) => {
+            println!("{}", provider_readonly_cli::proposal::run(args)?);
+        }
         (Some("loop"), Some("provider")) => {
             println!("{}", provider_cli::run(args)?);
         }
@@ -1415,6 +1424,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  steerbox recovery rebuild-state <config> --apply");
     eprintln!("  steerbox recovery report <config> [--heartbeat-timeout-ms <positive integer>]");
+    eprintln!("  steerbox recovery compare-proposal <events.jsonl> <loop_run_id> <task_run_id> <proposal-dir> [authorization_sha256]");
     eprintln!("  steerbox recovery inspect <events.jsonl> [--state <state.json>] [--tools <tools.jsonl>] [--side-effects <side-effects.jsonl>]");
     eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative-path> [--snapshot-root <absolute-directory> --project-id <id>]");
     eprintln!("  steerbox init <project_ref> [--template <config.json>]");
@@ -1467,6 +1477,8 @@ fn print_usage() {
     eprintln!("  steerbox loop provider-readonly <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --max-iterations <1..16> --path <relative.md>... [--credential-source env]");
     eprintln!("  steerbox loop preflight-readonly <same arguments as provider-readonly>");
     eprintln!("    Offline preflight only: replace --path entries with --share-source-with <provider_id> (--source <relative-path> <sha256:64lowerhex>)...");
+    eprintln!("  steerbox loop preflight-source-proposal <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --max-iterations <2..16> --share-source-with <provider_id> (--source <relative-path> <sha256:64lowerhex>)... --proposal-dir <absolute-0700-directory> --credential-source env");
+    eprintln!("  steerbox loop provider-source-proposal <same scope as preflight-source-proposal> --authorize-proposal <authorization_sha256>");
     eprintln!("    Default credential source is fail-closed; `--credential-source env` resolves only opaque env:NAME references.");
     eprintln!("  steerbox loop preflight-markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --path <relative.md>... [--check-draft-model <id>]");
     eprintln!("  steerbox loop provider-markdown <same scope arguments as preflight-markdown> --authorize-markdown once [--authorize-source-sha256 <digest>] [--authorize-snapshot once] [--authorize-feedback once | --authorize-draft-correction once [--draft-correction-model <id>]] [--credential-source env]");

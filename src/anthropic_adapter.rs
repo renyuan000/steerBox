@@ -177,7 +177,7 @@ impl<T: AnthropicTransport> AnthropicAdapter<T> {
         &self,
         request: ProviderRequest,
     ) -> Result<ProviderResponse, AnthropicAdapterError> {
-        let mut response = self.complete_with_reported_usage(request)?;
+        let mut response = Self::parse_message(&self.send_message(request)?)?;
         // Keep the convenience total out of resolved calls and rejection evidence.
         if let Some(usage) = &mut response.usage {
             usage.total_tokens = usage
@@ -188,10 +188,7 @@ impl<T: AnthropicTransport> AnthropicAdapter<T> {
         Ok(response)
     }
 
-    fn complete_with_reported_usage(
-        &self,
-        request: ProviderRequest,
-    ) -> Result<ProviderResponse, AnthropicAdapterError> {
+    fn send_message(&self, request: ProviderRequest) -> Result<String, AnthropicAdapterError> {
         let auth_ref = request.auth_ref.clone().or_else(|| self.auth_ref.clone());
         let body = self.prepare_request(&request)?;
         let headers = AnthropicHeaders {
@@ -218,7 +215,11 @@ impl<T: AnthropicTransport> AnthropicAdapter<T> {
         {
             return Err(AnthropicAdapterError::StreamingUnsupported);
         }
-        let parsed = parse_response(&response.body)?;
+        Ok(response.body)
+    }
+
+    fn parse_message(body: &str) -> Result<ProviderResponse, AnthropicAdapterError> {
+        let parsed = parse_response(body)?;
         let usage = parsed.usage.map(ProviderUsage::from);
         let rejection = |reason| {
             AnthropicAdapterError::GenerationRejected(GenerationRejectionEvidence::from_usage(
@@ -392,16 +393,11 @@ impl<T: AnthropicTransport> ResolvedModelAdapter for AnthropicAdapter<T> {
                 class: error.class(),
             })
         })?;
-        let provider_response = self
-            .complete_with_reported_usage(provider_request)
-            .map_err(|error| match error {
-                AnthropicAdapterError::GenerationRejected(evidence) => {
-                    ResolvedCallFailure::after_wire_rejection(&input_context_hash, evidence)
-                }
-                error => ResolvedCallFailure::new(ModelAdapterError::Provider {
-                    class: error.class(),
-                }),
-            })?;
+        let body = self
+            .send_message(provider_request)
+            .map_err(|error| resolved_failure(error, &input_context_hash, None))?;
+        let provider_response = Self::parse_message(&body)
+            .map_err(|error| resolved_failure(error, &input_context_hash, Some(&body)))?;
         let rejected = |cause| {
             ResolvedCallFailure::after_response(
                 cause,
@@ -587,6 +583,26 @@ struct DecisionEnvelopeWithAction {
     action: Option<ModelActionEnvelope>,
 }
 
+fn resolved_failure(
+    error: AnthropicAdapterError,
+    input_hash: &str,
+    body: Option<&str>,
+) -> ResolvedCallFailure {
+    if let AnthropicAdapterError::GenerationRejected(evidence) = error {
+        return ResolvedCallFailure::after_wire_rejection(input_hash, evidence);
+    }
+    let cause = ModelAdapterError::Provider {
+        class: error.class(),
+    };
+    if let Some(usage) = body
+        .filter(|_| error == AnthropicAdapterError::ResponseParse)
+        .and_then(crate::provider_adapter::failed_response_usage::<AnthropicUsage>)
+    {
+        return ResolvedCallFailure::after_parse_error(input_hash, usage);
+    }
+    ResolvedCallFailure::new(cause)
+}
+
 fn parse_response(body: &str) -> Result<AnthropicResponse, AnthropicAdapterError> {
     let response = serde_json::from_str::<AnthropicResponse>(body).map_err(|error| {
         if error.is_eof() {
@@ -736,5 +752,45 @@ fn classify_status(status_code: u16) -> AnthropicAdapterError {
             reason: "provider rejected the request",
         },
         _ => AnthropicAdapterError::Upstream,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_message_preserves_resolved_usage_without_a_synthetic_total() {
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let failure = |body| {
+            let error = parse_response(body).unwrap_err();
+            assert_eq!(error, AnthropicAdapterError::ResponseParse);
+            resolved_failure(error, &hash, Some(body))
+        };
+        let rejected = failure(
+            r#"{"id":"m","type":"message","role":"user","model":"m","content":[],
+                "usage":{"input_tokens":3,"output_tokens":2,"cache_read_input_tokens":4}}"#,
+        );
+        assert!(matches!(
+            rejected.cause(),
+            ModelAdapterError::Provider {
+                class: crate::provider_adapter::ProviderErrorClass::ResponseParse
+            }
+        ));
+        let evidence = rejected.evidence().unwrap();
+        assert_eq!(evidence.input_context_hash(), hash);
+        assert_eq!(evidence.input_tokens(), Some(7));
+        assert_eq!(evidence.output_tokens(), Some(2));
+        assert_eq!(evidence.cache_read_tokens(), Some(4));
+        assert_eq!(evidence.reported_total_tokens(), None);
+        assert_eq!(evidence.finish_reason(), None);
+        for body in [
+            r#"{"usage":{"input_tokens":1},"usage":{"input_tokens":2}}"#,
+            r#"{"usage":{"input_tokens":3,"output_tokens":-1}}"#,
+            r#"{"usage":{"input_tokens":3,"cache_read_input_tokens":false}}"#,
+            r#"{"usage":{"input_tokens":18446744073709551615,"cache_read_input_tokens":1,"output_tokens":2}}"#,
+        ] {
+            assert!(failure(body).evidence().is_none());
+        }
     }
 }

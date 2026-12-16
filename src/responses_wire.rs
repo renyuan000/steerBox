@@ -89,7 +89,41 @@ fn present_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, 
     u64::deserialize(d).map(Some)
 }
 
-pub(crate) fn parse(body: &str) -> Result<ProviderResponse, ProviderAdapterError> {
+impl From<Usage> for ProviderUsage {
+    fn from(usage: Usage) -> Self {
+        Self {
+            prompt_tokens: usage.input_tokens,
+            completion_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            cache_read_tokens: usage
+                .input_tokens_details
+                .as_ref()
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .filter(|count| usage.input_tokens.is_some_and(|input| *count <= input)),
+            cache_write_tokens: None,
+        }
+    }
+}
+
+pub(crate) fn parse(
+    body: &str,
+    retain_parse_usage: bool,
+) -> Result<ProviderResponse, ProviderAdapterError> {
+    match parse_response(body) {
+        Err(ProviderAdapterError::ResponseParse) if retain_parse_usage => {
+            match crate::provider_adapter::failed_response_usage::<Usage>(body) {
+                Some(usage) => Err(ProviderAdapterError::ResponseParseWithUsage(Box::new(
+                    usage,
+                ))),
+                None => Err(ProviderAdapterError::ResponseParse),
+            }
+        }
+        result => result,
+    }
+}
+
+fn parse_response(body: &str) -> Result<ProviderResponse, ProviderAdapterError> {
     let response: Response = serde_json::from_str(body).map_err(|error| {
         if error.is_eof() {
             ProviderAdapterError::GenerationRejected(GenerationRejectionEvidence {
@@ -116,18 +150,7 @@ pub(crate) fn parse(body: &str) -> Result<ProviderResponse, ProviderAdapterError
     }) {
         return Err(ProviderAdapterError::ResponseParse);
     }
-    let usage = response.usage.map(|usage| ProviderUsage {
-        prompt_tokens: usage.input_tokens,
-        completion_tokens: usage.output_tokens,
-        total_tokens: usage.total_tokens,
-        cache_read_tokens: usage
-            .input_tokens_details
-            .as_ref()
-            .and_then(|details| details.get("cached_tokens"))
-            .and_then(serde_json::Value::as_u64)
-            .filter(|count| usage.input_tokens.is_some_and(|input| *count <= input)),
-        cache_write_tokens: None,
-    });
+    let usage = response.usage.map(ProviderUsage::from);
     let rejection = |reason| {
         ProviderAdapterError::GenerationRejected(GenerationRejectionEvidence::from_usage(
             reason,

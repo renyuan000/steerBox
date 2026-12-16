@@ -1,8 +1,11 @@
 use super::*;
 use crate::domain::RiskLevel;
 use crate::http_transport::HttpAnthropicTransport;
-use crate::loop_controller::{ModelActionRuntime, ResolvedModelLoopOutcome};
+use crate::loop_controller::{
+    ModelActionRuntime, ReadOnlyCompletion, ResolvedModelLoopOutcome, StagedDecision,
+};
 use crate::model_contracts::ModelActionEnvelope;
+use crate::recovery_input::proposal::ProposalDestination;
 use crate::task_features::{BlastRadius, ProfessionalDomain, TaskFeatures};
 use crate::tool_executor::source_patch;
 use crate::user_command_inbox::UserCommandInbox;
@@ -10,6 +13,7 @@ use serde_json::{json, Value};
 use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundedReadOnlyRunConfig {
@@ -24,6 +28,7 @@ pub struct BoundedReadOnlyProviderRun {
     workspace_identity: WorkspaceIdentity,
     source_hashes: Option<Vec<String>>,
     proposal_versions: Option<BTreeMap<String, String>>,
+    destination: Option<Arc<ProposalDestination>>,
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +164,7 @@ impl ForegroundProviderRun {
             workspace_identity,
             source_hashes: None,
             proposal_versions: None,
+            destination: None,
         })
     }
 
@@ -234,11 +240,30 @@ impl ForegroundProviderRun {
             workspace_identity,
             source_hashes: Some(sha256),
             proposal_versions,
+            destination: None,
         })
     }
 }
 
 impl BoundedReadOnlyProviderRun {
+    /// The CLI requires the reviewed bytes to be durable before model completion.
+    pub fn with_proposal_destination(
+        mut self,
+        destination: Arc<ProposalDestination>,
+    ) -> Result<Self, ProviderRunError> {
+        if self.proposal_versions.is_none() {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        self.destination = Some(destination);
+        Ok(self)
+    }
+
+    /// Binds the rendered instructions and context, not timestamps or credential values.
+    pub fn proposal_prompt_hash(&self) -> Option<&str> {
+        self.proposal_versions.as_ref()?;
+        Some(&self.inner.prompt.metadata().rendered_messages_hash)
+    }
+
     pub fn validate_runtime_paths(
         &self,
         events: &Path,
@@ -271,7 +296,10 @@ impl BoundedReadOnlyProviderRun {
             return Err(ProviderRunError::UnsupportedProtocol);
         }
         self.preflight(&events, &model_calls)?;
-        let adapter = self.inner.profile.build_openai_adapter(transport)?;
+        let mut adapter = self.inner.profile.build_openai_adapter(transport)?;
+        if self.proposal_versions.is_some() {
+            adapter.require_single_assistant_reply();
+        }
         self.execute(adapter, events, model_calls, sink)
     }
 
@@ -398,6 +426,26 @@ impl BoundedReadOnlyProviderRun {
                     ProposalReview::new(versions, &self.inner.profile.endpoint_protocol)
                 }),
             };
+            let decision = || {
+                adapter
+                    .proposal
+                    .as_ref()
+                    .and_then(|review| review.decision.get())
+                    .ok_or(ModelAdapterError::ProviderTextUnmappable)
+            };
+            let destination_error = || ModelAdapterError::ResolvedBindingMismatch {
+                field: "proposal_destination",
+            };
+            let stage = || {
+                let destination = self.destination.as_ref().ok_or_else(destination_error)?;
+                let raw = &decision()?.0;
+                destination.stage(raw).map_err(|_| destination_error())?;
+                Ok(StagedDecision {
+                    decision_sha256: format!("sha256:{:x}", Sha256::digest(raw.as_bytes())),
+                    byte_count: raw.len(),
+                    authorization_ref: destination.authorization_ref.clone(),
+                })
+            };
             let outcome = controller.run_resolved_model_loop_with_completion_check(
                 &adapter,
                 ModelRequest {
@@ -412,13 +460,21 @@ impl BoundedReadOnlyProviderRun {
                 &self.inner.route,
                 &runtime,
                 limit,
-                &|| {
-                    if adapter.source_hashes.is_some() && !adapter.scope_valid() {
-                        return Err(ModelAdapterError::ResolvedBindingMismatch {
-                            field: "source_files",
-                        });
-                    }
-                    Ok(())
+                ReadOnlyCompletion {
+                    stage: self.destination.as_ref().map(|_| &stage as &dyn Fn() -> _),
+                    check: Some(&|| {
+                        if adapter.source_hashes.is_some() && !adapter.scope_valid() {
+                            return Err(ModelAdapterError::ResolvedBindingMismatch {
+                                field: "source_files",
+                            });
+                        }
+                        if let Some(destination) = &self.destination {
+                            destination
+                                .verify_staged(&decision()?.0)
+                                .map_err(|_| destination_error())?;
+                        }
+                        Ok(())
+                    }),
                 },
             )?;
             Ok(BoundedReadOnlyProviderRunOutcome {
@@ -557,8 +613,18 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for ReadOnlyBoundAdapter<'_, 
         let mut response = self.inner.complete_resolved_with_action(request, pack)?;
         let valid = self.scope_valid()
             && if let Some(review) = &self.proposal {
-                self.source_hashes
-                    .is_some_and(|hashes| review.accept(self.config, hashes, &mut response))
+                // Every accepted read can send source on the next turn.
+                let wire = &response.provider_response;
+                wire.model == pack.model_name()
+                    && !wire.model.trim().is_empty()
+                    && wire.usage.as_ref().is_some_and(|usage| {
+                        usage.prompt_tokens.is_some()
+                            && usage.completion_tokens.is_some()
+                            && !usage.has_token_conflict()
+                    })
+                    && self
+                        .source_hashes
+                        .is_some_and(|hashes| review.accept(self.config, hashes, &mut response))
             } else {
                 response.response.action.as_ref().is_none_or(|action| {
                     authorized_action(self.config, action, self.source_hashes)

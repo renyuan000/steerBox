@@ -459,6 +459,14 @@ impl RuntimeConfig {
         Ok(config)
     }
 
+    /// No-create, bounded input for a disclosure-sensitive CLI preflight.
+    pub fn load_bounded(path: impl AsRef<Path>) -> Result<Self, &'static str> {
+        const INVALID: &str = "invalid runtime configuration";
+        let bytes = crate::recovery_inspector::bounded_bytes(path.as_ref(), 2 * 1024 * 1024)
+            .map_err(|_| INVALID)?;
+        Self::from_json_str(std::str::from_utf8(&bytes).map_err(|_| INVALID)?).map_err(|_| INVALID)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let contents = fs::read_to_string(path).map_err(|error| ConfigError::Io {
             message: error.to_string(),

@@ -367,6 +367,7 @@ pub enum OpenAiWireProtocol {
 
 #[derive(Debug)]
 pub struct OpenAiCompatibleAdapter<T: ProviderTransport> {
+    single_assistant_reply: bool,
     provider_id: String,
     base_url: String,
     transport: T,
@@ -376,8 +377,13 @@ pub struct OpenAiCompatibleAdapter<T: ProviderTransport> {
 }
 
 impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
+    pub(crate) fn require_single_assistant_reply(&mut self) {
+        self.single_assistant_reply = true;
+    }
+
     pub fn new(provider_id: impl Into<String>, base_url: impl Into<String>, transport: T) -> Self {
         Self {
+            single_assistant_reply: false,
             provider_id: provider_id.into(),
             base_url: base_url.into(),
             transport,
@@ -456,6 +462,15 @@ impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
         &self,
         prepared: &PreparedProviderRequest,
     ) -> Result<ProviderResponse, ProviderAdapterError> {
+        // Resolved calls use the prepared path for failure accounting.
+        self.complete_prepared_inner(prepared, true)
+    }
+
+    fn complete_prepared_inner(
+        &self,
+        prepared: &PreparedProviderRequest,
+        retain_parse_usage: bool,
+    ) -> Result<ProviderResponse, ProviderAdapterError> {
         if prepared.provider_id != self.provider_id
             || prepared.base_url != self.bound_endpoint(&self.base_url)
             || prepared.wire_protocol != self.wire_protocol
@@ -474,8 +489,14 @@ impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
         }
         let response = self.send(&prepared.request, &prepared.body, false)?;
         match self.wire_protocol {
-            OpenAiWireProtocol::ChatCompletions => parse_completion_response(&response.body),
-            OpenAiWireProtocol::Responses => crate::responses_wire::parse(&response.body),
+            OpenAiWireProtocol::ChatCompletions => parse_completion_response(
+                &response.body,
+                self.single_assistant_reply,
+                retain_parse_usage,
+            ),
+            OpenAiWireProtocol::Responses => {
+                crate::responses_wire::parse(&response.body, retain_parse_usage)
+            }
         }
     }
 
@@ -484,7 +505,7 @@ impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
         request: ProviderRequest,
     ) -> Result<ProviderResponse, ProviderAdapterError> {
         let prepared = self.prepare_complete(request)?;
-        self.complete_prepared(&prepared)
+        self.complete_prepared_inner(&prepared, false)
     }
 
     pub fn stream(
@@ -688,6 +709,7 @@ struct WireChoice {
 
 #[derive(Debug, Deserialize)]
 struct WireMessage {
+    role: Option<serde_json::Value>,
     content: Option<String>,
     refusal: Option<serde_json::Value>,
     tool_calls: Option<serde_json::Value>,
@@ -742,7 +764,55 @@ fn validate_auth_ref(auth_ref: &str) -> Result<(), ProviderAdapterError> {
     Ok(())
 }
 
-fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAdapterError> {
+// Only recover accounting metadata. A plain Value parse would collapse duplicate keys.
+pub(crate) fn failed_response_usage<T>(body: &str) -> Option<ProviderUsage>
+where
+    T: serde::de::DeserializeOwned + Into<ProviderUsage>,
+{
+    // The envelope rejects a second usage field; the strict visitor rejects
+    // duplicates anywhere inside it. Broken unrelated fields are never actions.
+    #[derive(Deserialize)]
+    struct Accounting {
+        usage: crate::recovery_input::UniqueJson,
+    }
+    if !body.trim_start().starts_with('{') {
+        return None;
+    }
+    let counts = serde_json::from_str::<Accounting>(body).ok()?.usage.0;
+    let fields = counts.as_object()?;
+    if fields.iter().any(|(name, value)| {
+        matches!(
+            name.as_str(),
+            "prompt_tokens"
+                | "completion_tokens"
+                | "total_tokens"
+                | "input_tokens"
+                | "output_tokens"
+                | "cache_read_input_tokens"
+                | "cache_creation_input_tokens"
+        ) && !value.is_u64()
+    }) {
+        return None;
+    }
+    let reported_input =
+        fields.contains_key("input_tokens") || fields.contains_key("prompt_tokens");
+    let usage: ProviderUsage = serde_json::from_value::<T>(counts).ok()?.into();
+    if (reported_input && usage.prompt_tokens.is_none())
+        || usage.has_token_conflict()
+        || (usage.prompt_tokens.is_none()
+            && usage.completion_tokens.is_none()
+            && usage.total_tokens.is_none())
+    {
+        return None;
+    }
+    Some(usage)
+}
+
+fn parse_completion_response(
+    body: &str,
+    single_assistant_reply: bool,
+    retain_parse_usage: bool,
+) -> Result<ProviderResponse, ProviderAdapterError> {
     let response = serde_json::from_str::<WireCompletionResponse>(body).map_err(|error| {
         if error.is_eof() {
             ProviderAdapterError::GenerationRejected(GenerationRejectionEvidence {
@@ -753,6 +823,11 @@ fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAda
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             })
+        } else if retain_parse_usage {
+            match failed_response_usage::<WireUsage>(body) {
+                Some(usage) => ProviderAdapterError::ResponseParseWithUsage(Box::new(usage)),
+                None => ProviderAdapterError::ResponseParse,
+            }
         } else {
             ProviderAdapterError::ResponseParse
         }
@@ -763,6 +838,18 @@ fn parse_completion_response(body: &str) -> Result<ProviderResponse, ProviderAda
         None => ProviderAdapterError::ResponseParse,
     };
     let choice = response.choices.first().ok_or_else(parse_error)?;
+    if single_assistant_reply
+        && (response.choices.len() != 1
+            || choice.delta.is_some()
+            || choice
+                .message
+                .as_ref()
+                .and_then(|message| message.role.as_ref())
+                .and_then(serde_json::Value::as_str)
+                != Some("assistant"))
+    {
+        return Err(parse_error());
+    }
     let rejection = |reason| {
         ProviderAdapterError::GenerationRejected(GenerationRejectionEvidence::from_usage(
             reason,
@@ -932,4 +1019,48 @@ fn parse_stream_response(body: &str) -> Result<Vec<ProviderStreamEvent>, Provide
         return Err(ProviderAdapterError::ResponseParse);
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_chat_reply_retains_only_unambiguous_usage() {
+        let body = r#"{"choices":false,"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
+        let parse = |body| parse_completion_response(body, true, true).unwrap_err();
+        let ProviderAdapterError::ResponseParseWithUsage(usage) = parse(body) else {
+            panic!("missing failure usage");
+        };
+        assert_eq!(usage.prompt_tokens, Some(3));
+        assert_eq!(usage.completion_tokens, Some(2));
+        assert_eq!(usage.total_tokens, Some(5));
+        let duplicate_model = r#"{"model":"a","model":"b","usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
+        assert_eq!(
+            parse(duplicate_model),
+            ProviderAdapterError::ResponseParseWithUsage(usage)
+        );
+        assert_eq!(
+            parse_completion_response(body, false, false).unwrap_err(),
+            ProviderAdapterError::ResponseParse
+        );
+        for invalid in [
+            r#"{"usage":{"prompt_tokens":1},"usage":{"prompt_tokens":2}}"#,
+            r#"{"usage":{"prompt_tokens":1,"prompt_tokens":2}}"#,
+            r#"{"usage":{"prompt_tokens":3,"details":{"x":1,"x":2}}}"#,
+            r#"[{"prompt_tokens":3}]"#,
+            r#"{"usage":{"prompt_tokens":"3","completion_tokens":2}}"#,
+            r#"{"usage":{"prompt_tokens":3,"total_tokens":2}}"#,
+            r#"{"usage":{"prompt_tokens":3}} trailing"#,
+        ] {
+            assert_eq!(parse(invalid), ProviderAdapterError::ResponseParse);
+        }
+        assert!(matches!(
+            parse(r#"{"usage":{"prompt_tokens":3},"choices":["#),
+            ProviderAdapterError::GenerationRejected(GenerationRejectionEvidence {
+                input_tokens: None,
+                ..
+            })
+        ));
+    }
 }
