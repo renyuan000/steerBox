@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --committed && $1 != --release-package ) ]]; then
-    printf 'usage: %s [--committed | --release-package]\n' "${0##*/}" >&2
+mode=${1-}
+calibrate=false
+if [[ $# == 5 && ( $mode == --committed || $mode == --release-package ) &&
+      $2 == --authorize-build && $3 == once && $4 == --authorize-tests && $5 == once ]]; then
+    calibrate=true
+elif [[ $# -gt 1 || ( $# -eq 1 && $mode != --committed && $mode != --release-package ) ]]; then
+    printf 'usage: %s [--committed | --release-package] [--authorize-build once --authorize-tests once]\n' "${0##*/}" >&2
     exit 2
 fi
-mode=${1-}
 if [[ $mode == --release-package ]]; then
     unset TAR_OPTIONS
 fi
@@ -47,7 +51,7 @@ fail() {
 
 # Share only cached dependencies, not the user's Cargo config or credentials.
 mkdir "$tmp/home" "$tmp/cargo" "$tmp/workspace"
-if [[ $# -eq 1 ]]; then
+if [[ -n $mode ]]; then
     # Pin both the install source and the example template to one local commit.
     snapshot_git() {
         env -i PATH="$PATH" HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1 \
@@ -525,6 +529,11 @@ printf 'fn value() -> i32 { 2 }\n' | cmp -s - "$tmp/preview/src/value.rs" || fai
 cp -- "$tmp/preview-before/src/value.rs" "$tmp/preview/src/value.rs"
 reject_source install-source "$source_after" 'source patch history unavailable or run key already used'
 printf 'source_apply=passed wrong_approval=rejected replay=rejected bytes_verified=true tests_run=false\n'
+
+if [[ $calibrate == true ]]; then
+    env -i PATH=/usr/bin:/bin bash "$repo/scripts/test_empty_sum_results.sh"
+    env -i PATH=/usr/bin:/bin bash "$repo/scripts/verify_empty_sum.sh" "$binary" "${@:2}"
+fi
 
 if [[ $mode == --committed || $mode == --release-package ]]; then
     # Run the fixture from the same archive as the installed binary, not the working tree.
