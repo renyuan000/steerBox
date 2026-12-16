@@ -6119,7 +6119,7 @@ impl ReadOnlyLoopController {
                 continue;
             }
 
-            let applied = match command.command_kind {
+            let progress = match command.command_kind {
                 CommandKind::Pause => {
                     self.append_model_event(
                         "loop_paused",
@@ -6127,14 +6127,7 @@ impl ReadOnlyLoopController {
                         json!({"command_id": command.command_id}),
                     )?;
                     self.loop_run.pause();
-                    self.report_progress(
-                        ProgressSubject::Loop,
-                        self.loop_run.loop_run_id.clone(),
-                        ProgressStatus::Paused,
-                        Some("loop paused"),
-                        None,
-                    )?;
-                    true
+                    Some((ProgressStatus::Paused, "loop paused"))
                 }
                 CommandKind::Resume => {
                     self.append_model_event(
@@ -6144,14 +6137,7 @@ impl ReadOnlyLoopController {
                     )?;
                     self.loop_run.resume();
                     self.last_recorded_stop_condition = None;
-                    self.report_progress(
-                        ProgressSubject::Loop,
-                        self.loop_run.loop_run_id.clone(),
-                        ProgressStatus::Resumed,
-                        Some("loop resumed"),
-                        None,
-                    )?;
-                    true
+                    Some((ProgressStatus::Resumed, "loop resumed"))
                 }
                 CommandKind::Cancel => {
                     // Stage the fallible attempt transition until the loop event is durable.
@@ -6181,19 +6167,13 @@ impl ReadOnlyLoopController {
                     cancelled.finished_at = self.loop_run.finished_at.clone();
                     self.task_run = cancelled;
                     self.sync_task_run_budget();
-                    self.report_progress(
-                        ProgressSubject::Loop,
-                        self.loop_run.loop_run_id.clone(),
-                        ProgressStatus::Cancelled,
-                        Some("loop cancelled"),
-                        None,
-                    )?;
-                    true
+                    Some((ProgressStatus::Cancelled, "loop cancelled"))
                 }
-                _ => false,
+                _ => None,
             };
 
-            if applied {
+            if let Some((status, summary)) = progress {
+                // A failing progress sink must not leave an applied command pending.
                 inbox.update_status(&command.command_id, CommandStatus::Applied)?;
                 self.append_model_event(
                     "user_command_applied",
@@ -6205,6 +6185,13 @@ impl ReadOnlyLoopController {
                     }),
                 )?;
                 counts.applied_count += 1;
+                self.report_progress(
+                    ProgressSubject::Loop,
+                    self.loop_run.loop_run_id.clone(),
+                    status,
+                    Some(summary),
+                    None,
+                )?;
             } else {
                 inbox.update_status(&command.command_id, CommandStatus::Rejected)?;
                 self.append_model_event(

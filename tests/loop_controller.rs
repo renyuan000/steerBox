@@ -3014,6 +3014,88 @@ fn command_transition_requires_a_durable_event_before_changing_state() {
 }
 
 #[test]
+fn applied_commands_survive_loop_progress_failure_without_replay() {
+    use CommandKind::{Cancel, Pause, Resume};
+    use ProgressStatus::{Cancelled, Paused, Resumed};
+
+    struct FailLoopProgress(ProgressStatus);
+    impl ProgressSink for FailLoopProgress {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Loop && event.status == self.0 {
+                return Err(std::io::Error::other("synthetic loop progress failure"));
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    let inbox = UserCommandInbox::open(dir.path().join("commands.jsonl"));
+    let budget = LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1);
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&events).unwrap(),
+        GoalContract::new("goal", "project", "inspect", vec![], vec![], vec![]),
+        "loop",
+        "task",
+        budget,
+    )
+    .unwrap()
+    .with_command_inbox(inbox.clone());
+    let budget = controller.budget().clone();
+    assert_eq!(budget.attempts_used, 1);
+
+    for (id, kind, progress, expected, transition) in [
+        ("pause", Pause, Paused, LoopStatus::Paused, "loop_paused"),
+        (
+            "resume",
+            Resume,
+            Resumed,
+            LoopStatus::Running,
+            "loop_resumed",
+        ),
+        (
+            "cancel",
+            Cancel,
+            Cancelled,
+            LoopStatus::Cancelled,
+            "loop_cancelled",
+        ),
+    ] {
+        controller = controller.with_progress_sink(FailLoopProgress(progress));
+        let command = steering_command(id, "project", "goal", "task", "loop", kind);
+        assert!(matches!(
+            controller.poll_and_apply_commands(&mut command_poller(&command), 1),
+            Err(LoopControllerError::ProgressReport(message))
+                if message == "synthetic loop progress failure"
+        ));
+        assert_eq!(inbox.latest(id).unwrap().status, CommandStatus::Applied);
+        assert_eq!(controller.status(), expected);
+        assert_eq!(controller.budget(), &budget);
+        let task = controller.task_run().clone();
+        if expected == LoopStatus::Cancelled {
+            assert_eq!(task.status, TaskRunStatus::Cancelled);
+            assert_eq!(task.attempts[0].status, AttemptStatus::Cancelled);
+        }
+
+        let tick = controller
+            .poll_and_apply_commands(&mut command_poller(&command), 1)
+            .unwrap();
+        assert_eq!((tick.applied_count, tick.rejected_count), (0, 0));
+        assert_eq!(inbox.latest(id).unwrap().status, CommandStatus::Applied);
+        assert_eq!(controller.status(), expected);
+        assert_eq!(controller.task_run(), &task);
+        assert_eq!(controller.budget(), &budget);
+        let log = EventLog::open(&events).unwrap().read_all().unwrap();
+        let recorded = log
+            .iter()
+            .filter(|event| event.payload["command_id"] == id)
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(recorded, [transition, "user_command_applied"]);
+    }
+}
+
+#[test]
 fn cancel_command_stops_loop_at_safe_boundary_without_logging_payload() {
     let directory = test_data_dir();
     fs::create_dir_all(&directory).expect("test directory creates");
