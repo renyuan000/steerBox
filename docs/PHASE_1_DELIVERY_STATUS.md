@@ -723,6 +723,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - [main.rs](../src/main.rs) 已有 runtime init、config validate、event、execution list/show/page、board、loop readonly/fixture/provider/provider-readonly/provider-markdown、两种 preflight 和 dev markdown；只读 provider CLI 不等于模型驱动编辑。单动作 Markdown 执行 CLI 已通过合成验收，仍不能声称真实模型开发任务 E2E 已交付。
 - [stream_reporter.rs](../src/stream_reporter.rs) 已接入 readonly／fixture CLI 的生命周期反馈；[execution_query.rs](../src/execution_query.rs) 是 metadata-only detached 历史投影，不是后台 live worker。
 - inbox/controller 已支持 pause／resume／cancel 安全边界应用；`ReadCommandReader` 和 Unix `UnixCommandReader` 已把非阻塞 `Read`／stdin/pipe 接到 `CommandPoller` 的 reader 边界，并保留注入式测试路径，但尚未接到常驻后台 loop、同步模型调用期间轮询或 CLI live control。
+- `466c45f` 将进度通知移至命令回执与应用审计之后。若仅通知失败，控制器仍返回 `ProgressReport`，已生效命令的回执保留为 `Applied`。检查任务最终状态时另查运行历史。可用 `cargo test --offline --locked --test loop_controller applied_commands_survive_loop_progress_failure_without_replay` 复验。
 
 剩余：
 
