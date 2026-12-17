@@ -219,10 +219,10 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 - [x] 实现 StateStore JSON 持久化与 reopen 恢复测试
 - [x] 从 EventLog 重建 BoardProjection 的最小 fixture（只读 CLI 输出；完整依赖/Attempt 投影仍待实现）
 
-- [ ] 初始化 `events.sqlite`
-- [ ] 初始化 `state.sqlite`
+- [ ] 初始化 `events.sqlite`（与当前 `EventLog` JSONL 事实源的正式合同尚未对齐；实现范围和 Contracts 使用可重建 JSONL，TODO 仍要求 SQLite。先裁定该文件是否为硬验收要求，再决定迁移；当前未实现 `events.sqlite`）
+- [ ] 初始化 `state.sqlite`（与当前 JSON `StateStore` 可重建投影的正式合同尚未对齐；TODO 仍要求 SQLite。先裁定是否为硬验收要求；当前未实现 `state.sqlite`）
 - [x] 实现 append-only event write（JSONL 第一切片）
-- [ ] 实现 current state update
+- [ ] 实现 current state update（多个 CLI 在执行后重建并持久化 JSON 投影，包括 `src/main.rs`、`src/provider_cli.rs::finish_with_projection`、`src/provider_markdown_cli.rs`；尚无统一的事件后投影/持久化接线和完整崩溃期间可见状态验收，故保留未完成）
 - [x] 实现 TraceRecord JSONL append/read 最小切片
 - [x] 实现 run summary 写入（dev markdown 成功/失败两条路径均写入 `runs/<loop_run_id>/summary.json`）
 

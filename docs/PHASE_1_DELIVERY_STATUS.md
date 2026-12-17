@@ -10,6 +10,14 @@ artifact hash 形状、验证事件的 support 引用形状、UTC 时间顺序�
 `cargo fmt --check` 与 `git diff --check` 通过。此 schema 不解析 EventLog/artifact，
 不证明来源真实性或授权，不创建 MemoryRecord，不接入检索激活/lifecycle 投影，也不关闭记忆闭环验收。
 
+## 2026-12-17 P3 持久状态与 SQLite 清单差异
+
+当前 `EventLog` 以 JSONL 保存事实，`StateStore` 从事件重建并以 JSON 持久化；若干 CLI 在执行结束后写入投影。
+尚未找到把每次事件 append 统一接入 current-state 投影的实现，也未完成崩溃期间的实时状态可见性验收。
+与此同时，TODO 仍列出 `events.sqlite` / `state.sqlite` 初始化，而 Contracts 与实施范围把 StateStore 定义为可重建 JSON 投影、
+EventLog 定义为 append-only JSONL。该 SQLite 与 JSON 架构差异尚无已验证的裁决；两项 SQLite 和统一 current-state update
+继续保持未完成，Phase 1 验收不得把 JSON 文件存在视作 SQLite 条目已完成，也不得在未裁定前径自启动数据库迁移。
+
 ## 2026-12-17 固定测试诊断与当前全量复验
 
 固定测试执行器现在把阶段、失败类别、退出码/信号、errno 和输出字节数写入不确定回执，
