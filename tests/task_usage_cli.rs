@@ -104,12 +104,20 @@ impl Fixture {
 }
 
 fn usage(ok: u64, failed: u64, priced: u64, subtotal: Option<f64>) -> Value {
-    json!({
+    let mut result = json!({
         "successful_calls":ok, "failed_calls":failed, "priced_calls":priced,
         "estimated_usd":subtotal, "cache_measured_calls":0, "cache_hit_calls":0,
         "cache_read_tokens":0, "input_tokens_in_cache_sample":0,
         "cache_hit_rate_by_call":null, "cache_hit_rate_by_input_token":null
-    })
+    });
+    if ok + failed > 0 {
+        result["tokens"] = token_sample(ok + failed, (ok + failed) * 1_000_000);
+    }
+    result
+}
+
+fn token_sample(calls: u64, input: u64) -> Value {
+    json!({"measured_calls":calls, "input_tokens":input, "output_tokens":0})
 }
 
 fn model_row(model: &str, totals: Value, unpriced: u64) -> Value {
@@ -195,6 +203,7 @@ fn conflicting_counters_prevent_complete_task_estimate_even_with_prices() {
     );
     let mut expected = usage(1, 1, 1, Some(2.0));
     expected["token_conflict_calls"] = json!(1);
+    expected["tokens"] = token_sample(1, 1_000_000);
     assert_eq!(rows[0]["usage"], expected);
     assert!(rows[0]["usage"].get("reasoning").is_none());
     assert_eq!(rows[0]["unpriced_calls"], 1);
@@ -273,6 +282,7 @@ fn cache_writes_include_failed_calls_and_explicit_zero_without_changing_reads_or
     let prices = [mixed_price, price("zero", "backup", 2), write_price];
 
     let mut backup = usage(2, 0, 2, Some(3.5));
+    backup["tokens"] = token_sample(2, 1_500_000);
     backup["cache_measured_calls"] = json!(1);
     backup["cache_hit_calls"] = json!(1);
     backup["cache_read_tokens"] = json!(250_000);
@@ -283,10 +293,12 @@ fn cache_writes_include_failed_calls_and_explicit_zero_without_changing_reads_or
         "measured_calls":2, "write_calls":1, "write_tokens":250_000, "input_tokens":1_500_000
     });
     let mut primary = usage(0, 1, 1, Some(2.0));
+    primary["tokens"] = token_sample(1, 500_000);
     primary["cache_writes"] = json!({
         "measured_calls":1, "write_calls":1, "write_tokens":250_000, "input_tokens":500_000
     });
     let mut total = backup.clone();
+    total["tokens"] = token_sample(3, 2_000_000);
     total["failed_calls"] = json!(1);
     total["priced_calls"] = json!(3);
     total["estimated_usd"] = json!(5.5);
@@ -340,6 +352,7 @@ fn cache_writes_omit_missing_and_conflicting_samples_but_keep_read_only_hits() {
     fs::write(failed, jsonl(&[conflict])).unwrap();
 
     let mut expected = usage(3, 1, 0, None);
+    expected["tokens"] = token_sample(2, 2_000_000);
     expected["token_conflict_calls"] = json!(1);
     expected["cache_measured_calls"] = json!(1);
     expected["cache_hit_calls"] = json!(1);
@@ -928,12 +941,115 @@ mod reconcile {
             bills: &[Value],
             deliveries: &[Value],
             expected: Value,
+            events_complete: bool,
         ) {
             let tasks = report(fixture, bills, &[]);
             let output = delivery_query(fixture, bills, deliveries);
             assert!(output.status.success(), "{:?}", output.stderr);
             let actual: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(actual, json!({"tasks":tasks, "delivery_cost":expected}));
+            let mut tokens = json!({
+                "recorded_calls":3, "measured_calls":3, "complete":events_complete,
+                "input_tokens":3_000_000, "output_tokens":0, "per_accepted_delivery":null
+            });
+            if events_complete && expected["accepted"] != 0 && expected["pending"] == 0 {
+                tokens["per_accepted_delivery"] = json!({
+                    "input_tokens":3_000_000, "output_tokens":0, "divisor":expected["accepted"]
+                });
+            }
+            assert_eq!(
+                actual,
+                json!({"tasks":tasks, "delivery_cost":expected, "delivery_tokens":tokens})
+            );
+        }
+
+        #[test]
+        fn delivery_tokens_distinguish_unknown_from_zero() {
+            let fixture = covered();
+            let [ok, failed, ..] =
+                ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+            for measured in [false, true] {
+                let sample = |id, run, model, failure| {
+                    let mut row = call(id, run, model, failure);
+                    if measured {
+                        row["input_tokens"] = json!(0);
+                    } else {
+                        row.as_object_mut().unwrap().remove("input_tokens");
+                    }
+                    row
+                };
+                let success = [
+                    sample("a-ok", "run-a", "backup", false),
+                    sample("b-ok", "run-b", "backup", false),
+                ];
+                let failure = sample("a-fail", "run-a", "primary", true);
+                fs::write(&ok, jsonl(&success)).unwrap();
+                fs::write(&failed, jsonl(&[failure])).unwrap();
+                let out = delivery_query(
+                    &fixture,
+                    &delivery_bills(),
+                    &[delivery("all", &["run-a", "run-b"], "accepted")],
+                );
+                assert!(out.status.success());
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(report["delivery_cost"]["complete_usd_nanos"], 200);
+                let expected = if measured {
+                    json!({"recorded_calls":3,"measured_calls":3,"complete":true,
+                           "input_tokens":0,"output_tokens":0,
+                           "per_accepted_delivery":{"input_tokens":0,"output_tokens":0,"divisor":1}})
+                } else {
+                    for task in report["tasks"].as_array().unwrap() {
+                        assert!(task["usage"].get("tokens").is_none());
+                    }
+                    json!({"recorded_calls":3,"measured_calls":0,"complete":false,
+                           "input_tokens":null,"output_tokens":null,"per_accepted_delivery":null})
+                };
+                assert_eq!(report["delivery_tokens"], expected);
+            }
+        }
+
+        #[test]
+        fn delivery_tokens_include_failed_attempts_and_require_complete_measurement() {
+            let fixture = covered();
+            let [_, failed, ..] =
+                ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+            let mut row = call("a-fail", "run-a", "primary", true);
+            row["output_tokens"] = json!(35);
+            row["reasoning_tokens"] = json!(24);
+            let query_tokens = |failure: &Value| {
+                fs::write(&failed, jsonl(std::slice::from_ref(failure))).unwrap();
+                let out = delivery_query(
+                    &fixture,
+                    &delivery_bills(),
+                    &[
+                        delivery("a", &["run-a"], "accepted"),
+                        delivery("b", &["run-b"], "failed"),
+                    ],
+                );
+                assert!(out.status.success());
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(report["delivery_cost"]["complete_usd_nanos"], 200);
+                report
+            };
+            let report = query_tokens(&row);
+            assert_eq!(
+                report["delivery_tokens"]["per_accepted_delivery"],
+                json!({"input_tokens":3_000_000,"output_tokens":35,"divisor":1})
+            );
+            assert_eq!(report["tasks"][0]["usage"]["tokens"]["output_tokens"], 35);
+            assert_eq!(
+                report["tasks"][0]["models"][1]["usage"]["tokens"]["output_tokens"],
+                35
+            );
+            row["reported_total_tokens"] = json!(1_000_034);
+            assert_eq!(query_tokens(&row)["delivery_tokens"]["measured_calls"], 2);
+            row.as_object_mut().unwrap().remove("reported_total_tokens");
+            row.as_object_mut().unwrap().remove("output_tokens");
+            let incomplete = query_tokens(&row);
+            assert_eq!(
+                incomplete["delivery_tokens"],
+                json!({"recorded_calls":3,"measured_calls":2,"complete":false,
+                       "input_tokens":2_000_000,"output_tokens":0,"per_accepted_delivery":null})
+            );
         }
 
         #[test]
@@ -953,6 +1069,7 @@ mod reconcile {
                         "failed":failed, "cancelled":0, "pending":0, "complete_usd_nanos":200,
                         "per_accepted_delivery":{"usd_nanos":200, "divisor":accepted}
                     }),
+                    true,
                 );
             }
         }
@@ -967,11 +1084,11 @@ mod reconcile {
                 "failed":0, "cancelled":0, "pending":0, "complete_usd_nanos":200,
                 "per_accepted_delivery":{"usd_nanos":200, "divisor":1}
             });
-            check_delivery_cost(&fixture, &bills, &deliveries, expected.clone());
+            check_delivery_cost(&fixture, &bills, &deliveries, expected.clone(), true);
             expected["complete_usd_nanos"] = Value::Null;
             expected["per_accepted_delivery"] = Value::Null;
             let [ok, _, backup] = bills;
-            check_delivery_cost(&fixture, &[ok, backup], &deliveries, expected);
+            check_delivery_cost(&fixture, &[ok, backup], &deliveries, expected, true);
         }
 
         #[test]
@@ -1059,6 +1176,17 @@ mod reconcile {
                     .unwrap();
                 assert!(output.status.success(), "{:?}", output.stderr);
                 let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                let delivery: Value = serde_json::from_str(line).unwrap();
+                let count = delivery["task_run_ids"].as_array().unwrap().len();
+                let mut tokens = json!({
+                    "recorded_calls":count,"measured_calls":count,"complete":true,
+                    "input_tokens":count * 1_000_000,"output_tokens":0,"per_accepted_delivery":null
+                });
+                if delivery["outcome"] == "accepted" {
+                    tokens["per_accepted_delivery"] =
+                        json!({"input_tokens":2_000_000,"output_tokens":0,"divisor":1});
+                }
+                assert_eq!(report["delivery_tokens"], tokens);
                 report["delivery_cost"].clone()
             };
 
@@ -1127,6 +1255,7 @@ mod reconcile {
                         "failed":0, "cancelled":0, "pending":0, "complete_usd_nanos":null,
                         "per_accepted_delivery":null
                     }),
+                    false,
                 );
             }
         }
@@ -1150,6 +1279,7 @@ mod reconcile {
                     "failed":1, "cancelled":0, "pending":0, "complete_usd_nanos":null,
                     "per_accepted_delivery":null
                 }),
+                false,
             );
         }
 
@@ -1173,6 +1303,7 @@ mod reconcile {
                         "failed":failed, "cancelled":cancelled, "pending":pending,
                         "complete_usd_nanos":200, "per_accepted_delivery":null
                     }),
+                    true,
                 );
             }
         }
@@ -1328,6 +1459,7 @@ mod reconcile {
             let task = &actual[0];
             let mut expected = usage(1, 1, 1, Some(2.0));
             expected["token_conflict_calls"] = json!(1);
+            expected["tokens"] = token_sample(1, 1_000_000);
             assert_eq!(task["task_run_id"], "run-a");
             assert_eq!(task["usage"], expected);
             assert_eq!(task["unpriced_calls"], 1);

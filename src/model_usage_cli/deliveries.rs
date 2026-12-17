@@ -16,6 +16,24 @@ struct Delivery {
 pub(super) struct Report<'a> {
     tasks: &'a [TaskReport],
     delivery_cost: DeliveryCost,
+    delivery_tokens: DeliveryTokens,
+}
+
+#[derive(Default, Serialize)]
+struct DeliveryTokens {
+    recorded_calls: u64,
+    measured_calls: u64,
+    complete: bool,
+    input_tokens: Option<u128>,
+    output_tokens: Option<u128>,
+    per_accepted_delivery: Option<TokenRatio>,
+}
+
+#[derive(Serialize)]
+struct TokenRatio {
+    input_tokens: u128,
+    output_tokens: u128,
+    divisor: usize,
 }
 
 #[derive(Serialize)]
@@ -49,11 +67,24 @@ pub(super) fn report<'a>(path: &str, tasks: &'a [TaskReport]) -> Result<Report<'
     let mut remaining = BTreeSet::new();
     let mut total = 0_u64;
     let mut complete = true;
+    let mut tokens = DeliveryTokens::default();
+    let mut events_complete = true;
     for task in tasks {
         let Some(id) = task.task_run_id.as_deref() else {
             complete = false;
+            events_complete = false;
             continue;
         };
+        events_complete &= task
+            .coverage
+            .as_ref()
+            .is_some_and(super::Coverage::complete);
+        tokens.recorded_calls += task.usage.successful_calls + task.usage.failed_calls;
+        if let Some(sample) = &task.usage.tokens {
+            tokens.measured_calls += sample.measured_calls;
+            *tokens.input_tokens.get_or_insert(0) += sample.input_tokens;
+            *tokens.output_tokens.get_or_insert(0) += sample.output_tokens;
+        }
         if !remaining.insert(id) {
             return Err("duplicate task in delivery report");
         }
@@ -110,8 +141,19 @@ pub(super) fn report<'a>(path: &str, tasks: &'a [TaskReport]) -> Result<Report<'
             divisor: cost.accepted,
         });
     }
+    tokens.complete = events_complete
+        && tokens.measured_calls > 0
+        && tokens.measured_calls == tokens.recorded_calls;
+    if tokens.complete && cost.accepted > 0 && cost.pending == 0 {
+        tokens.per_accepted_delivery = Some(TokenRatio {
+            input_tokens: tokens.input_tokens.ok_or("missing measured input")?,
+            output_tokens: tokens.output_tokens.ok_or("missing measured output")?,
+            divisor: cost.accepted,
+        });
+    }
     Ok(Report {
         tasks,
         delivery_cost: cost,
+        delivery_tokens: tokens,
     })
 }

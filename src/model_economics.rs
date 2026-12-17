@@ -161,9 +161,18 @@ pub struct ReasoningTotals {
 }
 
 #[derive(Default, Serialize)]
+pub struct TokenTotals {
+    pub measured_calls: u64,
+    pub input_tokens: u128,
+    pub output_tokens: u128,
+}
+
+#[derive(Default, Serialize)]
 pub struct UsageTotals {
     pub successful_calls: u64,
     pub failed_calls: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<TokenTotals>,
     #[serde(skip_serializing_if = "is_zero")]
     pub token_conflict_calls: u64,
     pub cache_measured_calls: u64,
@@ -232,6 +241,12 @@ pub fn usage_by_task(
         total.successful_calls += row.successful_calls;
         total.failed_calls += row.failed_calls;
         total.token_conflict_calls += row.token_conflict_calls;
+        if let Some(sample) = &row.tokens {
+            let tokens = total.tokens.get_or_insert_default();
+            tokens.measured_calls += sample.measured_calls;
+            tokens.input_tokens += sample.input_tokens;
+            tokens.output_tokens += sample.output_tokens;
+        }
         total.cache_measured_calls += row.cache_measured_calls;
         total.cache_hit_calls += row.cache_hit_calls;
         total.cache_read_tokens += row.cache_read_tokens;
@@ -361,6 +376,13 @@ fn aggregate_usage<'a, K: Ord>(
         if usage.has_token_conflict() {
             group.token_conflict_calls += 1;
             continue;
+        }
+        // Use one cohort for both directions, independent of cache and price availability.
+        if let (Some(input), Some(output)) = (input, output) {
+            let tokens = group.tokens.get_or_insert_default();
+            tokens.measured_calls += 1;
+            tokens.input_tokens += u128::from(input);
+            tokens.output_tokens += u128::from(output);
         }
         if let (Some(count), Some(output)) = (reasoning, output) {
             if count <= output {

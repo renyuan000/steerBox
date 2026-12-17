@@ -307,6 +307,9 @@ STEERBOX_TEST_INSTALLED_BIN="$(command -v steerbox)" cargo test --offline --lock
 
 当前 Chat 请求省略 `tools`，按 `content` 解码受控动作，忽略响应中的 `reasoning_content`。
 只含推理字段的回复不能替代决策，非空原生 `tool_calls` 仍被拒绝。当前未实现原生工具续轮。
+合成 SSE 测试逐片检查 `delta` 和 `message` 中的原生工具调用、旧式函数调用与拒绝字段，
+任一违规片段使整轮输出失效。解析器只保留 `stop` 或 `length` 结束标记并要求收到 `[DONE]`。
+`length` 仍表示截断。生产 HTTP 入口尚未启用流式请求。
 按 [DeepSeek 思考模式协议](https://api-docs.deepseek.com/guides/thinking_mode)，
 未带 `tools` 可省略历史推理。带 `tools` 的思考模式需要完整回传全部历史助手轮次的原始推理字段，
 包括没有实际调用工具的轮次。不能仅根据上一条回复是否包含 `tool_calls` 来决定。
@@ -349,6 +352,8 @@ Chat 已报命中量且提供非空 `prompt_cache_miss_tokens` 时，检查未�
   受影响任务的 `complete_estimate_usd` 为空。未报告总量的历史无法事后核对总量。
   Chat 返回空 `choices` 或普通结束时缺少消息正文，已解析的用量随
   `provider_invocation / response_parse` 写入失败账本。
+  Chat 和 Responses 的结构解析失败时，独立提取用量允许 `total_tokens` 缺失或为 null，
+  保留无歧义的合法分项，重复键、非法主计数或冲突仍阻止该提取。计量恢复不会接受失败响应中的动作。
   Responses 观察结果提供有效总量时允许省略输入或输出分项，分项显式空值和错误类型仍拒绝。
   受控执行收到动作提案且用量对象缺分项时，拒绝动作并将已知计量写入失败账本。
   总量单独保存，不反推缺失分项。严格预算以 `UnknownUsage` 阻止后续发送，
@@ -380,7 +385,10 @@ Chat 已报命中量且提供非空 `prompt_cache_miss_tokens` 时，检查未�
 ### 每份验收合格交付的模型成本
 
 在项目停止写入后，使用按调用归并的账单和外部独立验收方准备的交付清单生成只读报表。
-原有选项的输出保持不变。
+这是 JSON 增量扩展。原有模型列表和 `--by-task` 的任务及模型行也可能增加 `usage.tokens`，
+严格拒绝未知字段的消费者需要同步更新。仅对同时报告输入和输出且主计数无冲突的调用求和，包含失败调用。
+`measured_calls` 是配对样本数，`input_tokens` 和 `output_tokens` 是同批样本小计。
+零值参与统计，缺分项不补零，无配对样本时省略该对象。推理已包含在输出中，缓存读取已包含在输入中。
 
 ```bash
 steerbox model-call usage "$config" --by-task --reconcile --bills call-bills.jsonl --deliveries deliveries.jsonl
@@ -423,6 +431,16 @@ steerbox model-call usage "$config" --by-task --reconcile --bills call-bills.jso
 - 存在无法归属到任务运行的事件、缺失事件或缺失账单等金额不完整的情况时，
   `complete_usd_nanos` 和 `per_accepted_delivery` 均为 `null`。
 - 金额完整且仍有 `pending` 委托或验收合格数为零时，保留总额，`per_accepted_delivery` 为 `null`。
+
+`delivery_tokens` 汇总全部委托已落账的调用，包括失败、取消和重试产生的记录。
+无法据此发现未落账的上游消耗，也不能将调用次数当作重试次数。用 `measured_calls` 与
+`recorded_calls` 比较计量覆盖率。无样本时输入输出为 null，部分覆盖时只展示配对小计。
+事件对账完整且所有调用均有配对样本时 `complete` 才为真。此时若至少一份交付合格且无待定结果，
+`per_accepted_delivery` 给出 `input_tokens`、`output_tokens` 两个分子和共用的合格数 `divisor`。
+账单和 Token 的完整性分别判定，缺账单仍可计算完整的 Token 比值，缺计量仍可展示完整对账金额。
+比较模型时固定任务集和验收标准，分别观察每份合格交付的输出量、金额及实测耗时。
+多模型协作的合格数属于团队，不能给每个参与模型各记一次成功。高峰价格应取对应时段的账单，
+不对已包含费率变化的金额再次乘系数。
 
 调用方负责核实验收方的独立性、证据和交付结论。报表无法自动证明交付成功。
 输出不回显输入文件路径、证据标识或 `delivery_id`。查询不写入历史，也不改变授权。
