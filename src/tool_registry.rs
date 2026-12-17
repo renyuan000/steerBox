@@ -136,6 +136,73 @@ pub struct ToolRegistry {
 
 pub const PROJECT_MEMORY_PROMOTION_TOOL: &str = "promote_project_memory";
 
+/// Built-in advisory content. Reading a recipe grants no tool permission.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ToolRecipe {
+    pub recipe_id: &'static str,
+    pub version: u32,
+    pub tool_id: Option<&'static str>,
+    pub scope: &'static str,
+    pub use_case: &'static str,
+    pub safe_usage: &'static str,
+    pub examples: &'static [ShellQuotingExample],
+    pub known_pitfalls: &'static [&'static str],
+    pub preflight_checks: &'static [&'static str],
+    pub postflight_checks: &'static [&'static str],
+}
+
+/// One literal argument and its POSIX shell word representation, never a command.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct ShellQuotingExample {
+    pub input: &'static str,
+    pub quoted: &'static str,
+}
+
+const SHELL_SAFE_QUOTING: ToolRecipe = ToolRecipe {
+    recipe_id: "shell-safe-quoting",
+    version: 1,
+    tool_id: None,
+    scope: "posix-shell-word",
+    use_case: "Preserve one literal argument when reviewing POSIX shell command text",
+    safe_usage: "Prefer a fixed executable with separate argv arguments and no shell. \
+        When POSIX shell text is necessary, enclose each literal argument in single quotes. \
+        For an embedded single quote, end the quoted section, add a double-quoted single quote, \
+        then reopen single quotes, as shown in the examples. Preserve an empty argument as ''. \
+        For tools that support it, use -- before operands to prevent option interpretation. \
+        Use rg -F for fixed-string searches and still quote shell operands. \
+        This is guidance only; quoting does not authorize execution or expand tool permissions.",
+    examples: &[
+        ShellQuotingExample { input: "", quoted: "''" },
+        ShellQuotingExample { input: "two words", quoted: "'two words'" },
+        ShellQuotingExample { input: "it's $(not executed)", quoted: "'it'\"'\"'s $(not executed)'" },
+        ShellQuotingExample { input: "'", quoted: "''\"'\"''" },
+        ShellQuotingExample { input: "a\tb\nc", quoted: "'a\tb\nc'" },
+        ShellQuotingExample { input: "$HOME `id` ! * ? [x] | & ; < > (x) # ~ {x}", quoted: "'$HOME `id` ! * ? [x] | & ; < > (x) # ~ {x}'" },
+        ShellQuotingExample { input: "a\\b\"c", quoted: "'a\\b\"c'" },
+        ShellQuotingExample { input: "--help", quoted: "'--help'" },
+    ],
+    known_pitfalls: &[
+        "Double quotes still permit parameter expansion, command substitution and some backslash processing in a POSIX shell.",
+        "A backslash inside single quotes cannot escape a single quote.",
+        "Quoted leading '-' operands can still be options. -- works only for programs that support it.",
+        "rg -F disables regex interpretation, not shell expansion or option parsing.",
+        "NUL cannot be represented in a process argument. Reject it instead of dropping or substituting it.",
+        "Never reinterpret quoted data with eval or interpolate it into sh -c. Quoting a word does not validate a command, redirection, pipeline or executable.",
+        "This recipe applies to POSIX shell words only, not PowerShell, cmd.exe, SQL, regex syntax or nested shell parsing.",
+        "Do not place command text containing a quoted here-document inside an outer single-quoted shell command.",
+    ],
+    preflight_checks: &[
+        "Confirm the intended executable, argv boundaries, policy approval and workspace scope independently of quoting.",
+        "Keep literal input separate from shell syntax. Check for embedded single quotes, whitespace, newlines, NUL and leading '-'.",
+        "For complex text use a structured argument API or an approved literal file. A quoted here-document delimiter such as <<'EOF' prevents body expansion; choose a delimiter absent from the body.",
+        "Never redirect command output into the input/source file or treat quoting as authorization to read credentials.",
+    ],
+    postflight_checks: &[
+        "Verify the argument count and exact literal bytes with fixed synthetic input before relying on command text.",
+        "Check exit status and expected output. A failed quoting or here-document attempt supplies no successful execution evidence.",
+    ],
+};
+
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -154,6 +221,15 @@ impl ToolRegistry {
 
     pub fn get(&self, tool_id: &str) -> Option<&ToolProfile> {
         self.profiles.get(tool_id)
+    }
+
+    /// Read built-in guidance by exact ID, independently of executable profiles.
+    /// Existing tool recipe refs retain their executor-defined behavior.
+    pub fn recipe(&self, recipe_id: &str) -> Option<&'static ToolRecipe> {
+        match recipe_id {
+            "shell-safe-quoting" => Some(&SHELL_SAFE_QUOTING),
+            _ => None,
+        }
     }
 
     /// Search registered tool metadata by id, name, or description.

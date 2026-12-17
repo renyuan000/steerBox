@@ -107,6 +107,10 @@ runtime 须已存在，且与 workspace 不相等、不相互包含。它不解�
 `tool search <关键词>` 在本地按已注册工具的 ID、名称和描述搜索。命中不授予权限，
 实际调用仍受当前 goal 与 PolicyGate 约束；不代表远程 MCP 发现或模型按需加载工具。
 
+`steerbox tool recipe shell-safe-quoting` 离线显示 POSIX shell 单个参数的引用示例、
+常见错误和检查项。命令无需项目配置，返回 JSON，`execution_authorized` 固定为
+`false`。这条指南不会注册 shell 工具，也不会执行示例或用户输入。
+
 最小验证命令：
 
 新增 `loop provider-readonly` 双协议多步只读入口，要求显式 workspace、Markdown

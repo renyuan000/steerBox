@@ -66,6 +66,235 @@ fn baseline_registry_exposes_read_only_recipes() {
 }
 
 #[test]
+fn shell_quoting_recipe_is_readable_guidance_not_an_executable_tool() {
+    let registry = ToolRegistry::baseline().expect("baseline tools register");
+    let capabilities_before = registry.capability_views();
+    let profiles_before = capabilities_before
+        .iter()
+        .map(|view| registry.get(&view.tool_id).unwrap().clone())
+        .collect::<Vec<_>>();
+    let recipe = registry
+        .recipe("shell-safe-quoting")
+        .expect("baseline shell quoting recipe exists");
+
+    assert_eq!(recipe.recipe_id, "shell-safe-quoting");
+    assert_eq!(recipe.version, 1);
+    assert_eq!(recipe.tool_id, None);
+    assert_eq!(recipe.scope, "posix-shell-word");
+    assert!(!recipe.use_case.is_empty());
+    assert!(recipe.safe_usage.contains("argv"));
+    assert!(recipe.safe_usage.contains("--"));
+    assert!(recipe.safe_usage.contains("single quotes"));
+    assert!(recipe.examples.iter().any(|example| {
+        example.input == "it's $(not executed)" && example.quoted == "'it'\"'\"'s $(not executed)'"
+    }));
+    assert!(!recipe.known_pitfalls.is_empty());
+    assert!(!recipe.preflight_checks.is_empty());
+
+    assert_eq!(
+        capabilities_before
+            .iter()
+            .map(|view| view.tool_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "edit_markdown",
+            "file_write_verification",
+            "git_diff",
+            "git_status",
+            "markdown_link_check",
+            "read_file",
+            "restore_workspace_snapshot",
+            "rg_fixed",
+        ]
+    );
+    assert!(registry.search("shell").is_empty());
+    for tool_id in ["shell", "sh", "bash", "shell-safe-quoting"] {
+        assert!(registry.get(tool_id).is_none());
+        assert!(registry
+            .search(tool_id)
+            .iter()
+            .all(|profile| profile.tool_id != tool_id));
+        for mode in [
+            HumanSteeringMode::AutonomousLoop,
+            HumanSteeringMode::HumanSteerableLoop,
+            HumanSteeringMode::HumanInTheLoop,
+            HumanSteeringMode::ManualTakeover,
+        ] {
+            let decision = PolicyGate::new().evaluate(
+                &registry,
+                &goal(vec![tool_id], Vec::new()),
+                &request_in_mode(tool_id, mode),
+            );
+            assert_eq!(decision.decision, PolicyDecision::Block);
+            assert_eq!(decision.reason, "tool is not registered");
+        }
+    }
+    assert_eq!(registry.capability_views(), capabilities_before);
+    for profile in profiles_before {
+        assert_eq!(registry.get(&profile.tool_id), Some(&profile));
+    }
+}
+
+#[test]
+fn shell_quoting_recipe_does_not_claim_to_make_arbitrary_shell_execution_safe() {
+    let registry = ToolRegistry::baseline().expect("baseline tools register");
+    let recipe = registry
+        .recipe("shell-safe-quoting")
+        .expect("baseline shell quoting recipe exists");
+
+    for required in [
+        "Double quotes",
+        "backslash inside single quotes",
+        "Quoted leading '-'",
+        "rg -F",
+        "NUL",
+        "eval",
+        "sh -c",
+        "PowerShell",
+        "cmd.exe",
+        "nested shell parsing",
+        "here-document",
+    ] {
+        assert!(
+            recipe
+                .known_pitfalls
+                .iter()
+                .any(|pitfall| pitfall.contains(required)),
+            "missing quoting limitation {required}"
+        );
+    }
+    assert!(recipe
+        .safe_usage
+        .contains("quoting does not authorize execution"));
+    assert!(registry.recipe("shell").is_none());
+}
+
+#[test]
+fn shell_quoting_recipe_lookup_is_exact_and_independent_of_tool_registration() {
+    let registry = ToolRegistry::new();
+    assert!(registry.capability_views().is_empty());
+    assert!(registry.recipe("shell-safe-quoting").is_some());
+    for unknown in [
+        "",
+        "shell",
+        "SHELL-SAFE-QUOTING",
+        " shell-safe-quoting",
+        "shell-safe-quoting\n",
+        "shell-safe-quoting/../shell",
+        "shell-safe-quoting\0",
+    ] {
+        assert!(
+            registry.recipe(unknown).is_none(),
+            "unexpected recipe {unknown:?}"
+        );
+    }
+    assert!(registry.capability_views().is_empty());
+}
+
+#[test]
+fn shell_quoting_recipe_includes_read_and_write_safety_checks() {
+    let registry = ToolRegistry::baseline().unwrap();
+    let recipe = registry.recipe("shell-safe-quoting").unwrap();
+    for required in [
+        "policy approval",
+        "workspace scope",
+        "NUL",
+        "<<'EOF'",
+        "delimiter absent from the body",
+        "Never redirect command output into the input/source file",
+        "credentials",
+    ] {
+        assert!(
+            recipe
+                .preflight_checks
+                .iter()
+                .any(|check| check.contains(required)),
+            "missing preflight check {required}"
+        );
+    }
+    for required in [
+        "argument count",
+        "exact literal bytes",
+        "exit status",
+        "failed",
+    ] {
+        assert!(
+            recipe
+                .postflight_checks
+                .iter()
+                .any(|check| check.contains(required)),
+            "missing postflight check {required}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_quoting_recipe_examples_round_trip_as_literal_posix_arguments() {
+    let registry = ToolRegistry::baseline().unwrap();
+    let recipe = registry.recipe("shell-safe-quoting").unwrap();
+    assert_eq!(
+        recipe
+            .examples
+            .iter()
+            .map(|example| example.input)
+            .collect::<Vec<_>>(),
+        [
+            "",
+            "two words",
+            "it's $(not executed)",
+            "'",
+            "a\tb\nc",
+            "$HOME `id` ! * ? [x] | & ; < > (x) # ~ {x}",
+            "a\\b\"c",
+            "--help",
+        ]
+    );
+
+    for example in recipe.examples {
+        // Accept only literal single-quoted segments before invoking the shell.
+        let literal_word = format!(
+            "'{}'",
+            example
+                .input
+                .split('\'')
+                .collect::<Vec<_>>()
+                .join("'\"'\"'")
+        );
+        assert_eq!(example.quoted, literal_word);
+        assert!(!example.input.contains('\0'));
+        let script = format!(
+            "set -- {} 'after'; printf '%s\\000' \"$#\" \"$@\"",
+            example.quoted
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .env("PATH", "/dev/null")
+            .current_dir("/tmp")
+            .stdin(std::process::Stdio::null())
+            .args(["-c", &script, "recipe-argv-test"])
+            .output()
+            .expect("local POSIX shell starts");
+
+        assert!(
+            output.status.success(),
+            "argv readback failed for {example:?}"
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "unexpected shell stderr {output:?}"
+        );
+        let mut expected = b"2\0".to_vec();
+        expected.extend_from_slice(example.input.as_bytes());
+        expected.extend_from_slice(b"\0after\0");
+        assert_eq!(
+            output.stdout, expected,
+            "literal argument changed for {example:?}"
+        );
+    }
+}
+
+#[test]
 fn side_effect_classes_have_conservative_dispositions() {
     assert_eq!(
         SideEffectClass::None.disposition(),

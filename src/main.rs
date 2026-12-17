@@ -171,6 +171,17 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 config.model_profiles.len()
             );
         }
+        (Some("tool"), Some("recipe")) => {
+            let id = args.next().ok_or("missing recipe id")?;
+            if args.next().is_some() {
+                return Err("unexpected tool recipe argument".into());
+            }
+            let registry = ToolRegistry::baseline()?;
+            let recipe = registry.recipe(&id).ok_or("unknown tool recipe")?;
+            let mut guidance = serde_json::to_value(recipe)?;
+            guidance["execution_authorized"] = false.into();
+            println!("{}", serde_json::to_string_pretty(&guidance)?);
+        }
         (Some("tool"), Some("list")) => {
             let registry = ToolRegistry::baseline()?;
             println!("工具能力\n{}", registry.render_capability_table());
@@ -1569,6 +1580,7 @@ fn print_usage() {
     eprintln!("  steerbox config token-limit <config.json> [--expect <unset|N> --set <N>]");
     eprintln!("  steerbox config profiles <config.json>");
     eprintln!("  steerbox tool list");
+    eprintln!("  steerbox tool recipe <recipe_id>");
     eprintln!("  steerbox tool search <query>");
     eprintln!("  steerbox approval model <config.json> [--set <model_id> | --clear]");
     eprintln!("  steerbox approval status <config.json>");
