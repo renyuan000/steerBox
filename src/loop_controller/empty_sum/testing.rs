@@ -375,10 +375,13 @@ fn finish(exec: Execution) -> Option<Value> {
     check()?;
     let result = test_executor::execute(&dir, &artifacts);
     check()?;
-    let Some(result) = result else {
-        evidence["status"] = json!("uncertain");
-        save(&dir, "uncertain.json", &evidence)?;
-        return None;
+    let result = match result {
+        Ok(result) => result,
+        Err(failure) => {
+            evidence = uncertain_evidence(evidence, failure);
+            save(&dir, "uncertain.json", &evidence)?;
+            return None;
+        }
     };
     evidence["status"] = json!("tested");
     evidence["tests_run"] = json!(true);
@@ -388,4 +391,72 @@ fn finish(exec: Execution) -> Option<Value> {
     evidence["result"] = result;
     save(&dir, "tested.json", &evidence)?;
     Some(evidence)
+}
+
+fn uncertain_evidence(mut evidence: Value, failure: test_executor::Failure) -> Value {
+    evidence["status"] = json!("uncertain");
+    evidence["failure"] = json!(failure);
+    evidence
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uncertain_receipt_preserves_exact_safe_failure_metadata() {
+        let failure = test_executor::Failure::synthetic_missing_check_artifact();
+        assert_eq!(
+            uncertain_evidence(json!({"status":"started"}), failure),
+            json!({
+                "status":"uncertain",
+                "failure":{
+                    "stage":"checks_artifact", "category":"missing", "case":null,
+                    "exit_code":null, "signal":null, "errno":null,
+                    "stdout_bytes":null, "stderr_bytes":null,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn execution_failure_records_uncertainty_without_a_verdict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().canonicalize().unwrap();
+        let build = store.join("build");
+        let dir = build.join("test");
+        create_private(&build).unwrap();
+        create_private(&dir).unwrap();
+        create_private(&dir.join("checks")).unwrap();
+        let stage = fs::symlink_metadata(&dir).unwrap();
+        let evidence = json!({"status":"started", "approval_request_id":"synthetic"});
+        save(&dir, "started.json", &evidence).unwrap();
+        let exec = Execution {
+            dir: dir.clone(),
+            store: fs::symlink_metadata(store).unwrap(),
+            root: fs::symlink_metadata(build).unwrap(),
+            artifacts: [stage.clone(), stage.clone()],
+            stage,
+            evidence,
+        };
+        let (stage, category) = if super::super::compiler::tools_match() {
+            ("checks_artifact", "missing")
+        } else {
+            ("tools", "tool_unverified")
+        };
+        assert_eq!(finish(exec), None);
+        let record = read_build_file(&dir.join("uncertain.json")).unwrap();
+        assert_eq!(
+            decode_strict::<Value>(&record).unwrap(),
+            json!({
+                "status":"uncertain", "approval_request_id":"synthetic",
+                "failure":{
+                    "stage":stage, "category":category, "case":null,
+                    "exit_code":null, "signal":null, "errno":null,
+                    "stdout_bytes":null, "stderr_bytes":null,
+                },
+            })
+        );
+        assert!(!dir.join("tested.json").exists());
+    }
 }

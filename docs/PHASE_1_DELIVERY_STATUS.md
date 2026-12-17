@@ -1,5 +1,22 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-17 固定测试诊断与当前全量复验
+
+固定测试执行器现在把阶段、失败类别、退出码/信号、errno 和输出字节数写入不确定回执，
+不持久化命令输出正文；安全隔离、检查器、五项探针、批准消费与失败不重试保持不变。
+独立静态审核未见门禁放宽。新诊断回归所在库目标 30 项通过；CLI 目标一次 15 项运行中
+`model_fixed_and_comment_run_isolated_build_and_test_once` 在通用 `success()` 断言失败，
+没有进入新增的执行器失败诊断。随后目标单项重跑通过，全量复验 `cargo test --locked --offline
+--target-dir /tmp/steerbox-phase1-20261217 -j 2 --tests --no-fail-fast --quiet` 退出 0。
+严格全目标 Clippy 与格式检查也通过。由于本轮仍复现过波动，且失败发生于诊断覆盖范围之前，
+根因仍未知；后续需给 CLI 各审批/阶段命令补充安全的阶段上下文，不能把全量一次通过当作根因修复。
+
+## 2026-12-17 副作用事件定义
+
+执行离线 `cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test side_effect_contracts --test audit_store --test domain_contracts`，
+18 + 14 + 27 项通过。覆盖信封与副作用身份错配、未知字段、旧账本及脱敏边界。
+新旧记录共用状态解析，不改变历史存储格式。此项仅完成 P2 事件定义，不关闭 P8 状态机和恢复验收。
+
 ## 2026-12-17 项目与任务依赖契约复核
 
 从 `1f41bfc` 加本批暂存的领域对象、测试与契约导出隔离快照，执行

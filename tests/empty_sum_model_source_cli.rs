@@ -433,6 +433,103 @@ fn read_receipt(dir: &Path, name: &str) -> Value {
     serde_json::from_slice(&fs::read(dir.join(name)).unwrap()).unwrap()
 }
 
+// Never print arbitrary receipt fields, even on a malformed synthetic run.
+#[cfg(target_os = "linux")]
+fn diagnostic_failure(dir: &Path) -> Option<Value> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("uncertain.json"))
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > 65_536 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(65_537).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != meta.len() {
+        return None;
+    }
+    let receipt: Value = serde_json::from_slice(&bytes).ok()?;
+    let failure = receipt.get("failure")?.as_object()?;
+    let label = |key: &str, allowed: &[&str]| {
+        failure
+            .get(key)?
+            .as_str()
+            .filter(|value| allowed.contains(value))
+    };
+    Some(json!({
+        "stage": label("stage", &[
+            "root", "tools", "checks_artifact", "probe_artifact", "checks", "results",
+            "probe", "oracle", "suite", "final_root", "final_checks_artifact", "final_probe_artifact",
+        ]),
+        "category": label("category", &[
+            "io", "missing", "invalid_metadata", "metadata_changed", "tool_unverified",
+            "signal", "stdout_limit", "stderr_present", "output_changed", "unexpected_exit", "invalid_label",
+        ]),
+        "case": label("case", &["empty", "singleton", "mixed_signs", "negatives", "nonempty_zero"]),
+        "exit_code": failure.get("exit_code").and_then(Value::as_i64),
+        "signal": failure.get("signal").and_then(Value::as_i64),
+        "errno": failure.get("errno").and_then(Value::as_i64),
+        "stdout_bytes": failure.get("stdout_bytes").and_then(Value::as_u64),
+        "stderr_bytes": failure.get("stderr_bytes").and_then(Value::as_u64),
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn test_diagnostics(dir: &Path) -> Value {
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return json!({"test_dir":false});
+    }
+    let present =
+        |name: &str| fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file());
+    json!({
+        "test_dir": true, "planned": present("planned.json"), "started": present("started.json"),
+        "tested": present("tested.json"), "uncertain": present("uncertain.json"),
+        "failure": diagnostic_failure(dir),
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_diagnostics_only_display_known_labels_and_numeric_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("started.json"), b"PRIVATE").unwrap();
+    fs::write(
+        dir.join("uncertain.json"),
+        serde_json::to_vec(&json!({
+            "body":"PRIVATE", "failure":{
+                "stage":"probe", "category":"stderr_present", "case":"empty",
+                "exit_code":7, "stderr_bytes":8, "stdout_bytes":0, "errno":"PRIVATE",
+                "signal":{"private":1}, "stderr":"PRIVATE", "argv":["PRIVATE"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        test_diagnostics(dir),
+        json!({
+            "test_dir":true, "planned":false, "started":true, "tested":false, "uncertain":true,
+            "failure":{"stage":"probe", "category":"stderr_present", "case":"empty",
+                "exit_code":7, "stderr_bytes":8, "stdout_bytes":0, "errno":null, "signal":null}
+        })
+    );
+    fs::write(
+        dir.join("uncertain.json"),
+        br#"{"failure":{"stage":"PRIVATE","category":"PRIVATE","case":"PRIVATE"}}"#,
+    )
+    .unwrap();
+    let report = test_diagnostics(dir);
+    for key in ["stage", "category", "case"] {
+        assert_eq!(report["failure"][key], Value::Null);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn assert_receipt_stages(dir: &Path, receipt: &Value) {
     for field in ["planned_at", "started_at", "completed_at"] {
@@ -702,25 +799,29 @@ fn model_fixed_and_comment_run_isolated_build_and_test_once() {
         fixture.verification_refused("test-empty-sum", VERIFY, test_hash);
         fixture.approve_verification("test", VERIFY, test_hash);
         assert!(!dir.join("test").exists());
+        let test_dir = dir.join("test");
         let output = fixture
             .verification_command("test-empty-sum", VERIFY, test_hash)
             .output()
-            .unwrap();
+            .unwrap_or_else(|_| panic!("test launch failed: {}", test_diagnostics(&test_dir)));
         assert_eq!(
             output.status.code(),
             Some(if verdict == "passed" { 0 } else { 1 }),
-            "{output:?}"
+            "{}",
+            test_diagnostics(&test_dir)
         );
         if verdict == "passed" {
-            assert!(output.stderr.is_empty(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{}", test_diagnostics(&test_dir));
         } else {
-            assert_eq!(
-                String::from_utf8_lossy(&output.stderr).lines().next(),
-                Some("steerbox: fixed functional verification failed")
+            assert!(
+                String::from_utf8_lossy(&output.stderr).lines().next()
+                    == Some("steerbox: fixed functional verification failed"),
+                "{}",
+                test_diagnostics(&test_dir)
             );
         }
-        let tested: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let test_dir = dir.join("test");
+        let tested: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("invalid test result: {}", test_diagnostics(&test_dir)));
         assert_eq!(tested, read_receipt(&test_dir, "tested.json"));
         assert_receipt_stages(&test_dir, &tested);
         assert_eq!(tested["schema"], "empty-sum-v1:test-run:1");

@@ -2,11 +2,13 @@
 use super::{compiler, digest};
 use crate::audit_store::AuditParent;
 use crate::recovery_inspector::metadata_changed;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs::{self, File, Metadata};
-use std::io::{Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -23,14 +25,101 @@ const RESULTS: &str = include_str!("../../../scripts/check_empty_sum_results.sh"
 const ORACLE: &str = include_str!("../../../scripts/check_empty_sum_oracle.sh");
 const INPUT: &str = "--stdin";
 
-fn anonymous_file() -> Option<File> {
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    Root,
+    Tools,
+    ChecksArtifact,
+    ProbeArtifact,
+    Checks,
+    Results,
+    Probe,
+    Oracle,
+    Suite,
+    FinalRoot,
+    FinalChecksArtifact,
+    FinalProbeArtifact,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Category {
+    Io,
+    Missing,
+    InvalidMetadata,
+    MetadataChanged,
+    ToolUnverified,
+    Signal,
+    StdoutLimit,
+    StderrPresent,
+    OutputChanged,
+    UnexpectedExit,
+    InvalidLabel,
+}
+
+// Only fixed labels and numeric observations may cross into a durable receipt.
+#[derive(Debug, Serialize)]
+pub(super) struct Failure {
+    stage: Stage,
+    category: Category,
+    case: Option<&'static str>,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    errno: Option<i32>,
+    stdout_bytes: Option<u64>,
+    stderr_bytes: Option<u64>,
+}
+
+impl Failure {
+    fn new(stage: Stage, category: Category) -> Self {
+        Self {
+            stage,
+            category,
+            case: None,
+            exit_code: None,
+            signal: None,
+            errno: None,
+            stdout_bytes: None,
+            stderr_bytes: None,
+        }
+    }
+
+    fn io(stage: Stage, error: io::Error) -> Self {
+        let mut failure = Self::new(stage, Category::Io);
+        failure.errno = error.raw_os_error();
+        failure
+    }
+
+    fn observed(stage: Stage, category: Category, code: i32, bytes: usize) -> Self {
+        let mut failure = Self::new(stage, category);
+        failure.exit_code = Some(code);
+        failure.stdout_bytes = Some(bytes as u64);
+        failure.stderr_bytes = Some(0);
+        failure
+    }
+
+    fn for_case(mut self, case: &'static str) -> Self {
+        self.case = Some(case);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_missing_check_artifact() -> Self {
+        Self::new(Stage::ChecksArtifact, Category::Missing)
+    }
+}
+
+type ExecutionResult<T> = Result<T, Failure>;
+
+fn anonymous_file(stage: Stage) -> ExecutionResult<File> {
     // SAFETY: the name is static and NUL terminated. On success the returned
     // descriptor is new and owned exclusively by the File.
     let fd = unsafe { libc::memfd_create(c"empty-sum".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
-        return None;
+        return Err(Failure::io(stage, io::Error::last_os_error()));
     }
-    Some(unsafe { File::from_raw_fd(fd) })
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 fn limited() -> Command {
@@ -65,29 +154,58 @@ fn isolated(program: &Path, target: &str, args: &[&str]) -> Command {
 
 // Regular anonymous files enforce the same file-size limit as the calibration
 // redirects. Reject a full buffer too: its final write might have been short.
-fn capture(mut cmd: Command) -> Option<(i32, Vec<u8>)> {
-    let mut stdout = anonymous_file()?;
-    let stderr = anonymous_file()?;
-    let code = cmd
-        .stdout(stdout.try_clone().ok()?)
-        .stderr(stderr.try_clone().ok()?)
+fn capture(stage: Stage, mut cmd: Command) -> ExecutionResult<(i32, Vec<u8>)> {
+    let mut stdout = anonymous_file(stage)?;
+    let stderr = anonymous_file(stage)?;
+    let io = |error| Failure::io(stage, error);
+    let status = cmd
+        .stdout(stdout.try_clone().map_err(io)?)
+        .stderr(stderr.try_clone().map_err(io)?)
         .status()
-        .ok()?
-        .code()?;
-    let len = stdout.metadata().ok()?.len();
-    if len >= LIMIT || stderr.metadata().ok()?.len() != 0 {
-        return None;
+        .map_err(io)?;
+    // Observe the wrapper's actual status, never infer a signal from an exit code.
+    let out = stdout.metadata();
+    let err = stderr.metadata();
+    let failure = |category| Failure {
+        exit_code: status.code(),
+        signal: status.signal(),
+        stdout_bytes: out.as_ref().ok().map(Metadata::len),
+        stderr_bytes: err.as_ref().ok().map(Metadata::len),
+        ..Failure::new(stage, category)
+    };
+    let capture_io = |error: &io::Error| Failure {
+        errno: error.raw_os_error(),
+        ..failure(Category::Io)
+    };
+    let code = status.code().ok_or_else(|| failure(Category::Signal))?;
+    let len = out.as_ref().map_err(capture_io)?.len();
+    if len >= LIMIT {
+        return Err(failure(Category::StdoutLimit));
     }
-    stdout.rewind().ok()?;
+    if err.as_ref().map_err(capture_io)?.len() != 0 {
+        return Err(failure(Category::StderrPresent));
+    }
+    stdout.rewind().map_err(|error| capture_io(&error))?;
     let mut bytes = Vec::new();
-    stdout.take(LIMIT).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 == len).then_some((code, bytes))
+    stdout
+        .take(LIMIT)
+        .read_to_end(&mut bytes)
+        .map_err(|error| capture_io(&error))?;
+    if bytes.len() as u64 != len {
+        return Err(failure(Category::OutputChanged));
+    }
+    Ok((code, bytes))
 }
 
-fn check(script: &'static str, args: &[&str], bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut input = anonymous_file()?;
-    input.write_all(bytes).ok()?;
-    input.rewind().ok()?;
+fn check(
+    stage: Stage,
+    script: &'static str,
+    args: &[&str],
+    bytes: &[u8],
+) -> ExecutionResult<Vec<u8>> {
+    let mut input = anonymous_file(stage)?;
+    input.write_all(bytes).map_err(|e| Failure::io(stage, e))?;
+    input.rewind().map_err(|e| Failure::io(stage, e))?;
     let mut cmd = limited();
     cmd.stdin(input)
         .args([
@@ -99,15 +217,37 @@ fn check(script: &'static str, args: &[&str], bytes: &[u8]) -> Option<Vec<u8>> {
             "checker",
         ])
         .args(args);
-    let (code, output) = capture(cmd)?;
-    (code == 0).then_some(output)
+    let (code, output) = capture(stage, cmd)?;
+    if code != 0 {
+        return Err(Failure::observed(
+            stage,
+            Category::UnexpectedExit,
+            code,
+            output.len(),
+        ));
+    }
+    Ok(output)
 }
 
-fn artifact(path: &Path, owner: u32) -> Option<Metadata> {
-    let parent = AuditParent::open(path, false).ok()??;
-    let dir = parent.directory_metadata().ok()?;
-    let meta = parent.open_read_candidate().ok()??.metadata().ok()?;
-    (dir.uid() == owner
+fn verify_artifact(
+    stage: Stage,
+    path: &Path,
+    owner: u32,
+    pinned: &Metadata,
+) -> ExecutionResult<()> {
+    let io = |error| Failure::io(stage, error);
+    let missing = || Failure::new(stage, Category::Missing);
+    let parent = AuditParent::open(path, false)
+        .map_err(io)?
+        .ok_or_else(missing)?;
+    let dir = parent.directory_metadata().map_err(io)?;
+    let meta = parent
+        .open_read_candidate()
+        .map_err(io)?
+        .ok_or_else(missing)?
+        .metadata()
+        .map_err(io)?;
+    if !(dir.uid() == owner
         && dir.mode() & 0o7022 == 0
         && meta.is_file()
         && meta.uid() == owner
@@ -115,37 +255,73 @@ fn artifact(path: &Path, owner: u32) -> Option<Metadata> {
         && meta.mode() & 0o7022 == 0
         && meta.mode() & 0o100 != 0
         && (1..=33_554_432).contains(&meta.len()))
-    .then_some(meta)
+    {
+        return Err(Failure::new(stage, Category::InvalidMetadata));
+    }
+    if metadata_changed(pinned, &meta) {
+        return Err(Failure::new(stage, Category::MetadataChanged));
+    }
+    Ok(())
 }
 
 fn evaluate(
     exit: i32,
     transcript: &[u8],
-    mut probe: impl FnMut(&[&str]) -> Option<(i32, Vec<u8>)>,
-) -> Option<Value> {
+    mut probe: impl FnMut(&[&str]) -> ExecutionResult<(i32, Vec<u8>)>,
+) -> ExecutionResult<Value> {
     let (observed, verdict) = match exit {
         0 => ("fixed", "passed"),
         101 => ("defect", "failed"),
-        _ => return None,
+        _ => {
+            return Err(Failure::observed(
+                Stage::Checks,
+                Category::UnexpectedExit,
+                exit,
+                transcript.len(),
+            ))
+        }
     };
-    check(RESULTS, &[observed, &exit.to_string(), INPUT], transcript)?;
+    check(
+        Stage::Results,
+        RESULTS,
+        &[observed, &exit.to_string(), INPUT],
+        transcript,
+    )?;
 
     let mut rows = String::new();
     let mut probes = Vec::new();
     for (name, args) in CASES {
-        let (code, bytes) = probe(args)?;
+        let (code, bytes) = probe(args).map_err(|failure| failure.for_case(name))?;
         let expected_exit = if exit == 101 && name == "empty" {
             42
         } else {
             0
         };
         if code != expected_exit {
-            return None;
+            return Err(Failure::observed(
+                Stage::Probe,
+                Category::UnexpectedExit,
+                code,
+                bytes.len(),
+            )
+            .for_case(name));
         }
-        let outcome = check(ORACLE, &[name, &code.to_string(), INPUT], &bytes)?;
-        let label = std::str::from_utf8(&outcome).ok()?.trim_end_matches('\n');
+        let outcome = check(
+            Stage::Oracle,
+            ORACLE,
+            &[name, &code.to_string(), INPUT],
+            &bytes,
+        )
+        .map_err(|failure| failure.for_case(name))?;
+        let invalid_label = || {
+            Failure::observed(Stage::Oracle, Category::InvalidLabel, 0, outcome.len())
+                .for_case(name)
+        };
+        let label = std::str::from_utf8(&outcome)
+            .map_err(|_| invalid_label())?
+            .trim_end_matches('\n');
         if label.is_empty() || label.contains(char::is_whitespace) {
-            return None;
+            return Err(invalid_label());
         }
         rows.push_str(&format!(
             "{name} exit={code} verdict={label} argv={}\n",
@@ -155,8 +331,13 @@ fn evaluate(
             "case": name, "exit": code, "argv": args, "stdout_sha256": digest(&bytes),
         }));
     }
-    check(ORACLE, &["--suite", observed, INPUT], rows.as_bytes())?;
-    Some(json!({
+    check(
+        Stage::Suite,
+        ORACLE,
+        &["--suite", observed, INPUT],
+        rows.as_bytes(),
+    )?;
+    Ok(json!({
         "verdict": verdict,
         "test_exit": exit,
         "transcript_sha256": digest(transcript),
@@ -167,39 +348,41 @@ fn evaluate(
 
 /// The caller verifies the approved artifact hashes before handing off this
 /// exclusive directory. Any missing or contradictory observation is inconclusive.
-pub(super) fn execute(dir: &Path, verified: &[Metadata; 2]) -> Option<Value> {
+pub(super) fn execute(dir: &Path, verified: &[Metadata; 2]) -> ExecutionResult<Value> {
     if !dir.is_absolute() {
-        return None;
+        return Err(Failure::new(Stage::Root, Category::InvalidMetadata));
     }
-    let root = fs::symlink_metadata(dir).ok()?;
+    let root = fs::symlink_metadata(dir).map_err(|e| Failure::io(Stage::Root, e))?;
     // SAFETY: geteuid takes no arguments and cannot fail.
     let owner = unsafe { libc::geteuid() };
     if !root.is_dir() || root.uid() != owner || root.mode() & 0o7777 != 0o700 {
-        return None;
+        return Err(Failure::new(Stage::Root, Category::InvalidMetadata));
     }
     let checks = dir.join("checks/program");
     let probe = dir.join("probe/program");
     let [first, second] = verified;
-    if !compiler::tools_match()
-        || metadata_changed(first, &artifact(&checks, owner)?)
-        || metadata_changed(second, &artifact(&probe, owner)?)
-    {
-        return None;
+    if !compiler::tools_match() {
+        return Err(Failure::new(Stage::Tools, Category::ToolUnverified));
     }
-    let (exit, transcript) = capture(isolated(&checks, "/out/checks", &["--test-threads=1"]))?;
+    verify_artifact(Stage::ChecksArtifact, &checks, owner, first)?;
+    verify_artifact(Stage::ProbeArtifact, &probe, owner, second)?;
+    let (exit, transcript) = capture(
+        Stage::Checks,
+        isolated(&checks, "/out/checks", &["--test-threads=1"]),
+    )?;
     let result = evaluate(exit, &transcript, |args| {
-        if metadata_changed(second, &artifact(&probe, owner)?) {
-            return None;
-        }
-        capture(isolated(&probe, "/out/probe", args))
+        verify_artifact(Stage::ProbeArtifact, &probe, owner, second)?;
+        capture(Stage::Probe, isolated(&probe, "/out/probe", args))
     })?;
-    if metadata_changed(&root, &fs::symlink_metadata(dir).ok()?)
-        || metadata_changed(first, &artifact(&checks, owner)?)
-        || metadata_changed(second, &artifact(&probe, owner)?)
-    {
-        return None;
+    if metadata_changed(
+        &root,
+        &fs::symlink_metadata(dir).map_err(|e| Failure::io(Stage::FinalRoot, e))?,
+    ) {
+        return Err(Failure::new(Stage::FinalRoot, Category::MetadataChanged));
     }
-    Some(result)
+    verify_artifact(Stage::FinalChecksArtifact, &checks, owner, first)?;
+    verify_artifact(Stage::FinalProbeArtifact, &probe, owner, second)?;
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -207,19 +390,137 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capture_diagnostics_record_status_and_lengths_without_output_contents() {
+        let mut command = Command::new("/usr/bin/bash");
+        command.env_clear().args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            "printf 'SYNTHETIC_STDOUT'; printf 'SYNTHETIC_STDERR' >&2; exit 7",
+        ]);
+        let failure = capture(Stage::Checks, command).unwrap_err();
+        assert_eq!(
+            json!(failure),
+            json!({
+                "stage":"checks", "category":"stderr_present", "case":null,
+                "exit_code":7, "signal":null, "errno":null,
+                "stdout_bytes":16, "stderr_bytes":16,
+            })
+        );
+    }
+
+    #[test]
+    fn capture_reports_signals_spawn_errno_and_full_buffers() {
+        let mut command = Command::new("/usr/bin/bash");
+        command
+            .env_clear()
+            .args(["--noprofile", "--norc", "-c", "kill -KILL $$"]);
+        let failure = capture(Stage::Probe, command)
+            .unwrap_err()
+            .for_case("empty");
+        assert_eq!(
+            json!(failure),
+            json!({
+                "stage":"probe", "category":"signal", "case":"empty",
+                "exit_code":null, "signal":libc::SIGKILL, "errno":null,
+                "stdout_bytes":0, "stderr_bytes":0,
+            })
+        );
+
+        let mut missing = Command::new("/dev/null/not-a-command");
+        missing.env_clear();
+        let failure = capture(Stage::Checks, missing).unwrap_err();
+        assert_eq!(
+            json!(failure),
+            json!({
+                "stage":"checks", "category":"io", "case":null,
+                "exit_code":null, "signal":null, "errno":libc::ENOTDIR,
+                "stdout_bytes":null, "stderr_bytes":null,
+            })
+        );
+
+        let mut command = Command::new("/usr/bin/bash");
+        command
+            .env_clear()
+            .args(["--noprofile", "--norc", "-c", "printf '%65536s' ''"]);
+        let failure = capture(Stage::Results, command).unwrap_err();
+        assert_eq!(
+            json!(failure),
+            json!({
+                "stage":"results", "category":"stdout_limit", "case":null,
+                "exit_code":0, "signal":null, "errno":null,
+                "stdout_bytes":LIMIT, "stderr_bytes":0,
+            })
+        );
+    }
+
+    #[test]
+    fn checker_exit_and_io_messages_remain_metadata_only() {
+        let failure = check(Stage::Oracle, "exit 9", &[], b"SYNTHETIC_INPUT")
+            .unwrap_err()
+            .for_case("singleton");
+        assert_eq!(
+            json!(failure),
+            json!({
+                "stage":"oracle", "category":"unexpected_exit", "case":"singleton",
+                "exit_code":9, "signal":null, "errno":null,
+                "stdout_bytes":0, "stderr_bytes":0,
+            })
+        );
+        assert_eq!(
+            json!(Failure::io(
+                Stage::Root,
+                io::Error::other("PRIVATE /path argv env body")
+            )),
+            json!({
+                "stage":"root", "category":"io", "case":null,
+                "exit_code":null, "signal":null, "errno":null,
+                "stdout_bytes":null, "stderr_bytes":null,
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_artifacts_and_relative_roots_never_reach_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("program");
+        fs::write(&path, b"synthetic").unwrap();
+        let pinned = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            json!(
+                verify_artifact(Stage::ChecksArtifact, &path, pinned.uid(), &pinned).unwrap_err()
+            )["category"],
+            "invalid_metadata"
+        );
+        let failure = execute(Path::new("relative"), &[pinned.clone(), pinned]).unwrap_err();
+        assert_eq!(json!(failure)["stage"], "root");
+    }
+
+    #[test]
+    fn missing_artifact_has_stable_metadata_only_diagnostic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing-program");
+        let pinned = fs::metadata(tmp.path()).unwrap();
+        let failure =
+            verify_artifact(Stage::ChecksArtifact, &missing, pinned.uid(), &pinned).unwrap_err();
+        assert_eq!(json!(failure)["stage"], "checks_artifact");
+        assert_eq!(json!(failure)["category"], "missing");
+    }
+
+    #[test]
     fn ambiguous_libtest_results_never_start_probes() {
         for exit in [0, 101, 124, 137] {
             assert!(evaluate(exit, b"test result: ok. 5 passed\n", |_| {
                 panic!("invalid transcript reached a probe")
             })
-            .is_none());
+            .is_err());
         }
     }
 
     #[test]
     fn oracle_checks_raw_bytes_and_the_empty_panic_boundary() {
         let verify = |name: &str, code: &str, bytes: &[u8]| {
-            check(ORACLE, &[name, code, INPUT], bytes).is_some()
+            check(Stage::Oracle, ORACLE, &[name, code, INPUT], bytes).is_ok()
         };
         assert!(verify("empty", "0", b"0\n"));
         assert!(verify("empty", "42", b""));
