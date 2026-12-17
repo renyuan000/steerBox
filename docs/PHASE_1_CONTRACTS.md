@@ -292,6 +292,10 @@ TaskRun:
   finished_at?
 ~~~
 
+`Task.task_type` 保存任务分类字符串并保留调用方指定的自定义值。旧快照缺少该字段时读取为
+`unspecified`，不根据标题或历史事件推测分类。现有 `Task::new` 同样使用该中性值，
+序列化会显式写出字段。本次兼容扩展保留 schema 1，不改变 Task 状态迁移、权限或路由行为。
+
 `Task.domain_state` 使用本文件第五节的状态机。`TaskRun.status` 只描述该次执行 lineage 的摘要，不能替代 Task 的领域状态。Phase 1 可以让 `worker_id`、`workspace_ref`、`required_artifact_refs` 和 `blocking_issue_refs` 为空，但必须保留字段位置；不得落盘 secret、API key、token 或认证响应。
 
 ### 3. TaskRun 与 Attempt 规则

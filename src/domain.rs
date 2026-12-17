@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+pub mod project;
+
 fn now() -> String {
     let timestamp: DateTime<Utc> = Utc::now();
     timestamp.to_rfc3339()
@@ -1364,6 +1366,8 @@ pub struct Task {
     pub project_id: String,
     pub goal_id: String,
     pub title: String,
+    #[serde(default = "unspecified_task_type")]
+    pub task_type: String,
     pub schema_version: u32,
     pub object_version: u64,
     pub domain_state: TaskState,
@@ -1384,6 +1388,10 @@ pub struct Task {
     pub owner: Option<String>,
 }
 
+fn unspecified_task_type() -> String {
+    "unspecified".to_owned()
+}
+
 impl Task {
     pub fn new(
         task_id: impl Into<String>,
@@ -1398,6 +1406,7 @@ impl Task {
             project_id: project_id.into(),
             goal_id: goal_id.into(),
             title: title.into(),
+            task_type: unspecified_task_type(),
             schema_version: 1,
             object_version: 1,
             domain_state: TaskState::Backlog,

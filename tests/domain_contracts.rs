@@ -542,6 +542,33 @@ fn task_snapshot_preserves_attempt_boundary_and_legacy_evidence_cannot_prove_suc
 }
 
 #[test]
+fn task_type_round_trips_and_legacy_snapshots_receive_only_neutral_unspecified_value() {
+    let mut task = Task::new("task-type", "project-1", "goal-1", "Typed task");
+    assert_eq!(task.task_type, "unspecified");
+
+    task.task_type = "vendor:custom-analysis".into();
+    let encoded = serde_json::to_value(&task).unwrap();
+    assert_eq!(encoded["task_type"], "vendor:custom-analysis");
+    let restored: Task = serde_json::from_value(encoded).unwrap();
+    assert_eq!(restored, task);
+
+    let mut legacy = serde_json::to_value(Task::new(
+        "task-legacy-type",
+        "project-1",
+        "goal-1",
+        "Legacy task",
+    ))
+    .unwrap();
+    legacy.as_object_mut().unwrap().remove("task_type");
+    let restored: Task = serde_json::from_value(legacy).unwrap();
+    assert_eq!(restored.task_type, "unspecified");
+    assert_eq!(
+        serde_json::to_value(restored).unwrap()["task_type"],
+        "unspecified"
+    );
+}
+
+#[test]
 fn queued_task_signals_do_not_count_toward_the_running_attempt() {
     use steerbox::domain::{SuccessRequirement::*, TaskTransitionError};
     use TaskState::{Queued, Ready, Running, Succeeded, Verifying};

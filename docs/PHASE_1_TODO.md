@@ -148,11 +148,11 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 
 ### P0. 开工前整理
 
-- [ ] 阅读并确认 PHASE_1_CONTRACTS.md 是 schema、event、state 和 projection 的 Phase 1 规范源
-- [ ] 确认当前文档变更已提交或明确保留在工作区
-- [ ] 确认第一阶段只按 `PHASE_1_IMPLEMENTATION_SCOPE.md` 和 `PHASE_1_DESIGN.md` 开发
-- [ ] 确认第一阶段不创建持续运维、安全评估与漏洞研究、安全运营的完整闭环
-- [ ] 确认运行数据目录不会污染源码提交
+- [x] 阅读并确认 PHASE_1_CONTRACTS.md 是 schema、event、state 和 projection 的 Phase 1 规范源（Contracts 明确其规范契约定位；Design 与 Implementation Scope 均明确对象字段和实现规则以其为准）
+- [x] 确认当前文档变更已提交或明确保留在工作区（2026-12-17 核对：本次仅纳入 Phase 1 契约、清单和交付记录；既有路线图、提示与检查点策略改动和未跟踪的研究文档明确保留在工作区）
+- [x] 确认第一阶段按 `PHASE_1_IMPLEMENTATION_SCOPE.md`、`PHASE_1_DESIGN.md` 开发，并以 Contracts 作为对象与状态规则规范源（Scope 和 Design 均明确该优先级）
+- [x] 确认第一阶段不创建持续运维、安全评估与漏洞研究、安全运营的完整闭环（Contracts、Scope 和 Design 均列为非目标）
+- [x] 确认运行数据目录不会污染源码提交（runtime data root 限定在仓库外 `/temp/steerbox`；仓库内 `.steerbox/` 与 `/target/` 均由 `.gitignore` 忽略，当前 `.steerbox` 无跟踪文件）
 
 验收：
 
@@ -176,7 +176,7 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 ### P2. Core Schema
 
 - [x] 定义 EventEnvelope、event_id、sequence_no、correlation_id 和 causation_id
-- [ ] 定义 Portfolio、Project、Task 和 TaskDependency
+- [x] 定义 Portfolio、Project、Task 和 TaskDependency（[项目契约](../src/domain/project.rs) 校验父子关系和任务端点，Task 补齐 `task_type`，旧快照缺字段时读取为 `unspecified`。已逐字段核对并通过领域及项目专项；不代表跨项目调度和持久化已完成）
 - [x] 定义 TaskRun／Attempt 的最小领域 schema、父关系和跨 Attempt 总预算校验（初始 Attempt、routed fixture/model-adapter 与 resolved-provider local contract fallback 的子 Attempt、父链、累计预算与事件证据已接入 controller；retry/resume/fork、resolved-provider fallback 的生产接线与 live 验收、持久化恢复和完整依赖投影仍待完成）
 - [x] 定义 Task 状态及合法迁移表
 - [x] 定义最小 BoardProjection / BoardTaskCard
@@ -504,8 +504,10 @@ Project、Loop、TaskRun、Attempt、模型调用、完成事件、授权引用�
 [只读复验](../README.md#只读复验已发布的源码) 核对选定发布的事件、已消费审批和当前字节，不计入功能测试通过。
 [固定样例](PHASE_1_VALIDATION_PLAN.md#产品内固定测试) 已接入独立构建和测试审批、数值核对及异常防重放。
 另已接通已验证模型提案来源的固定构建和测试审批，合成来源的参考修复通过独立测试，注释版保持功能失败；
-构建意图绑定来源身份和原始清单，人工路径兼容。当前仍只接受两份固定候选及校准环境，
-未证明通用源码任务或真实模型自主交付。
+构建意图绑定来源身份和原始清单，人工路径兼容。已验证模型来源的其它候选可使用 build:4，
+本地构建器回读实际产物，独立测试审批绑定回执及程序摘要；人工路径仍只接受两份校准候选。
+历史验证及后续间歇性失败见[交付记录](PHASE_1_DELIVERY_STATUS.md)。仍限定固定接口、检查器、探针及校准环境，
+未证明真实模型自主交付、修前复现或失败反馈修正。编译诊断尚未进入修正流程。
 
 - [x] 本地预览和一次性批准单文件补丁，写后核对完整字节，见[专项验证](PHASE_1_VALIDATION_PLAN.md#受控源码发布与对账)。
 - [x] 发布审批与执行从本地事件日志及私有提案重核来源身份，并绑定 TaskRun、Attempt、完成事件和决策摘要；合成回归覆盖缺证、错配、漂移、失败后重试和重放拒绝。事件日志协作锁不抵御同 UID 绕锁改写；真实中转上游身份仍不可证明。

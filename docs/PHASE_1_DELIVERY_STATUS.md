@@ -1,5 +1,18 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-17 项目与任务依赖契约复核
+
+从 `1f41bfc` 加本批暂存的领域对象、测试与契约导出隔离快照，执行
+`cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test domain_contracts --test project_contracts`，
+27 + 7 项通过，格式检查通过。覆盖 Portfolio 成员一致性、跨项目和缺失端点拒绝、五种依赖类型、
+自定义 Task 分类与旧快照。预算内部结构仍为不透明值，此项不验收预算执行、持久化或调度。
+
+此前工作树全量 `--tests --no-fail-fast` 复跑退出 101：库测试 288 通过、1 失败，
+`missing_source_binding_on_one_publication_event_is_rejected` 在构造发布样例时停止，
+尚未执行目标断言。该项单独复跑通过。另一次 `model_fixed_and_comment_run_isolated_build_and_test_once`
+出现固定测试不可用，后续单项和本次全量中的 CLI 目标通过。两处根因均未确认；
+下文较早的全量通过记录不代表当前已消除波动。
+
 ## 2026-12-17 模型来源固定构建与独立功能测试
 
 已验证模型来源的 `apply-source-set` 发布可进入固定构建和独立测试审批。校准候选使用
