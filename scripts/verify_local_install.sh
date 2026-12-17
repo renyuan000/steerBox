@@ -730,11 +730,46 @@ if [[ $calibrate == true ]]; then
         fi
         bash "$repo/scripts/check_empty_sum_oracle.sh" --suite "$expected" "$tmp/$label.rows" ||
             fail 'sum external result mismatch'
-        [[ $label != original ]] || continue
+        if [[ $label == original ]]; then
+            baseline_report=$report
+            continue
+        fi
+        if [[ $label == fixed ]]; then fixed_report=$report; fi
         jq -es --arg run "task-$label" --arg ref "sha256:$report" --arg outcome "$outcome" '
             length == 2 and ([.[] | select(.task_run_ids[-1] == $run) | [.evidence_ref,.outcome]] == [[$ref,$outcome]])
         ' "$sum_manifest" >/dev/null || fail 'sum delivery does not match test report'
     done
+    # Pair only the original failure and the published repair, never the
+    # comment control. Pair metadata is separate from the delivery manifest.
+    fixed_suite=$(sha256sum <"$tmp/fixed.rows")
+    awk '/^empty_sum_pair=/ {print substr($0, length("empty_sum_pair=")+1)}' "$sum_log" |
+        jq -es --rawfile before "$tmp/original.evidence" --rawfile after "$tmp/fixed.evidence" \
+            --arg baseline "$baseline_report" --arg fixed "$fixed_report" --arg suite "sha256:${fixed_suite%% *}" '
+            def digest: type == "string" and test("^sha256:[0-9a-f]{64}\\z");
+            def hex: type == "string" and test("^[0-9a-f]{64}\\z");
+            def fields: split(" ") | map(split("=") | select(length == 2) | {(.[0]): .[1]}) | add;
+            def header($case):
+                startswith("empty_sum_external_v1 case=" + $case + " ")
+                and (split(" ") | length == 10)
+                and (fields | .case == $case and (.project | type == "string" and length > 0)
+                    and (.workspace | digest) and all(.source,.interface,.checks,.probe,.oracle,.results; hex));
+            ($before | split("\n")) as $a | ($after | split("\n")) as $b
+            | ($a[0] | fields) as $old | ($b[0] | fields) as $new
+            | ($b[2] | fromjson) as $pub
+            | length == 1 and ($a | length == 8) and ($b | length == 9)
+            and ($a[0] | header("original")) and ($b[0] | header("fixed"))
+            and ($old | del(.case,.source)) == ($new | del(.case,.source)) and $old.source != $new.source
+            and ($a[1] | fields | .test_exit == "101") and ($b[1] | fields | .test_exit == "0")
+            and $pub[:3] == ["loop-fixed","task-fixed","loop-fixed:attempt:1"]
+            and ($pub[3] | type == "string" and length > 0)
+            and ($pub[4] | type == "number" and . > 0 and . == floor)
+            and $pub[5:] == [$old.workspace,"src/totals.rs","sha256:" + $old.source,"sha256:" + $new.source]
+            and (.[0] | .fixture == "empty-sum-v1" and .project == $old.project and .workspace == $old.workspace
+                and .publication == $pub and .baseline_external == $baseline and .fixed_external == $fixed
+                and .test_exit == 0 and .suite == $suite and (.transcript | digest)
+                and (.built | digest) and (.tested | digest) and .built != .tested)
+        ' >/dev/null || fail 'empty-sum baseline and independent retest do not match'
+    printf 'empty_sum_pair_verified=passed baseline=external retest=product input=synthetic\n'
     sum_test=reconcile::bills::installed_empty_sum_delivery_cost
     sum_test_log="$tmp/installed-sum-delivery.out"
     isolated_cargo test --offline --locked --jobs 2 --manifest-path "$repo/Cargo.toml" --test task_usage_cli \

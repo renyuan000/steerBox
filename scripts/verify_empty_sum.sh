@@ -38,7 +38,23 @@ verify_inputs() {
        $(digest "$1/src/totals.rs") == "$2" ]] || fail input_version
 }
 
+# Match workspace_read::workspace_root_hash, including the directory identity.
+workspace_hash() {
+    local root device inode bytes hash i
+    root=$(realpath -e -- "$1") || return 1
+    device=$(stat -c %d -- "$root") || return 1
+    inode=$(stat -c %i -- "$root") || return 1
+    printf -v bytes '%016x%016x' "$device" "$inode"
+    hash=$({
+        printf 'steerbox:workspace:v1\0'
+        for ((i=0; i<32; i+=2)); do printf '%b' "\\x${bytes:i:2}"; done
+        printf '%s' "$root"
+    } | sha256sum) || return 1
+    printf 'sha256:%s' "${hash%% *}"
+}
+
 verify_inputs "$fixture" "$original"
+results_version=$(digest "$scripts/check_empty_sum_results.sh") || fail evaluator_version
 [[ $(digest "$scripts/empty_sum_probe.rs") == "$probe" &&
    $(digest "$scripts/check_empty_sum_oracle.sh") == "$oracle" ]] || fail evaluator_version
 [[ $(digest /usr/bin/rustc) == 30f44b1c46d23f193558f3b7e31f2ac1cead33c076f72d9dc6efcb2800d2d327 ]] || fail rustc
@@ -126,6 +142,7 @@ verify_preflight() {
 
     jq -e --slurpfile receipt "$tmp/$label.receipt" --slurpfile events "$runtime/.steerbox/events.jsonl" \
         --arg hash "sha256:${hash%% *}" --arg project "${runtime##*/}" --arg key "$label" \
+        --arg workspace "$(workspace_hash "$run")" \
         --arg before "sha256:$original" --arg after "sha256:$expected" \
         --arg interface "sha256:$interface" --arg checks "sha256:$checks" \
         --arg calibration "sha256:$calibration" --arg publication "sha256:$publication" \
@@ -136,7 +153,7 @@ verify_preflight() {
         | ($events | map(select(.event_type == "source_bytes_verified"
             and .event_id == $r.verification_event_id and .sequence_no == $r.verification_sequence))) as $verified
         | $verified[0].payload.workspace_root_hash as $root
-        | ($verified | length == 1) and ($root | digest)
+        | ($verified | length == 1) and ($root | digest) and $root == $workspace
         and .status == "ready_for_approval" and .isolation == "not_checked"
         and .build_authorized == false and .tests_authorized == false
         and .build_run == false and .tests_run == false
@@ -461,6 +478,48 @@ verify_product_test() {
     verify_inputs "$run" "$source"
 }
 
+# The baseline has no product publication. Link its external report to the
+# independent product retest only after all publication and approval checks.
+report_pair() {
+    local dir=$1 root built tested
+    root=$(workspace_hash "$tmp/fixed") || fail pair_workspace
+    built=$(digest "$dir/built.json") || fail pair_build
+    tested=$(digest "$dir/test/tested.json") || fail pair_test
+    [[ $root == "$baseline_root" &&
+       $(digest "$tmp/original-out/evidence") == "$baseline_report" &&
+       $(digest "$tmp/fixed-out/evidence") == "$fixed_report" &&
+       $(digest "$dir/checks.rs") == "$checks" && $(digest "$dir/lib.rs") == "$interface" &&
+       $(digest "$dir/probe.rs") == "$probe" && $(digest "$dir/totals.rs") == "$fixed" ]] ||
+        fail pair_binding
+    jq -esc --arg root "$root" --arg project "${runtime##*/}" \
+        --arg before "$baseline_report" --arg after "$fixed_report" \
+        --arg built "sha256:$built" --arg tested "sha256:$tested" \
+        --arg checks "sha256:$checks" --arg interface "sha256:$interface" \
+        --arg probe "sha256:$probe" --arg oracle "sha256:$oracle" --arg results "sha256:$results_version" \
+        --slurpfile build "$dir/built.json" --slurpfile publication "$tmp/fixed.receipt" '
+        .[0] as $test | $build[0].build_intent as $source | $publication[0] as $pub
+        | select(length == 1 and ($build | length == 1) and ($publication | length == 1)
+            and $source.project_id == $project and $source.workspace_root_hash == $root
+            and $source.verification_event_id == $pub.verification_event_id
+            and $source.verification_sequence == $pub.verification_sequence
+            and $source.before_sha256 == $pub.before_sha256 and $source.after_sha256 == $pub.after_sha256
+            and $source.fixed_inputs == {"checks.rs":$checks, "src/lib.rs":$interface}
+            and $source.recipe.probe == $probe and $source.recipe.oracle == $oracle
+            and $source.recipe.results == $results
+            and $test.test_intent.built_sha256 == $built
+            and $test.test_intent.build_intent_sha256 == $build[0].build_intent_sha256
+            and $test.status == "tested" and $test.verdict == "passed" and $test.test_exit == 0)
+        | {fixture:"empty-sum-v1", project:$project, workspace:$root,
+           baseline_external:$before, fixed_external:$after,
+           publication:[$source.loop_run_id,$source.task_run_id,$source.attempt_id,
+                        $source.verification_event_id,$source.verification_sequence,
+                        $root,$source.path,$source.before_sha256,$source.after_sha256],
+           built:$built, tested:$tested, test_exit:$test.test_exit,
+           suite:$test.result.suite_sha256, transcript:$test.result.transcript_sha256}
+        | "empty_sum_pair=" + tojson
+    ' -r "$dir/test/tested.json" || fail pair_receipts
+}
+
 verify_build_approvals() {
     local label=fixed run=$tmp/fixed config=$runtime/config.json
     local ledger=$runtime/.steerbox/approvals.jsonl events=$runtime/.steerbox/events.jsonl
@@ -553,15 +612,27 @@ verify_build_approvals() {
     [[ $(digest "$events") == "$events_hash" &&
        $(product_snapshot "$build_dir" "$comment_dir") == "$snapshot" ]] || fail product_build_history
     verify_inputs "$tmp/fixed" "$fixed"
+    report_pair "$build_dir"
     printf 'empty_sum_product_test=passed input=synthetic tests_run=true fixed_test_exit=0 comment_test_exit=101 replay=rejected\n'
 }
 
 run_case() {
     local label=$1 expected=$2 mode=$3 run=$tmp/$1 output=$tmp/$1-out rc=0 artifact observed
-    local probe_artifact transcript report
-    mkdir -p "$run/src" "$output"
-    cp -- "$fixture/checks.rs" "$run/"
-    cp -- "$fixture/src/lib.rs" "$fixture/src/totals.rs" "$run/src/"
+    local probe_artifact transcript report root
+    # Publish the repair in the exact tree that reproduced the defect. Never
+    # reuse its build directory; the comment-only control has its own tree.
+    if [[ $label == original ]]; then run=$tmp/fixed; fi
+    mkdir "$output"
+    if [[ $label != fixed ]]; then
+        mkdir -p "$run/src"
+        cp -- "$fixture/checks.rs" "$run/"
+        cp -- "$fixture/src/lib.rs" "$fixture/src/totals.rs" "$run/src/"
+    fi
+    root=$(workspace_hash "$run") || fail workspace
+    if [[ $label == fixed ]]; then
+        [[ $root == "$baseline_root" && $(digest "$tmp/original-out/evidence") == "$baseline_report" ]] ||
+            fail baseline_binding
+    fi
     verify_inputs "$run" "$original"
     if [[ $label != original ]]; then
         cli dev apply-source "$runtime/config.json" "$label" "$run" src/totals.rs \
@@ -585,11 +656,12 @@ run_case() {
         101) observed=defect ;;
         *) fail test_execution ;;
     esac
+    [[ $(digest "$scripts/check_empty_sum_results.sh") == "$results_version" ]] || fail evaluator_version
     bash "$scripts/check_empty_sum_results.sh" "$observed" "$rc" "$tmp/results" >"$tmp/outcomes" ||
         fail test_evidence evidence_invalid
     transcript=$(digest "$tmp/results") || fail report
-    printf 'empty_sum_external_v1 case=%s project=%s source=%s interface=%s checks=%s probe=%s oracle=%s\n' \
-        "$label" "${runtime##*/}" "$expected" "$interface" "$checks" "$probe" "$oracle" >"$output/evidence"
+    printf 'empty_sum_external_v1 case=%s project=%s source=%s interface=%s checks=%s probe=%s oracle=%s results=%s workspace=%s\n' \
+        "$label" "${runtime##*/}" "$expected" "$interface" "$checks" "$probe" "$oracle" "$results_version" "$root" >"$output/evidence"
     printf 'artifact=%s probe_artifact=%s test_exit=%s transcript=%s\n' \
         "$artifact" "$probe_artifact" "$rc" "$transcript" >>"$output/evidence"
     if [[ $label != original ]]; then
@@ -608,12 +680,19 @@ run_case() {
     bash "$tmp/oracle.sh" --suite "$observed" "$output/rows" || fail inconsistent_verdict evidence_invalid
     cat "$output/rows" >>"$output/evidence"
     verify_inputs "$run" "$expected"
+    [[ $(workspace_hash "$run") == "$root" ]] || fail workspace
     report=$(digest "$output/evidence") || fail report
     awk -v key="$label" '{print "evidence=" key " " $0}' "$output/evidence"
     printf 'case=%s source=%s artifact=%s build_exit=0 test_exit=%d observed=%s report=%s ' \
         "$label" "$expected" "$artifact" "$rc" "$observed" "$report"
     paste -sd ' ' "$tmp/outcomes"
     [[ $observed == "$mode" ]] || fail test_expectation failed
+    if [[ $label == original ]]; then
+        baseline_root=$root
+        baseline_report=$report
+    elif [[ $label == fixed ]]; then
+        fixed_report=$report
+    fi
     if [[ $label != original ]]; then
         # Price the external test verdict, never the successful publication receipt.
         jq -ec --arg run "task-$label" --arg attempt "loop-$label:attempt:1" \
