@@ -26,6 +26,11 @@ EventLog 定义为 append-only JSONL。该 SQLite 与 JSON 架构差异尚无已
 构建提示 Cargo.lock 中若干锁定包已 yanked，但离线锁定构建成功。此验收不联网、不调用收费模型，
 不能替代真实中转成功调用、模型驱动开发任务或完整 P1–P4 联合验收。
 
+随后用刚构建的当前仓库二进制执行 `config check-credential`，目标为
+`/temp/steerbox/llm-check-20261123/config.json` 中的 `deepseek-v4.1-flash-1017`；
+输出 `{"credential":"missing","network_used":false}`，退出码 1。命令不显示配置正文或凭据，
+未构造 provider transport、未联网。收费模型验收因此没有发起，本地配置文件虽存在但当前无可解析凭据。
+
 ## 2026-12-17 固定测试诊断与当前全量复验
 
 固定测试执行器现在把阶段、失败类别、退出码/信号、errno 和输出字节数写入不确定回执，

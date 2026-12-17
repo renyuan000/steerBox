@@ -6,6 +6,10 @@
 导出至 `/tmp` 后离线构建隔离安装版。退出码 0，最终输出 `local_install=passed`；覆盖项目 init/setup 防覆盖、
 profile 导入与重复导入、synthetic credential ready/missing 离线检查、provider 预检、发送前 cancel 零调用、
 bounded Markdown、源码提案和已授权草稿测试。该结果不调用真实 provider，不是 P1–P4 联合验收通过证据。
+同一轮随后运行 `cargo run --locked --offline --quiet -- config check-credential
+/temp/steerbox/llm-check-20261123/config.json deepseek-v4.1-flash-1017`，退出码 1，
+输出 `{"credential":"missing","network_used":false}`。未显示配置正文或凭据，且无网络调用；
+因此未发起收费 provider 请求。
 
 ## 2026-12-16 离线凭据诊断
 
