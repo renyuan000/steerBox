@@ -1,5 +1,13 @@
 # Phase 1 Validation Plan
 
+## 2026-12-17 安装版工具发现
+
+用本轮工作区的 `bash scripts/verify_local_install.sh --committed` 验证提交 `21c81e9` 的二进制和模板。
+脚本在初始化前检查 `tool search rg_fixed` 的无副作用标记与 `tool search edit_markdown`
+的写入标记，确认 `tool recipe shell-safe-quoting` 返回 v1 指南且不授权执行，搜索 shell 无匹配。
+新增断言均通过，脚本最终输出 `local_install=passed`，退出 0。安装脚本本身未包含在该次归档变更中。
+四种控制模式的 PolicyGate 拒绝另由 `tests/tool_policy.rs` 覆盖。
+
 ## 2026-12-17 Reflection 摘要只读查询
 
 ```sh

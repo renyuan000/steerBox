@@ -120,6 +120,23 @@ cli() {
     env -i HOME="$tmp/home" "$binary" "$@"
 }
 
+# Check installed tool discovery before initializing any project or credentials.
+cli tool search rg_fixed >"$tmp/tool-search.out"
+grep -Eq '^rg_fixed .*side_effect_class=none risk_level=Low$' "$tmp/tool-search.out" ||
+    fail 'installed fixed search metadata unavailable'
+cli tool search edit_markdown >"$tmp/tool-edit.out"
+grep -Eq '^edit_markdown .*side_effect_class=workspace_write risk_level=Medium$' "$tmp/tool-edit.out" ||
+    fail 'installed Markdown side effect metadata unavailable'
+cli tool recipe shell-safe-quoting >"$tmp/tool-recipe.json"
+jq -es '
+    length == 1 and (.[0] | .recipe_id == "shell-safe-quoting" and .version == 1
+        and .scope == "posix-shell-word" and has("tool_id") and .tool_id == null
+        and .execution_authorized == false and (.examples | type == "array" and length > 0))
+' "$tmp/tool-recipe.json" >/dev/null || fail 'unexpected installed quoting recipe'
+cli tool search shell >"$tmp/tool-shell.out"
+grep -Fxq 'no matching tools' "$tmp/tool-shell.out" || fail 'unexpected installed shell tool'
+printf 'tool_discovery=passed quoting=guidance_only\n'
+
 # Independent byte-level check of the installed preview, without running candidate code.
 mkdir -p "$tmp/preview/src"
 printf 'fn value() -> i32 { 1 }\n' >"$tmp/preview/src/value.rs"
