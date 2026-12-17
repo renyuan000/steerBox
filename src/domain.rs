@@ -4,6 +4,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub mod project;
+pub mod side_effect;
 
 fn now() -> String {
     let timestamp: DateTime<Utc> = Utc::now();

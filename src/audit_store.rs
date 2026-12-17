@@ -218,13 +218,9 @@ impl std::fmt::Display for SideEffectAuditStatus {
     }
 }
 
-impl SideEffectRecord {
-    pub fn disposition(&self) -> SideEffectDisposition {
-        SideEffectClass::from_audit_label(&self.class).disposition()
-    }
-
-    pub fn audit_status(&self) -> SideEffectAuditStatus {
-        match self.status.trim().to_ascii_lowercase().as_str() {
+impl SideEffectAuditStatus {
+    pub(crate) fn from_audit_label(label: &str) -> Self {
+        match label.trim().to_ascii_lowercase().as_str() {
             "planned" => SideEffectAuditStatus::Planned,
             "started" => SideEffectAuditStatus::Started,
             "completed" => SideEffectAuditStatus::Completed,
@@ -233,6 +229,16 @@ impl SideEffectRecord {
             "uncertain" | "side_effect_uncertain" => SideEffectAuditStatus::Uncertain,
             _ => SideEffectAuditStatus::Unknown,
         }
+    }
+}
+
+impl SideEffectRecord {
+    pub fn disposition(&self) -> SideEffectDisposition {
+        SideEffectClass::from_audit_label(&self.class).disposition()
+    }
+
+    pub fn audit_status(&self) -> SideEffectAuditStatus {
+        SideEffectAuditStatus::from_audit_label(&self.status)
     }
 
     pub fn automatic_execution_allowed(&self) -> bool {

@@ -187,7 +187,7 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 - [x] 定义 `LoopStep`
 - [x] 定义 `ToolCallRecord`（schema、独立 store 及只读工具与 bounded workspace-edit 的 started/completed/failed runtime 接线已有 focused 测试；分页 limit 有 1024 硬上限；Unix store 的 owner-only、`O_NOFOLLOW`、advisory lock 与并发追加回归已通过；只读工具以 `tool_call_requested`、workspace-edit 以 `model_action_started` 的 EventLog sequence 生成运行内 `tool_call_id`，同一次请求生命周期复用同一 ID，重复调用获得不同 ID，mutation 与 verification identity 分离；identity 字段使用现有安全 ID 字符集和长度上限，并在请求事件前 fail-closed；CLI 已提供 metadata-only `tool-call page` 分页查询；该 identity 不代表跨进程全局唯一或完整恢复；生产默认配置及通用工具面仍待完成）
 - [x] 定义 `PolicyDecision`（`PolicyGate` 已提供 Allow/Warn/RequireCheckpoint/RequireHumanApproval/Block 枚举、PolicyRequest/PolicyResult 及 controller 接线；完整跨存储恢复语义仍待完成）
-- [ ] 定义 `SideEffectEvent`
+- [x] 定义 [SideEffectEvent](../src/domain/side_effect.rs)（版本 1 的信封绑定、摘要脱敏、未知状态 fail-closed 及旧账本兼容见[契约测试](../tests/side_effect_contracts.rs)；未接入自动发事件、恢复或补偿）
 - [x] 定义 `CheckpointMetadata`
 - [x] 定义 [VerificationResult](../src/domain.rs)，首次接入本地源码写后回读。仅验证产物字节，功能测试、其他验证器接入及任务成功判定仍待完成。
 - [x] 定义 `TraceRecord`

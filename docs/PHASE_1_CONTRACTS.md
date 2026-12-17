@@ -167,6 +167,23 @@ loop_completed
 loop_failed
 ~~~
 
+`side_effect_recorded` 使用 [SideEffectEvent](../src/domain/side_effect.rs) 作为版本 1 的 payload。
+信封的 `aggregate_type=side_effect`、`aggregate_id=side_effect_id`、`redaction_class=metadata_only`，
+版本必须与 payload 一致。事件 ID、关联关系、时间及序号沿用调用方的信封，不从旧记录推测缺失关联。
+
+| payload 字段 | 约束 |
+|---|---|
+| `schema_version` | 必填，当前只接受整数 1 |
+| `side_effect_id`、`tool_call_id`、`tool_id` | 必填，不透明、非空、无首尾空白 |
+| `class`、`status` | 必填，非空标签；保留原值，按现有账本别名解析 |
+| `summary` | 必填，限已获准的安全摘要；读写均使用现有 Redactor，超限时用固定标记代替 |
+| `checkpoint_id`、`approval_ref`、`trace_id` | 可选；存在时与标识规则一致 |
+
+拒绝未知 payload 字段。调用方须保证标识、标签和引用本身不带敏感内容，模式脱敏不能识别任意正文。
+未知类别、未知状态或状态不确定均不能作为自动执行依据，未知值会保留但按 fail-closed 处理。分类判断只表示元数据属性，
+包括已阻断、失败或已完成记录在内，任何事件都不授予执行、补偿或重放权限。
+此定义不改写八字段 `SideEffectRecord`，不代表运行时已向 EventLog 追加该事件。
+
 限定源码提案的 `model_call_completed` 可附 `staged_proposal`，记录原始决策的 `decision_sha256`、
 `byte_count` 及域分离的 `authorization_ref`（无 CLI 绑定时为空），不得记录正文、授权参数或私有目录。
 仅在暂存文件及目录同步后记录。用事件所属任务、循环、Attempt 和调用 ID 关联，不改变历史事件的必填字段。
