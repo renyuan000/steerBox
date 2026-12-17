@@ -179,7 +179,7 @@ cp -a -- "$tmp/review-set" "$tmp/review-set-before"
 cli "${review_set_args[@]}" <"$tmp/source-response.json" >"$tmp/proposal-set.json" 2>"$tmp/review-set.err"
 [[ ! -s $tmp/review-set.err ]] || fail 'unexpected source set review diagnostics'
 jq -es --slurpfile proposal "$tmp/proposal.json" '
-    . == [($proposal[0] + {path:"src/value.rs"})]
+    . == [($proposal[0] + {path:"src/value.rs",source_binding:"unbound_manual"})]
 ' "$tmp/proposal-set.json" >/dev/null || fail 'unexpected source set proposal'
 diff -qr -- "$tmp/review-set-before" "$tmp/review-set" || fail 'source set review changed workspace'
 
@@ -562,6 +562,8 @@ check_source_reverification() {
     jq -es --slurpfile applied "$receipt" '
         length == 1 and (.[0] | .status == "verified" and .bytes_verified == true
             and .tests_run == false
+            and .source_binding == "unbound_manual" and (has("proposal_source") | not)
+            and .source_binding == $applied[0].source_binding
             and .verification_event_id == $applied[0].verification_event_id
             and .verification_sequence == $applied[0].verification_sequence)
     ' "$tmp/out" >/dev/null || fail "source verification receipt mismatch: $key"
@@ -636,7 +638,7 @@ set_versions=(--source src/other.rs "sha256:${other_digest%% *}" --source src/va
 cp -a -- "$set_workspace" "$tmp/source-set-expected"
 cp -a -- "$dev_runtime" "$tmp/dev-before-source-set"
 cli dev review-source-set "$set_workspace" --bind-approval "$set_config" "$set_key" \
-    "${set_versions[@]}" <"$tmp/source-response.json" >"$tmp/bound-source-set.json" 2>"$tmp/err"
+    --unbound-manual "${set_versions[@]}" <"$tmp/source-response.json" >"$tmp/bound-source-set.json" 2>"$tmp/err"
 [[ ! -s $tmp/err ]] || fail 'unexpected bound source set review diagnostics'
 set_approval=$(jq -ers --slurpfile proposal "$tmp/proposal-set.json" '
     select(length == 1) | .[0] | select(del(.approval_sha256) == $proposal[0]) | .approval_sha256
@@ -647,7 +649,7 @@ diff -qr -- "$tmp/dev-before-source-set" "$dev_runtime" || fail 'bound source se
 
 apply_source_set() {
     cli dev apply-source-set "$set_config" "$1" "$set_workspace" --approve-once "$set_approval" \
-        "${set_versions[@]}" <"$tmp/source-response.json"
+        --unbound-manual "${set_versions[@]}" <"$tmp/source-response.json"
 }
 status=0
 apply_source_set "$set_key-other" >"$tmp/out" 2>"$tmp/err" || status=$?
@@ -661,8 +663,14 @@ apply_source_set "$set_key" >"$tmp/applied-source-set.json"
 jq -es --arg approval "$set_approval" --arg before "$source_before" --arg after "$source_after" \
     --slurpfile events "$dev_runtime/.steerbox/events.jsonl" \
     --arg key "$set_key" '
-    ($events | map(select(.loop_run_id == ("loop-" + $key) and .event_type == "source_bytes_verified"))) as $verified
-    | length == 1 and ($verified | length == 1)
+    def unbound_manual: .source_binding == "unbound_manual" and (has("proposal_source") | not);
+    ($events | map(select(.loop_run_id == ("loop-" + $key)))) as $run
+    | ($run | map(select(.event_type == "source_patch_authorized"))) as $auth
+    | ($run | map(select(.event_type == "source_bytes_verified"))) as $verified
+    | length == 1 and ($verified | length == 1) and ($auth | length == 1)
+    and (.[0] | unbound_manual)
+    and ($auth[0].payload | unbound_manual and .approval_sha256 == $approval)
+    and ($verified[0].payload | unbound_manual)
     and (.[0].verification_event_id | type == "string" and length > 0)
     and (.[0].verification_sequence | type == "number" and . > 0 and floor == .)
     and .[0].verification_event_id == $verified[0].event_id

@@ -107,6 +107,7 @@ pub(crate) fn verified_publication(
         return None;
     }
     Some(VerifiedPublicationHistory {
+        proposal_source: publication_source(auth, &events).ok()?,
         authorized: (*auth).clone(),
         verified: (*verified).clone(),
         raw_lines: approval_lines.len(),
@@ -115,6 +116,7 @@ pub(crate) fn verified_publication(
 }
 
 pub(crate) struct VerifiedPublicationHistory {
+    pub(crate) proposal_source: Option<crate::recovery_input::proposal::VerifiedProposalSource>,
     pub(crate) authorized: EventEnvelope,
     pub(crate) verified: EventEnvelope,
     pub(crate) raw_lines: usize,
@@ -241,7 +243,7 @@ fn check_history(
             .payload
             .get("verification_required")
             .is_some_and(|v| v != "source_readback_v1")
-        || !valid_intent(context, auth, grant)
+        || !valid_intent(context, auth, grant, events)
         || (approvals.is_some() && grant.is_none())
         || step_end.is_some_and(|end| {
             !same_call_context(auth, end)
@@ -263,6 +265,8 @@ fn check_history(
             || event.payload["action_id"] != "source-step-1"
             || event.payload["path"] != auth.payload["path"]
             || event.payload["workspace_root_hash"] != auth.payload["workspace_root_hash"]
+            || event.payload.get("source_binding") != auth.payload.get("source_binding")
+            || event.payload.get("proposal_source") != auth.payload.get("proposal_source")
         {
             return false;
         }
@@ -321,10 +325,43 @@ fn valid_readback(
             .any(|key| value.get(key).is_some())
 }
 
+fn publication_source(
+    auth: &EventEnvelope,
+    events: &[EventEnvelope],
+) -> Result<Option<crate::recovery_input::proposal::VerifiedProposalSource>, ()> {
+    use crate::recovery_input::proposal::{completed_proposal_history, VerifiedProposalSource};
+    match (
+        auth.payload.get("source_binding"),
+        auth.payload.get("proposal_source"),
+    ) {
+        (None, None) => Ok(None),
+        (Some(kind), None) if kind == "unbound_manual" => Ok(None),
+        (Some(kind), Some(value)) if kind == "verified_model_proposal" => {
+            let source: VerifiedProposalSource =
+                serde_json::from_value(value.clone()).map_err(|_| ())?;
+            let expected =
+                completed_proposal_history(events, &source.loop_run_id, &source.task_run_id)
+                    .map_err(|_| ())?;
+            if source != expected
+                || auth.project_id.as_ref() != Some(&source.project_id)
+                || auth
+                    .sequence_no
+                    .is_none_or(|sequence| source.terminal_sequence >= sequence)
+                || auth.payload.get("source_set_sha256").is_none()
+            {
+                return Err(());
+            }
+            Ok(Some(source))
+        }
+        _ => Err(()),
+    }
+}
+
 fn valid_intent(
     context: &PublicationContext<'_>,
     auth: &EventEnvelope,
     grant: Option<&ApprovalRecord>,
+    events: &[EventEnvelope],
 ) -> bool {
     let p = &auth.payload;
     let (Some(root), Some(path), Some(before), Some(after)) = (
@@ -360,14 +397,25 @@ fn valid_intent(
     };
     // These are raw file digests, not the path-bound hashes in the checkpoints.
     let scoped = set.map(|set| (set, context.project_id, context.run));
-    let Ok(intent) =
-        crate::loop_controller::source_patch::intent_digest(root, path, before, after, scoped)
-    else {
+    let Ok(source) = publication_source(auth, events) else {
         return false;
     };
-    if set.is_some() && p["approval_sha256"] != format!("sha256:{intent}") {
+    let Ok(approval) = crate::loop_controller::source_patch::approval_digest(
+        root,
+        path,
+        before,
+        after,
+        scoped,
+        source.as_ref(),
+    ) else {
+        return false;
+    };
+    if set.is_some() && p["approval_sha256"] != approval {
         return false;
     }
+    let Some(intent) = approval.strip_prefix("sha256:") else {
+        return false;
+    };
     let Some(grant) = grant else { return true };
     let req = &grant.request;
     req.project_id == context.project_id
@@ -447,6 +495,7 @@ mod tests {
                         key,
                         &root,
                         &versions,
+                        None,
                         response.as_bytes(),
                     )
                     .unwrap();
@@ -455,6 +504,7 @@ mod tests {
                         key,
                         &root,
                         &versions,
+                        None,
                         review["approval_sha256"].as_str().unwrap(),
                         response.as_bytes(),
                     )
@@ -551,6 +601,134 @@ mod tests {
                 bytes.push(b'\n');
             }
             fs::write(path, bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_publications_without_source_metadata_remain_verifiable() {
+        let f = Fixture::with_scoped_second(true);
+        f.mutate(f.config.events_path(), |rows| {
+            for row in rows {
+                let payload = row["payload"].as_object_mut().unwrap();
+                payload.remove("source_binding");
+                payload.remove("proposal_source");
+            }
+        });
+        for key in ["first", "second"] {
+            let publication = verified_publication(
+                &f.config,
+                key,
+                &mut fs::File::open(f.config.events_path()).unwrap(),
+                &mut fs::File::open(f.config.approvals_path()).unwrap(),
+            )
+            .unwrap_or_else(|| {
+                let timeline: Vec<_> = fs::read_to_string(f.config.events_path())
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<EventEnvelope>(line).unwrap())
+                    .filter(|event| event.loop_run_id.as_deref() == Some(&format!("loop-{key}")))
+                    .map(|event| {
+                        let verification_times = event.payload.get("verification_result")
+                            .and_then(|value| serde_json::from_value::<VerificationResult>(value.clone()).ok())
+                            .map(|result| (result.started_at, result.finished_at));
+                        (event.sequence_no, event.event_type, event.occurred_at,
+                            event.recorded_at, verification_times)
+                    })
+                    .collect();
+                panic!("legacy publication must retain its manual approval binding; run={key}; event times={timeline:?}");
+            });
+            assert!(publication.proposal_source.is_none());
+        }
+    }
+
+    #[test]
+    fn source_readback_rejects_reversed_verification_times() {
+        let f = Fixture::new();
+        let events: Vec<EventEnvelope> = fs::read_to_string(f.config.events_path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let event = |kind| {
+            events
+                .iter()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("loop-first") && event.event_type == kind
+                })
+                .unwrap()
+                .clone()
+        };
+        let auth = event("source_patch_authorized");
+        let mut change = event("file_change_recorded");
+        let mut verified = event("source_bytes_verified");
+        let context = PublicationContext {
+            project_id: &f.config.project_ref,
+            recovery_goal: None,
+            run: "loop-first",
+            task_id: "task-first",
+            task_run_id: "task-first",
+            attempt: Some("loop-first:attempt:1"),
+        };
+        change.occurred_at = "2026-01-01T00:00:00Z".into();
+        verified.payload["verification_result"]["started_at"] = json!("2026-01-01T00:00:01Z");
+        verified.payload["verification_result"]["finished_at"] = json!("2026-01-01T00:00:02Z");
+        verified.occurred_at = "2026-01-01T00:00:03Z".into();
+        assert!(valid_readback(&context, &auth, &change, &verified));
+        for field in ["started_at", "finished_at", "occurred_at"] {
+            let mut reversed = verified.clone();
+            match field {
+                "started_at" => {
+                    reversed.payload["verification_result"][field] = json!("2025-12-31T23:59:59Z")
+                }
+                "finished_at" => {
+                    reversed.payload["verification_result"][field] = json!("2026-01-01T00:00:00Z")
+                }
+                _ => reversed.occurred_at = "2026-01-01T00:00:01Z".into(),
+            }
+            assert!(
+                !valid_readback(&context, &auth, &change, &reversed),
+                "reversed {field} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_source_binding_on_one_publication_event_is_rejected() {
+        for kind in [
+            "source_patch_authorized",
+            "source_patch_started",
+            "file_change_recorded",
+            "source_bytes_verified",
+        ] {
+            let f = Fixture::with_scoped_second(true);
+            f.mutate(f.config.events_path(), |rows| {
+                let row = rows
+                    .iter_mut()
+                    .find(|row| row["loop_run_id"] == "loop-second" && row["event_type"] == kind)
+                    .unwrap();
+                assert!(row["payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("source_binding")
+                    .is_some());
+            });
+            assert!(
+                verified_publication(
+                    &f.config,
+                    "second",
+                    &mut fs::File::open(f.config.events_path()).unwrap(),
+                    &mut fs::File::open(f.config.approvals_path()).unwrap(),
+                )
+                .is_none(),
+                "incomplete source metadata in {kind} must be rejected"
+            );
+            assert!(verified_publication(
+                &f.config,
+                "first",
+                &mut fs::File::open(f.config.events_path()).unwrap(),
+                &mut fs::File::open(f.config.approvals_path()).unwrap(),
+            )
+            .is_some());
         }
     }
 

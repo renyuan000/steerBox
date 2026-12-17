@@ -10,6 +10,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::Arc,
     time::Duration,
 };
 use steerbox::{
@@ -23,6 +24,7 @@ use steerbox::{
         BoundedReadOnlyProviderRunOutcome, BoundedReadOnlyRunConfig, ForegroundProviderRun,
         ProviderRunError, ProviderRunRequest,
     },
+    recovery_input::proposal::{ProposalDestination, ProposalSourceSelector},
     runtime_config::{RuntimeConfig, OPENAI_COMPATIBLE_CHAT_PROTOCOL, OPENAI_RESPONSES_PROTOCOL},
     stream_reporter::StreamReporter,
     user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox},
@@ -197,7 +199,7 @@ impl Fixture {
 }
 
 fn assert_rejected(output: Output) {
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());
 }
@@ -1470,7 +1472,156 @@ fn publication_failure_closes_the_step_and_preserves_existing_temporary() {
 }
 
 #[test]
-fn post_write_event_exhaustion_never_reports_clean_audit_or_retries() {
+fn publication_capacity_refuses_insufficient_event_records_before_approval() {
+    for records in [9_991, 9_992] {
+        let fixture = Fixture::new();
+        seed_capacity_events(&fixture, records, 0);
+        assert_capacity_refusal(&fixture);
+    }
+}
+
+#[test]
+fn publication_capacity_allows_exact_event_record_reserve() {
+    let fixture = Fixture::new();
+    seed_capacity_events(&fixture, 9_990, 0);
+    let output = fixture.apply();
+    assert!(output.status.success(), "{output:?}");
+    let history = fs::read_to_string(fixture.config.events_path()).unwrap();
+    // Successful publication uses nine records. The tenth is reserved for a
+    // complete verification append whose sync fails before failure cleanup.
+    assert_eq!(history.lines().count(), 9_999);
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.path().join(TARGET)).unwrap(),
+        CANDIDATE
+    );
+}
+
+#[test]
+fn publication_capacity_refuses_insufficient_event_bytes_before_approval() {
+    let fixture = Fixture::new();
+    seed_capacity_events(&fixture, 32, 16 * 1024 * 1024 - 4096);
+    assert_capacity_refusal(&fixture);
+}
+
+#[test]
+fn publication_capacity_includes_pending_inbox_events() {
+    let fixture = Fixture::new();
+    seed_capacity_events(&fixture, 9_990, 0);
+    let inbox = UserCommandInbox::open(fixture.config.commands_path());
+    inbox
+        .submit(
+            UserCommand::new(
+                "capacity-command",
+                "operator",
+                &fixture.config.project_ref,
+                "goal-sum-fix",
+                "task-sum-fix",
+                "loop-sum-fix",
+                CommandKind::Pause,
+                "capacity-command",
+                json!({}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_capacity_refusal(&fixture);
+    assert_eq!(
+        inbox.latest("capacity-command").unwrap().status,
+        CommandStatus::Pending
+    );
+}
+
+#[test]
+fn publication_capacity_refuses_insufficient_audit_records_before_approval() {
+    let fixture = Fixture::new();
+    seed_capacity_events(&fixture, 0, 0);
+    seed_capacity_traces(&fixture, 9_999, 0);
+    let before = fs::read(fixture.config.traces_path()).unwrap();
+    assert_capacity_refusal(&fixture);
+    assert_eq!(fs::read(fixture.config.traces_path()).unwrap(), before);
+}
+
+#[test]
+fn publication_capacity_refuses_insufficient_audit_bytes_before_approval() {
+    let fixture = Fixture::new();
+    seed_capacity_events(&fixture, 0, 0);
+    seed_capacity_traces(&fixture, 8, 4 * 1024 * 1024 - 1024);
+    let before = fs::read(fixture.config.traces_path()).unwrap();
+    assert_capacity_refusal(&fixture);
+    assert_eq!(fs::read(fixture.config.traces_path()).unwrap(), before);
+}
+
+fn seed_capacity_traces(fixture: &Fixture, records: usize, total_bytes: usize) {
+    let mut bytes = Vec::new();
+    for offset in 0..records {
+        let mut row = json!({
+            "trace_id": format!("capacity-trace-{offset}"),
+            "goal_id": "goal-other", "loop_run_id": "loop-other",
+            "step_id": "step-other", "kind": "tool_completed", "summary": "",
+            "occurred_at": "2026-12-17T00:00:00Z",
+        });
+        let base = serde_json::to_vec(&row).unwrap().len() + 1;
+        if total_bytes > 0 {
+            let target = (total_bytes - bytes.len()) / (records - offset);
+            assert!(target >= base && target < 1024 * 1024);
+            row["summary"] = json!("x".repeat(target - base));
+        }
+        serde_json::to_writer(&mut bytes, &row).unwrap();
+        bytes.push(b'\n');
+    }
+    if total_bytes > 0 {
+        assert_eq!(bytes.len(), total_bytes);
+    }
+    fs::write(fixture.config.traces_path(), bytes).unwrap();
+}
+
+fn seed_capacity_events(fixture: &Fixture, records: usize, total_bytes: usize) {
+    EventLog::open(fixture.config.events_path()).unwrap();
+    let mut bytes = Vec::new();
+    for offset in 0..records {
+        let mut event = EventEnvelope::new(
+            "loop_run",
+            format!("capacity-{offset}"),
+            "loop_started",
+            "other",
+            "other",
+            json!({}),
+        )
+        .unwrap();
+        event.sequence_no = Some(offset as u64 + 1);
+        let base = serde_json::to_vec(&event).unwrap().len() + 1;
+        if total_bytes > 0 {
+            let target = (total_bytes - bytes.len()) / (records - offset);
+            assert!(target > base + 14 && target < 1024 * 1024);
+            event.payload = json!({"padding": "x".repeat(target - base - 12)});
+        }
+        serde_json::to_writer(&mut bytes, &event).unwrap();
+        bytes.push(b'\n');
+    }
+    if total_bytes > 0 {
+        assert_eq!(bytes.len(), total_bytes);
+    }
+    fs::write(fixture.config.events_path(), bytes).unwrap();
+}
+
+fn assert_capacity_refusal(fixture: &Fixture) {
+    let workspace = snapshot(fixture.workspace.path());
+    let history = fs::read(fixture.config.events_path()).unwrap();
+    let output = fixture.apply();
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("capacity"),
+        "{output:?}"
+    );
+    assert_rejected(output);
+    assert_eq!(snapshot(fixture.workspace.path()), workspace);
+    assert_eq!(fs::read(fixture.config.events_path()).unwrap(), history);
+    assert!(ApprovalStore::inspect(fixture.config.approvals_path())
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn event_sequence_exhaustion_is_rejected_before_publication_or_approval() {
     let control = Fixture::new();
     assert!(control.apply().status.success());
     let events = EventLog::open(control.config.events_path())
@@ -1507,21 +1658,21 @@ fn post_write_event_exhaustion_never_reports_clean_audit_or_retries() {
         .unwrap();
         let output = fixture.apply();
         let diagnostic = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            diagnostic.contains("audit_incomplete=true"),
-            "{kind}: {diagnostic}"
-        );
-        assert!(diagnostic.contains("check workspace"));
+        assert!(diagnostic.contains("capacity"), "{kind}: {diagnostic}");
         assert_rejected(output);
         assert_eq!(
             fs::read_to_string(fixture.workspace.path().join(TARGET)).unwrap(),
-            CANDIDATE
+            SOURCE
         );
         let history = fs::read_to_string(path).unwrap();
         let last: EventEnvelope = serde_json::from_str(history.lines().last().unwrap()).unwrap();
-        assert_eq!(last.event_type, kind);
-        assert_eq!(last.sequence_no, Some(u64::MAX));
-        assert_eq!(history.matches("source_patch_started").count(), 1);
+        assert_eq!(last.event_type, "loop_started");
+        assert_eq!(last.sequence_no, prior.sequence_no);
+        assert_eq!(history.lines().count(), 1);
+        assert!(!history.contains("source_patch_started"));
+        assert!(ApprovalStore::inspect(fixture.config.approvals_path())
+            .unwrap()
+            .is_empty());
     }
 }
 
@@ -1637,6 +1788,77 @@ fn source_decision(replacement: &str) -> String {
     .to_string()
 }
 
+fn proposal_source_id(events: &[EventEnvelope]) -> String {
+    events
+        .iter()
+        .find(|event| {
+            event.event_type == "model_call_completed"
+                && event.loop_run_id.as_deref() == Some("loop-propose")
+                && event.payload.get("staged_proposal").is_some()
+        })
+        .unwrap()
+        .payload["model_call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn proposal_selector(
+    events: &[EventEnvelope],
+    directory: &Path,
+    authorization: &str,
+) -> ProposalSourceSelector {
+    let started = events
+        .iter()
+        .find(|event| {
+            event.event_type == "loop_started"
+                && event.loop_run_id.as_deref() == Some("loop-propose")
+        })
+        .unwrap();
+    ProposalSourceSelector {
+        loop_run_id: started.loop_run_id.clone().unwrap(),
+        task_run_id: started.task_run_id.clone().unwrap(),
+        attempt_id: started.attempt_id.clone().unwrap(),
+        directory: directory.to_owned(),
+        authorization: authorization.to_owned(),
+    }
+}
+
+fn private_proposal_directory(fixture: &Fixture) -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let canonical_root = root.path().canonicalize().unwrap();
+    let directory = canonical_root.join("out");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!directory.starts_with(fixture.workspace.path()));
+    assert!(!fixture.workspace.path().starts_with(&directory));
+    assert!(!directory.starts_with(&fixture.config.data_root));
+    assert!(!fixture.config.data_root.starts_with(&directory));
+    (root, directory)
+}
+
+fn completed_chat_proposal(
+    fixture: &Fixture,
+    raw: &str,
+) -> (tempfile::TempDir, PathBuf, ProposalSourceSelector) {
+    let (_private_root, private) = private_proposal_directory(fixture);
+    let authorization = "synthetic-source-proposal-authorization";
+    let outcome = run_source_proposal(
+        fixture,
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+        raw,
+        Some((&private, authorization)),
+    )
+    .unwrap();
+    assert_eq!(outcome.source_proposal_decision(), Some(raw));
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let selector = proposal_selector(&events, &private, authorization);
+    (_private_root, private, selector)
+}
+
 fn seed_units(root: &Path) {
     let path = root.join(UNITS);
     fs::write(&path, SCALE).unwrap();
@@ -1650,6 +1872,18 @@ impl Fixture {
         key: &str,
         approval: Option<&str>,
         sources: &[(&str, &str)],
+        decision: &str,
+    ) -> Output {
+        self.run_set_with_proposal_source(workspace, key, approval, sources, None, decision)
+    }
+
+    fn run_set_with_proposal_source(
+        &self,
+        workspace: &Path,
+        key: &str,
+        approval: Option<&str>,
+        sources: &[(&str, &str)],
+        proposal_source: Option<&ProposalSourceSelector>,
         decision: &str,
     ) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
@@ -1673,6 +1907,17 @@ impl Fixture {
                 .arg("--bind-approval")
                 .arg(&config)
                 .arg(key);
+        }
+        if let Some(source) = proposal_source {
+            command
+                .arg("--proposal-source")
+                .arg(&source.loop_run_id)
+                .arg(&source.task_run_id)
+                .arg(&source.attempt_id)
+                .arg(&source.directory)
+                .arg(&source.authorization);
+        } else {
+            command.arg("--unbound-manual");
         }
         for &(path, contents) in sources {
             command.args(["--source", path]).arg(digest(contents));
@@ -1708,10 +1953,25 @@ impl Fixture {
     }
 
     fn bind_set_approval(&self, decision: &str) -> String {
+        self.bind_set_approval_with_proposal_source(decision, None)
+    }
+
+    fn bind_set_approval_with_proposal_source(
+        &self,
+        decision: &str,
+        proposal_source: Option<&ProposalSourceSelector>,
+    ) -> String {
         let root = self.workspace.path();
         let original = snapshot(root);
         let history = snapshot(self.project.path());
-        let output = self.run_set(root, SET_RUN_KEY, None, SOURCES, decision);
+        let output = self.run_set_with_proposal_source(
+            root,
+            SET_RUN_KEY,
+            None,
+            SOURCES,
+            proposal_source,
+            decision,
+        );
         assert!(output.status.success(), "{output:?}");
         assert_eq!(snapshot(root), original);
         assert_eq!(snapshot(self.project.path()), history);
@@ -1730,6 +1990,14 @@ impl Fixture {
         assert_eq!(hex.len(), 64);
         assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(approval, digest(CANDIDATE));
+        assert_eq!(
+            review["source_binding"],
+            if proposal_source.is_some() {
+                "verified_model_proposal"
+            } else {
+                "unbound_manual"
+            }
+        );
         approval.to_owned()
     }
 
@@ -1753,6 +2021,7 @@ fn run_source_proposal(
     fixture: &Fixture,
     protocol: &str,
     proposal: &str,
+    private_destination: Option<(&Path, &str)>,
 ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
     struct Script<'a> {
         root: &'a Path,
@@ -1854,6 +2123,20 @@ fn run_source_proposal(
         SOURCES.iter().map(|&(_, text)| digest(text)).collect(),
     )
     .unwrap();
+    let destination = private_destination.map(|(directory, authorization)| {
+        Arc::new(
+            ProposalDestination::prepare(directory, root, &config.data_root)
+                .unwrap()
+                .with_authorization_reference(authorization),
+        )
+    });
+    let prepared = if let Some(destination) = &destination {
+        prepared
+            .with_proposal_destination(Arc::clone(destination))
+            .unwrap()
+    } else {
+        prepared
+    };
     let result = prepared.run_with_transport(
         Script {
             root,
@@ -1882,6 +2165,11 @@ fn run_source_proposal(
     for bytes in snapshot(fixture.project.path()).values().flatten() {
         assert_no_body(bytes);
     }
+    if let (Some(destination), Ok(outcome)) = (&destination, &result) {
+        destination
+            .publish(outcome.source_proposal_decision().unwrap())
+            .unwrap();
+    }
     result
 }
 
@@ -1890,7 +2178,7 @@ fn responses_proposal_returns_raw_decision_after_verified_read() {
     let fixture = Fixture::new();
     seed_units(fixture.workspace.path());
     let raw = source_decision(REPLACEMENT);
-    let outcome = run_source_proposal(&fixture, OPENAI_RESPONSES_PROTOCOL, &raw).unwrap();
+    let outcome = run_source_proposal(&fixture, OPENAI_RESPONSES_PROTOCOL, &raw, None).unwrap();
     assert_eq!(outcome.source_proposal_decision(), Some(raw.as_str()));
     assert_eq!(outcome.budget().model_calls_used, 2);
     assert_eq!(outcome.budget().tool_calls_used, 2);
@@ -1920,7 +2208,7 @@ fn responses_proposal_rejects_raw_duplicate_key_and_preserves_usage() {
         serde_json::from_str::<Value>(&raw).unwrap(),
         serde_json::from_str::<Value>(&valid).unwrap()
     );
-    let result = run_source_proposal(&fixture, OPENAI_RESPONSES_PROTOCOL, &raw);
+    let result = run_source_proposal(&fixture, OPENAI_RESPONSES_PROTOCOL, &raw, None);
     assert!(result.is_err());
     let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
     let calls = store.read_all().unwrap();
@@ -1942,17 +2230,57 @@ fn verified_chat_proposal_requires_separate_approval_to_publish() {
     let mut expected = snapshot(root);
     let config = &fixture.config;
     let raw = source_decision(REPLACEMENT);
-    let outcome = run_source_proposal(&fixture, OPENAI_COMPATIBLE_CHAT_PROTOCOL, &raw).unwrap();
+    let (_private_root, private) = private_proposal_directory(&fixture);
+    let authorization = "synthetic-source-proposal-authorization";
+    let outcome = run_source_proposal(
+        &fixture,
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+        &raw,
+        Some((&private, authorization)),
+    )
+    .unwrap();
     assert_eq!(outcome.budget().model_calls_used, 2);
     assert_eq!(outcome.budget().tool_calls_used, 2);
     let decision = outcome.source_proposal_decision().unwrap();
     assert!(decision == raw);
-    let approval = fixture.bind_set_approval(decision);
+    let source_events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let proposal_source = proposal_selector(&source_events, &private, authorization);
+    let approval = fixture.bind_set_approval_with_proposal_source(decision, Some(&proposal_source));
+    let review_output = fixture.run_set_with_proposal_source(
+        root,
+        SET_RUN_KEY,
+        None,
+        SOURCES,
+        Some(&proposal_source),
+        decision,
+    );
+    assert!(review_output.status.success(), "{review_output:?}");
+    let review: Value = serde_json::from_slice(&review_output.stdout).unwrap();
+    assert_eq!(review["source_binding"], "verified_model_proposal");
+    assert_eq!(review["proposal_source"]["loop_run_id"], "loop-propose");
+    assert_eq!(
+        review["proposal_source"]["model_call_id"],
+        proposal_source_id(&source_events)
+    );
+    assert_eq!(
+        review["proposal_source"]["decision_sha256"],
+        digest(decision)
+    );
     assert!(ApprovalStore::inspect(config.approvals_path())
         .unwrap()
         .is_empty());
 
-    let output = fixture.run_set(root, SET_RUN_KEY, Some(&approval), SOURCES, decision);
+    let output = fixture.run_set_with_proposal_source(
+        root,
+        SET_RUN_KEY,
+        Some(&approval),
+        SOURCES,
+        Some(&proposal_source),
+        decision,
+    );
     assert!(output.status.success(), "{output:?}");
     expected.insert(root.join(TARGET), Some(CANDIDATE.as_bytes().to_vec()));
     assert_eq!(snapshot(root), expected);
@@ -1962,6 +2290,9 @@ fn verified_chat_proposal_requires_separate_approval_to_publish() {
     assert_eq!(receipt["bytes_verified"], true);
     assert_eq!(receipt["tests_run"], false);
     assert_eq!(receipt["approval_sha256"], approval);
+    assert_eq!(receipt["source_binding"], "verified_model_proposal");
+    assert!(receipt["proposal_source"]["proposal_event_id"].is_string());
+    assert_eq!(receipt["proposal_source"], review["proposal_source"]);
     assert_eq!(receipt["after_sha256"], digest(CANDIDATE));
     assert_eq!(receipt["loop_run_id"], "loop-sum-fix");
     let approvals = ApprovalStore::inspect(config.approvals_path()).unwrap();
@@ -1983,12 +2314,310 @@ fn verified_chat_proposal_requires_separate_approval_to_publish() {
     assert_eq!(receipt["verification_event_id"], event.event_id);
     assert_eq!(receipt["verification_sequence"], event.sequence_no.unwrap());
     assert_eq!(event.payload["tests_run"], false);
+    assert_eq!(event.payload["source_binding"], "verified_model_proposal");
+    assert_eq!(event.payload["proposal_source"], receipt["proposal_source"]);
+    let authorized = events
+        .iter()
+        .find(|event| {
+            event.event_type == "source_patch_authorized"
+                && event.loop_run_id.as_deref() == Some("loop-sum-fix")
+        })
+        .unwrap();
+    assert_eq!(
+        authorized.payload["source_binding"],
+        "verified_model_proposal"
+    );
+    assert_eq!(
+        authorized.payload["proposal_source"],
+        receipt["proposal_source"]
+    );
     assert_eq!(
         event.payload["verification_result"],
         receipt["verification_result"]
     );
     assert_eq!(receipt["verification_result"]["status"], "passed");
-    fixture.assert_set_rejected(root, SET_RUN_KEY, &approval, SOURCES, decision);
+    let verification = fixture.verify_with_sources(SET_RUN_KEY, root, SOURCES);
+    assert!(verification.status.success(), "{verification:?}");
+    let result: Value = serde_json::from_slice(&verification.stdout).unwrap();
+    assert_original_verification(&output, verification);
+    for field in ["source_binding", "proposal_source"] {
+        assert_eq!(result[field], receipt[field], "{field}");
+    }
+    let workspace_after_apply = snapshot(root);
+    let history_after_apply = snapshot(fixture.project.path());
+    assert_rejected(fixture.run_set_with_proposal_source(
+        root,
+        SET_RUN_KEY,
+        Some(&approval),
+        SOURCES,
+        Some(&proposal_source),
+        decision,
+    ));
+    assert_eq!(snapshot(root), workspace_after_apply);
+    assert_eq!(snapshot(fixture.project.path()), history_after_apply);
+}
+
+fn published_model_proposal() -> (Fixture, tempfile::TempDir, PathBuf, Output) {
+    let fixture = Fixture::new();
+    let root = fixture.workspace.path();
+    seed_units(root);
+    let decision = source_decision(REPLACEMENT);
+    let (private_root, private, source) = completed_chat_proposal(&fixture, &decision);
+    let approval = fixture.bind_set_approval_with_proposal_source(&decision, Some(&source));
+    let applied = fixture.run_set_with_proposal_source(
+        root,
+        SET_RUN_KEY,
+        Some(&approval),
+        SOURCES,
+        Some(&source),
+        &decision,
+    );
+    assert!(applied.status.success(), "{applied:?}");
+    (fixture, private_root, private, applied)
+}
+
+#[test]
+fn verified_model_proposal_verify_survives_private_proposal_removal() {
+    let (fixture, private_root, private, applied) = published_model_proposal();
+    let receipt: Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(receipt["source_binding"], "verified_model_proposal");
+    assert!(receipt["proposal_source"]["proposal_event_id"].is_string());
+    fs::remove_file(private.join("proposal.json")).unwrap();
+    let remaining = snapshot(private_root.path());
+    let output = fixture.verify_with_sources(SET_RUN_KEY, fixture.workspace.path(), SOURCES);
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_original_verification(&applied, output);
+    assert_eq!(result["source_binding"], receipt["source_binding"]);
+    assert_eq!(result["proposal_source"], receipt["proposal_source"]);
+    assert_eq!(snapshot(private_root.path()), remaining);
+}
+
+#[test]
+fn verified_model_proposal_verify_rejects_changed_original_receipt_metadata() {
+    let (fixture, private_root, _, applied) = published_model_proposal();
+    let verify = || fixture.verify_with_sources(SET_RUN_KEY, fixture.workspace.path(), SOURCES);
+    assert_original_verification(&applied, verify());
+    let receipt: Value = serde_json::from_slice(&applied.stdout).unwrap();
+    let source = &receipt["proposal_source"];
+    let id = source["proposal_event_id"].as_str().unwrap();
+    let path = fixture.config.events_path();
+    let log = fs::read_to_string(&path).unwrap();
+    let mut rows: Vec<_> = log.lines().map(str::to_owned).collect();
+    let mut changed = 0;
+    for row in &mut rows {
+        let mut event: Value = serde_json::from_str(row).unwrap();
+        if event["event_id"] == id {
+            assert_eq!(event["event_type"], "model_call_completed");
+            assert_eq!(event["loop_run_id"], source["loop_run_id"]);
+            let staged = &mut event["payload"]["staged_proposal"];
+            assert_eq!(staged["decision_sha256"], source["decision_sha256"]);
+            assert_eq!(staged["byte_count"], source["byte_count"]);
+            staged["byte_count"] = json!(source["byte_count"].as_u64().unwrap() + 1);
+            *row = event.to_string();
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 1);
+    fs::write(path, rows.join("\n") + "\n").unwrap();
+    let private_before = snapshot(private_root.path());
+    assert_verify_rejected(verify());
+    assert_eq!(snapshot(private_root.path()), private_before);
+}
+
+#[test]
+fn verified_model_proposal_verify_rejects_one_changed_publication_identity() {
+    let (fixture, _private_root, _, applied) = published_model_proposal();
+    let root = fixture.workspace.path();
+    let decision = source_decision(REPLACEMENT);
+    let verify = || fixture.verify_with_sources(SET_RUN_KEY, root, SOURCES);
+    assert_original_verification(&applied, verify());
+
+    let path = fixture.config.events_path();
+    let log = fs::read_to_string(&path).unwrap();
+    let mut rows: Vec<_> = log.lines().map(str::to_owned).collect();
+    let mut changed = 0;
+    for row in &mut rows {
+        let mut event: Value = serde_json::from_str(row).unwrap();
+        if event["event_type"] == "source_bytes_verified" && event["loop_run_id"] == "loop-sum-fix"
+        {
+            let source = &mut event["payload"]["proposal_source"];
+            assert_eq!(source["decision_sha256"], digest(&decision));
+            source["decision_sha256"] = json!(digest("changed"));
+            *row = event.to_string();
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 1);
+    fs::write(path, rows.join("\n") + "\n").unwrap();
+    assert_verify_rejected(verify());
+}
+
+#[test]
+fn verified_model_proposal_approval_is_not_interchangeable_or_reusable() {
+    let fixture = Fixture::new();
+    let root = fixture.workspace.path();
+    seed_units(root);
+    let decision = source_decision(REPLACEMENT);
+    let (_private_root, _, source) = completed_chat_proposal(&fixture, &decision);
+    let manual = fixture.bind_set_approval(&decision);
+    let bound = fixture.bind_set_approval_with_proposal_source(&decision, Some(&source));
+    assert_ne!(manual, bound);
+    let apply = |approval: &str, selector: Option<&ProposalSourceSelector>| {
+        fixture.run_set_with_proposal_source(
+            root,
+            SET_RUN_KEY,
+            Some(approval),
+            SOURCES,
+            selector,
+            &decision,
+        )
+    };
+    let original = snapshot(root);
+    let history = snapshot(fixture.project.path());
+    for (approval, selector) in [(&manual, Some(&source)), (&bound, None)] {
+        assert_rejected(apply(approval, selector));
+        assert_eq!(snapshot(root), original);
+        assert_eq!(snapshot(fixture.project.path()), history);
+    }
+
+    let applied = apply(&bound, Some(&source));
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(fs::read(root.join(TARGET)).unwrap(), CANDIDATE.as_bytes());
+    let consumed = snapshot(fixture.project.path());
+    fs::write(root.join(TARGET), SOURCE).unwrap();
+    assert_eq!(snapshot(root), original);
+    assert_rejected(apply(&bound, Some(&source)));
+    assert_eq!(snapshot(root), original);
+    assert_eq!(snapshot(fixture.project.path()), consumed);
+}
+
+#[test]
+fn verified_model_proposal_rejects_forged_parent_and_candidate() {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let decision = source_decision(REPLACEMENT);
+    let (_private_root, _private_directory, source) = completed_chat_proposal(&fixture, &decision);
+    let mut selectors = Vec::new();
+    let mut wrong = source.clone();
+    wrong.loop_run_id = "loop-forged".into();
+    selectors.push(wrong);
+    let mut wrong = source.clone();
+    wrong.task_run_id = "task-forged".into();
+    selectors.push(wrong);
+    let mut wrong = source.clone();
+    wrong.attempt_id = "attempt-forged".into();
+    selectors.push(wrong);
+    let mut wrong = source.clone();
+    wrong.authorization.push_str("-forged");
+    selectors.push(wrong);
+
+    let root = fixture.workspace.path();
+    let original = snapshot(root);
+    let history = snapshot(fixture.project.path());
+    for selector in selectors {
+        assert_rejected(fixture.run_set_with_proposal_source(
+            root,
+            SET_RUN_KEY,
+            None,
+            SOURCES,
+            Some(&selector),
+            &decision,
+        ));
+        assert_eq!(snapshot(root), original);
+        assert_eq!(snapshot(fixture.project.path()), history);
+    }
+    assert_rejected(fixture.run_set_with_proposal_source(
+        root,
+        SET_RUN_KEY,
+        None,
+        SOURCES,
+        Some(&source),
+        &source_decision("let mut total = 1_i64;\n    for &value in values {"),
+    ));
+    assert!(ApprovalStore::inspect(fixture.config.approvals_path())
+        .unwrap()
+        .is_empty());
+    assert_eq!(snapshot(root), original);
+    assert_eq!(snapshot(fixture.project.path()), history);
+}
+
+#[test]
+fn verified_model_proposal_drift_after_review_blocks_publication() {
+    for drift_events in [false, true] {
+        let fixture = Fixture::new();
+        seed_units(fixture.workspace.path());
+        let decision = source_decision(REPLACEMENT);
+        let (_private_root, private_directory, source) =
+            completed_chat_proposal(&fixture, &decision);
+        let approval = fixture.bind_set_approval_with_proposal_source(&decision, Some(&source));
+        if drift_events {
+            let mut events = EventLog::open(fixture.config.events_path())
+                .unwrap()
+                .read_all()
+                .unwrap();
+            let event = events
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "model_call_completed"
+                        && event.loop_run_id.as_deref() == Some("loop-propose")
+                        && event.payload.get("staged_proposal").is_some()
+                })
+                .unwrap();
+            event.payload["staged_proposal"]["decision_sha256"] = json!(digest("changed"));
+            let mut bytes = Vec::new();
+            for event in events {
+                serde_json::to_writer(&mut bytes, &event).unwrap();
+                bytes.push(b'\n');
+            }
+            fs::write(fixture.config.events_path(), bytes).unwrap();
+        } else {
+            fs::write(
+                private_directory.join("proposal.json"),
+                source_decision("let mut total = 1_i64;\n    for &value in values {"),
+            )
+            .unwrap();
+        }
+
+        let root = fixture.workspace.path();
+        let original = snapshot(root);
+        let history = snapshot(fixture.project.path());
+        assert_rejected(fixture.run_set_with_proposal_source(
+            root,
+            SET_RUN_KEY,
+            Some(&approval),
+            SOURCES,
+            Some(&source),
+            &decision,
+        ));
+        assert_eq!(snapshot(root), original);
+        assert_eq!(snapshot(fixture.project.path()), history);
+    }
+}
+
+#[test]
+fn verified_model_proposal_rejects_authorization_change_after_review() {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let decision = source_decision(REPLACEMENT);
+    let (_private_root, _private_directory, source) = completed_chat_proposal(&fixture, &decision);
+    let approval = fixture.bind_set_approval_with_proposal_source(&decision, Some(&source));
+
+    let mut changed_source = source.clone();
+    changed_source.authorization.push_str("-changed");
+    let root = fixture.workspace.path();
+    let original = snapshot(root);
+    let history = snapshot(fixture.project.path());
+    assert_rejected(fixture.run_set_with_proposal_source(
+        root,
+        SET_RUN_KEY,
+        Some(&approval),
+        SOURCES,
+        Some(&changed_source),
+        &decision,
+    ));
+    assert_eq!(snapshot(root), original);
+    assert_eq!(snapshot(fixture.project.path()), history);
 }
 
 #[test]

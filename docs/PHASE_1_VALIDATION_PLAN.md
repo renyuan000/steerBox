@@ -234,6 +234,32 @@ steerbox approval status "$config"
 
 ## 受控源码发布与对账
 
+2026-12-17 发布容量专项已扩展为 66 项。使用
+`cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test source_patch_apply_cli -- --test-threads=1`
+可复验启动容量边界、记录及字节不足、pending 命令、来源错配、审批重放与写后回读。
+库内 `loop_controller::source_patch::capacity_tests` 检查同批命令容量、晚到暂停/取消及完整失败尾部；
+失败尾部使用合成事件，尚无完整发布流程的真实同步故障注入。
+此前全量运行曾出现旧格式发布复验偶发失败，根因仍待捕获。专项重跑通过不足以关闭该问题，
+失败时仅输出运行键、事件类型、序号及时间，避免输出提案或源码正文。
+
+同日，主代理在仅包含 HEAD 与该源码交付单元的独立副本中执行以下检查，均退出 0。
+副本为 `/tmp/steerbox-source-review-20261217`，不含另行审核的模型来源构建改动。
+库测试 272 项、二进制单测 127 项、发布 CLI 66 项包含于本次全量结果，不重复相加。
+
+```sh
+cargo test --locked --offline --target-dir /tmp/steerbox-source-review-target-20261217 -j 2 --quiet --no-fail-fast -- --test-threads=1
+cargo clippy --locked --offline --target-dir /tmp/steerbox-source-review-target-20261217 -j 2 --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+归档提取本身不包含 Git 元数据。首轮全量检查中 Git 状态配方测试因而失败，
+在上述临时副本初始化 Git 后全量复跑通过，未放宽该测试断言。
+这些结果不关闭此前未捕获根因的时间相关偶发失败，也不替代真实中转验收。
+
+2026-12-16 来源绑定工作树运行 `cargo test --locked --offline --tests --quiet -- --test-threads=1`，
+120 组共 2,188 项通过，0 忽略。补充私有提案移除与原始回执变动两例后，复跑库、发布和提案清单
+三个目标分别通过 259、60、3 项。以上模型响应均由本机合成。
+
 本节验收[单文件及整组审批发布](../README.md#本地批准一次源码写入)和[只读复验](../README.md#只读复验已发布的源码)。
 两种发布都只写一个目标文件，不授权模型读取源码、执行候选或自动续跑。
 
@@ -249,6 +275,10 @@ bash scripts/verify_local_install.sh --committed
   成功时逐字节核对文件，标准输出及历史中不含补丁正文。`tests_run=false`，不得替代功能验证。
 - 对多文件决策，使用同一项目和运行键绑定预览与发布。检查放弃成员、变更其版本、更换项目或运行键均会拒绝。
   发布前复核所有已选原文，发布后复核目标候选和其余成员。恢复对账重算批准意图，并用已消费审批核对整组摘要。
+- 模型链使用 `--proposal-source`，手工样例显式传 `--unbound-manual`。同一决策不能互换两类审批，
+  恢复原文后仍不得重放。发布后的 `verify-source` 从历史事件重建提案来源，不再依赖私有目录。
+  核对授权、开始、写入、回读四笔记录及原提案事件，任一来源错配均应拒绝。
+  旧版四笔记录均无来源字段时，仅允许按原人工意图复算，不认定模型交付。
 - 确认安装版输出和唯一的 `source_bytes_verified` 事件含同一份 `verification_result`，核对 `verification_event_id`、`verification_sequence` 与实际事件标识和序号。对账时逐项修改任务、尝试、
   检查类型、验证器、状态、原始产物摘要或时间范围，均应拒绝。旧格式同时缺少验证器要求和结果时沿用原对账规则。
   新授权声明 `verification_required=source_readback_v1`，若回读事件存在却缺结果，判为不一致；整笔事件缺失仍为待核对。

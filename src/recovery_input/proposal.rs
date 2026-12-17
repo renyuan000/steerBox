@@ -1,5 +1,6 @@
 //! Private export of an explicitly authorized, already reviewed source decision.
 use super::RecoveryInputError;
+use crate::domain::EventEnvelope;
 use std::path::Path;
 
 mod inspect;
@@ -24,14 +25,51 @@ pub fn compare_proposal(
         .map_err(|_| RecoveryInputError::UnsafeOrUnavailable)?;
     let events = reconcile::decode_events(&reconcile::lines(&bytes)?)?;
     let file = inspect_proposal(directory)?;
+    let chain = proposal_history(&events, loop_id, task_run_id)?;
+    let receipt = chain.receipt.map(|event| &event.payload["staged_proposal"]);
+    let content_match = receipt.map(|r| {
+        r["decision_sha256"] == file.decision_sha256 && r["byte_count"] == file.byte_count
+    });
+    let scope_match = authorization.map(|scope| {
+        receipt.is_some_and(|r| r["authorization_ref"] == authorization_reference(scope))
+    });
+    let completed = chain.completed.is_some();
+    let review = !completed
+        || file.state != "final_only"
+        || content_match != Some(true)
+        || scope_match == Some(false);
+    Ok((
+        json!({
+            "state":file.state, "decision_sha256":file.decision_sha256, "byte_count":file.byte_count,
+            "content_match":content_match, "scope_match":scope_match, "loop_completed":completed,
+            "review_required":review, "delivery_confirmed":false, "resume_authorized":false,
+        }),
+        review,
+    ))
+}
+
+struct ProposalHistory<'a> {
+    receipt: Option<&'a EventEnvelope>,
+    completed: Option<&'a EventEnvelope>,
+}
+
+// Diagnostics can inspect incomplete runs. Only a paired receipt and successful
+// terminal event can be used to reconstruct a publication approval.
+fn proposal_history<'a>(
+    events: &'a [EventEnvelope],
+    loop_id: &str,
+    task_run_id: &str,
+) -> Result<ProposalHistory<'a>, RecoveryInputError> {
+    use super::{reconcile, RecoveryInputError::InvalidRecord};
     let mut owner = None;
     let mut active_call = None;
+    let mut failed_call = false;
     let mut seen_calls = std::collections::HashSet::new();
     let mut receipt = None;
     let mut terminal = None;
     for event in events
         .iter()
-        .filter(|e| e.loop_run_id.as_deref() == Some(loop_id))
+        .filter(|e| reconcile::belongs_to_loop(e, loop_id))
     {
         let identity = (&event.project_id, &event.goal_id, &event.attempt_id);
         if event.event_type == "loop_started" {
@@ -54,12 +92,41 @@ pub fn compare_proposal(
             event.event_type.as_str(),
             "model_call_started" | "model_call_completed" | "model_call_failed"
         );
-        if staged.is_none() && !end && !model {
+        if staged.is_none() && !end && !model && event.event_type != "loop_started" {
             continue;
         }
+        let expected_status = match event.event_type.as_str() {
+            "loop_started" => Some("running"),
+            "loop_completed" => Some("completed"),
+            "loop_failed" => Some("failed"),
+            "loop_cancelled" => Some("cancelled"),
+            _ => None,
+        };
         if terminal.is_some()
             || owner != Some(identity)
+            || event.aggregate_type != "loop_run"
+            || event.aggregate_id != loop_id
+            || event.correlation_id != loop_id
+            || event.loop_run_id.as_deref() != Some(loop_id)
             || event.task_run_id.as_deref() != Some(task_run_id)
+            // Older records and command-driven cancellation can omit status.
+            || expected_status.is_some_and(|expected| {
+                event
+                    .payload
+                    .get("status")
+                    .is_some_and(|value| value.as_str() != Some(expected))
+            })
+            || event
+                .payload
+                .get("attempt_id")
+                .is_some_and(|value| value.as_str() != event.attempt_id.as_deref())
+            || !reconcile::run_identity_matches(
+                event,
+                loop_id,
+                event.project_id.as_deref().ok_or(InvalidRecord)?,
+                event.goal_id.as_deref().ok_or(InvalidRecord)?,
+                task_run_id,
+            )
         {
             return Err(InvalidRecord);
         }
@@ -70,46 +137,40 @@ pub fn compare_proposal(
                 .filter(|s| !s.trim().is_empty())
                 .ok_or(InvalidRecord)?;
             if event.event_type == "model_call_started" {
-                if receipt.is_some() || active_call.is_some() || !seen_calls.insert(id) {
+                if failed_call
+                    || receipt.is_some()
+                    || active_call.is_some()
+                    || !seen_calls.insert(id)
+                {
                     return Err(InvalidRecord);
                 }
                 active_call = Some(id);
             } else if active_call.take() != Some(id) {
                 return Err(InvalidRecord);
+            } else {
+                failed_call = event.event_type == "model_call_failed";
             }
         }
-        if let Some(value) = staged {
+        if staged.is_some() {
             if receipt.is_some()
                 || event.event_type != "model_call_completed"
                 || event.payload["decision"] != "complete_loop"
             {
                 return Err(InvalidRecord);
             }
-            receipt = Some(value);
+            receipt = Some(event);
         }
         if end {
-            terminal = Some(event.event_type.as_str());
+            if active_call.is_some() || (event.event_type == "loop_completed" && failed_call) {
+                return Err(InvalidRecord);
+            }
+            terminal = Some(event);
         }
     }
-    let content_match = receipt.map(|r| {
-        r["decision_sha256"] == file.decision_sha256 && r["byte_count"] == file.byte_count
-    });
-    let scope_match = authorization.map(|scope| {
-        receipt.is_some_and(|r| r["authorization_ref"] == authorization_reference(scope))
-    });
-    let completed = terminal == Some("loop_completed");
-    let review = !completed
-        || file.state != "final_only"
-        || content_match != Some(true)
-        || scope_match == Some(false);
-    Ok((
-        json!({
-            "state":file.state, "decision_sha256":file.decision_sha256, "byte_count":file.byte_count,
-            "content_match":content_match, "scope_match":scope_match, "loop_completed":completed,
-            "review_required":review, "delivery_confirmed":false, "resume_authorized":false,
-        }),
-        review,
-    ))
+    Ok(ProposalHistory {
+        receipt,
+        completed: terminal.filter(|event| event.event_type == "loop_completed"),
+    })
 }
 
 /// Correlate the original scope without logging the reusable CLI argument.
@@ -119,6 +180,120 @@ pub fn authorization_reference(authorization: &str) -> String {
     hash.update(b"steerbox:proposal-scope:v1\0");
     hash.update(authorization.as_bytes());
     format!("sha256:{:x}", hash.finalize())
+}
+
+/// Caller-supplied selectors for looking up a proposal; none of these fields
+/// are trusted until the event log and private proposal have been rechecked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalSourceSelector {
+    pub loop_run_id: String,
+    pub task_run_id: String,
+    pub attempt_id: String,
+    pub directory: std::path::PathBuf,
+    pub authorization: String,
+}
+
+/// Stable source identity re-derived from the completed run and its private bytes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedProposalSource {
+    pub project_id: String,
+    pub loop_run_id: String,
+    pub task_run_id: String,
+    pub attempt_id: String,
+    pub model_call_id: String,
+    pub proposal_event_id: String,
+    pub proposal_sequence: u64,
+    pub terminal_event_id: String,
+    pub terminal_sequence: u64,
+    pub decision_sha256: String,
+    pub byte_count: u64,
+    pub authorization_ref: String,
+}
+
+/// Re-derive one completed model proposal from durable events and private bytes.
+pub fn verify_completed_proposal(
+    events_path: &Path,
+    project_id: &str,
+    selector: &ProposalSourceSelector,
+) -> Result<VerifiedProposalSource, RecoveryInputError> {
+    use super::{reconcile, RecoveryInputError::InvalidRecord, EVENT_CAP};
+    use crate::recovery_inspector::bounded_bytes;
+
+    if [
+        project_id,
+        selector.loop_run_id.as_str(),
+        selector.task_run_id.as_str(),
+        selector.attempt_id.as_str(),
+        selector.authorization.as_str(),
+    ]
+    .iter()
+    .any(|value| value.trim().is_empty())
+    {
+        return Err(InvalidRecord);
+    }
+    let bytes = bounded_bytes(events_path, EVENT_CAP)
+        .map_err(|_| RecoveryInputError::UnsafeOrUnavailable)?;
+    let events = reconcile::decode_events(&reconcile::lines(&bytes)?)?;
+    let file = inspect_proposal(&selector.directory)?;
+    if file.state != "final_only" {
+        return Err(InvalidRecord);
+    }
+
+    let source = completed_proposal_history(&events, &selector.loop_run_id, &selector.task_run_id)?;
+    if source.project_id != project_id
+        || source.attempt_id != selector.attempt_id
+        || source.decision_sha256 != file.decision_sha256
+        || source.byte_count != file.byte_count
+        || source.authorization_ref != authorization_reference(&selector.authorization)
+    {
+        return Err(InvalidRecord);
+    }
+    Ok(source)
+}
+
+/// Reconstruct durable provenance without requiring the staging directory to survive.
+pub(crate) fn completed_proposal_history(
+    events: &[EventEnvelope],
+    loop_id: &str,
+    task_run_id: &str,
+) -> Result<VerifiedProposalSource, RecoveryInputError> {
+    use super::RecoveryInputError::InvalidRecord;
+    let chain = proposal_history(events, loop_id, task_run_id)?;
+    let proposal = chain.receipt.ok_or(InvalidRecord)?;
+    let terminal = chain.completed.ok_or(InvalidRecord)?;
+    let receipt = &proposal.payload["staged_proposal"];
+    let decision_sha256 = receipt["decision_sha256"].as_str().ok_or(InvalidRecord)?;
+    let authorization_ref = receipt["authorization_ref"].as_str().ok_or(InvalidRecord)?;
+    if proposal.sequence_no >= terminal.sequence_no
+        || [decision_sha256, authorization_ref].iter().any(|hash| {
+            crate::workspace_snapshot::validate_content_hash(hash).is_err()
+                || hash.bytes().any(|byte| byte.is_ascii_uppercase())
+        })
+    {
+        return Err(InvalidRecord);
+    }
+
+    Ok(VerifiedProposalSource {
+        project_id: proposal.project_id.clone().ok_or(InvalidRecord)?,
+        loop_run_id: loop_id.to_owned(),
+        task_run_id: task_run_id.to_owned(),
+        attempt_id: proposal.attempt_id.clone().ok_or(InvalidRecord)?,
+        model_call_id: proposal.payload["model_call_id"]
+            .as_str()
+            .ok_or(InvalidRecord)?
+            .to_owned(),
+        proposal_event_id: proposal.event_id.clone(),
+        proposal_sequence: proposal.sequence_no.ok_or(InvalidRecord)?,
+        terminal_event_id: terminal.event_id.clone(),
+        terminal_sequence: terminal.sequence_no.ok_or(InvalidRecord)?,
+        decision_sha256: decision_sha256.to_owned(),
+        byte_count: receipt["byte_count"]
+            .as_u64()
+            .filter(|count| *count > 0)
+            .ok_or(InvalidRecord)?,
+        authorization_ref: authorization_ref.to_owned(),
+    })
 }
 
 /// Preparing a destination neither creates an entry nor grants execution authority.
@@ -377,6 +552,248 @@ mod tests {
             private(root.join("work")),
             private(root.join("data")),
         )
+    }
+
+    fn completed_proposal_events() -> Vec<EventEnvelope> {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        [
+            ("loop_started", json!({"status":"running"})),
+            ("model_call_started", json!({"model_call_id":"call-1"})),
+            (
+                "model_call_completed",
+                json!({
+                    "model_call_id":"call-1",
+                    "decision":"complete_loop",
+                    "staged_proposal":{
+                        "decision_sha256":format!("sha256:{:x}", Sha256::digest(b"synthetic")),
+                        "byte_count":9,
+                        "authorization_ref":authorization_reference("synthetic-authorization")
+                    }
+                }),
+            ),
+            ("loop_completed", json!({"status":"completed"})),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (event_type, payload))| {
+            let mut event = EventEnvelope::new(
+                "loop_run",
+                format!("event-{}", index + 1),
+                event_type,
+                "loop-1",
+                "loop-1",
+                payload,
+            )
+            .unwrap();
+            event.project_id = Some("project-1".into());
+            event.goal_id = Some("goal-1".into());
+            event.task_run_id = Some("task-run-1".into());
+            event.attempt_id = Some("attempt-1".into());
+            event.loop_run_id = Some("loop-1".into());
+            event.sequence_no = Some(index as u64 + 1);
+            event
+        })
+        .collect()
+    }
+
+    #[test]
+    fn completed_proposal_history_accepts_producer_fields_and_legacy_missing_status() {
+        let mut events = completed_proposal_events();
+        let expected = completed_proposal_history(&events, "loop-1", "task-run-1").unwrap();
+        assert_eq!(expected.model_call_id, "call-1");
+        assert_eq!(expected.proposal_event_id, "event-3");
+        assert_eq!(expected.terminal_event_id, "event-4");
+        events[0].payload.as_object_mut().unwrap().remove("status");
+        events[3].payload.as_object_mut().unwrap().remove("status");
+        assert_eq!(
+            completed_proposal_history(&events, "loop-1", "task-run-1").unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn completed_proposal_history_rejects_mismatched_correlation() {
+        for index in 0..4 {
+            let mut events = completed_proposal_events();
+            events[index].correlation_id = "other-loop".into();
+            assert_eq!(
+                completed_proposal_history(&events, "loop-1", "task-run-1"),
+                Err(RecoveryInputError::InvalidRecord),
+                "{} correlation_id",
+                events[index].event_type
+            );
+        }
+    }
+
+    #[test]
+    fn completed_proposal_history_rejects_mismatched_aggregate_type() {
+        for index in 0..4 {
+            let mut events = completed_proposal_events();
+            events[index].aggregate_type = "task_run".into();
+            assert_eq!(
+                completed_proposal_history(&events, "loop-1", "task-run-1"),
+                Err(RecoveryInputError::InvalidRecord),
+                "{} aggregate_type",
+                events[index].event_type
+            );
+        }
+    }
+
+    #[test]
+    fn completed_proposal_history_rejects_mismatched_aggregate_id() {
+        for index in 0..4 {
+            let mut events = completed_proposal_events();
+            events[index].aggregate_id = "other-loop".into();
+            assert_eq!(
+                completed_proposal_history(&events, "loop-1", "task-run-1"),
+                Err(RecoveryInputError::InvalidRecord),
+                "{} aggregate_id",
+                events[index].event_type
+            );
+        }
+    }
+
+    #[test]
+    fn proposal_history_rejects_contradictory_lifecycle_status() {
+        use serde_json::json;
+
+        for (index, event_type, expected_status) in [
+            (0, "loop_started", "running"),
+            (3, "loop_completed", "completed"),
+            (3, "loop_failed", "failed"),
+            (3, "loop_cancelled", "cancelled"),
+        ] {
+            for status in [
+                json!("running"),
+                json!("completed"),
+                json!("failed"),
+                json!("cancelled"),
+                json!(null),
+                json!(42),
+            ] {
+                if status.as_str() == Some(expected_status) {
+                    continue;
+                }
+                let mut events = completed_proposal_events();
+                events[index].event_type = event_type.into();
+                events[index].payload["status"] = status.clone();
+                assert!(
+                    matches!(
+                        proposal_history(&events, "loop-1", "task-run-1"),
+                        Err(RecoveryInputError::InvalidRecord)
+                    ),
+                    "{event_type} with status {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proposal_history_accepts_failed_and_cancelled_status_or_legacy_absence() {
+        for (event_type, status) in [("loop_failed", "failed"), ("loop_cancelled", "cancelled")] {
+            let mut events = completed_proposal_events();
+            events[3].event_type = event_type.into();
+            events[3].payload["status"] = status.into();
+            assert!(proposal_history(&events, "loop-1", "task-run-1")
+                .unwrap()
+                .completed
+                .is_none());
+            events[3].payload.as_object_mut().unwrap().remove("status");
+            assert!(proposal_history(&events, "loop-1", "task-run-1")
+                .unwrap()
+                .completed
+                .is_none());
+            assert_eq!(
+                completed_proposal_history(&events, "loop-1", "task-run-1"),
+                Err(RecoveryInputError::InvalidRecord)
+            );
+        }
+    }
+
+    #[test]
+    fn completed_proposal_rejects_second_model_call_after_failure() {
+        use crate::domain::EventEnvelope;
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let (temp, _out, _work, _data) = setup();
+        let events_path = temp.path().join("events.jsonl");
+        let proposal_dir = private(temp.path().join("proposal"));
+        let proposal_bytes = br#"{"decision":"synthetic"}"#;
+        let proposal_path = proposal_dir.join("proposal.json");
+        fs::write(&proposal_path, proposal_bytes).unwrap();
+        fs::set_permissions(&proposal_path, Permissions::from_mode(0o600)).unwrap();
+
+        let mut events = Vec::new();
+        let mut push = |event_id: &str, event_type: &str, payload: serde_json::Value| {
+            let mut event = EventEnvelope::new(
+                "loop_run", event_id, event_type, "loop-1", "loop-1", payload,
+            )
+            .unwrap();
+            event.project_id = Some("project-1".into());
+            event.goal_id = Some("goal-1".into());
+            event.task_run_id = Some("task-run-1".into());
+            event.attempt_id = Some("attempt-1".into());
+            event.loop_run_id = Some("loop-1".into());
+            event.sequence_no = Some(events.len() as u64 + 1);
+            events.push(event);
+        };
+
+        push("event-1", "loop_started", json!({}));
+        push(
+            "event-2",
+            "model_call_started",
+            json!({"model_call_id":"call-1"}),
+        );
+        push(
+            "event-3",
+            "model_call_failed",
+            json!({"model_call_id":"call-1"}),
+        );
+        push(
+            "event-4",
+            "model_call_started",
+            json!({"model_call_id":"call-2"}),
+        );
+        push(
+            "event-5",
+            "model_call_completed",
+            json!({
+                "model_call_id":"call-2",
+                "decision":"complete_loop",
+                "staged_proposal":{
+                    "decision_sha256":format!("sha256:{:x}", Sha256::digest(proposal_bytes)),
+                    "byte_count":proposal_bytes.len(),
+                    "authorization_ref":authorization_reference("synthetic-authorization")
+                }
+            }),
+        );
+        push("event-6", "loop_completed", json!({}));
+
+        fs::write(
+            &events_path,
+            events
+                .iter()
+                .map(|event| serde_json::to_string(event).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let selector = ProposalSourceSelector {
+            loop_run_id: "loop-1".into(),
+            task_run_id: "task-run-1".into(),
+            attempt_id: "attempt-1".into(),
+            directory: proposal_dir,
+            authorization: "synthetic-authorization".into(),
+        };
+        assert_eq!(
+            verify_completed_proposal(&events_path, "project-1", &selector).unwrap_err(),
+            RecoveryInputError::InvalidRecord
+        );
     }
 
     #[test]

@@ -173,17 +173,25 @@ steerbox dev apply-source "$config" fix-001 "$workspace" "$relative" "$before" -
 成功返回 `written=true`、`bytes_verified=true`、`tests_run=false`。只确认写后字节与批准内容一致，
 没有调用模型、编译或运行测试。命令行标志代表本地调用者的明确授权，不提供独立的人类身份认证。
 
-从多文件决策发布时，提交同一份决策和同一组文件版本，并使用同一个项目配置和新运行键。
+从模型提案发布时，审核和应用必须使用同一个来源选择器。`loop_run_id`、`task_run_id`、`attempt_id`
+须取自本次已完成运行的事件记录，不能猜测或借用其它运行值；授权值必须与调用
+`provider-source-proposal --authorize-proposal` 时传入的值完全一致。沿用同一份未经重新序列化的决策 JSON、
+完整文件版本清单、项目配置和新运行键：
 
 ```bash
-steerbox dev review-source-set "$workspace" --bind-approval "$config" fix-002 \
-    --source src/lib.rs "sha256:${lib_before%% *}" \
-    --source src/totals.rs "sha256:${before%% *}" < response.json
+proposal_source=(--proposal-source "$proposal_loop" "$proposal_task" "$proposal_attempt" "$out" "$approval")
+steerbox dev review-source-set "$workspace" --bind-approval "$config" fix-002 "${proposal_source[@]}" \
+    --source src/totals.rs "sha256:${before%% *}" < "$out/proposal.json"
 # 人工检查提案后，将核准的 approval_sha256 传给下一条命令。
-steerbox dev apply-source-set "$config" fix-002 "$workspace" --approve-once "$approved_set" \
-    --source src/lib.rs "sha256:${lib_before%% *}" \
-    --source src/totals.rs "sha256:${before%% *}" < response.json
+steerbox dev apply-source-set "$config" fix-002 "$workspace" --approve-once "$approved_set" "${proposal_source[@]}" \
+    --source src/totals.rs "sha256:${before%% *}" < "$out/proposal.json"
 ```
+
+审核与应用会重新核对提案事件、TaskRun、Attempt、完成事件、授权摘要及私有决策字节；审批摘要绑定该来源身份，
+来源不符、审核后漂移或一次性审批重放会被拒绝。成功事件和回执仅保存来源元数据，不保存提案正文。
+人工提供而非来源已验证模型提案的决策，须在审核与应用两处改用 `--unbound-manual`；结果会明确标记
+`unbound_manual`，不声称模型来源。此校验依赖本地事件日志和私有文件，不能证明中转的真实上游模型身份；
+事件日志 writer lock 只协调遵守同一锁协议的本地写入者，不防拥有文件写权限的进程绕过锁直接改写。
 
 供应商整组响应可通过库 API `review_scoped_provider_response` 按明确协议验证生成终态、输入和输出用量，
 再审查严格原始决策及调用者提供的整组文件版本。宿主必须保留发起模型请求时使用的原始版本清单，不能在收到响应后刷新摘要。

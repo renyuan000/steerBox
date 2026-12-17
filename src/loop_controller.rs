@@ -1547,7 +1547,18 @@ impl ReadOnlyLoopController {
         &mut self,
         check: &CompletionCheck<'_>,
     ) -> Result<LoopRun, LoopControllerError> {
-        self.prepare_action()?;
+        self.complete_with_command_check(check, |_, _| Ok(()))
+    }
+
+    fn complete_with_command_check(
+        &mut self,
+        check: &CompletionCheck<'_>,
+        command_check: impl FnOnce(
+            &Self,
+            &[crate::user_command_inbox::UserCommandEntry],
+        ) -> Result<(), LoopControllerError>,
+    ) -> Result<LoopRun, LoopControllerError> {
+        self.prepare_action_with_command_check(command_check)?;
         if let Some(plan) = &self.plan_execution {
             if plan.stage != PlanExecutionStage::Completed {
                 return Err(LoopControllerError::PlanNotCompleted(plan.stage));
@@ -6031,7 +6042,17 @@ impl ReadOnlyLoopController {
     }
 
     fn prepare_action(&mut self) -> Result<(), LoopControllerError> {
-        self.apply_pending_commands()?;
+        self.prepare_action_with_command_check(|_, _| Ok(()))
+    }
+
+    fn prepare_action_with_command_check(
+        &mut self,
+        check: impl FnOnce(
+            &Self,
+            &[crate::user_command_inbox::UserCommandEntry],
+        ) -> Result<(), LoopControllerError>,
+    ) -> Result<(), LoopControllerError> {
+        self.apply_pending_commands_with_check(check)?;
         match self.loop_run.status {
             LoopStatus::Running => {
                 if self
@@ -6169,10 +6190,28 @@ impl ReadOnlyLoopController {
     }
 
     fn apply_pending_commands(&mut self) -> Result<CommandApplyCounts, LoopControllerError> {
-        let Some(inbox) = self.command_inbox.clone() else {
+        self.apply_pending_commands_with_check(|_, _| Ok(()))
+    }
+
+    fn apply_pending_commands_with_check(
+        &mut self,
+        check: impl FnOnce(
+            &Self,
+            &[crate::user_command_inbox::UserCommandEntry],
+        ) -> Result<(), LoopControllerError>,
+    ) -> Result<CommandApplyCounts, LoopControllerError> {
+        let inbox = self.command_inbox.clone();
+        let commands = match &inbox {
+            Some(inbox) => {
+                inbox.pending_for_loop(&self.goal.project_id, &self.loop_run.loop_run_id)?
+            }
+            None => Vec::new(),
+        };
+        // Check the exact snapshot consumed below. Later arrivals stay pending.
+        check(self, &commands)?;
+        let Some(inbox) = inbox else {
             return Ok(CommandApplyCounts::default());
         };
-        let commands = inbox.pending_for_loop(&self.goal.project_id, &self.loop_run.loop_run_id)?;
         let mut counts = CommandApplyCounts::default();
         for entry in commands {
             let command = entry.command;

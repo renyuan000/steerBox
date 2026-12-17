@@ -2,16 +2,27 @@
 use super::*;
 use crate::approval_contract::{ApprovalDecision, ApprovalScope};
 use crate::domain::{VerificationResult, VerificationStatus};
+use crate::recovery_input::proposal::{
+    verify_completed_proposal, ProposalSourceSelector, VerifiedProposalSource,
+};
 use crate::runtime_config::RuntimeConfig;
 use crate::tool_executor::source_patch::{
     prepare, prepare_scoped, read_version_set, PreparedPatch, ScopedProposal,
 };
 use crate::tool_registry::{SideEffectClass, ToolProfile};
 use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 const TOOL: &str = "edit_source";
 const STEP: &str = "step-1";
+// Match recovery_input::{reconcile, SourceContent}. Those limits stay private
+// to recovery, so publication must keep these conservative checks in sync.
+const RECOVERY_RECORD_LIMIT: usize = 10_000;
+const RECOVERY_LINE_LIMIT: usize = 1024 * 1024;
+const RECOVERY_EVENT_BYTES_LIMIT: u64 = 16 * 1024 * 1024;
+const RECOVERY_AUDIT_BYTES_LIMIT: u64 = 4 * 1024 * 1024;
+const CAPACITY_UNAVAILABLE: &str = "source publication log capacity unavailable";
 
 #[derive(Debug, Error)]
 pub enum ApplyError {
@@ -21,6 +32,8 @@ pub enum ApplyError {
     Mismatch,
     #[error("source patch history unavailable or run key already used")]
     History,
+    #[error("source publication log capacity unavailable; not published; approval not consumed; history preserved")]
+    Capacity,
     #[error("source patch stopped: {reason}; {state}; audit_incomplete={audit_incomplete}")]
     Stopped {
         reason: &'static str,
@@ -36,7 +49,16 @@ struct Publication<'a> {
     before: &'a str,
     patch: PreparedPatch,
     scope: Option<VersionSet<'a>>,
+    proposal_source: Option<ProposalSourceBinding>,
 }
+
+#[derive(Clone)]
+struct ProposalSourceBinding {
+    selector: ProposalSourceSelector,
+    verified: VerifiedProposalSource,
+}
+
+const MAX_SOURCE_DECISION_BYTES: u64 = 64 * 1024;
 
 struct VersionSet<'a> {
     versions: &'a BTreeMap<String, String>,
@@ -108,36 +130,110 @@ fn set_digest(versions: &BTreeMap<String, String>) -> Result<String, ApplyError>
     Ok(format!("sha256:{:x}", Sha256::digest(encoded)))
 }
 
+pub(crate) fn approval_digest(
+    root: &str,
+    path: &str,
+    before: &str,
+    after: &str,
+    set: Option<(&str, &str, &str)>,
+    proposal_source: Option<&VerifiedProposalSource>,
+) -> Result<String, ApplyError> {
+    let intent = intent_digest(root, path, before, after, set).map_err(|_| ApplyError::Invalid)?;
+    let Some(source) = proposal_source else {
+        return Ok(format!("sha256:{intent}"));
+    };
+    let encoded = serde_json::to_vec(&("source-set-proposal-v1", intent, source))
+        .map_err(|_| ApplyError::Invalid)?;
+    Ok(format!("sha256:{:x}", Sha256::digest(encoded)))
+}
+
+fn read_source_decision(input: impl Read) -> Result<Vec<u8>, ApplyError> {
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_SOURCE_DECISION_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ApplyError::Mismatch)?;
+    if bytes.len() as u64 > MAX_SOURCE_DECISION_BYTES {
+        return Err(ApplyError::Mismatch);
+    }
+    Ok(bytes)
+}
+
+fn verify_proposal_source(
+    config: &RuntimeConfig,
+    binding: &ProposalSourceBinding,
+) -> Result<(), ApplyError> {
+    let verified = verify_completed_proposal(
+        &config.events_path(),
+        &config.project_ref,
+        &binding.selector,
+    )
+    .map_err(|_| ApplyError::Mismatch)?;
+    if verified != binding.verified {
+        return Err(ApplyError::Mismatch);
+    }
+    Ok(())
+}
+
+fn attach_source_binding(value: &mut serde_json::Value, source: Option<&ProposalSourceBinding>) {
+    value["source_binding"] = json!(if source.is_some() {
+        "verified_model_proposal"
+    } else {
+        "unbound_manual"
+    });
+    if let Some(source) = source {
+        value["proposal_source"] = json!(source.verified);
+    }
+}
+
 fn scoped_publication<'a>(
     config: &RuntimeConfig,
     key: &str,
     workspace: &'a Path,
     versions: &'a BTreeMap<String, String>,
+    proposal_selector: Option<ProposalSourceSelector>,
     input: impl std::io::Read,
 ) -> Result<(ScopedProposal, Publication<'a>), ApplyError> {
     let root = identity(config, workspace)?;
-    let (proposal, patch) =
-        prepare_scoped(workspace, versions, input).map_err(|_| ApplyError::Mismatch)?;
+    let decision = read_source_decision(input)?;
+    let proposal_source = if let Some(selector) = proposal_selector {
+        let verified =
+            verify_completed_proposal(&config.events_path(), &config.project_ref, &selector)
+                .map_err(|_| ApplyError::Mismatch)?;
+        let digest = format!("sha256:{:x}", Sha256::digest(&decision));
+        if digest != verified.decision_sha256 || decision.len() as u64 != verified.byte_count {
+            return Err(ApplyError::Mismatch);
+        }
+        Some(ProposalSourceBinding { selector, verified })
+    } else {
+        None
+    };
+    let (proposal, patch) = prepare_scoped(workspace, versions, Cursor::new(&decision))
+        .map_err(|_| ApplyError::Mismatch)?;
     let (relative, before) = versions
         .get_key_value(&proposal.path)
         .ok_or(ApplyError::Mismatch)?;
     let digest = set_digest(versions)?;
     let run = format!("loop-{key}");
-    let hash = intent_digest(
+    let approval = approval_digest(
         &root,
         relative,
         before,
         &patch.after_sha256,
         Some((&digest, &config.project_ref, &run)),
+        proposal_source.as_ref().map(|source| &source.verified),
     )
     .map_err(|_| ApplyError::Invalid)?;
+    if let Some(source) = &proposal_source {
+        verify_proposal_source(config, source)?;
+    }
     if identity(config, workspace)? != root {
         return Err(ApplyError::Mismatch);
     }
     let scope = VersionSet {
         versions,
         digest,
-        approval: format!("sha256:{hash}"),
+        approval,
     };
     Ok((
         proposal,
@@ -148,6 +244,7 @@ fn scoped_publication<'a>(
             before,
             patch,
             scope: Some(scope),
+            proposal_source,
         },
     ))
 }
@@ -158,12 +255,15 @@ pub fn review_for_approval(
     key: &str,
     workspace: &Path,
     versions: &BTreeMap<String, String>,
+    proposal_selector: Option<ProposalSourceSelector>,
     input: impl std::io::Read,
 ) -> Result<serde_json::Value, ApplyError> {
     let config = load_config(config_path, key)?;
-    let (proposal, publication) = scoped_publication(&config, key, workspace, versions, input)?;
+    let (proposal, publication) =
+        scoped_publication(&config, key, workspace, versions, proposal_selector, input)?;
     let mut result = serde_json::to_value(proposal).map_err(|_| ApplyError::Invalid)?;
     result["approval_sha256"] = json!(publication.scope.ok_or(ApplyError::Invalid)?.approval);
+    attach_source_binding(&mut result, publication.proposal_source.as_ref());
     Ok(result)
 }
 
@@ -172,17 +272,22 @@ pub fn apply_scoped_once(
     key: &str,
     workspace: &Path,
     versions: &BTreeMap<String, String>,
+    proposal_selector: Option<ProposalSourceSelector>,
     approved: &str,
     input: impl std::io::Read,
 ) -> Result<serde_json::Value, ApplyError> {
     let config = load_config(config_path, key)?;
-    let (_, publication) = scoped_publication(&config, key, workspace, versions, input)?;
+    let (_, publication) =
+        scoped_publication(&config, key, workspace, versions, proposal_selector, input)?;
     if !publication
         .scope
         .as_ref()
         .is_some_and(|s| s.approval == approved)
     {
         return Err(ApplyError::Mismatch);
+    }
+    if let Some(source) = &publication.proposal_source {
+        verify_proposal_source(&config, source)?;
     }
     publish_once(config, key, publication)
 }
@@ -217,12 +322,15 @@ pub fn verify_source(
         |_| Some(()),
         |publication, _, ()| Some(publication),
     )?;
-    Some(
-        json!({"status":"verified","bytes_verified":true,"tests_run":false,
+    let mut result = json!({"status":"verified","bytes_verified":true,"tests_run":false,
         "loop_run_id":verified.loop_run_id,"task_run_id":verified.task_run_id,
         "verification_event_id":verified.verification_event_id,"verification_sequence":verified.verification_sequence,
-        "after_sha256":verified.after_sha256,"attempt_id":verified.attempt_id}),
-    )
+        "after_sha256":verified.after_sha256,"attempt_id":verified.attempt_id,
+        "source_binding":if verified.proposal_source.is_some() {"verified_model_proposal"} else {"unbound_manual"}});
+    if let Some(source) = verified.proposal_source {
+        result["proposal_source"] = json!(source);
+    }
+    Some(result)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +346,7 @@ pub(crate) struct VerifiedSourcePublication {
     pub(crate) before_sha256: String,
     pub(crate) after_sha256: String,
     pub(crate) source_set_sha256: Option<String>,
+    pub(crate) proposal_source: Option<VerifiedProposalSource>,
 }
 
 pub(super) struct PinnedApprovalLedger<'a> {
@@ -323,6 +432,7 @@ pub(super) fn verified_source_publication<T, I>(
         before_sha256: auth.payload["before_sha256"].as_str()?.to_owned(),
         after_sha256: after.to_owned(),
         source_set_sha256,
+        proposal_source: history.proposal_source,
     };
     // Keep both store locks until any recipe-specific inputs are also checked.
     let root = &publication.workspace_root_hash;
@@ -376,6 +486,7 @@ pub fn apply_once(
         before,
         patch,
         scope: None,
+        proposal_source: None,
     };
     publish_once(config, key, publication)
 }
@@ -391,11 +502,17 @@ fn publish_once(
     let task_id = format!("task-{key}");
     let mut events = EventLog::open(config.events_path()).map_err(|_| ApplyError::History)?;
     let _writer = events.try_run_writer().map_err(|_| ApplyError::History)?;
+    if let Some(source) = &publication.proposal_source {
+        verify_proposal_source(&config, source)?;
+    }
     if identity(&config, workspace)? != publication.root {
         return Err(ApplyError::Invalid);
     }
     let tools =
         check_history(&config, &events, &loop_id, &task_id).map_err(|_| ApplyError::History)?;
+    publication
+        .check_capacity(&config, &events, &loop_id, PublicationStage::Startup)
+        .map_err(|_| ApplyError::Capacity)?;
     let mut goal = GoalContract::new(
         format!("goal-{key}"),
         config.project_ref.clone(),
@@ -446,7 +563,11 @@ fn publish_once(
             );
             audit_incomplete |= controller.close_failed_run(state).is_err();
             ApplyError::Stopped {
-                reason: error.stop_audit_summary(),
+                reason: if matches!(&error, LoopControllerError::WorkspaceToolExecution(message) if message == CAPACITY_UNAVAILABLE) {
+                    CAPACITY_UNAVAILABLE
+                } else {
+                    error.stop_audit_summary()
+                },
                 state,
                 audit_incomplete,
             }
@@ -459,6 +580,7 @@ fn publish_once(
     if let Some(scope) = publication.scope {
         result["approval_sha256"] = json!(scope.approval);
     }
+    attach_source_binding(&mut result, publication.proposal_source.as_ref());
     Ok(result)
 }
 
@@ -531,7 +653,241 @@ fn check_history(
     Ok(tools)
 }
 
+#[derive(Clone, Copy)]
+enum PublicationStage {
+    Startup,
+    Started,
+    BeforeApproval,
+    BeforeWrite,
+    Completing,
+}
+
+impl PublicationStage {
+    // Events, approvals, checkpoints, and each tool/audit ledger. The success
+    // path has nine events. A fully written source_bytes_verified whose sync
+    // fails can still be followed by recovery-required, step and loop failure.
+    fn remaining(self) -> (usize, usize, usize, usize) {
+        match self {
+            Self::Startup => (10, 3, 2, 2),
+            Self::Started => (9, 3, 2, 2),
+            Self::BeforeApproval => (8, 3, 2, 2),
+            Self::BeforeWrite => (5, 0, 1, 1),
+            Self::Completing => (2, 0, 0, 0),
+        }
+    }
+}
+
+fn log_has_append_capacity(
+    path: &Path,
+    record_reserve: usize,
+    bytes_reserve: u64,
+    bytes_limit: u64,
+) -> std::io::Result<bool> {
+    use std::io::{BufRead, BufReader};
+
+    if record_reserve > RECOVERY_RECORD_LIMIT || bytes_reserve >= bytes_limit {
+        return Ok(false);
+    }
+    let Some(parent) = crate::audit_store::AuditParent::open(path, false)? else {
+        return Ok(true);
+    };
+    let Some(file) = parent.open_read()? else {
+        return Ok(true);
+    };
+    let before = file.metadata()?;
+    if before.len().saturating_add(bytes_reserve) >= bytes_limit {
+        return Ok(false);
+    }
+    let mut records = 0usize;
+    let mut bytes = 0u64;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // Bound each read even if another writer grows the file during scanning.
+        let size = reader
+            .by_ref()
+            .take(RECOVERY_LINE_LIMIT as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if size == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n")
+            || line.len() == 1
+            || line.len() > RECOVERY_LINE_LIMIT
+            || std::str::from_utf8(&line).is_err()
+        {
+            return Ok(false);
+        }
+        bytes += size as u64;
+        records += 1;
+        if records > RECOVERY_RECORD_LIMIT - record_reserve
+            || bytes.saturating_add(bytes_reserve) >= bytes_limit
+        {
+            return Ok(false);
+        }
+    }
+    let after = reader.get_ref().metadata()?;
+    Ok(bytes == before.len() && !crate::recovery_inspector::metadata_changed(&before, &after))
+}
+
 impl Publication<'_> {
+    fn check_capacity(
+        &self,
+        config: &RuntimeConfig,
+        events: &EventLog,
+        loop_id: &str,
+        stage: PublicationStage,
+    ) -> Result<(), LoopControllerError> {
+        let pending = UserCommandInbox::open(config.commands_path())
+            .pending_for_loop(&config.project_ref, loop_id)?;
+        self.check_capacity_for_commands(config, events, loop_id, stage, &pending)
+    }
+
+    fn check_capacity_for_commands(
+        &self,
+        config: &RuntimeConfig,
+        events: &EventLog,
+        loop_id: &str,
+        stage: PublicationStage,
+        pending: &[crate::user_command_inbox::UserCommandEntry],
+    ) -> Result<(), LoopControllerError> {
+        let refuse = || LoopControllerError::WorkspaceToolExecution(CAPACITY_UNAVAILABLE.into());
+        let audit_io = |_| crate::audit_store::AuditStoreError::Io {
+            message: "source publication capacity read failed".into(),
+        };
+        // Current records repeat these dynamic fields fewer than sixteen times.
+        // 8 KiB additionally covers fixed schema, generated IDs, hashes, numeric
+        // fields, and timestamps. Source/candidate bodies are never serialized.
+        let material = json!([
+            config.project_ref,
+            loop_id,
+            self.relative,
+            self.root,
+            self.before,
+            self.patch.after_sha256,
+            self.scope.as_ref().map(|s| (&s.digest, &s.approval)),
+            self.proposal_source.as_ref().map(|s| &s.verified),
+        ]);
+        let record_bytes = serde_json::to_vec(&material)
+            .map_err(|_| refuse())?
+            .len()
+            .checked_mul(16)
+            .and_then(|bytes| bytes.checked_add(8192))
+            .filter(|&bytes| bytes < RECOVERY_LINE_LIMIT)
+            .ok_or_else(refuse)? as u64;
+        let (mut event_count, approvals, checkpoints, tools) = stage.remaining();
+        let mut event_bytes = record_bytes * event_count as u64;
+        let mut command_bytes = 0u64;
+        if !log_has_append_capacity(&config.commands_path(), 0, 0, RECOVERY_AUDIT_BYTES_LIMIT)
+            .map_err(audit_io)?
+        {
+            return Err(refuse());
+        }
+        for entry in pending {
+            let encoded = serde_json::to_vec(entry).map_err(|_| refuse())?.len() as u64;
+            // A status snapshot copies the complete entry. Pause/resume/cancel
+            // produce two events, including the command ID and actor reference.
+            let command_event_bytes = record_bytes + 4 * encoded;
+            if command_event_bytes >= RECOVERY_LINE_LIMIT as u64
+                || encoded + 64 >= RECOVERY_LINE_LIMIT as u64
+            {
+                return Err(refuse());
+            }
+            event_count += 2;
+            event_bytes += 2 * command_event_bytes;
+            command_bytes += encoded + 64;
+        }
+        if !log_has_append_capacity(
+            events.path(),
+            event_count,
+            event_bytes,
+            RECOVERY_EVENT_BYTES_LIMIT,
+        )
+        .map_err(EventLogError::Io)?
+        {
+            return Err(refuse());
+        }
+        // EventLog accepts sparse sequence numbers, while recovery requires a
+        // continuous sequence. Reject these before they can exhaust u64 on write.
+        if events
+            .read_all()?
+            .iter()
+            .enumerate()
+            .any(|(index, event)| event.sequence_no != Some(index as u64 + 1))
+        {
+            return Err(refuse());
+        }
+        // Command drains check and consume this exact batch. Other processes
+        // may still grow audit files, so this is not a cross-file reservation.
+        for (path, records, bytes) in [
+            (
+                config.approvals_path(),
+                approvals,
+                record_bytes * approvals as u64,
+            ),
+            (
+                config.checkpoints_path(),
+                checkpoints,
+                record_bytes * checkpoints as u64,
+            ),
+            (config.commands_path(), pending.len(), command_bytes),
+            (config.tool_calls_path(), tools, record_bytes * tools as u64),
+            (
+                config.side_effects_path(),
+                tools,
+                record_bytes * tools as u64,
+            ),
+            (config.traces_path(), tools, record_bytes * tools as u64),
+            (config.model_calls_path(), 0, 0),
+            (
+                ModelCallStore::storage_paths_for(config.model_calls_path())[1].clone(),
+                0,
+                0,
+            ),
+        ] {
+            if !log_has_append_capacity(&path, records, bytes, RECOVERY_AUDIT_BYTES_LIMIT)
+                .map_err(audit_io)?
+            {
+                return Err(refuse());
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_action(
+        &self,
+        config: &RuntimeConfig,
+        controller: &mut ReadOnlyLoopController,
+        stage: PublicationStage,
+    ) -> Result<(), LoopControllerError> {
+        controller.prepare_action_with_command_check(|controller, commands| {
+            self.check_capacity_for_commands(
+                config,
+                &controller.event_log,
+                &controller.loop_run.loop_run_id,
+                stage,
+                commands,
+            )
+        })
+    }
+
+    fn complete(
+        &self,
+        config: &RuntimeConfig,
+        controller: &mut ReadOnlyLoopController,
+    ) -> Result<LoopRun, LoopControllerError> {
+        controller.complete_with_command_check(&|| Ok(()), |controller, commands| {
+            self.check_capacity_for_commands(
+                config,
+                &controller.event_log,
+                &controller.loop_run.loop_run_id,
+                PublicationStage::Completing,
+                commands,
+            )
+        })
+    }
+
     fn execute(
         &self,
         config: &RuntimeConfig,
@@ -539,7 +895,7 @@ impl Publication<'_> {
         started: &mut bool,
         audit_incomplete: &mut bool,
     ) -> Result<RecordedVerification, LoopControllerError> {
-        c.prepare_action()?;
+        self.prepare_action(config, c, PublicationStage::Started)?;
         let mut registry = ToolRegistry::new();
         registry
             .register(ToolProfile {
@@ -601,7 +957,7 @@ impl Publication<'_> {
             json!({"summary":summary}),
             c.task_run.current_attempt_id.clone(),
         )?;
-        c.complete()?;
+        self.complete(config, c)?;
         Ok(verification)
     }
 
@@ -613,6 +969,12 @@ impl Publication<'_> {
         started: &mut bool,
         audit_incomplete: &mut bool,
     ) -> Result<RecordedVerification, LoopControllerError> {
+        self.check_capacity(
+            config,
+            &c.event_log,
+            &c.loop_run.loop_run_id,
+            PublicationStage::BeforeApproval,
+        )?;
         self.authorize(config, c, registry)?;
         let before = workspace_content_hash(self.relative, self.patch.source.as_bytes());
         let after = workspace_content_hash(self.relative, self.patch.candidate.as_bytes());
@@ -633,11 +995,14 @@ impl Publication<'_> {
             .consume_tool_call()
             .map_err(LoopControllerError::BudgetExhausted)?;
         c.sync_task_run_budget();
+        let mut publication_started = json!({"tool_id":TOOL,"workspace_root_hash":self.root,
+            "action_id":"source-step-1","path":self.relative,
+            "side_effect_class":"workspace_write"});
+        attach_source_binding(&mut publication_started, self.proposal_source.as_ref());
         let sequence = c.append_model_event(
             "source_patch_started",
             "step-1:publish",
-            json!({"tool_id":TOOL,"workspace_root_hash":self.root,"action_id":"source-step-1",
-                "path":self.relative,"side_effect_class":"workspace_write"}),
+            publication_started,
         )?;
         let call = tool_call_identity(&c.loop_run.loop_run_id, sequence, STEP, TOOL)?;
         c.record_tool_call_record(
@@ -656,7 +1021,7 @@ impl Publication<'_> {
             "source publication started",
         )?;
         let result = (|| {
-            c.prepare_action()?;
+            self.prepare_action(config, c, PublicationStage::BeforeWrite)?;
             if let Some(scope) = &self.scope {
                 read_version_set(self.workspace, scope.versions, self.relative)
                     .map_err(|_| rejected())?;
@@ -664,6 +1029,10 @@ impl Publication<'_> {
             if identity(config, self.workspace).ok().as_ref() != Some(&self.root) {
                 return Err(rejected());
             }
+            if let Some(source) = &self.proposal_source {
+                verify_proposal_source(config, source).map_err(|_| rejected())?;
+            }
+            self.prepare_action(config, c, PublicationStage::BeforeWrite)?;
             *started = true;
             crate::workspace_edit::publish_source(
                 self.workspace,
@@ -673,11 +1042,14 @@ impl Publication<'_> {
                 &self.patch.candidate,
             )
             .map_err(|_| rejected())?;
+            let mut changed = json!({"tool_id":TOOL, "path":self.relative,
+                "recipe_ref":"source-patch-workspace","action_id":"source-step-1",
+                "workspace_root_hash":self.root});
+            attach_source_binding(&mut changed, self.proposal_source.as_ref());
             c.append_model_event(
                 "file_change_recorded",
                 "step-1:file_change_recorded",
-                json!({"tool_id":TOOL, "path":self.relative, "recipe_ref":"source-patch-workspace",
-                    "action_id":"source-step-1","workspace_root_hash":self.root}),
+                changed,
             )?;
             // Reopen with the same FD, link, size and digest rules as preparation.
             let started_at = chrono::Utc::now();
@@ -726,12 +1098,15 @@ impl Publication<'_> {
             boundary.recoverability = "verified_local_workspace_restore_or_escalate".into();
             boundary.created_at = chrono::Utc::now().to_rfc3339();
             checkpoints.append(&boundary)?;
+            let mut bytes_verified = json!({"tool_id":TOOL,"after_sha256":self.patch.after_sha256,
+                "tests_run":false,"verification_result":verification,
+                "action_id":"source-step-1","path":self.relative,
+                "workspace_root_hash":self.root});
+            attach_source_binding(&mut bytes_verified, self.proposal_source.as_ref());
             let (event_id, sequence) = c.append_model_event_with_id(
                 "source_bytes_verified",
                 "step-1:bytes_verified",
-                json!({"tool_id":TOOL,"after_sha256":self.patch.after_sha256,"tests_run":false,
-                    "verification_result":verification,
-                    "action_id":"source-step-1","path":self.relative,"workspace_root_hash":self.root}),
+                bytes_verified,
             )?;
             Ok(RecordedVerification {
                 result: verification,
@@ -800,7 +1175,10 @@ impl Publication<'_> {
         if decision.decision != PolicyDecision::RequireHumanApproval {
             return Err(rejected());
         }
-        let intent = intent_digest(
+        if let Some(source) = &self.proposal_source {
+            verify_proposal_source(config, source).map_err(|_| rejected())?;
+        }
+        let approval_hash = approval_digest(
             &self.root,
             self.relative,
             self.before,
@@ -808,8 +1186,10 @@ impl Publication<'_> {
             self.scope
                 .as_ref()
                 .map(|s| (s.digest.as_str(), c.goal.project_id.as_str(), id.as_str())),
+            self.proposal_source.as_ref().map(|source| &source.verified),
         )
         .map_err(|_| rejected())?;
+        let intent = approval_hash.strip_prefix("sha256:").ok_or_else(rejected)?;
         let now = chrono::Utc::now();
         let approval = ApprovalRequest::at(
             format!("{id}:{STEP}:{TOOL}:approval"),
@@ -834,6 +1214,9 @@ impl Publication<'_> {
         if !approvals.consume(&approval)? {
             return Err(rejected());
         }
+        if let Some(source) = &self.proposal_source {
+            verify_proposal_source(config, source).map_err(|_| rejected())?;
+        }
         let mut authorized = json!({"approval_request_id":approval.request_id,"workspace_root_hash":self.root,
             "verification_required":"source_readback_v1",
             "path":self.relative,"before_sha256":self.before,"after_sha256":self.patch.after_sha256});
@@ -841,7 +1224,292 @@ impl Publication<'_> {
             authorized["source_set_sha256"] = json!(scope.digest);
             authorized["approval_sha256"] = json!(scope.approval);
         }
+        attach_source_binding(&mut authorized, self.proposal_source.as_ref());
         c.append_model_event("source_patch_authorized", "step-1:authorized", authorized)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod capacity_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn with_publication(
+        prior_records: usize,
+        test: impl FnOnce(&Publication<'_>, &RuntimeConfig, &mut ReadOnlyLoopController),
+    ) {
+        let runtime = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let source = "pub fn value() -> i32 { 1 }\n";
+        let before = format!("sha256:{:x}", Sha256::digest(source.as_bytes()));
+        std::fs::create_dir(workspace.path().join("src")).unwrap();
+        let target = workspace.path().join("src/value.rs");
+        std::fs::write(&target, source).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = RuntimeConfig::default_for_project("source-capacity").unwrap();
+        config.data_root = runtime.path().to_owned();
+        let events = EventLog::open(config.events_path()).unwrap();
+        let mut bytes = Vec::new();
+        for index in 0..prior_records {
+            let mut event = EventEnvelope::new(
+                "loop_run",
+                format!("prior-{index}"),
+                "loop_started",
+                "other",
+                "other",
+                json!({}),
+            )
+            .unwrap();
+            event.sequence_no = Some(index as u64 + 1);
+            serde_json::to_writer(&mut bytes, &event).unwrap();
+            bytes.push(b'\n');
+        }
+        std::fs::write(events.path(), bytes).unwrap();
+        let mut controller = ReadOnlyLoopController::start(
+            EventLog::open(config.events_path()).unwrap(),
+            GoalContract::new(
+                "goal",
+                &config.project_ref,
+                "synthetic source publication",
+                vec!["src/value.rs".into()],
+                vec![],
+                vec![],
+            ),
+            "loop",
+            "task",
+            LoopBudget::new(1, 1, 0, 1, 0, 1, 1, 1),
+        )
+        .unwrap()
+        .with_command_inbox(UserCommandInbox::open(config.commands_path()));
+        let patch = prepare(
+            workspace.path(),
+            "src/value.rs",
+            &before,
+            Cursor::new(br#"{"expected":"{ 1 }","replacement":"{ 2 }"}"#),
+        )
+        .unwrap();
+        let publication = Publication {
+            workspace: workspace.path(),
+            relative: "src/value.rs",
+            root: workspace_identity(workspace.path()).unwrap(),
+            before: &before,
+            patch,
+            scope: None,
+            proposal_source: None,
+        };
+        test(&publication, &config, &mut controller);
+    }
+
+    fn submit(config: &RuntimeConfig, id: &str, kind: CommandKind) {
+        UserCommandInbox::open(config.commands_path())
+            .submit(
+                UserCommand::new(
+                    id,
+                    "operator",
+                    &config.project_ref,
+                    "goal",
+                    "task",
+                    "loop",
+                    kind,
+                    id,
+                    json!({}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+
+    fn boundary(
+        publication: &Publication<'_>,
+        config: &RuntimeConfig,
+        controller: &mut ReadOnlyLoopController,
+        stage: PublicationStage,
+    ) -> Result<(), LoopControllerError> {
+        if matches!(stage, PublicationStage::Completing) {
+            publication.complete(config, controller).map(|_| ())
+        } else {
+            publication.prepare_action(config, controller, stage)
+        }
+    }
+
+    #[test]
+    fn reserves_fully_written_verification_and_entire_failure_tail() {
+        let events = [
+            "loop_started",
+            "step_started",
+            "policy_decision",
+            "source_patch_authorized",
+            "source_patch_started",
+            "file_change_recorded",
+            "source_bytes_verified",
+            "workspace_recovery_required",
+            "step_failed",
+            "loop_failed",
+        ];
+        for (stage, count) in [
+            (PublicationStage::Startup, 10),
+            (PublicationStage::Started, 9),
+            (PublicationStage::BeforeApproval, 8),
+            (PublicationStage::BeforeWrite, 5),
+        ] {
+            assert_eq!(stage.remaining().0, count);
+            with_publication(RECOVERY_RECORD_LIMIT - count - 1, |p, config, c| {
+                p.check_capacity(config, &c.event_log, "loop", stage)
+                    .unwrap();
+                // Model the persisted record after a failed sync, followed by
+                // the real failure-path event count. No sync fault is injected.
+                for (index, kind) in events[events.len() - count..].iter().enumerate() {
+                    c.append_model_event(kind, &format!("tail-{index}"), json!({}))
+                        .unwrap();
+                }
+                assert_eq!(c.event_log.read_all().unwrap().len(), RECOVERY_RECORD_LIMIT);
+            });
+        }
+    }
+
+    #[test]
+    fn late_batches_are_capacity_checked_before_any_status_or_event_write() {
+        for stage in [
+            PublicationStage::Started,
+            PublicationStage::BeforeWrite,
+            PublicationStage::Completing,
+        ] {
+            with_publication(
+                RECOVERY_RECORD_LIMIT - stage.remaining().0 - 1,
+                |p, config, c| {
+                    p.check_capacity(config, &c.event_log, "loop", stage)
+                        .unwrap();
+                    for (id, kind) in [
+                        ("pause", CommandKind::Pause),
+                        ("resume", CommandKind::Resume),
+                        ("cancel", CommandKind::Cancel),
+                    ] {
+                        submit(config, id, kind);
+                    }
+                    let events = std::fs::read(config.events_path()).unwrap();
+                    let commands = std::fs::read(config.commands_path()).unwrap();
+                    assert!(matches!(
+                        boundary(p, config, c, stage),
+                        Err(LoopControllerError::WorkspaceToolExecution(message))
+                            if message == CAPACITY_UNAVAILABLE
+                    ));
+                    assert_eq!(std::fs::read(config.events_path()).unwrap(), events);
+                    assert_eq!(std::fs::read(config.commands_path()).unwrap(), commands);
+                    assert_eq!(c.loop_run.status, LoopStatus::Running);
+                    assert_eq!(
+                        UserCommandInbox::open(config.commands_path())
+                            .pending_for_loop(&config.project_ref, "loop")
+                            .unwrap()
+                            .len(),
+                        3
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(p.workspace.join(p.relative)).unwrap(),
+                        p.patch.source
+                    );
+                    assert!(ApprovalStore::inspect(config.approvals_path())
+                        .unwrap()
+                        .is_empty());
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn late_pause_and_cancel_are_honored_at_each_publication_command_boundary() {
+        for stage in [
+            PublicationStage::Started,
+            PublicationStage::BeforeWrite,
+            PublicationStage::Completing,
+        ] {
+            for (kind, status) in [
+                (CommandKind::Pause, LoopStatus::Paused),
+                (CommandKind::Cancel, LoopStatus::Cancelled),
+            ] {
+                with_publication(0, |p, config, c| {
+                    p.check_capacity(config, &c.event_log, "loop", stage)
+                        .unwrap();
+                    submit(config, "stop", kind);
+                    let error = boundary(p, config, c, stage).unwrap_err();
+                    assert!(matches!(
+                        (kind, error),
+                        (CommandKind::Pause, LoopControllerError::Paused)
+                            | (CommandKind::Cancel, LoopControllerError::Terminal)
+                    ));
+                    assert_eq!(c.loop_run.status, status);
+                    assert_eq!(
+                        UserCommandInbox::open(config.commands_path())
+                            .latest("stop")
+                            .unwrap()
+                            .status,
+                        CommandStatus::Applied
+                    );
+                    assert!(!c.event_log.read_all().unwrap().iter().any(|event| {
+                        matches!(
+                            event.event_type.as_str(),
+                            "file_change_recorded" | "loop_completed"
+                        )
+                    }));
+                });
+            }
+        }
+    }
+
+    struct SubmitDuringDrain(RuntimeConfig);
+
+    impl ProgressSink for SubmitDuringDrain {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.status == ProgressStatus::Paused {
+                submit(&self.0, "late-cancel", CommandKind::Cancel);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn arrivals_during_checked_batch_stay_pending_and_stop_the_next_boundary() {
+        for (stage, next) in [
+            (PublicationStage::Started, PublicationStage::BeforeWrite),
+            (PublicationStage::BeforeWrite, PublicationStage::Completing),
+        ] {
+            with_publication(0, |p, config, controller| {
+                submit(config, "pause", CommandKind::Pause);
+                submit(config, "resume", CommandKind::Resume);
+                controller.progress_sink = Some(ProgressSinkHolder {
+                    sink: Box::new(SubmitDuringDrain(config.clone())),
+                });
+                boundary(p, config, controller, stage).unwrap();
+                let inbox = UserCommandInbox::open(config.commands_path());
+                assert_eq!(controller.loop_run.status, LoopStatus::Running);
+                assert_eq!(
+                    inbox.latest("pause").unwrap().status,
+                    CommandStatus::Applied
+                );
+                assert_eq!(
+                    inbox.latest("resume").unwrap().status,
+                    CommandStatus::Applied
+                );
+                assert_eq!(
+                    inbox.latest("late-cancel").unwrap().status,
+                    CommandStatus::Pending
+                );
+                assert!(matches!(
+                    boundary(p, config, controller, next),
+                    Err(LoopControllerError::Terminal)
+                ));
+                assert_eq!(controller.loop_run.status, LoopStatus::Cancelled);
+                assert_eq!(
+                    inbox.latest("late-cancel").unwrap().status,
+                    CommandStatus::Applied
+                );
+                assert!(!controller
+                    .event_log
+                    .read_all()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.event_type == "loop_completed"));
+            });
+        }
     }
 }

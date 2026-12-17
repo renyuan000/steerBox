@@ -123,7 +123,8 @@ fn review_source_set_returns_a_flat_proposal_for_either_selected_file() {
             json!({
                 "path": path, "status": "proposed", "written": false, "tests_run": false,
                 "before_sha256": digest(source), "after_sha256": digest(candidate),
-                "start_line": line, "patch": {"expected": expected, "replacement": replacement}
+                "start_line": line, "patch": {"expected": expected, "replacement": replacement},
+                "source_binding": "unbound_manual"
             })
         );
     }

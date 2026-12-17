@@ -81,6 +81,24 @@ fn source_versions(
     Ok(versions)
 }
 
+fn proposal_source_selector<I: Iterator<Item = String>>(
+    args: &mut std::iter::Peekable<I>,
+    invalid: &'static str,
+) -> Result<Option<steerbox::recovery_input::proposal::ProposalSourceSelector>, &'static str> {
+    if args.next_if(|arg| arg == "--proposal-source").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(
+        steerbox::recovery_input::proposal::ProposalSourceSelector {
+            loop_run_id: args.next().ok_or(invalid)?,
+            task_run_id: args.next().ok_or(invalid)?,
+            attempt_id: args.next().ok_or(invalid)?,
+            directory: args.next().ok_or(invalid)?.into(),
+            authorization: args.next().ok_or(invalid)?,
+        },
+    ))
+}
+
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     match (args.next().as_deref(), args.next().as_deref()) {
         (Some("recovery"), Some("inspect")) => recovery_inspect_cli::run(args)?,
@@ -980,6 +998,14 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             } else {
                 None
             };
+            let proposal_source = proposal_source_selector(&mut args, INVALID)?;
+            let unbound_manual = args.next_if(|arg| arg == "--unbound-manual").is_some();
+            if !matches!(
+                (binding.is_some(), proposal_source.is_some(), unbound_manual),
+                (false, false, false) | (true, true, false) | (true, false, true)
+            ) {
+                return Err(INVALID.into());
+            }
             let versions = source_versions(args, INVALID)?;
             if let Some((config, key)) = binding {
                 let proposal = steerbox::loop_controller::source_patch::review_for_approval(
@@ -987,6 +1013,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     &key,
                     workspace.as_ref(),
                     &versions,
+                    proposal_source,
                     std::io::stdin().lock(),
                 )?;
                 println!("{proposal}");
@@ -996,6 +1023,8 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     &versions,
                     std::io::stdin().lock(),
                 )?;
+                let mut proposal = serde_json::to_value(proposal)?;
+                proposal["source_binding"] = serde_json::json!("unbound_manual");
                 println!("{}", serde_json::to_string(&proposal)?);
             }
         }
@@ -1008,12 +1037,19 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 return Err("explicit source approval required".into());
             }
             let approved = args.next().ok_or(INVALID)?;
+            let mut args = args.peekable();
+            let proposal_source = proposal_source_selector(&mut args, INVALID)?;
+            let unbound_manual = args.next_if(|arg| arg == "--unbound-manual").is_some();
+            if proposal_source.is_some() == unbound_manual {
+                return Err(INVALID.into());
+            }
             let versions = source_versions(args, INVALID)?;
             let result = steerbox::loop_controller::source_patch::apply_scoped_once(
                 config.as_ref(),
                 &key,
                 workspace.as_ref(),
                 &versions,
+                proposal_source,
                 &approved,
                 std::io::stdin().lock(),
             )?;
@@ -1515,8 +1551,8 @@ fn print_usage() {
     eprintln!("    For one post-write repair add --repair-loop <parent_loop> --repair-task <parent_task> --authorize-repair once with fresh run IDs and --authorize-source-sha256; excludes feedback and draft correction.");
     eprintln!("    Authorizes only this one-shot Markdown scope; no persistent approval, retries or automatic rollback.");
     eprintln!("  steerbox dev review-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < response.json");
-    eprintln!("  steerbox dev review-source-set <absolute-workspace> [--bind-approval <config.json> <run-key>] (--source <relative-path> <sha256:64lowerhex>)... < response.json");
-    eprintln!("  steerbox dev apply-source-set <config.json> <run-key> <absolute-workspace> --approve-once <approval_sha256> (--source <relative-path> <sha256:64lowerhex>)... < response.json");
+    eprintln!("  steerbox dev review-source-set <absolute-workspace> [--bind-approval <config.json> <run-key> (--proposal-source <loop> <task> <attempt> <proposal-dir> <authorization>|--unbound-manual)] (--source <relative-path> <sha256:64lowerhex>)... < response.json");
+    eprintln!("  steerbox dev apply-source-set <config.json> <run-key> <absolute-workspace> --approve-once <approval_sha256> (--proposal-source <loop> <task> <attempt> <proposal-dir> <authorization>|--unbound-manual) (--source <relative-path> <sha256:64lowerhex>)... < response.json");
     eprintln!("    Output contains source; keep it out of logs. A proposal is not approval.");
     eprintln!("  steerbox dev preview-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < patch.json");
     eprintln!("  steerbox dev apply-source <config.json> <run-key> <absolute-workspace> <relative-path> <before_sha256> --approve-once <after_sha256> < patch.json");

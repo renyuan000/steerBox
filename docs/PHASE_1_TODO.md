@@ -389,7 +389,7 @@ Memory 最小实现：
 - [x] 增加独立 Anthropic non-stream protocol adapter（独立 `x-api-key` / `anthropic-version` envelope、状态分类、响应解析和 secret-free auth_ref 校验）；HTTP transport、profile binding 和 localhost/fake focused coverage 已有，live credential/provider 调用仍未验证
 - [x] 建立 provider-to-`ModelAdapter` bridge（仅接受严格 `decision`/`summary` JSON envelope；固定输出契约放 system，用户目标与 observation 作为 JSON 编码数据放 user，不升格为 system/developer；fake transport 实际请求体已有回归，不代表完整 prompt 解析或提示注入防护）
 - [x] 增加 bounded foreground provider runner 库/CLI 入口（加载并重验 profile、冻结 prompt/route、接入 resolved LoopController、ModelCallStore 与 metadata-only ToolCallRecordStore；OpenAI-compatible 与 Anthropic 均有 library-only 注入式 transport seam；bounded Markdown 的 mutation/verification ToolCallRecord 生命周期有 focused 回归；CLI 默认使用拒绝型 resolver，未配置可信 resolver 时 fail-closed，不代表 live provider 已接通）
-- [ ] 接入至少一个真实网络 model provider（HTTP transport 和 secret-free profile/auth_ref 绑定已通过 focused 回归；仍未完成获准 live 调用）
+- [ ] 接入至少一个真实网络 model provider（HTTP transport 和 secret-free profile/auth_ref 绑定已通过 focused 回归；历史获准 Chat live 成功见 `LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md`，不代表当前安装版开发任务 P1-P4 已通过验收，当前验收状态以 `PHASE_1_DELIVERY_STATUS.md` 和 `PHASE_1_VALIDATION_PLAN.md` 的对应记录为准）
 - [x] 将既有resolved多步只读循环接入双协议provider库入口：显式workspace/Markdown授权、action/verifier预检、同TaskRun次数/token预算、语义验证失败停止、真实StateStore/ExecutionQuery投影证据；只读范围不等于通用coding agent，Unix以外fail-closed，契约见`BOUNDED_READONLY_PROVIDER_LOOP_CONTRACT.md`
 - [x] 新增该bounded只读runner的独立CLI：打开store前校验七条runtime路径及state路径、协议自动分派、保留原执行错误、输出真实停止原因；合成双协议与路径/状态回归已通过，见`BOUNDED_READONLY_PROVIDER_CLI.md`；获准live验收仍待完成，不放开HTTPS门禁
 - [x] 新增 `loop preflight-readonly` 离线本地准备检查：复用上述参数、profile/scope 和八目的地门禁；不解析凭据、不联网、不打开 stores、不预留身份。9 项合成回归通过；可写性、transport、历史内容/身份及实际工具语义均不在预检范围，不能据此勾选 live 或完整 Agent E2E
@@ -497,15 +497,16 @@ Phase 1 不实现跨任务在线学习、并行 quorum、自动修改全局路�
 按单文件摘要执行固定字符串搜索、再读取和验证同一文件并返回提案；搜索结果和读取正文仅进入后续模型请求，
 审核日志不保存源码正文。执行器级回归覆盖 Unicode 长行截断、命中数上限及摘要漂移拒绝。
 [独立命令](../README.md#授权生成源码提案) 已接通授权预检与私有提案交付，三协议仅用本机合成响应验证。
-[发布测试](../tests/source_patch_apply_cli.rs) 将原始提案交给独立审批流程，但当前审批没有重新核验并绑定提案的
-TaskRun、Attempt、完成事件和原始决策摘要；合成提案测试不证明来源身份链。需在审批及实际发布时重核日志与私有提案，
-并验证错配和重放拒绝。仍缺真实模型自主搜索定位和功能验证。
+[发布测试](../tests/source_patch_apply_cli.rs) 已在独立审核和发布时从事件日志与私有文件重核并绑定
+Project、Loop、TaskRun、Attempt、模型调用、完成事件、授权引用和原始决策摘要；来源错配、候选不符、审核后事件/私有文件漂移、
+授权变更与审批重放均有拒绝回归。失败模型调用后的再次发送也由来源验证器拒绝；正常多步成功请求仍允许。
+同 UID 有权限的进程绕过 advisory lock 直接改写日志不在保护范围内。仍缺真实模型自主搜索定位和功能验证。
 [只读复验](../README.md#只读复验已发布的源码) 核对选定发布的事件、已消费审批和当前字节，不计入功能测试通过。
 [固定样例](PHASE_1_VALIDATION_PLAN.md#产品内固定测试) 已接入独立构建和测试审批、数值核对及异常防重放。
 仅限两份固定手写补丁及校准环境，未证明通用源码任务或模型自主交付。
 
 - [x] 本地预览和一次性批准单文件补丁，写后核对完整字节，见[专项验证](PHASE_1_VALIDATION_PLAN.md#受控源码发布与对账)。
-- [ ] 发布审批与执行从可信事件日志及私有提案重核来源身份，并绑定 TaskRun、Attempt、完成事件和决策摘要；拒绝缺证、错配、漂移和重放。
+- [x] 发布审批与执行从本地事件日志及私有提案重核来源身份，并绑定 TaskRun、Attempt、完成事件和决策摘要；合成回归覆盖缺证、错配、漂移、失败后重试和重放拒绝。事件日志协作锁不抵御同 UID 绕锁改写；真实中转上游身份仍不可证明。
 - [ ] 模型在明确授权范围内自主搜索、读取、定位和提出可审查补丁，越界内容不进入请求。
 - [ ] 对编译和测试单独授权，固定工具链、参数、输入版本、资源上限和隔离边界。隔离不可用时停止，不回退到任意宿主命令。
 - [ ] 同一测试修前复现、修后独立通过。保留测试版本、退出状态和结果引用；编译失败不运行旧产物。
