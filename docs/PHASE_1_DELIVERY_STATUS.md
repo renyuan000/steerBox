@@ -7,6 +7,11 @@
 阻止投影发布时，事件日志仍保留失败终态，CLI 保留原执行错误并附加固定投影失败提示。
 逐事件投影、后续步骤的进度输出故障回归和跨进程恢复仍待验收。
 
+`dev markdown` 复用同一收尾。写前检查点失败时，README 字节保持不变，已记录的运行和步骤投影为
+`Running`，表示日志尚无终态。若投影发布也失败，检查点错误仍是主诊断。
+写后副作用账本失败时，已发布的 README 字节保留，状态投影仍反映已记录的事件。
+`runtime_cli`、`local_run_identity` 和 `recovery_rebuild_cli` 共 48 项定向测试通过。
+
 ## 2026-12-17 MemoryRecord/MemoryPromotion v1 schema
 
 新增 project-scoped `MemoryRecord` 与 `MemoryPromotion` 序列化类型及局部校验，

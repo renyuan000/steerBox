@@ -964,6 +964,160 @@ fn dev_markdown_cli_rejects_trailing_argument_without_changing_runtime() {
 }
 
 #[test]
+fn dev_markdown_checkpoint_failure_projects_recorded_running_state() {
+    assert_dev_markdown_checkpoint_failure(false);
+}
+
+#[test]
+fn dev_markdown_checkpoint_failure_keeps_primary_error_when_projection_fails() {
+    assert_dev_markdown_checkpoint_failure(true);
+}
+
+fn assert_dev_markdown_checkpoint_failure(block_projection: bool) {
+    use steerbox::domain::{LoopStatus, LoopStepStatus};
+
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("markdown-checkpoint-failure-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = dir.path().file_name().unwrap().to_str().unwrap();
+    let config = RuntimeConfig::default_for_project(project).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let target = dir.path().join("README.md");
+    fs::write(&target, "before\n").unwrap();
+    fs::create_dir_all(config.checkpoints_path()).unwrap();
+    if block_projection {
+        fs::create_dir_all(config.state_path()).unwrap();
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .args(["dev", "markdown"])
+        .arg(config.config_path())
+        .args([
+            project,
+            "goal",
+            "loop",
+            "task",
+            "step",
+            "README.md",
+            "before\n",
+            "after\n",
+            "auto",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(fs::read(&target).unwrap(), b"before\n");
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    for kind in ["loop_started", "step_started"] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == kind)
+                .count(),
+            1
+        );
+    }
+    assert!(!events.iter().any(|event| matches!(
+        event.event_type.as_str(),
+        "loop_completed"
+            | "loop_failed"
+            | "loop_cancelled"
+            | "step_completed"
+            | "step_failed"
+            | "file_change_recorded"
+    )));
+    let expected = StateStore::rebuild(&events).unwrap();
+    // Running describes the incomplete event history after the child exited.
+    assert_eq!(
+        expected.loop_run("loop").unwrap().status,
+        LoopStatus::Running
+    );
+    assert_eq!(
+        expected.step("loop", "step").unwrap().status,
+        LoopStepStatus::Running
+    );
+
+    let primary = "steerbox: audit store I/O failed: audit file open failed: IsADirectory";
+    let diagnostic = stderr.lines().next().unwrap_or_default();
+    if block_projection {
+        assert!(config.state_path().is_dir());
+        assert_eq!(
+            diagnostic,
+            format!("{primary}; state projection also failed")
+        );
+    } else {
+        assert_eq!(diagnostic, primary);
+        let persisted = StateStore::load(config.state_path())
+            .expect("checkpoint failure should persist the recorded loop and step state");
+        assert_eq!(persisted, expected);
+    }
+}
+
+#[test]
+fn dev_markdown_ledger_failure_preserves_published_edit_and_projects_recorded_state() {
+    use steerbox::domain::{LoopStatus, LoopStepStatus};
+
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("markdown-ledger-failure-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = dir.path().file_name().unwrap().to_str().unwrap();
+    let config = RuntimeConfig::default_for_project(project).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let target = dir.path().join("README.md");
+    fs::write(&target, "before\n").unwrap();
+    fs::create_dir_all(config.side_effects_path()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .args(["dev", "markdown"])
+        .arg(config.config_path())
+        .args([
+            project,
+            "goal",
+            "loop",
+            "task",
+            "step",
+            "README.md",
+            "before\n",
+            "after\n",
+            "auto",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("audit store I/O failed"));
+    assert_eq!(fs::read(target).unwrap(), b"after\n");
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(events.last().unwrap().event_type, "checkpoint_created");
+    assert_eq!(
+        CheckpointStore::open(config.checkpoints_path())
+            .read_all()
+            .unwrap()
+            .len(),
+        1
+    );
+    let state = StateStore::load(config.state_path()).unwrap();
+    assert_eq!(state, StateStore::rebuild(&events).unwrap());
+    assert_eq!(state.loop_run("loop").unwrap().status, LoopStatus::Running);
+    assert_eq!(
+        state.step("loop", "step").unwrap().status,
+        LoopStepStatus::Running
+    );
+    assert!(!config.run_summary_path("loop").exists());
+}
+
+#[test]
 fn markdown_stale_input_fails_the_plan_before_writing() {
     fs::create_dir_all("/temp/steerbox").unwrap();
     let dir = tempfile::Builder::new()

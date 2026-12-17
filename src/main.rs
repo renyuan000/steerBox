@@ -648,7 +648,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 let run = controller.complete()?;
                 Ok((step, run))
             })();
-            let (step, run) = finish_local_loop_with_projection(&config, result)?;
+            let ((step, run), _) = finish_local_loop_with_projection(&config, result)?;
             let traces = TraceStore::open(config.traces_path());
             traces.append(&TraceRecord {
                 trace_id: format!("{}:step:{}", run.loop_run_id, step.step_id),
@@ -753,7 +753,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     controller.run_model_step(&adapter, model_id, "step-1", observation)?;
                 Ok((actual, controller_status(&controller)))
             })();
-            let (actual, status) = finish_local_loop_with_projection(&config, result)?;
+            let ((actual, status), _) = finish_local_loop_with_projection(&config, result)?;
             TraceStore::open(config.traces_path()).append(&TraceRecord {
                 trace_id: format!("{}:model:step-1", trace_loop_run_id),
                 goal_id: Some(trace_goal_id.clone()),
@@ -1114,247 +1114,272 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 &goal_id,
                 1,
             ))?;
-            append_runtime_event(
-                &mut log,
-                "loop_run",
-                &loop_run_id,
-                "loop_started",
-                &project_id,
-                &goal_id,
-                &loop_run_id,
-                None,
-                serde_json::json!({"status":"running","task_run_id":task_run_id.clone(),"plan":plan}),
-            )?;
-            append_runtime_event(
-                &mut log,
-                "loop_step",
-                &step_id,
-                "step_started",
-                &project_id,
-                &goal_id,
-                &loop_run_id,
-                Some(&step_id),
-                serde_json::json!({"phase":"act","step_no":1}),
-            )?;
+            let result = (|| -> Result<_, Box<dyn Error>> {
+                append_runtime_event(
+                    &mut log,
+                    "loop_run",
+                    &loop_run_id,
+                    "loop_started",
+                    &project_id,
+                    &goal_id,
+                    &loop_run_id,
+                    None,
+                    serde_json::json!({"status":"running","task_run_id":task_run_id.clone(),"plan":plan}),
+                )?;
+                append_runtime_event(
+                    &mut log,
+                    "loop_step",
+                    &step_id,
+                    "step_started",
+                    &project_id,
+                    &goal_id,
+                    &loop_run_id,
+                    Some(&step_id),
+                    serde_json::json!({"phase":"act","step_no":1}),
+                )?;
 
-            let mut registry = ToolRegistry::new();
-            registry.register(ToolProfile {
-                tool_id: "write_file".into(),
-                name: "Markdown file write".into(),
-                description: "approved local Markdown edit".into(),
-                input_schema: serde_json::json!({"path":"string","content":"string"}),
-                output_schema: serde_json::json!({"changed":"boolean"}),
-                side_effect_class: SideEffectClass::WorkspaceWrite,
-                risk_level: if human_steering_mode == HumanSteeringMode::AutonomousLoop {
-                    RiskLevel::Medium
-                } else {
-                    RiskLevel::High
-                },
-                allowed_in_modes: vec![human_steering_mode],
-                recipe_ref: Some(
-                    if human_steering_mode == HumanSteeringMode::AutonomousLoop {
-                        "markdown-edit-workspace"
+                let mut registry = ToolRegistry::new();
+                registry.register(ToolProfile {
+                    tool_id: "write_file".into(),
+                    name: "Markdown file write".into(),
+                    description: "approved local Markdown edit".into(),
+                    input_schema: serde_json::json!({"path":"string","content":"string"}),
+                    output_schema: serde_json::json!({"changed":"boolean"}),
+                    side_effect_class: SideEffectClass::WorkspaceWrite,
+                    risk_level: if human_steering_mode == HumanSteeringMode::AutonomousLoop {
+                        RiskLevel::Medium
                     } else {
-                        "file-write-verification"
-                    }
-                    .into(),
-                ),
-                version: 1,
-            })?;
-            let request = PolicyRequest {
-                policy_event_id: format!("{step_id}:policy"),
-                tool_id: "write_file".into(),
-                project_id: project_id.clone(),
-                goal_id: goal_id.clone(),
-                task_run_id: task_run_id.clone(),
-                loop_run_id: loop_run_id.clone(),
-                step_id: step_id.clone(),
-                correlation_id: loop_run_id.clone(),
-                human_steering_mode,
-            };
-            let policy = PolicyGate::new();
-            let decision = policy.evaluate(&registry, &goal, &request);
-            policy.record_decision(&mut log, &request, &decision)?;
-            let expected_decision = if human_steering_mode == HumanSteeringMode::AutonomousLoop {
-                PolicyDecision::Allow
-            } else {
-                PolicyDecision::RequireHumanApproval
-            };
-            if decision.decision != expected_decision {
-                return Err(format!("write policy denied: {:?}", decision.decision).into());
-            }
-
-            let checkpoint_id = format!("{step_id}:checkpoint:before-write");
-            plan.advance(PlanExecutionStage::Executing)?;
-            CheckpointStore::open(config.checkpoints_path()).append(&CheckpointMetadata {
-                checkpoint_id: checkpoint_id.clone(),
-                goal_id: goal_id.clone(),
-                loop_run_id: loop_run_id.clone(),
-                step_id: Some(step_id.clone()),
-                files: vec![relative_path.clone()],
-                diff_boundary: format!("{relative_path}:before-write"),
-                recoverability: "original-content-captured-by-expected-input".into(),
-                side_effect_refs: vec![format!("{step_id}:side-effect")],
-                created_at: chrono::Utc::now().to_rfc3339(),
-            })?;
-            append_runtime_event(
-                &mut log,
-                "checkpoint",
-                &checkpoint_id,
-                "checkpoint_created",
-                &project_id,
-                &goal_id,
-                &loop_run_id,
-                Some(&step_id),
-                serde_json::json!({"files":[relative_path],"recoverability":"original-content-captured-by-expected-input","plan":plan}),
-            )?;
-
-            let edit = match edit_markdown(
-                &config.data_root,
-                &goal,
-                &relative_path,
-                &expected,
-                &replacement,
-                approved,
-            ) {
-                Ok(edit) => edit,
-                Err(error) => {
-                    let reason = match &error {
-                        WorkspaceEditError::ExpectedContentMismatch => "expected_content_mismatch",
-                        WorkspaceEditError::NotMarkdown(_) => "not_markdown",
-                        WorkspaceEditError::OutOfScope(_) => "out_of_scope",
-                        WorkspaceEditError::InvalidPath(_) => "invalid_path",
-                        WorkspaceEditError::SymbolicLink(_) => "symbolic_link",
-                        WorkspaceEditError::OutsideWorkspaceResolved(_) => "outside_workspace",
-                        WorkspaceEditError::NotRegularFile(_) => "not_regular_file",
-                        // Publication may already have happened, or approval is pending.
-                        WorkspaceEditError::Io { .. }
-                        | WorkspaceEditError::ApprovalRequired
-                        | WorkspaceEditError::VerificationContentMismatch => {
-                            return Err(error.into());
+                        RiskLevel::High
+                    },
+                    allowed_in_modes: vec![human_steering_mode],
+                    recipe_ref: Some(
+                        if human_steering_mode == HumanSteeringMode::AutonomousLoop {
+                            "markdown-edit-workspace"
+                        } else {
+                            "file-write-verification"
                         }
-                    };
-                    let close = (|| -> Result<(), Box<dyn Error>> {
-                        plan.advance(PlanExecutionStage::Failed)?;
-                        append_runtime_event(
-                            &mut log,
-                            "loop_step",
-                            &step_id,
-                            "step_failed",
-                            &project_id,
-                            &goal_id,
-                            &loop_run_id,
-                            Some(&step_id),
-                            serde_json::json!({"phase":"act","reason":reason}),
-                        )?;
-                        append_runtime_event(
-                            &mut log,
-                            "loop_run",
-                            &loop_run_id,
-                            "loop_failed",
-                            &project_id,
-                            &goal_id,
-                            &loop_run_id,
-                            None,
-                            serde_json::json!({"status":"failed","verification":"not_run","plan":plan}),
-                        )?;
-                        let events = EventLog::open(config.events_path())?.read_all()?;
-                        StateStore::rebuild(&events)?.persist(config.state_path())?;
-                        Ok(())
-                    })();
-                    if let Err(close_error) = close {
-                        return Err(format!("{error}; closing failed plan: {close_error}").into());
-                    }
-                    return Err(error.into());
-                }
-            };
-            let side_effect_id = format!("{step_id}:side-effect");
-            SideEffectLedger::open(config.side_effects_path()).append(&SideEffectRecord {
-                side_effect_id: side_effect_id.clone(),
-                goal_id: goal_id.clone(),
-                loop_run_id: loop_run_id.clone(),
-                tool_id: "write_file".into(),
-                class: "reversible_local_change".into(),
-                status: "completed".into(),
-                summary: format!("{} changed={}", edit.relative_path, edit.changed),
-                created_at: chrono::Utc::now().to_rfc3339(),
-            })?;
-            append_runtime_event(
-                &mut log,
-                "workspace",
-                &relative_path,
-                "file_change_recorded",
-                &project_id,
-                &goal_id,
-                &loop_run_id,
-                Some(&step_id),
-                serde_json::json!({"path":edit.relative_path,"changed":edit.changed,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after}),
-            )?;
-            plan.advance(PlanExecutionStage::Verifying)?;
-            let verification =
-                verify_written_markdown(&config.data_root, &relative_path, &replacement);
-            let verification_passed = verification.as_ref().is_ok_and(|result| result.passed);
-            let (verification_status, verification_reason, missing_links) = match &verification {
-                Ok(result) if result.passed => ("passed", None, result.missing_links.as_slice()),
-                Ok(result) => (
-                    "failed",
-                    Some("missing_links"),
-                    result.missing_links.as_slice(),
-                ),
-                Err(WorkspaceEditError::VerificationContentMismatch) => {
-                    ("error", Some("content_changed"), &[][..])
-                }
-                Err(_) => ("error", Some("verification_unavailable"), &[][..]),
-            };
-            let verification_sequence = append_runtime_event(
-                &mut log,
-                "verification",
-                &relative_path,
-                "verification_completed",
-                &project_id,
-                &goal_id,
-                &loop_run_id,
-                Some(&step_id),
-                serde_json::json!({"check_type":"markdown_links","status":verification_status,"reason":verification_reason,"missing_links":missing_links,"plan":plan}),
-            )?;
-            append_runtime_event(
-                &mut log,
-                "loop_step",
-                &step_id,
-                if verification_passed {
-                    "step_completed"
+                        .into(),
+                    ),
+                    version: 1,
+                })?;
+                let request = PolicyRequest {
+                    policy_event_id: format!("{step_id}:policy"),
+                    tool_id: "write_file".into(),
+                    project_id: project_id.clone(),
+                    goal_id: goal_id.clone(),
+                    task_run_id: task_run_id.clone(),
+                    loop_run_id: loop_run_id.clone(),
+                    step_id: step_id.clone(),
+                    correlation_id: loop_run_id.clone(),
+                    human_steering_mode,
+                };
+                let policy = PolicyGate::new();
+                let decision = policy.evaluate(&registry, &goal, &request);
+                policy.record_decision(&mut log, &request, &decision)?;
+                let expected_decision = if human_steering_mode == HumanSteeringMode::AutonomousLoop
+                {
+                    PolicyDecision::Allow
                 } else {
-                    "step_failed"
-                },
-                &project_id,
-                &goal_id,
-                &loop_run_id,
-                Some(&step_id),
-                serde_json::json!({"phase":"verify","verification":verification_status}),
-            )?;
-            plan.advance(if verification_passed {
-                PlanExecutionStage::Completed
-            } else {
-                PlanExecutionStage::Failed
-            })?;
-            let (final_status, terminal_event) = match plan.stage {
-                PlanExecutionStage::Completed => ("completed", "loop_completed"),
-                PlanExecutionStage::Failed => ("failed", "loop_failed"),
-                _ => return Err("markdown plan has no terminal result".into()),
-            };
-            append_runtime_event(
-                &mut log,
-                "loop_run",
-                &loop_run_id,
-                terminal_event,
-                &project_id,
-                &goal_id,
-                &loop_run_id,
-                None,
-                serde_json::json!({"status":final_status,"verification":verification_status,"verification_sequence":verification_sequence,"plan":plan}),
-            )?;
-            let events = EventLog::open(config.events_path())?.read_all()?;
-            StateStore::rebuild(&events)?.persist(config.state_path())?;
+                    PolicyDecision::RequireHumanApproval
+                };
+                if decision.decision != expected_decision {
+                    return Err(format!("write policy denied: {:?}", decision.decision).into());
+                }
+
+                let checkpoint_id = format!("{step_id}:checkpoint:before-write");
+                plan.advance(PlanExecutionStage::Executing)?;
+                CheckpointStore::open(config.checkpoints_path()).append(&CheckpointMetadata {
+                    checkpoint_id: checkpoint_id.clone(),
+                    goal_id: goal_id.clone(),
+                    loop_run_id: loop_run_id.clone(),
+                    step_id: Some(step_id.clone()),
+                    files: vec![relative_path.clone()],
+                    diff_boundary: format!("{relative_path}:before-write"),
+                    recoverability: "original-content-captured-by-expected-input".into(),
+                    side_effect_refs: vec![format!("{step_id}:side-effect")],
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                })?;
+                append_runtime_event(
+                    &mut log,
+                    "checkpoint",
+                    &checkpoint_id,
+                    "checkpoint_created",
+                    &project_id,
+                    &goal_id,
+                    &loop_run_id,
+                    Some(&step_id),
+                    serde_json::json!({"files":[relative_path],"recoverability":"original-content-captured-by-expected-input","plan":plan}),
+                )?;
+
+                let edit = match edit_markdown(
+                    &config.data_root,
+                    &goal,
+                    &relative_path,
+                    &expected,
+                    &replacement,
+                    approved,
+                ) {
+                    Ok(edit) => edit,
+                    Err(error) => {
+                        let reason = match &error {
+                            WorkspaceEditError::ExpectedContentMismatch => {
+                                "expected_content_mismatch"
+                            }
+                            WorkspaceEditError::NotMarkdown(_) => "not_markdown",
+                            WorkspaceEditError::OutOfScope(_) => "out_of_scope",
+                            WorkspaceEditError::InvalidPath(_) => "invalid_path",
+                            WorkspaceEditError::SymbolicLink(_) => "symbolic_link",
+                            WorkspaceEditError::OutsideWorkspaceResolved(_) => "outside_workspace",
+                            WorkspaceEditError::NotRegularFile(_) => "not_regular_file",
+                            // Publication may already have happened, or approval is pending.
+                            WorkspaceEditError::Io { .. }
+                            | WorkspaceEditError::ApprovalRequired
+                            | WorkspaceEditError::VerificationContentMismatch => {
+                                return Err(error.into());
+                            }
+                        };
+                        let close = (|| -> Result<(), Box<dyn Error>> {
+                            plan.advance(PlanExecutionStage::Failed)?;
+                            append_runtime_event(
+                                &mut log,
+                                "loop_step",
+                                &step_id,
+                                "step_failed",
+                                &project_id,
+                                &goal_id,
+                                &loop_run_id,
+                                Some(&step_id),
+                                serde_json::json!({"phase":"act","reason":reason}),
+                            )?;
+                            append_runtime_event(
+                                &mut log,
+                                "loop_run",
+                                &loop_run_id,
+                                "loop_failed",
+                                &project_id,
+                                &goal_id,
+                                &loop_run_id,
+                                None,
+                                serde_json::json!({"status":"failed","verification":"not_run","plan":plan}),
+                            )?;
+                            Ok(())
+                        })();
+                        if let Err(close_error) = close {
+                            return Err(
+                                format!("{error}; closing failed plan: {close_error}").into()
+                            );
+                        }
+                        return Err(error.into());
+                    }
+                };
+                let side_effect_id = format!("{step_id}:side-effect");
+                SideEffectLedger::open(config.side_effects_path()).append(&SideEffectRecord {
+                    side_effect_id: side_effect_id.clone(),
+                    goal_id: goal_id.clone(),
+                    loop_run_id: loop_run_id.clone(),
+                    tool_id: "write_file".into(),
+                    class: "reversible_local_change".into(),
+                    status: "completed".into(),
+                    summary: format!("{} changed={}", edit.relative_path, edit.changed),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                })?;
+                append_runtime_event(
+                    &mut log,
+                    "workspace",
+                    &relative_path,
+                    "file_change_recorded",
+                    &project_id,
+                    &goal_id,
+                    &loop_run_id,
+                    Some(&step_id),
+                    serde_json::json!({"path":edit.relative_path,"changed":edit.changed,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after}),
+                )?;
+                plan.advance(PlanExecutionStage::Verifying)?;
+                let verification =
+                    verify_written_markdown(&config.data_root, &relative_path, &replacement);
+                let verification_passed = verification.as_ref().is_ok_and(|result| result.passed);
+                let (verification_status, verification_reason, missing_links) = match &verification
+                {
+                    Ok(result) if result.passed => {
+                        ("passed", None, result.missing_links.as_slice())
+                    }
+                    Ok(result) => (
+                        "failed",
+                        Some("missing_links"),
+                        result.missing_links.as_slice(),
+                    ),
+                    Err(WorkspaceEditError::VerificationContentMismatch) => {
+                        ("error", Some("content_changed"), &[][..])
+                    }
+                    Err(_) => ("error", Some("verification_unavailable"), &[][..]),
+                };
+                let verification_sequence = append_runtime_event(
+                    &mut log,
+                    "verification",
+                    &relative_path,
+                    "verification_completed",
+                    &project_id,
+                    &goal_id,
+                    &loop_run_id,
+                    Some(&step_id),
+                    serde_json::json!({"check_type":"markdown_links","status":verification_status,"reason":verification_reason,"missing_links":missing_links,"plan":plan}),
+                )?;
+                append_runtime_event(
+                    &mut log,
+                    "loop_step",
+                    &step_id,
+                    if verification_passed {
+                        "step_completed"
+                    } else {
+                        "step_failed"
+                    },
+                    &project_id,
+                    &goal_id,
+                    &loop_run_id,
+                    Some(&step_id),
+                    serde_json::json!({"phase":"verify","verification":verification_status}),
+                )?;
+                plan.advance(if verification_passed {
+                    PlanExecutionStage::Completed
+                } else {
+                    PlanExecutionStage::Failed
+                })?;
+                let (final_status, terminal_event) = match plan.stage {
+                    PlanExecutionStage::Completed => ("completed", "loop_completed"),
+                    PlanExecutionStage::Failed => ("failed", "loop_failed"),
+                    _ => return Err("markdown plan has no terminal result".into()),
+                };
+                append_runtime_event(
+                    &mut log,
+                    "loop_run",
+                    &loop_run_id,
+                    terminal_event,
+                    &project_id,
+                    &goal_id,
+                    &loop_run_id,
+                    None,
+                    serde_json::json!({"status":final_status,"verification":verification_status,"verification_sequence":verification_sequence,"plan":plan}),
+                )?;
+                Ok((
+                    edit.changed,
+                    checkpoint_id,
+                    side_effect_id,
+                    verification,
+                    verification_status,
+                    final_status,
+                ))
+            })();
+            let (
+                (
+                    changed,
+                    checkpoint_id,
+                    side_effect_id,
+                    verification,
+                    verification_status,
+                    final_status,
+                ),
+                events,
+            ) = finish_local_loop_with_projection(&config, result)?;
             let run_events: Vec<_> = events
                 .iter()
                 .filter(|event| event.loop_run_id.as_deref() == Some(loop_run_id.as_str()))
@@ -1377,7 +1402,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 task_run_id: task_run_id.clone(),
                 final_status: final_status.into(),
                 step_ids: vec![step_id.clone()],
-                file_changes: if edit.changed {
+                file_changes: if changed {
                     vec![relative_path.clone()]
                 } else {
                     Vec::new()
@@ -1430,19 +1455,19 @@ impl std::fmt::Debug for LocalExecutionAndProjectionFailed {
 fn finish_local_loop_with_projection<T>(
     config: &RuntimeConfig,
     execution: Result<T, Box<dyn Error>>,
-) -> Result<T, Box<dyn Error>> {
-    let projection = (|| -> Result<(), Box<dyn Error>> {
+) -> Result<(T, Vec<EventEnvelope>), Box<dyn Error>> {
+    let projection = (|| -> Result<_, Box<dyn Error>> {
         let events = EventLog::open(config.events_path())?.read_all()?;
         StateStore::rebuild(&events)?.persist(config.state_path())?;
-        Ok(())
+        Ok(events)
     })();
     match (execution, projection) {
         (Err(execution), Err(projection)) => Err(Box::new(LocalExecutionAndProjectionFailed {
             execution,
             _projection: projection,
         })),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+        (Ok(value), Ok(events)) => Ok((value, events)),
     }
 }
 

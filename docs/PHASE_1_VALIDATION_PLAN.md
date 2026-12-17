@@ -10,6 +10,17 @@ Linux 用例把 `loop readonly` 和 `loop fixture` 的进度输出接到 `/dev/f
 两种入口均应退出 1 并记录 `loop_failed`。投影正常时，重新打开状态文件应与事件重建结果一致。
 以目录占用状态文件路径时，CLI 应同时报告执行和投影失败，并保留事件日志。
 
+## 本地 Markdown 检查点故障复验
+
+```sh
+cargo test --locked --offline --test runtime_cli --test local_run_identity --test recovery_rebuild_cli
+```
+
+以目录占用 `dev markdown` 的检查点路径，确认退出 1、README 字节保持原样、日志只记录已实际发生的生命周期。
+状态投影应与日志重建一致，运行和步骤均为 `Running`，表示尚无终态。再占用状态文件路径，确认 CLI
+先报告检查点失败，再提示投影发布失败。以目录占用副作用账本路径时，检查已发布的 README 字节保留、
+日志仍止于检查点事件、状态与事件重建一致，且没有成功输出或运行摘要。既有回归还核对成功、断链、原文不符和写锁争用。
+
 ## 2026-12-17 提交版隔离安装复验
 
 执行 `bash scripts/verify_local_install.sh --committed`，脚本将提交 `5be18914749aa301059b51e4a89b4ef10f904648`
