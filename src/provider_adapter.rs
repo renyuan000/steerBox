@@ -655,6 +655,7 @@ struct WireUsage {
     total_tokens: Option<u64>,
     prompt_tokens_details: Option<serde_json::Value>,
     prompt_cache_hit_tokens: Option<serde_json::Value>,
+    prompt_cache_miss_tokens: Option<serde_json::Value>,
 }
 
 impl ProviderUsage {
@@ -689,7 +690,16 @@ impl From<WireUsage> for ProviderUsage {
         let cache_read_tokens = match (cached, relay_hit) {
             (Some(standard), Some(relay)) if standard != relay => None,
             (standard, relay) => standard.or(relay),
-        };
+        }
+        .filter(|hit| {
+            // A miss is uncached input, never a cache write or a second charge.
+            let Some(miss) = usage.prompt_cache_miss_tokens.as_ref() else {
+                return true;
+            };
+            miss.as_u64()
+                .and_then(|miss| hit.checked_add(miss))
+                .is_some_and(|sum| usage.prompt_tokens.is_none_or(|input| sum == input))
+        });
         Self {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,

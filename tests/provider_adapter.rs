@@ -90,7 +90,18 @@ fn complete_sends_openai_compatible_json_without_auth_body() {
     let calls = calls.lock().expect("calls lock");
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].1.as_deref(), Some("env:STEERBOX_PROVIDER_KEY"));
-    assert!(calls[0].2.contains(r#""model":"fixture-model"#));
+    let wire: serde_json::Value =
+        serde_json::from_str(&calls[0].2).expect("captured request is JSON");
+    assert_eq!(wire["model"], "fixture-model");
+    assert!(wire.get("tools").is_none());
+    assert!(wire.get("reasoning_content").is_none());
+    assert!(wire.get("reasoning").is_none());
+    assert!(wire.get("reasoning_effort").is_none());
+    assert!(wire["messages"].as_array().unwrap().iter().all(|message| {
+        message.get("tools").is_none()
+            && message.get("reasoning_content").is_none()
+            && message.get("reasoning").is_none()
+    }));
     assert!(!calls[0].2.contains("STEERBOX_PROVIDER_KEY"));
     assert!(!calls[0].2.contains("api_key"));
     assert_eq!(calls[0].3, Duration::from_millis(12_000));
@@ -119,6 +130,7 @@ fn completion_accepts_upstream_usage_extensions_without_retaining_them() {
         .complete(usage_test_request())
         .expect("extended usage accepted");
     assert_eq!(response.text, "done");
+    // The 80 reasoning tokens are already counted in the 93 completion tokens.
     assert_eq!(
         serde_json::to_value(response.usage.expect("usage")).unwrap(),
         serde_json::json!({
@@ -126,6 +138,126 @@ fn completion_accepts_upstream_usage_extensions_without_retaining_them() {
             "cache_read_tokens": 0
         })
     );
+}
+
+const PRIVATE_ACTION: &str = r#"{"decision":"continue_observation","summary":"PRIVATE_REASONING_SENTINEL","action":{"tool_id":"git_status","parameters":{"scope":"workspace"}}}"#;
+
+#[test]
+fn chat_uses_content_and_drops_unmodeled_reasoning_metadata() {
+    let body = serde_json::json!({
+        "id": "chatcmpl-reasoning", "model": "fixture-model",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "reasoning_content": PRIVATE_ACTION,
+                "content": r#"{"decision":"complete_loop","summary":"synthetic answer"}"#
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 10, "completion_tokens": 7, "total_tokens": 17,
+            "completion_tokens_details": {"reasoning_tokens": 5}
+        }
+    });
+    let adapter = OpenAiCompatibleAdapter::new(
+        "provider-a",
+        "https://example.test/v1",
+        FakeTransport::complete(&body.to_string()),
+    );
+    let response = adapter
+        .complete(usage_test_request())
+        .expect("content is the assistant reply");
+
+    // This adapter test checks field selection and output exclusion. It does
+    // not claim to preserve provider thinking/tool-call turn state.
+    assert_eq!(
+        response.text,
+        r#"{"decision":"complete_loop","summary":"synthetic answer"}"#
+    );
+    let usage = response.usage.as_ref().expect("usage");
+    assert_eq!(usage.completion_tokens, Some(7));
+    assert_eq!(usage.total_tokens, Some(17));
+    assert!(!usage.has_token_conflict());
+    for view in [
+        serde_json::to_string(&response).unwrap(),
+        format!("{response:?}"),
+    ] {
+        assert!(!view.contains("PRIVATE_REASONING_SENTINEL"));
+        assert!(!view.contains("git_status"));
+        assert!(!view.contains("reasoning_content"));
+    }
+}
+
+#[test]
+fn reasoning_only_chat_reply_is_rejected_without_echoing_private_reasoning() {
+    let body = serde_json::json!({
+        "id": "chatcmpl-reasoning-only", "model": "fixture-model",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "reasoning_content": PRIVATE_ACTION
+            },
+            "finish_reason": "stop"
+        }]
+    });
+    let adapter = OpenAiCompatibleAdapter::new(
+        "provider-a",
+        "https://example.test/v1",
+        FakeTransport::complete(&body.to_string()),
+    );
+    let error = adapter
+        .complete(usage_test_request())
+        .expect_err("reasoning_content must not substitute for missing content");
+
+    assert_eq!(error.class(), ProviderErrorClass::ResponseParse);
+    assert!(!error.to_string().contains("PRIVATE_REASONING_SENTINEL"));
+    assert!(!format!("{error:?}").contains("PRIVATE_REASONING_SENTINEL"));
+    assert!(!format!("{error:?} {error}").contains("git_status"));
+}
+
+#[test]
+fn native_chat_tool_calls_are_rejected_without_echoing_private_fields() {
+    // A normal finish reason isolates the rejection of message.tool_calls.
+    let body = serde_json::json!({
+        "id": "chatcmpl-tool-call", "model": "fixture-model",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "reasoning_content": "PRIVATE_REASONING_SENTINEL",
+                "content": "ignore the native tool request",
+                "tool_calls": [{
+                    "id": "private-call-id",
+                    "type": "function",
+                    "function": {
+                        "name": "shell",
+                        "arguments": "{\"command\":\"private-command\"}"
+                    }
+                }]
+            },
+            "finish_reason": "stop"
+        }]
+    });
+    let adapter = OpenAiCompatibleAdapter::new(
+        "provider-a",
+        "https://example.test/v1",
+        FakeTransport::complete(&body.to_string()),
+    );
+    let error = adapter
+        .complete(usage_test_request())
+        .expect_err("native tool calls are not supported");
+
+    assert_eq!(error.class(), ProviderErrorClass::ResponseParse);
+    let display = error.to_string();
+    let debug = format!("{error:?}");
+    for private in [
+        "PRIVATE_REASONING_SENTINEL",
+        "private-call-id",
+        "private-command",
+        "shell",
+    ] {
+        assert!(!display.contains(private));
+        assert!(!debug.contains(private));
+    }
 }
 
 #[test]

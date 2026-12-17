@@ -82,6 +82,35 @@ fn chat_counts_the_same_read_once_and_discards_conflicts() {
 }
 
 #[test]
+fn chat_cross_checks_inclusive_prompt_against_relay_misses_without_inferring_hits() {
+    for (hit, miss, expected) in [
+        (json!(0), json!(10), Some(0)),
+        (json!(4), json!(6), Some(4)),
+        (json!(10), json!(0), Some(10)),
+        (json!(4), json!(7), None),
+        (json!(4), json!(5), None),
+        (json!(4), json!(u64::MAX), None),
+        (json!(4), json!("6"), None),
+        (json!(4), json!(-1), None),
+        (json!(4), Value::Null, Some(4)),
+        (Value::Null, json!(6), None),
+    ] {
+        let usage = chat(json!({
+            "prompt_cache_hit_tokens": hit, "prompt_cache_miss_tokens": miss,
+        }));
+        assert_eq!(usage.cache_read_tokens, expected, "hit={hit}, miss={miss}");
+        assert_eq!(usage.cache_write_tokens, None);
+        assert_eq!(usage.prompt_tokens, Some(10));
+        assert_eq!(usage.completion_tokens, Some(2));
+        assert_eq!(usage.total_tokens, Some(12));
+    }
+    let contradictory = chat(json!({
+        "prompt_tokens_details": {"cached_tokens": 4}, "prompt_cache_miss_tokens": 7
+    }));
+    assert_eq!(contradictory.cache_read_tokens, None);
+}
+
+#[test]
 fn missing_cache_fields_round_trip_and_zero_remains_known() {
     let legacy = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12});
     let usage = chat(json!({}));
@@ -278,6 +307,29 @@ fn messages_counts_cache_creation_once_without_assuming_a_read_miss() {
         assert_eq!(usage.cache_write_tokens, Some(5));
         assert_eq!(usage.cache_read_tokens, None);
     }
+}
+
+#[test]
+fn rejected_chat_drops_conflicting_cache_sample_and_preserves_token_evidence() {
+    use steerbox::provider_adapter::ProviderAdapterError;
+
+    let reply = Reply(json!({
+        "id":"chat","model":"fixture",
+        "choices":[{"message":{"role":"assistant","content":""},"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,
+                 "prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":7}
+    }));
+    let error = OpenAiCompatibleAdapter::new("fixture", "https://example.test/v1", reply)
+        .complete(request())
+        .unwrap_err();
+    let ProviderAdapterError::GenerationRejected(evidence) = error else {
+        panic!("expected generation rejection");
+    };
+    assert_eq!(evidence.input_tokens, Some(10));
+    assert_eq!(evidence.output_tokens, Some(2));
+    assert_eq!(evidence.reported_total_tokens, Some(12));
+    assert_eq!(evidence.cache_read_tokens, None);
+    assert_eq!(evidence.cache_write_tokens, None);
 }
 
 #[test]

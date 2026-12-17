@@ -303,6 +303,31 @@ STEERBOX_TEST_INSTALLED_BIN="$(command -v steerbox)" cargo test --offline --lock
   --bin steerbox cross_protocol_draft_correction_writes_once -- --nocapture
 ```
 
+### DeepSeek 思考模式与中转计量
+
+当前 Chat 请求省略 `tools`，按 `content` 解码受控动作，忽略响应中的 `reasoning_content`。
+只含推理字段的回复不能替代决策，非空原生 `tool_calls` 仍被拒绝。当前未实现原生工具续轮。
+按 [DeepSeek 思考模式协议](https://api-docs.deepseek.com/guides/thinking_mode)，
+未带 `tools` 可省略历史推理。带 `tools` 的思考模式需要完整回传全部历史助手轮次的原始推理字段，
+包括没有实际调用工具的轮次。不能仅根据上一条回复是否包含 `tool_calls` 来决定。
+
+后续接入原生工具时，按协议、供应商、端点、模型和会话绑定续轮数据，保留原始工具调用 ID、
+结果顺序和协议要求的字段。只在对应会话的私有通道传递，禁止用推理正文生成工具指令、
+公开日志或跨模型记忆。切换后端时重新构建获准的任务上下文。恢复缺少必要字段时提示重新开始，
+禁止伪造推理或自动重发可能计费的请求。验收需覆盖连续工具调用、流式分片拼接、压缩、重启和换模型。
+可参考 [OpenCode 问题记录](https://github.com/anomalyco/opencode/issues/24190)
+和 [RockyCode 的对照评测](https://github.com/cicialgo/rockycode)。让评测复用实际执行循环，
+对同一组任务固定输入、验证器、上下文起点和预算，每次只改变一个策略变量，
+比较验证成功率、耗时、重试与每个成功任务的实际账单。缺失账单时单列估价覆盖率。
+
+依据 [Chat 计量字段](https://api-docs.deepseek.com/api/create-chat-completion)，
+`completion_tokens_details.reasoning_tokens` 为输出细分，当前只统计 `completion_tokens` 一次。
+Chat 已报命中量且提供非空 `prompt_cache_miss_tokens` 时，检查未命中量为非负整数、相加不溢出，
+且两者之和与已报 `prompt_tokens` 一致。异常时缓存读取量未知，保留输入、输出和总量。
+未命中量不计作写缓存，不用于倒算缺失命中量。计数自洽无法证明中转实际转发的内容或上游账单。
+
+### 用量与缓存统计
+
 - `model_economics::usage_by_model` 按 `(provider_id, endpoint_id, model_id)` 汇总成功和失败调用，
   拒绝重复的 `model_call_id`。Chat 支持 `prompt_tokens_details.cached_tokens` 和中转字段
   `prompt_cache_hit_tokens`，两者冲突时读缓存量未知。Responses 读取 `input_tokens_details.cached_tokens`。
