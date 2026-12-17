@@ -50,27 +50,43 @@ fn with_intent<T>(
         ("src/lib.rs".to_owned(), INTERFACE.to_owned()),
         ("checks.rs".to_owned(), CHECKS.to_owned()),
     ]);
-    verified_source_publication(
-        config,
-        key,
-        workspace,
-        None,
-        |publication| {
-            (publication.path == TARGET
-                && publication.before_sha256 == ORIGINAL
-                && matches!(publication.after_sha256.as_str(), COMMENT | FIXED)
-                && publication.source_set_sha256.is_none())
-            .then_some(())?;
-            read_verified_published_files(
-                workspace,
-                TARGET,
-                &publication.after_sha256,
-                Some(&inputs),
-                &publication.workspace_root_hash,
-            )
-        },
-        |parent, ledger, sources| finish(build_intent(parent, &inputs)?, ledger, sources),
-    )
+    // Proposals cover src/ only. The fixed checks.rs remains a local build input.
+    let manifest = BTreeMap::from([
+        ("src/lib.rs".to_owned(), INTERFACE.to_owned()),
+        (TARGET.to_owned(), ORIGINAL.to_owned()),
+    ]);
+    let mut finish = Some(finish);
+    for versions in [None, Some(&manifest)] {
+        let result = verified_source_publication(
+            config,
+            key,
+            workspace,
+            versions,
+            |publication| {
+                (publication.path == TARGET
+                    && publication.before_sha256 == ORIGINAL
+                    && matches!(publication.after_sha256.as_str(), COMMENT | FIXED)
+                    && publication.proposal_source.is_some() == versions.is_some())
+                .then_some(())?;
+                read_verified_published_files(
+                    workspace,
+                    TARGET,
+                    &publication.after_sha256,
+                    Some(&inputs),
+                    &publication.workspace_root_hash,
+                )
+            },
+            |parent, ledger, sources| {
+                let finish = finish.take()?;
+                finish(build_intent(parent, &inputs)?, ledger, sources)
+            },
+        );
+        // Trying the other publication format must never repeat an execution callback.
+        if finish.is_none() {
+            return result;
+        }
+    }
+    None
 }
 
 fn build_intent(
@@ -88,7 +104,7 @@ fn build_intent(
         "compiler": digest(include_bytes!("empty_sum/compiler.rs")),
         "runner": digest(include_bytes!("empty_sum/runner.rs")),
     });
-    let metadata = json!({
+    let mut metadata = json!({
         "schema": "empty-sum-v1:build:2",
         "project_id": parent.project_id,
         "loop_run_id": parent.loop_run_id,
@@ -100,6 +116,12 @@ fn build_intent(
         "path": TARGET, "before_sha256": ORIGINAL, "after_sha256": parent.after_sha256,
         "fixed_inputs": inputs, "recipe": recipe,
     });
+    if let Some(source) = parent.proposal_source {
+        metadata["schema"] = json!("empty-sum-v1:build:3");
+        metadata["source_binding"] = json!("verified_model_proposal");
+        metadata["source_set_sha256"] = json!(parent.source_set_sha256?);
+        metadata["proposal_source"] = json!(source);
+    }
     Some(BuildIntent {
         sha256: digest(&serde_json::to_vec(&metadata).ok()?),
         metadata,
@@ -178,4 +200,66 @@ pub fn build_approval(
             "build_run": false, "tests_authorized": false, "tests_run": false,
         }))
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::runtime_config::RuntimeConfig;
+    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn callback_returning_none_is_invoked_once_after_verified_publication() {
+        fs::create_dir_all("/temp/steerbox").unwrap();
+        let project = tempfile::Builder::new()
+            .prefix("empty-sum-callback-")
+            .tempdir_in("/temp/steerbox")
+            .unwrap();
+        let name = project.path().file_name().unwrap().to_str().unwrap();
+        let config = RuntimeConfig::default_for_project(name).unwrap();
+        config.write_json(config.config_path()).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        fs::create_dir(workspace.path().join("src")).unwrap();
+        for (path, bytes) in [
+            (
+                TARGET,
+                include_bytes!("../../docs/fixtures/empty-sum-v1/src/totals.rs").as_slice(),
+            ),
+            (
+                "src/lib.rs",
+                include_bytes!("../../docs/fixtures/empty-sum-v1/src/lib.rs").as_slice(),
+            ),
+            (
+                "checks.rs",
+                include_bytes!("../../docs/fixtures/empty-sum-v1/checks.rs").as_slice(),
+            ),
+        ] {
+            let path = workspace.path().join(path);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        super::super::source_patch::apply_once(
+            &config.config_path(),
+            "callback",
+            workspace.path(),
+            TARGET,
+            ORIGINAL,
+            COMMENT,
+            br#"{"expected":"pub fn sum","replacement":"// comment only\npub fn sum"}"#.as_slice(),
+        )
+        .unwrap();
+        let calls = Cell::new(0);
+        let result: Option<()> = with_intent(
+            &config.config_path(),
+            "callback",
+            workspace.path(),
+            |intent, _, _| {
+                calls.set(calls.get() + 1);
+                assert_eq!(intent.metadata["schema"], "empty-sum-v1:build:2");
+                None
+            },
+        );
+        assert_eq!(result, None);
+        assert_eq!(calls.get(), 1);
+    }
 }

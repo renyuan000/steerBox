@@ -232,7 +232,10 @@ steerbox dev verify-source "$config" fix-002 "$workspace" \
 
 ### 固定样例构建审批
 
-仅适用于 `empty-sum-v1` 已通过 `apply-source` 发布的注释版或参考修复版。沿用发布键和工作区，
+仅适用于 `empty-sum-v1` 已发布的注释版或参考修复版。支持 `apply-source` 人工发布，
+以及带已验证模型来源的 `apply-source-set` 发布；后者须保留原始完整清单
+`src/lib.rs`、`src/totals.rs`，构建时还会核对本地固定的 `checks.rs`。
+沿用发布键和工作区，
 先检查预检返回的项目、发布事件、输入和配方，再使用其中的完整 `build_intent_sha256`。
 
 ```bash
@@ -254,7 +257,8 @@ steerbox dev decide-empty-sum-build "$config" "$publication_key" "$workspace" ch
 steerbox dev build-empty-sum "$config" "$publication_key" "$workspace" check-001 "$build_intent_sha256"
 ```
 
-运行目录与工作区须独占。使用新版 `empty-sum-v1:build:2` 预检；旧摘要不能授权新构建。
+运行目录与工作区须独占。人工发布使用 `empty-sum-v1:build:2` 意图，已验证模型来源使用
+`empty-sum-v1:build:3` 并绑定来源身份和源码清单摘要；旧摘要不能授权新构建。
 构建按意图占用项目运行目录中的 `.steerbox/build-<摘要的64位十六进制部分>/`。
 该目录保留三份样例输入、独立探针，以及 `planned.json`、`started.json` 和成功后的 `built.json`。
 成功回执的 `artifacts` 包含两份程序相对于该目录的路径、大小和摘要。`tests_run=false` 表示尚未执行功能测试。

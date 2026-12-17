@@ -234,6 +234,19 @@ steerbox approval status "$config"
 
 ## 受控源码发布与对账
 
+模型来源固定构建的集成验证使用合成提案，实际运行隔离编译器、测试程序和数值探针。
+2026-12-17 主代理执行以下目标，分别 7 项、1 项通过，并通过全目标严格 Clippy 和格式检查。
+
+```sh
+cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test empty_sum_model_source_cli -- --test-threads=1
+cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --lib callback_returning_none_is_invoked_once_after_verified_publication -- --test-threads=1
+```
+
+集成测试覆盖模型来源 build:3 的固定修复成功与注释版功能失败、完整原始清单、当前输入漂移、
+提案历史复核、无来源及非校准候选拒绝、人工 build:2 兼容，分别核对构建和测试审批及防重放。
+预检无编译由执行路径静态审核支持，预检前后产物字节及文件属性不变另有断言；没有独立编译进程计数。
+这些测试仍不证明真实模型调用、一般候选或完整 P13 验收。
+
 2026-12-17 发布容量专项已扩展为 66 项。使用
 `cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test source_patch_apply_cli -- --test-threads=1`
 可复验启动容量边界、记录及字节不足、pending 命令、来源错配、审批重放与写后回读。
