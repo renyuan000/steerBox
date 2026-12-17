@@ -1,5 +1,12 @@
 # Phase 1 Validation Plan
 
+## 2026-12-17 提交版隔离安装复验
+
+执行 `bash scripts/verify_local_install.sh --committed`，脚本将提交 `5be18914749aa301059b51e4a89b4ef10f904648`
+导出至 `/tmp` 后离线构建隔离安装版。退出码 0，最终输出 `local_install=passed`；覆盖项目 init/setup 防覆盖、
+profile 导入与重复导入、synthetic credential ready/missing 离线检查、provider 预检、发送前 cancel 零调用、
+bounded Markdown、源码提案和已授权草稿测试。该结果不调用真实 provider，不是 P1–P4 联合验收通过证据。
+
 ## 2026-12-16 离线凭据诊断
 
 `config check-credential <config.json> <model_id>` 使用合成凭据分别检查 ready、missing、rejected 和 unavailable，

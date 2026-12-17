@@ -18,6 +18,14 @@ artifact hash 形状、验证事件的 support 引用形状、UTC 时间顺序�
 EventLog 定义为 append-only JSONL。该 SQLite 与 JSON 架构差异尚无已验证的裁决；两项 SQLite 和统一 current-state update
 继续保持未完成，Phase 1 验收不得把 JSON 文件存在视作 SQLite 条目已完成，也不得在未裁定前径自启动数据库迁移。
 
+## 2026-12-17 提交版隔离安装复验
+
+主代理对提交 `5be1891` 执行 `bash scripts/verify_local_install.sh --committed`，退出码 0，
+输出 `local_install=passed`。脚本从本地提交归档构建，并验证初始化、防覆盖、中转 profile 导入与预检、
+合成凭据离线检查、发送前取消零调用、受限 Markdown 与源码提案安装版边界。
+构建提示 Cargo.lock 中若干锁定包已 yanked，但离线锁定构建成功。此验收不联网、不调用收费模型，
+不能替代真实中转成功调用、模型驱动开发任务或完整 P1–P4 联合验收。
+
 ## 2026-12-17 固定测试诊断与当前全量复验
 
 固定测试执行器现在把阶段、失败类别、退出码/信号、errno 和输出字节数写入不确定回执，
