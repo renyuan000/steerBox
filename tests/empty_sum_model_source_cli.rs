@@ -712,6 +712,7 @@ fn model_fixed_and_comment_publications_bind_preflight_without_execution() {
 #[cfg(target_os = "linux")]
 #[test]
 fn model_fixed_and_comment_run_isolated_build_and_test_once() {
+    let mut passing_result = None;
     for (expected, replacement, verdict, hashes) in [
         (
             EXPECTED,
@@ -943,6 +944,45 @@ fn model_fixed_and_comment_run_isolated_build_and_test_once() {
             );
         }
         fixture.assert_grant("test", VERIFY, test_hash, ApprovalStatus::Consumed);
+        let before_inspection = snapshot(fixture.project.path());
+        let inspection = success(
+            "inspect",
+            fixture
+                .verification_command("inspect-empty-sum", VERIFY, build_hash)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(
+            inspection,
+            json!({
+                "schema":"empty-sum-v1:inspection:1",
+                "publication_task_run_id":intent["task_run_id"],
+                "proposal_task_run_id":"task-propose",
+                "build_intent_sha256":build_hash,
+                "receipt_sha256":digest(fs::read(test_dir.join("tested.json")).unwrap()),
+                "status":if verdict == "passed" {"functional_tests_passed"} else {"incomplete"},
+                "incomplete_reason":(verdict == "failed").then_some("functional_test_failed"),
+            })
+        );
+        assert_eq!(snapshot(fixture.project.path()), before_inspection);
+        if verdict == "passed" {
+            passing_result = Some(tested["result"].clone());
+        } else {
+            // A fully consistent passing result still contradicts the calibrated defect.
+            let path = test_dir.join("tested.json");
+            let original = fs::read(&path).unwrap();
+            let mut contradictory = tested.clone();
+            contradictory["result"] = passing_result.take().unwrap();
+            contradictory["verdict"] = json!("passed");
+            contradictory["test_exit"] = json!(0);
+            let fields = contradictory.as_object_mut().unwrap();
+            fields.remove("delivery_status").unwrap();
+            fields.remove("incomplete_reason").unwrap();
+            fs::write(&path, serde_json::to_vec(&contradictory).unwrap()).unwrap();
+            fixture.verification_refused("inspect-empty-sum", VERIFY, build_hash);
+            fs::write(&path, original).unwrap();
+            assert_eq!(snapshot(fixture.project.path()), before_inspection);
+        }
         for subcommand in ["test-empty-sum", "request-empty-sum-test"] {
             fixture.verification_refused(subcommand, VERIFY, test_hash);
         }

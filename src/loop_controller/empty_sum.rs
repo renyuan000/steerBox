@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 #[cfg(target_os = "linux")]
-pub use testing::{test_stage, TestAction};
+pub use testing::{inspect, test_stage, TestAction};
 
 const TARGET: &str = "src/totals.rs";
 const ORIGINAL: &str = "sha256:b4e2df7be1472b3ae67c4c13c781df7d861cd77de9e363a22715222f84f40ed5";

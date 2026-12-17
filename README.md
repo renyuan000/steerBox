@@ -292,6 +292,23 @@ CLI 退出 1。两者都写入 `tested.json`。只有退出码 1 而无完整结
 五项固定数值探针仅覆盖该配方的有限用例，不能证明任意输入正确，也不代表通用软件开发任务验收。
 中断后核对 `approval status` 和计划、启动、终态记录；缺失或有疑问时保留现场，不删除目录重跑。
 
+### 只读查询固定样例结果
+
+在原 Linux 工作区使用发布键、验证键和**构建**意图摘要。即使测试阶段曾返回失败，也可以查询。
+
+```bash
+steerbox dev inspect-empty-sum "$config" "$publication_key" "$workspace" check-001 "$build_intent_sha256"
+```
+
+退出 0 表示已核对到对应回执。请读取 JSON 的 `status` 判断结果。
+`functional_tests_passed` 仅表示固定测试和五项探针记录支持通过，`incomplete` 的原因见
+[`incomplete_reason` 对照表](docs/PHASE_1_VALIDATION_PLAN.md#受控源码发布与对账)。
+`receipt_sha256` 对应终态回执原始字节。模型调用按 `proposal_task_run_id` 对账，人工发布时该字段为
+`null`。`publication_task_run_id` 只标识发布运行。查询不会修改账单、消费审批或再次执行程序。
+
+缺少终态、证据冲突、当前源码或配方发生变化等情况可能导致退出 1 且无 JSON。
+请保留现场对账。不要据此自动重试。通用成本报表仍使用独立验收方提供的交付结论。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回

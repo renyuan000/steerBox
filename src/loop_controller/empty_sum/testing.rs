@@ -6,7 +6,7 @@ use super::{
 };
 use crate::approval_contract::{
     consume_fixed_test, live_fixed_test, record_fixed_test, ApprovalDecision, ApprovalRequest,
-    ApprovalScope, ApprovalStatus, FIXED_BUILD_TOOL, FIXED_BUILD_TTL, FIXED_TEST_TOOL,
+    ApprovalScope, ApprovalStatus, FIXED_BUILD_TTL, FIXED_TEST_TOOL,
 };
 use crate::recovery_input::{decode_strict, persist_build_file, read_build_file};
 use crate::workspace_read::read_single_link_regular_bounded;
@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 use std::fs::{self, Metadata, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+mod inspection;
+pub use inspection::inspect;
 
 pub enum TestAction {
     Preflight,
@@ -40,6 +43,7 @@ fn calibrated(version: &str) -> Option<[&'static str; 2]> {
 
 struct VerifiedBuild {
     dir: PathBuf,
+    completed_at: DateTime<Utc>,
     root: Metadata,
     store: Metadata,
     intent: Value,
@@ -85,7 +89,6 @@ fn verify(
     ledger: &PinnedApprovalLedger<'_>,
     key: &str,
 ) -> Option<VerifiedBuild> {
-    let request = build_request(build, key, &build.sha256)?;
     // A missing test directory cannot undo a recorded consumption, even
     // when updated evaluators would yield a different intent digest.
     if ledger
@@ -95,17 +98,26 @@ fn verify(
     {
         return None;
     }
+    let dir = build_directory(build, ledger)?;
+    absent(&dir.join("test"))?;
+    verified_build(build, ledger, key, dir)
+}
+
+fn consumed_approval_resolved_at(
+    ledger: &PinnedApprovalLedger<'_>,
+    request: &ApprovalRequest,
+) -> Option<DateTime<Utc>> {
     let grant = ledger.records.get(&request.request_id)?;
     let resolved = grant.resolved_at?;
     if grant.request.request_id != request.request_id
         || grant.status != ApprovalStatus::Consumed
         || grant.scope != Some(ApprovalScope::Once)
-        || !grant.request.same_intent(&request)
+        || !grant.request.same_intent(request)
         || grant.request.expires_at - grant.request.created_at != FIXED_BUILD_TTL
         || resolved < grant.request.created_at
         || resolved >= grant.request.expires_at
         || ledger.records.values().any(|other| {
-            other.request.tool_id == FIXED_BUILD_TOOL
+            other.request.tool_id == request.tool_id
                 && other.request.capability == request.capability
                 && other.request.request_id != request.request_id
                 && other.status == ApprovalStatus::Consumed
@@ -113,16 +125,33 @@ fn verify(
     {
         return None;
     }
+    Some(resolved)
+}
+
+fn build_directory(build: &BuildIntent, ledger: &PinnedApprovalLedger<'_>) -> Option<PathBuf> {
     let dir = ledger
         .runtime
         .join(".steerbox")
         .join(format!("build-{}", build.sha256.strip_prefix("sha256:")?));
+    same_directory(dir.parent()?, &ledger.parent.directory_metadata().ok()?)?;
+    private_dir(&dir)?;
+    finalization_complete(&dir)?;
+    Some(dir)
+}
+
+fn verified_build(
+    build: &BuildIntent,
+    ledger: &PinnedApprovalLedger<'_>,
+    key: &str,
+    dir: PathBuf,
+) -> Option<VerifiedBuild> {
+    let request = build_request(build, key, &build.sha256)?;
+    let resolved = consumed_approval_resolved_at(ledger, &request)?;
+    let grant = ledger.records.get(&request.request_id)?;
     let store = ledger.parent.directory_metadata().ok()?;
     same_directory(dir.parent()?, &store)?;
     let root = private_dir(&dir)?;
-    finalization_complete(&dir)?;
     absent(&dir.join("uncertain.json"))?;
-    absent(&dir.join("test"))?;
     let read = |name: &str| read_build_file(&dir.join(name)).ok();
     let plan = read("planned.json")?;
     let start = read("started.json")?;
@@ -204,6 +233,7 @@ fn verify(
     let sha256 = digest(&serde_json::to_vec(&intent).ok()?);
     Some(VerifiedBuild {
         dir,
+        completed_at: completed,
         root,
         store,
         programs,
@@ -288,6 +318,24 @@ enum Outcome {
     Execute(Box<Execution>),
 }
 
+fn test_request(project: &str, key: &str, expected: &str) -> Option<ApprovalRequest> {
+    let now = Utc::now();
+    let session = format!("verify-{key}");
+    ApprovalRequest::at(
+        format!("{session}:test:approval"),
+        project,
+        &session,
+        &session,
+        FIXED_TEST_TOOL,
+        format!("empty-sum-test-v1:{expected}"),
+        "metadata_only",
+        "Run the fixed empty-sum test suite and numerical probe in isolation",
+        now,
+        now + FIXED_BUILD_TTL,
+    )
+    .ok()
+}
+
 pub fn test_stage(
     config: &Path,
     publication_key: &str,
@@ -312,21 +360,7 @@ pub fn test_stage(
         if expected != verified.sha256 {
             return None;
         }
-        let now = Utc::now();
-        let session = format!("verify-{key}");
-        let request = ApprovalRequest::at(
-            format!("{session}:test:approval"),
-            build.project_id,
-            &session,
-            &session,
-            FIXED_TEST_TOOL,
-            format!("empty-sum-test-v1:{expected}"),
-            "metadata_only",
-            "Run the fixed empty-sum test suite and numerical probe in isolation",
-            now,
-            now + FIXED_BUILD_TTL,
-        )
-        .ok()?;
+        let request = test_request(&build.project_id, key, expected)?;
         let decision = match action {
             TestAction::Request => None,
             TestAction::Decide(decision) => Some(decision),

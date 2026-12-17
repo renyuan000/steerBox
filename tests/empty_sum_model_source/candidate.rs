@@ -147,6 +147,72 @@ impl Candidate {
         }
     }
 
+    fn assert_inspection(&self, receipt: &str, reason: Option<&str>) {
+        let fixture = &self.fixture;
+        let history = snapshot(fixture.project.path());
+        let workspace = snapshot(fixture.workspace.path());
+        let private = snapshot(fixture.private.path());
+        let expected = json!({
+            "schema": "empty-sum-v1:inspection:1",
+            "build_intent_sha256": self.hash,
+            "publication_task_run_id": self.intent["task_run_id"],
+            "proposal_task_run_id": "task-propose",
+            "receipt_sha256": digest(fs::read(self.dir.join(receipt)).unwrap()),
+            "status": if reason.is_some() { "incomplete" } else { "functional_tests_passed" },
+            "incomplete_reason": reason,
+        });
+        for _ in 0..2 {
+            let output = fixture
+                .verification_command("inspect-empty-sum", VERIFY, &self.hash)
+                .output()
+                .unwrap();
+            assert_eq!(success(output), expected);
+            assert_eq!(snapshot(fixture.project.path()), history);
+            assert_eq!(snapshot(fixture.workspace.path()), workspace);
+            assert_eq!(snapshot(fixture.private.path()), private);
+        }
+    }
+
+    fn assert_test_approval_predates_build_completion(
+        &self,
+        ledger_path: &Path,
+        reason: Option<&str>,
+    ) {
+        let bytes = fs::read(ledger_path).unwrap();
+        let build = read_receipt(&self.dir, "built.json");
+        let completed: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(build["completed_at"].clone()).unwrap();
+        let created = completed - chrono::Duration::milliseconds(1);
+        let test_id = format!("verify-{VERIFY}:test:approval");
+        let mut changed = Vec::new();
+        for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+            let mut record: steerbox::approval_contract::ApprovalRecord =
+                serde_json::from_slice(line).unwrap();
+            let request = &mut record.request;
+            if request.request_id == test_id {
+                assert!(request.created_at >= completed);
+                let ttl = request.expires_at - request.created_at;
+                request.created_at = created;
+                request.expires_at = created + ttl;
+            }
+            serde_json::to_writer(&mut changed, &record).unwrap();
+            changed.push(b'\n');
+        }
+        fs::write(ledger_path, changed).unwrap();
+        let test = ApprovalStore::inspect(ledger_path)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.request.request_id == test_id)
+            .unwrap();
+        assert_eq!(test.request.created_at, created);
+        assert_eq!(test.status, ApprovalStatus::Consumed);
+        assert!((completed..test.request.expires_at).contains(&test.resolved_at.unwrap()));
+        self.fixture
+            .verification_refused("inspect-empty-sum", VERIFY, &self.hash);
+        fs::write(ledger_path, bytes).unwrap();
+        self.assert_inspection("test/tested.json", reason);
+    }
+
     fn test_preflight(&self) -> Value {
         let before = snapshot(self.fixture.project.path());
         let metadata = artifact_metadata(&self.dir);
@@ -190,11 +256,15 @@ fn run_candidate(source: &str, verdict: &str, exit: i32) {
     let candidate = Candidate::new(source);
     candidate.build();
     let fixture = &candidate.fixture;
+    fixture.verification_refused("inspect-empty-sum", VERIFY, &candidate.hash);
     let report = candidate.test_preflight();
     let test_hash = report["test_intent_sha256"].as_str().unwrap();
     let metadata = artifact_metadata(&candidate.dir);
     fixture.verification_refused("test-empty-sum", VERIFY, test_hash);
+    let ledger = fixture.config.approvals_path();
+    let before_request = fs::read(&ledger).unwrap();
     fixture.approve_verification("test", VERIFY, test_hash);
+    let approved = fs::read(&ledger).unwrap();
     assert_eq!(artifact_metadata(&candidate.dir), metadata);
     assert!(!candidate.dir.join("test").exists());
     assert_eq!(consumed(fixture, "test"), 0);
@@ -202,9 +272,15 @@ fn run_candidate(source: &str, verdict: &str, exit: i32) {
         .verification_command("test-empty-sum", VERIFY, test_hash)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(exit), "{output:?}");
-    let tested: Value = serde_json::from_slice(&output.stdout).unwrap();
     let test_dir = candidate.dir.join("test");
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "{}",
+        test_diagnostics(&test_dir)
+    );
+    let tested: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("invalid test result: {}", test_diagnostics(&test_dir)));
     assert_eq!(tested, read_receipt(&test_dir, "tested.json"));
     assert_receipt_stages(&test_dir, &tested);
     assert_eq!(tested["schema"], "empty-sum-v1:test-run:1");
@@ -225,6 +301,49 @@ fn run_candidate(source: &str, verdict: &str, exit: i32) {
     assert_eq!(artifact_metadata(&candidate.dir), metadata);
     fixture.assert_grant("test", VERIFY, test_hash, ApprovalStatus::Consumed);
     assert_eq!(consumed(fixture, "test"), 1);
+    let reason = (verdict == "failed").then_some("functional_test_failed");
+    candidate.assert_inspection("test/tested.json", reason);
+    assert_eq!(artifact_metadata(&candidate.dir), metadata);
+    fixture.verification_refused("inspect-empty-sum", OTHER, &candidate.hash);
+    fixture.verification_refused("inspect-empty-sum", VERIFY, test_hash);
+
+    // Replay intact ledger prefixes, leaving the terminal receipt untouched.
+    let after_consumption = fs::read(&ledger).unwrap();
+    for prefix in [before_request, approved] {
+        assert!(after_consumption.starts_with(&prefix));
+        fs::write(&ledger, prefix).unwrap();
+        fixture.verification_refused("inspect-empty-sum", VERIFY, &candidate.hash);
+        fs::write(&ledger, &after_consumption).unwrap();
+        candidate.assert_inspection("test/tested.json", reason);
+    }
+    candidate.assert_test_approval_predates_build_completion(&ledger, reason);
+
+    let terminal = test_dir.join("tested.json");
+    let original = fs::read(&terminal).unwrap();
+    let mut probe_drift = tested.clone();
+    let wrong_digest = digest(b"8\n");
+    assert_eq!(probes[1]["case"], "singleton");
+    assert_ne!(probes[1]["stdout_sha256"], wrong_digest);
+    probe_drift["result"]["probes"][1]["stdout_sha256"] = json!(wrong_digest);
+    fs::write(&terminal, serde_json::to_vec(&probe_drift).unwrap()).unwrap();
+    fixture.verification_refused("inspect-empty-sum", VERIFY, &candidate.hash);
+    fs::write(&terminal, &original).unwrap();
+    candidate.assert_inspection("test/tested.json", reason);
+
+    let mut changed = tested;
+    changed["test_intent_sha256"] = json!(candidate.hash);
+    fs::write(&terminal, serde_json::to_vec(&changed).unwrap()).unwrap();
+    fixture.verification_refused("inspect-empty-sum", VERIFY, &candidate.hash);
+    fs::write(&terminal, original).unwrap();
+    candidate.assert_inspection("test/tested.json", reason);
+
+    let conflict = test_dir.join("uncertain.json");
+    fs::copy(&terminal, &conflict).unwrap();
+    fixture.verification_refused("inspect-empty-sum", VERIFY, &candidate.hash);
+    fs::write(&conflict, b"{").unwrap();
+    fixture.verification_refused("inspect-empty-sum", VERIFY, &candidate.hash);
+    fs::remove_file(conflict).unwrap();
+    candidate.assert_inspection("test/tested.json", reason);
     for subcommand in ["test-empty-sum", "request-empty-sum-test"] {
         fixture.verification_refused(subcommand, VERIFY, test_hash);
     }
@@ -275,6 +394,30 @@ fn unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay() {
     assert!(!receipt.to_string().contains("PRIVATE_PROBE"));
     assert!(receipt.get("verdict").is_none());
     assert!(!dir.join("tested.json").exists());
+    candidate.assert_inspection("test/uncertain.json", Some("test_execution_uncertain"));
+    let path = dir.join("uncertain.json");
+    let original = fs::read(&path).unwrap();
+    for (field, value) in [
+        ("category", Some(json!("unknown"))),
+        ("stage", Some(json!("unknown"))),
+        ("case", Some(json!("unknown"))),
+        ("signal", None),
+        ("extra", Some(json!("unexpected"))),
+        ("exit_code", Some(json!(256))),
+        ("stdout_bytes", Some(json!(65537))),
+    ] {
+        let mut changed = receipt.clone();
+        let failure = changed["failure"].as_object_mut().unwrap();
+        if let Some(value) = value {
+            failure.insert(field.to_owned(), value);
+        } else {
+            failure.remove(field).unwrap();
+        }
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        fixture.verification_refused("inspect-empty-sum", VERIFY, &candidate.hash);
+    }
+    fs::write(&path, original).unwrap();
+    candidate.assert_inspection("test/uncertain.json", Some("test_execution_uncertain"));
     fixture.assert_grant("test", VERIFY, hash, ApprovalStatus::Consumed);
     fixture.verification_refused("test-empty-sum", VERIFY, hash);
     assert_eq!(consumed(fixture, "test"), 1);
@@ -299,6 +442,44 @@ fn assert_compile_failure(candidate: &Candidate, stage: &str, output: Output) ->
     let receipt = read_receipt(&candidate.dir, "uncertain.json");
     assert_eq!(receipt["delivery_status"], "incomplete");
     assert_eq!(receipt, expected);
+    candidate.assert_inspection("uncertain.json", Some("compile_stage_failed"));
+    let receipt_path = candidate.dir.join("uncertain.json");
+    let original = fs::read(&receipt_path).unwrap();
+    let mut malformed = receipt.clone();
+    malformed["failure"]["category"] = json!("unknown_compile_category");
+    for changed in [
+        malformed,
+        {
+            let mut missing = receipt.clone();
+            missing["failure"]
+                .as_object_mut()
+                .unwrap()
+                .remove("category");
+            missing
+        },
+        {
+            let mut extra = receipt.clone();
+            extra["failure"]["unexpected"] = json!("extra");
+            extra
+        },
+        {
+            let mut out_of_range = receipt.clone();
+            out_of_range["failure"]["exit_code"] = json!(256);
+            out_of_range
+        },
+        {
+            let mut out_of_range = receipt.clone();
+            out_of_range["failure"]["exit_code"] = json!(0);
+            out_of_range
+        },
+    ] {
+        fs::write(&receipt_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        candidate
+            .fixture
+            .verification_refused("inspect-empty-sum", VERIFY, &candidate.hash);
+        fs::write(&receipt_path, &original).unwrap();
+        candidate.assert_inspection("uncertain.json", Some("compile_stage_failed"));
+    }
     receipt
 }
 

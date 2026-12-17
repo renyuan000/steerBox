@@ -892,25 +892,35 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             }
         }
         #[cfg(target_os = "linux")]
-        (Some("dev"), Some("build-empty-sum")) => {
-            const INVALID: &str =
-                "fixed build unavailable; inspect approval and build records before retry";
-            let config = args.next().ok_or(INVALID)?;
-            let publication = args.next().ok_or(INVALID)?;
-            let workspace = args.next().ok_or(INVALID)?;
-            let verification = args.next().ok_or(INVALID)?;
-            let digest = args.next().ok_or(INVALID)?;
+        (Some("dev"), Some(mode @ ("build-empty-sum" | "inspect-empty-sum"))) => {
+            use steerbox::loop_controller::empty_sum;
+            let inspecting = mode == "inspect-empty-sum";
+            let invalid = if inspecting {
+                "fixed verification evidence unavailable"
+            } else {
+                "fixed build unavailable; inspect approval and build records before retry"
+            };
+            let config = args.next().ok_or(invalid)?;
+            let publication = args.next().ok_or(invalid)?;
+            let workspace = args.next().ok_or(invalid)?;
+            let verification = args.next().ok_or(invalid)?;
+            let digest = args.next().ok_or(invalid)?;
             if args.next().is_some() {
-                return Err(INVALID.into());
+                return Err(invalid.into());
             }
-            let result = steerbox::loop_controller::empty_sum::build(
+            let operation = if inspecting {
+                empty_sum::inspect
+            } else {
+                empty_sum::build
+            };
+            let result = operation(
                 config.as_ref(),
                 &publication,
                 workspace.as_ref(),
                 &verification,
                 &digest,
             )
-            .ok_or(INVALID)?;
+            .ok_or(invalid)?;
             println!("{result}");
         }
         (Some("dev"), Some(mode @ ("request-empty-sum-build" | "decide-empty-sum-build"))) => {
@@ -1657,6 +1667,7 @@ fn print_usage() {
         eprintln!("  steerbox dev request-empty-sum-test <config.json> <publication-key> <absolute-workspace> <verification-key> <test_intent_sha256>");
         eprintln!("  steerbox dev decide-empty-sum-test <config.json> <publication-key> <absolute-workspace> <verification-key> <test_intent_sha256> <approve-once|reject>");
         eprintln!("  steerbox dev test-empty-sum <config.json> <publication-key> <absolute-workspace> <verification-key> <test_intent_sha256>");
+        eprintln!("  steerbox dev inspect-empty-sum <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256>");
     }
     eprintln!("  steerbox dev markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <path> <expected> <replacement> <auto|ask|approved>");
 }
