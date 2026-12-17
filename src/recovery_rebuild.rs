@@ -1,6 +1,6 @@
 //! Explicit reconstruction of the derived loop/step view, never execution.
 use crate::audit_store::AuditParent;
-use crate::recovery_inspector::{bounded_state, sealed_events, InspectLimits};
+use crate::recovery_inspector::{bounded_state, decode_state_strict, sealed_events, InspectLimits};
 use crate::runtime_config::RuntimeConfig;
 use crate::state_store::StateStore;
 
@@ -28,14 +28,7 @@ pub fn rebuild_state(
     let previous = bounded_state(&state)?;
     if let Some(bytes) = &previous {
         const CONFLICT: &str = "state conflicts with event history";
-        let stored: StateStore =
-            crate::recovery_input::decode_strict(bytes).map_err(|_| CONFLICT)?;
-        // Do not discard fields from a newer format during publication.
-        if serde_json::from_slice::<serde_json::Value>(bytes).map_err(|_| CONFLICT)?
-            != serde_json::to_value(&stored).map_err(|_| CONFLICT)?
-        {
-            return Err(CONFLICT);
-        }
+        let stored = decode_state_strict(bytes).ok_or(CONFLICT)?;
         if stored == rebuilt {
             return Ok("unchanged");
         }

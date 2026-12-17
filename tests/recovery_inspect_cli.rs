@@ -334,18 +334,21 @@ fn invalid_json_stops_at_first_bad_physical_line_and_preserves_prefix() {
     }
 }
 
+fn matching_state() -> Value {
+    json!({"loops": {(PRIVATE): {
+        "loop_run_id": PRIVATE, "goal_id": PRIVATE, "task_run_id": PRIVATE,
+        "status": "running", "current_step_id": null, "started_at": TIMESTAMP,
+        "finished_at": null, "last_sequence_no": 1
+    }}, "steps": {}})
+}
+
 #[test]
 fn state_match_and_mismatch_are_diagnostics_not_repairs_or_staleness_claims() {
     let root = tempfile::tempdir().unwrap();
     let events = root.path().join("events.jsonl");
     let state = root.path().join("state.json");
     fs::write(&events, sealed(&event(1, "loop_started"))).unwrap();
-    let matching = json!({"loops": {(PRIVATE): {
-        "loop_run_id": PRIVATE, "goal_id": PRIVATE, "task_run_id": PRIVATE,
-        "status": "running", "current_step_id": null, "started_at": TIMESTAMP,
-        "finished_at": null, "last_sequence_no": 1
-    }}, "steps": {}});
-    fs::write(&state, serde_json::to_vec(&matching).unwrap()).unwrap();
+    fs::write(&state, serde_json::to_vec(&matching_state()).unwrap()).unwrap();
     let report = inspect(root.path(), &events, Some(&state), 0);
     assert_eq!(report["state"]["status"], "matches");
     assert_eq!(report["issues"], json!([]));
@@ -354,6 +357,54 @@ fn state_match_and_mismatch_are_diagnostics_not_repairs_or_staleness_claims() {
     assert_eq!(report["state"]["status"], "mismatch");
     issue(&report, "state", "mismatch", None, None);
     assert!(!report.to_string().contains("stale"));
+}
+
+fn assert_invalid_state(bytes: impl AsRef<[u8]>) {
+    let root = tempfile::tempdir().unwrap();
+    let events = root.path().join("events.jsonl");
+    let state = root.path().join("state.json");
+    fs::write(&events, sealed(&event(1, "loop_started"))).unwrap();
+    fs::write(&state, bytes).unwrap();
+    let report = inspect(root.path(), &events, Some(&state), 2);
+    assert_eq!(report["projection"]["status"], "rebuilt");
+    assert_eq!(report["state"]["status"], "invalid");
+    assert_eq!(
+        report["issues"],
+        json!([{
+            "source": "state", "code": "invalid", "line": null, "byte_offset": null
+        }])
+    );
+}
+
+#[test]
+fn duplicate_state_keys_are_invalid_even_when_values_match() {
+    let matching = matching_state();
+    let loops = &matching["loops"];
+    let row = &loops[PRIVATE];
+    assert_invalid_state(format!(
+        r#"{{"loops":{{"{PRIVATE}":{row},"{PRIVATE}":{row}}},"steps":{{}}}}"#
+    ));
+    assert_invalid_state(format!(
+        r#"{{"loops":{loops},"loops":{loops},"steps":{{}}}}"#
+    ));
+}
+
+#[test]
+fn unknown_state_fields_are_invalid_at_root_and_nested_levels() {
+    let mut root_unknown = matching_state();
+    root_unknown[PRIVATE] = json!(PRIVATE);
+    assert_invalid_state(root_unknown.to_string());
+    let mut nested_unknown = matching_state();
+    nested_unknown["loops"][PRIVATE][PRIVATE] = json!(PRIVATE);
+    assert_invalid_state(nested_unknown.to_string());
+}
+
+#[test]
+fn state_omitting_a_null_field_is_invalid_not_missing() {
+    let mut state = matching_state();
+    let row = state["loops"][PRIVATE].as_object_mut().unwrap();
+    assert_eq!(row.remove("finished_at"), Some(Value::Null));
+    assert_invalid_state(state.to_string());
 }
 
 #[test]

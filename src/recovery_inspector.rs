@@ -189,6 +189,13 @@ pub(crate) fn bounded_state(path: &Path) -> Result<Option<Vec<u8>>, &'static str
     }
 }
 
+pub(crate) fn decode_state_strict(bytes: &[u8]) -> Option<StateStore> {
+    let stored: StateStore = crate::recovery_input::decode_strict(bytes).ok()?;
+    // Reject any fields lost or filled in when the state is serialized again.
+    let raw = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    (raw == serde_json::to_value(&stored).ok()?).then_some(stored)
+}
+
 fn inspect_projection(
     events: &Path,
     state: Option<&Path>,
@@ -225,10 +232,10 @@ fn inspect_projection(
         report.state.status = if input.status != "complete" {
             input.status
         } else {
-            match serde_json::from_slice::<StateStore>(&input.bytes) {
-                Ok(stored) if stored == rebuilt => "matches",
-                Ok(_) => "mismatch",
-                Err(_) => "invalid",
+            match decode_state_strict(&input.bytes) {
+                Some(stored) if stored == rebuilt => "matches",
+                Some(_) => "mismatch",
+                None => "invalid",
             }
         };
         if report.state.status != "matches" {
