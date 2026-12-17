@@ -1,5 +1,15 @@
 # Phase 1 Validation Plan
 
+## 本地循环进度输出故障复验
+
+```sh
+cargo test --locked --offline --test runtime_cli local_loop_progress_failure_projects_the_recorded_terminal_state
+```
+
+Linux 用例把 `loop readonly` 和 `loop fixture` 的进度输出接到 `/dev/full`。
+两种入口均应退出 1 并记录 `loop_failed`。投影正常时，重新打开状态文件应与事件重建结果一致。
+以目录占用状态文件路径时，CLI 应同时报告执行和投影失败，并保留事件日志。
+
 ## 2026-12-17 提交版隔离安装复验
 
 执行 `bash scripts/verify_local_install.sh --committed`，脚本将提交 `5be18914749aa301059b51e4a89b4ef10f904648`

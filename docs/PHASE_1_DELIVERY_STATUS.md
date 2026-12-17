@@ -1,5 +1,12 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-17 本地循环失败后的状态投影
+
+`loop readonly` 与 `loop fixture` 在控制器返回后持有运行写锁，从已记录的事件重建并发布状态投影。
+首条进度输出失败的 Linux 回归覆盖两个入口，核对失败终态、磁盘投影和失败退出码；
+阻止投影发布时，事件日志仍保留失败终态，CLI 保留原执行错误并附加固定投影失败提示。
+逐事件投影、后续步骤的进度输出故障回归和跨进程恢复仍待验收。
+
 ## 2026-12-17 MemoryRecord/MemoryPromotion v1 schema
 
 新增 project-scoped `MemoryRecord` 与 `MemoryPromotion` 序列化类型及局部校验，

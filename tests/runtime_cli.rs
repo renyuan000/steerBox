@@ -645,6 +645,71 @@ fn readonly_cli_reopens_event_state_and_trace_artifacts() {
     let _ = fs::remove_dir_all(PathBuf::from("/temp/steerbox").join(project_ref));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn local_loop_progress_failure_projects_the_recorded_terminal_state() {
+    use std::process::Stdio;
+    use steerbox::domain::LoopStatus;
+
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    for mode in ["readonly", "fixture"] {
+        for block_projection in [false, true] {
+            let dir = tempfile::Builder::new()
+                .prefix("loop-progress-failure-")
+                .tempdir_in("/temp/steerbox")
+                .unwrap();
+            let project = dir.path().file_name().unwrap().to_str().unwrap();
+            let config = RuntimeConfig::default_for_project(project).unwrap();
+            config.write_json(config.config_path()).unwrap();
+            if block_projection {
+                fs::create_dir_all(config.state_path()).unwrap();
+            }
+            let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+                .args(["loop", mode])
+                .arg(config.config_path())
+                .args([project, "goal", "loop", "task"])
+                .args(if mode == "readonly" {
+                    ["step", "objective", "observation"]
+                } else {
+                    ["fixture-model", "complete_loop", "observation"]
+                })
+                .stdout(Stdio::from(
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open("/dev/full")
+                        .unwrap(),
+                ))
+                .output()
+                .unwrap();
+
+            assert_eq!(output.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("progress reporting failed:"), "{stderr}");
+            assert_eq!(
+                stderr.contains("state projection also failed"),
+                block_projection
+            );
+            let events = EventLog::open(config.events_path())
+                .unwrap()
+                .read_all()
+                .unwrap();
+            assert_eq!(events.last().unwrap().event_type, "loop_failed");
+            let expected = StateStore::rebuild(&events).unwrap();
+            assert_eq!(
+                expected.loop_run("loop").unwrap().status,
+                LoopStatus::Failed
+            );
+            if block_projection {
+                assert!(config.state_path().is_dir());
+            } else {
+                assert_eq!(StateStore::load(config.state_path()).unwrap(), expected);
+            }
+            assert!(!config.traces_path().exists());
+            assert!(!config.checkpoints_path().exists());
+        }
+    }
+}
+
 #[test]
 fn fixture_cli_persists_state_trace_and_checkpoint() {
     let project_ref = project_ref();

@@ -635,19 +635,20 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 vec!["manual_review".into()],
             );
             let budget = LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1);
-            let mut controller = ReadOnlyLoopController::start_with_progress_sink(
-                log,
-                goal,
-                loop_run_id,
-                task_run_id,
-                budget,
-                StreamReporter::new(std::io::stdout()),
-            )?;
-            let step = controller.run_observation(step_id, observation)?;
-            let run = controller.complete()?;
-            let events = EventLog::open(config.events_path())?.read_all()?;
-            let state = StateStore::rebuild(&events)?;
-            state.persist(config.state_path())?;
+            let result = (|| -> Result<_, Box<dyn Error>> {
+                let mut controller = ReadOnlyLoopController::start_with_progress_sink(
+                    log,
+                    goal,
+                    loop_run_id,
+                    task_run_id,
+                    budget,
+                    StreamReporter::new(std::io::stdout()),
+                )?;
+                let step = controller.run_observation(step_id, observation)?;
+                let run = controller.complete()?;
+                Ok((step, run))
+            })();
+            let (step, run) = finish_local_loop_with_projection(&config, result)?;
             let traces = TraceStore::open(config.traces_path());
             traces.append(&TraceRecord {
                 trace_id: format!("{}:step:{}", run.loop_run_id, step.step_id),
@@ -738,20 +739,21 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 vec!["manual_review".into()],
             );
             let budget = LoopBudget::new(1, 0, 1, 1, 0, 1, 1, 1);
-            let mut controller = ReadOnlyLoopController::start_with_progress_sink(
-                log,
-                goal,
-                loop_run_id,
-                task_run_id,
-                budget,
-                StreamReporter::new(std::io::stdout()),
-            )?;
-            let adapter = LocalFixtureModelAdapter::new(decision, summary);
-            let actual =
-                controller.run_model_step(&adapter, model_id.clone(), "step-1", observation)?;
-            let events = EventLog::open(config.events_path())?.read_all()?;
-            let state = StateStore::rebuild(&events)?;
-            state.persist(config.state_path())?;
+            let result = (|| -> Result<_, Box<dyn Error>> {
+                let mut controller = ReadOnlyLoopController::start_with_progress_sink(
+                    log,
+                    goal,
+                    loop_run_id,
+                    task_run_id,
+                    budget,
+                    StreamReporter::new(std::io::stdout()),
+                )?;
+                let adapter = LocalFixtureModelAdapter::new(decision, summary);
+                let actual =
+                    controller.run_model_step(&adapter, model_id, "step-1", observation)?;
+                Ok((actual, controller_status(&controller)))
+            })();
+            let (actual, status) = finish_local_loop_with_projection(&config, result)?;
             TraceStore::open(config.traces_path()).append(&TraceRecord {
                 trace_id: format!("{}:model:step-1", trace_loop_run_id),
                 goal_id: Some(trace_goal_id.clone()),
@@ -790,10 +792,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             checkpoint_event.goal_id = Some(trace_goal_id);
             checkpoint_event.loop_run_id = Some(trace_loop_run_id);
             checkpoint_log.append(checkpoint_event)?;
-            println!(
-                "decision={actual:?} loop_status={:?}",
-                controller_status(&controller)
-            );
+            println!("decision={actual:?} loop_status={status:?}");
         }
         (Some("loop"), Some("preflight-markdown")) => {
             println!("{}", provider_markdown_cli::preflight(args)?);
@@ -1411,6 +1410,40 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+#[derive(thiserror::Error)]
+#[error("{execution}; state projection also failed")]
+struct LocalExecutionAndProjectionFailed {
+    #[source]
+    execution: Box<dyn Error>,
+    _projection: Box<dyn Error>,
+}
+
+impl std::fmt::Debug for LocalExecutionAndProjectionFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
+// The caller holds the run writer while the projection catches up to the event log.
+fn finish_local_loop_with_projection<T>(
+    config: &RuntimeConfig,
+    execution: Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    let projection = (|| -> Result<(), Box<dyn Error>> {
+        let events = EventLog::open(config.events_path())?.read_all()?;
+        StateStore::rebuild(&events)?.persist(config.state_path())?;
+        Ok(())
+    })();
+    match (execution, projection) {
+        (Err(execution), Err(projection)) => Err(Box::new(LocalExecutionAndProjectionFailed {
+            execution,
+            _projection: projection,
+        })),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+    }
 }
 
 fn init_project(project_ref: String, template: Option<String>) -> Result<(), Box<dyn Error>> {
