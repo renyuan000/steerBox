@@ -1,5 +1,13 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-17 源码发布后的状态投影
+
+`dev apply-source` 与共享发布路径的 `apply-source-set` 在运行写锁内，执行后从 EventLog 重建并持久化 StateStore。
+成功回执新增 `state_projection`，取值为 `updated` 或 `failed_or_uncertain`。发布和字节回读已成功但投影失败时仍返回成功回执，
+避免一次性发布因非零退出被调用方重试；原审批保持已消费。停止与投影同时失败时返回固定诊断，并保留原停止原因。
+`source_patch_apply_cli` 串行 68 项通过，覆盖投影失败不重放写入及停止原因保留；本轮单独文件格式检查与 `git diff --check` 通过。
+这只是源码发布入口的局部收尾，未建立统一投影接线、崩溃期间可见状态或跨进程恢复，P3 current-state update 继续未完成。
+
 ## 2026-12-17 本地循环失败后的状态投影
 
 `loop readonly` 与 `loop fixture` 在控制器返回后持有运行写锁，从已记录的事件重建并发布状态投影。

@@ -6,6 +6,7 @@ use crate::recovery_input::proposal::{
     verify_completed_proposal, ProposalSourceSelector, VerifiedProposalSource,
 };
 use crate::runtime_config::RuntimeConfig;
+use crate::state_store::StateStore;
 use crate::tool_executor::source_patch::{
     prepare, prepare_scoped, read_version_set, PreparedPatch, ScopedProposal,
 };
@@ -36,6 +37,12 @@ pub enum ApplyError {
     Capacity,
     #[error("source patch stopped: {reason}; {state}; audit_incomplete={audit_incomplete}")]
     Stopped {
+        reason: &'static str,
+        state: &'static str,
+        audit_incomplete: bool,
+    },
+    #[error("source patch stopped: {reason}; {state}; audit_incomplete={audit_incomplete}; state projection also failed")]
+    StoppedProjectionFailed {
         reason: &'static str,
         state: &'static str,
         audit_incomplete: bool,
@@ -538,7 +545,7 @@ fn publish_once(
     controller.bind_workspace_root(publication.root.clone());
     let mut started = false;
     let mut audit_incomplete = false;
-    let verified = publication
+    let execution = publication
         .execute(
             &config,
             &mut controller,
@@ -571,11 +578,35 @@ fn publish_once(
                 state,
                 audit_incomplete,
             }
-        })?;
+        });
+    let projection = (|| -> Result<(), ()> {
+        let events = EventLog::open(config.events_path())
+            .map_err(|_| ())?
+            .read_all()
+            .map_err(|_| ())?;
+        let state = StateStore::rebuild(&events).map_err(|_| ())?;
+        state.persist(config.state_path()).map_err(|_| ())
+    })();
+    let verified = match execution {
+        Ok(verified) => verified,
+        Err(ApplyError::Stopped {
+            reason,
+            state,
+            audit_incomplete,
+        }) if projection.is_err() => {
+            return Err(ApplyError::StoppedProjectionFailed {
+                reason,
+                state,
+                audit_incomplete,
+            });
+        }
+        Err(error) => return Err(error),
+    };
     let mut result = json!({"status":"applied","written":true,"bytes_verified":true,"tests_run":false,
         "verification_result":verified.result,
         "verification_event_id":verified.event_id,"verification_sequence":verified.sequence,
         "before_sha256":publication.before,"after_sha256":publication.patch.after_sha256,
+        "state_projection":if projection.is_ok() {"updated"} else {"failed_or_uncertain"},
         "loop_run_id":loop_id,"task_run_id":task_id});
     if let Some(scope) = publication.scope {
         result["approval_sha256"] = json!(scope.approval);

@@ -26,6 +26,7 @@ use steerbox::{
     },
     recovery_input::proposal::{ProposalDestination, ProposalSourceSelector},
     runtime_config::{RuntimeConfig, OPENAI_COMPATIBLE_CHAT_PROTOCOL, OPENAI_RESPONSES_PROTOCOL},
+    state_store::StateStore,
     stream_reporter::StreamReporter,
     user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox},
 };
@@ -224,6 +225,7 @@ fn apply_source_writes_exact_candidate_and_records_metadata_only() {
     assert_eq!(result["after_sha256"], digest(CANDIDATE));
     assert_eq!(result["loop_run_id"], "loop-sum-fix");
     assert_eq!(result["task_run_id"], "task-sum-fix");
+    assert_eq!(result["state_projection"], "updated");
     let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
     assert_eq!(approvals.len(), 1);
     assert_eq!(approvals[0].scope, Some(ApprovalScope::Once));
@@ -291,6 +293,114 @@ fn apply_source_writes_exact_candidate_and_records_metadata_only() {
             && event.payload["side_effect_class"] == "workspace_write"
             && event.payload["decision"] == "require_human_approval"
     }));
+}
+
+#[test]
+fn applied_source_receipt_survives_state_projection_failure_without_retrying_write() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.config.state_path()).unwrap();
+
+    let first = fixture.apply();
+    assert!(first.status.success(), "{first:?}");
+    let receipt: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(receipt["status"], "applied");
+    assert_eq!(receipt["written"], true);
+    assert_eq!(receipt["bytes_verified"], true);
+    assert_eq!(receipt["state_projection"], "failed_or_uncertain");
+    assert_eq!(
+        fs::read(fixture.workspace.path().join(TARGET)).unwrap(),
+        CANDIDATE.as_bytes()
+    );
+    let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].status, ApprovalStatus::Consumed);
+
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(events.last().unwrap().event_type, "loop_completed");
+    let verified = events
+        .iter()
+        .find(|event| event.event_type == "source_bytes_verified")
+        .unwrap();
+    assert_eq!(receipt["verification_event_id"], verified.event_id.as_str());
+    assert_eq!(
+        receipt["verification_sequence"],
+        verified.sequence_no.unwrap()
+    );
+    assert_eq!(
+        StateStore::rebuild(&events)
+            .unwrap()
+            .loop_run("loop-sum-fix")
+            .unwrap()
+            .status,
+        steerbox::domain::LoopStatus::Completed
+    );
+
+    let event_snapshot = fs::read(fixture.config.events_path()).unwrap();
+    let second = fixture.apply();
+    assert_rejected(second);
+    assert_eq!(
+        fs::read(fixture.workspace.path().join(TARGET)).unwrap(),
+        CANDIDATE.as_bytes()
+    );
+    assert_eq!(
+        fs::read(fixture.config.events_path()).unwrap(),
+        event_snapshot
+    );
+    let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].status, ApprovalStatus::Consumed);
+}
+
+#[test]
+fn stopped_source_publication_reports_projection_failure_and_preserves_stop_reason() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.config.state_path()).unwrap();
+    let inbox = UserCommandInbox::open(fixture.config.commands_path());
+    let command = UserCommand::new(
+        "stop",
+        "actor",
+        &fixture.config.project_ref,
+        "goal-sum-fix",
+        "task-sum-fix",
+        "loop-sum-fix",
+        CommandKind::Cancel,
+        "stop",
+        json!({}),
+    )
+    .unwrap();
+    assert_eq!(
+        inbox.submit(command).unwrap().status,
+        CommandStatus::Pending
+    );
+    let original = fs::read(fixture.workspace.path().join(TARGET)).unwrap();
+
+    let output = fixture.apply();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("source patch stopped:"), "{stderr}");
+    assert!(stderr.contains("loop is already terminal"), "{stderr}");
+    assert!(stderr.contains("state projection also failed"), "{stderr}");
+    assert_eq!(
+        fs::read(fixture.workspace.path().join(TARGET)).unwrap(),
+        original
+    );
+
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "loop_cancelled"));
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "loop_completed"));
+    let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+    assert!(approvals.is_empty());
 }
 
 mod empty_sum_preflight {

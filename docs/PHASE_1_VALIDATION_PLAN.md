@@ -1,5 +1,20 @@
 # Phase 1 Validation Plan
 
+## 2026-12-17 源码发布状态投影
+
+```sh
+cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test source_patch_apply_cli -- --test-threads=1
+rustfmt --edition 2021 --check src/loop_controller/source_patch.rs tests/source_patch_apply_cli.rs
+git diff --check
+```
+
+串行专项测试 68 项通过。新增回归确认普通发布投影失败仍返回真实发布回执、一次性审批已消费且重复调用不会二次写入；
+取消停止与投影失败同时发生时，退出保持失败、诊断包含投影失败并保留取消事件，工作区字节未改变。
+第一次并行运行曾有两项既有固定构建审批用例因 `fixed source verification preflight refused` 波动失败，
+串行重跑全部通过；未确认该波动根因。全仓 `cargo fmt --all -- --check` 受未跟踪用户文件
+`src/reflection_summary.rs` 的既存格式差异影响，因此仅对本次两个源码文件执行 rustfmt 检查，没有格式化该草稿。
+本记录不代表完整 Phase 1 或统一投影验收通过。
+
 ## 本地循环进度输出故障复验
 
 ```sh
