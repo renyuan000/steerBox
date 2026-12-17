@@ -57,8 +57,14 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     files
 }
 
-fn success(output: Output) -> Value {
-    assert!(output.status.success(), "{output:?}");
+fn success(stage: &str, output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "stage={stage} exit={:?} stdout_bytes={} stderr_bytes={}",
+        output.status.code(),
+        output.stdout.len(),
+        output.stderr.len()
+    );
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
@@ -297,7 +303,7 @@ impl Fixture {
             for (path, text) in manifest {
                 command.args(["--source", path]).arg(digest(text));
             }
-            receipt = success(self.send(command, &raw));
+            receipt = success("fixture_command", self.send(command, &raw));
             if approval.is_none() {
                 approval = Some(receipt["approval_sha256"].as_str().unwrap().to_owned());
             }
@@ -396,6 +402,7 @@ impl Fixture {
         let private = snapshot(self.private.path());
         let intent_field = format!("{stage}_intent_sha256");
         let pending = success(
+            &format!("{stage}_request"),
             self.verification_command(&format!("request-empty-sum-{stage}"), key, intent)
                 .output()
                 .unwrap(),
@@ -407,6 +414,7 @@ impl Fixture {
         self.assert_grant(stage, key, intent, ApprovalStatus::Pending);
         self.verification_refused(&format!("{stage}-empty-sum"), key, intent);
         let approved = success(
+            &format!("{stage}_decide"),
             self.verification_command(&format!("decide-empty-sum-{stage}"), key, intent)
                 .arg("approve-once")
                 .output()
@@ -581,8 +589,11 @@ fn artifact_metadata(dir: &Path) -> Vec<(u64, u64, i64, i64, i64, i64)> {
 }
 
 fn assert_ready(fixture: &Fixture, receipt: &Value, schema: &str) -> Value {
-    let preflight = success(fixture.preflight());
-    assert_eq!(success(fixture.preflight()), preflight);
+    let preflight = success("build_preflight", fixture.preflight());
+    assert_eq!(
+        success("build_preflight_repeat", fixture.preflight()),
+        preflight
+    );
     assert_eq!(preflight["status"], "ready_for_approval");
     for field in [
         "build_authorized",
@@ -702,6 +713,7 @@ fn model_fixed_and_comment_run_isolated_build_and_test_once() {
         fixture.approve_verification("build", "sum-other", build_hash);
         assert!(!dir.exists());
         let built = success(
+            "build_execute",
             fixture
                 .verification_command("build-empty-sum", VERIFY, build_hash)
                 .output()
@@ -759,6 +771,7 @@ fn model_fixed_and_comment_run_isolated_build_and_test_once() {
         let history = snapshot(fixture.project.path());
         let metadata = artifact_metadata(&dir);
         let test_preflight = success(
+            "test_preflight",
             fixture
                 .verification_command("preflight-empty-sum-test", VERIFY, build_hash)
                 .output()
@@ -766,6 +779,7 @@ fn model_fixed_and_comment_run_isolated_build_and_test_once() {
         );
         assert_eq!(
             success(
+                "test_preflight_repeat",
                 fixture
                     .verification_command("preflight-empty-sum-test", VERIFY, build_hash)
                     .output()
@@ -1037,10 +1051,13 @@ fn legacy_calibrated_publication_keeps_original_build_intent_schema() {
                 "--approve-once",
                 &digest(&candidate),
             ]);
-        let receipt = success(fixture.send(
-            command,
-            &json!({"expected":expected,"replacement":replacement}).to_string(),
-        ));
+        let receipt = success(
+            "fixture_command",
+            fixture.send(
+                command,
+                &json!({"expected":expected,"replacement":replacement}).to_string(),
+            ),
+        );
         let preflight = assert_ready(&fixture, &receipt, "empty-sum-v1:build:2");
         for field in ["source_binding", "source_set_sha256", "proposal_source"] {
             assert!(preflight["build_intent"].get(field).is_none(), "{field}");

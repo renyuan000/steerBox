@@ -11,6 +11,10 @@
 严格全目标 Clippy 与格式检查也通过。由于本轮仍复现过波动，且失败发生于诊断覆盖范围之前，
 根因仍未知；后续需给 CLI 各审批/阶段命令补充安全的阶段上下文，不能把全量一次通过当作根因修复。
 
+之后为 CLI 合成命令失败增加固定阶段标签和退出码/输出字节计数，不输出完整子进程输出。
+目标单项与串行 CLI 目标 15 项再次通过。该补充缩小未来失败定位范围，但未捕获到失败现场，
+因此尚未证明它定位或修复了任何根因。
+
 ## 2026-12-17 副作用事件定义
 
 执行离线 `cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test side_effect_contracts --test audit_store --test domain_contracts`，
