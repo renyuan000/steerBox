@@ -820,6 +820,9 @@ where
     let counts = serde_json::from_str::<Accounting>(body).ok()?.usage.0;
     let fields = counts.as_object()?;
     if fields.iter().any(|(name, value)| {
+        if name == "total_tokens" && value.is_null() {
+            return false;
+        }
         matches!(
             name.as_str(),
             "prompt_tokens"
@@ -979,12 +982,28 @@ fn parse_stream_response(body: &str) -> Result<Vec<ProviderStreamEvent>, Provide
                 .choices
                 .first()
                 .ok_or(ProviderAdapterError::ResponseParse)?;
-            if choice
-                .delta
-                .as_ref()
-                .is_some_and(|message| message.refusal.is_some())
+            // A relay can mix message fields into a delta stream. Check both
+            // before accepting any text, including on nonterminal chunks.
+            let unsafe_output = choice.delta.iter().chain(&choice.message).any(|message| {
+                message.refusal.is_some()
+                    || message.function_call.is_some()
+                    || message
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.as_array().is_some_and(Vec::is_empty))
+            });
+            if unsafe_output
+                || choice
+                    .finish_reason
+                    .as_deref()
+                    .is_some_and(|reason| !matches!(reason, "stop" | "length"))
             {
-                return Err(ProviderAdapterError::Permission);
+                return Err(ProviderAdapterError::GenerationRejected(
+                    GenerationRejectionEvidence::from_usage(
+                        crate::model_adapter::DecisionOutputRejection::UnsafeTermination,
+                        None,
+                    ),
+                ));
             }
             if let Some(text) = choice
                 .delta
@@ -997,9 +1016,6 @@ fn parse_stream_response(body: &str) -> Result<Vec<ProviderStreamEvent>, Provide
                 }
             }
             if let Some(reason) = choice.finish_reason.as_deref() {
-                if reason.trim().is_empty() {
-                    return Err(ProviderAdapterError::ResponseParse);
-                }
                 finished = true;
                 events.push(ProviderStreamEvent::completed(
                     &chunk.id,
@@ -1066,6 +1082,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_replies_keep_components_without_a_reported_total() {
+        let expected = ProviderAdapterError::ResponseParseWithUsage(Box::new(ProviderUsage {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(2),
+            total_tokens: None,
+            reasoning_tokens: Some(1),
+            cache_read_tokens: Some(4),
+            cache_write_tokens: None,
+        }));
+        for total in ["", r#""total_tokens":null,"#] {
+            let chat = format!(
+                r#"{{"choices":"private-body","usage":{{{total}
+                    "prompt_tokens":10,"completion_tokens":2,
+                    "prompt_tokens_details":{{"cached_tokens":4}},
+                    "completion_tokens_details":{{"reasoning_tokens":1}}}}}}"#
+            );
+            let responses = format!(
+                r#"{{"output":"private-body","usage":{{{total}
+                    "input_tokens":10,"output_tokens":2,
+                    "input_tokens_details":{{"cached_tokens":4}},
+                    "output_tokens_details":{{"reasoning_tokens":1}}}}}}"#
+            );
+            for error in [
+                parse_completion_response(&chat, true, true).unwrap_err(),
+                crate::responses_wire::parse(&responses, true).unwrap_err(),
+            ] {
+                assert_eq!(error, expected);
+                assert!(!format!("{error:?} {error}").contains("private-body"));
+            }
+        }
+    }
+
+    #[test]
     fn malformed_chat_reply_retains_only_unambiguous_usage() {
         let body = r#"{"choices":false,"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
         let parse = |body| parse_completion_response(body, true, true).unwrap_err();
@@ -1090,6 +1139,12 @@ mod tests {
             r#"{"usage":{"prompt_tokens":3,"details":{"x":1,"x":2}}}"#,
             r#"[{"prompt_tokens":3}]"#,
             r#"{"usage":{"prompt_tokens":"3","completion_tokens":2}}"#,
+            r#"{"usage":{"prompt_tokens":3,"total_tokens":"3"}}"#,
+            r#"{"usage":{"total_tokens":null}}"#,
+            r#"{"usage":{"prompt_tokens":null,"completion_tokens":2,"total_tokens":null}}"#,
+            r#"{"usage":{"prompt_tokens":3,"completion_tokens":null,"total_tokens":null}}"#,
+            r#"{"usage":{"prompt_tokens":3,"total_tokens":null,"total_tokens":3}}"#,
+            r#"{"usage":{"prompt_tokens":18446744073709551615,"completion_tokens":1,"total_tokens":null}}"#,
             r#"{"usage":{"prompt_tokens":3,"total_tokens":2}}"#,
             r#"{"usage":{"prompt_tokens":3}} trailing"#,
         ] {

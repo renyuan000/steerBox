@@ -351,6 +351,107 @@ fn streaming_body_becomes_secret_free_events() {
     );
 }
 
+fn sse_choices(
+    choices: &[serde_json::Value],
+) -> Result<Vec<ProviderStreamEvent>, steerbox::provider_adapter::ProviderAdapterError> {
+    let mut body = String::new();
+    for choice in choices {
+        let chunk = serde_json::json!({
+            "id": "sse-id", "model": "fixture-model", "choices": [choice]
+        });
+        body.push_str(&format!("data: {chunk}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    let adapter = OpenAiCompatibleAdapter::new(
+        "provider-a",
+        "https://example.test/v1",
+        FakeTransport::stream(&body),
+    );
+    let mut request = usage_test_request();
+    request.stream = true;
+    adapter.stream(request)
+}
+
+#[test]
+fn sse_rejects_native_calls_and_refusal_even_with_text_and_stop() {
+    use serde_json::json;
+
+    for field in [
+        json!({"tool_calls": [{"function": {"arguments": "private-fragment"}}]}),
+        json!({"tool_calls": {}}),
+        json!({"function_call": {"arguments": "private-fragment"}}),
+        json!({"refusal": "private-fragment"}),
+    ] {
+        for choice in [
+            json!({"delta": field}),
+            json!({"message": field, "delta": {}}),
+        ] {
+            let error = sse_choices(&[
+                json!({"delta": {"content": "partial", "reasoning_content": PRIVATE_ACTION}}),
+                choice,
+                json!({"delta": {"content": "answer"}, "finish_reason": "stop"}),
+            ])
+            .expect_err("native output must invalidate the entire stream");
+            assert_eq!(error.class(), ProviderErrorClass::ResponseParse);
+            let view = format!("{error:?} {error}");
+            for private in ["private-fragment", "PRIVATE_REASONING_SENTINEL", "partial"] {
+                assert!(!view.contains(private));
+            }
+        }
+    }
+}
+
+#[test]
+fn sse_rejects_unrecognized_finish_reasons() {
+    for reason in [
+        "tool_calls",
+        "function_call",
+        "content_filter",
+        "unknown",
+        " stop ",
+        "",
+        " ",
+    ] {
+        let error = sse_choices(&[serde_json::json!({
+            "delta": {"content": "answer"}, "finish_reason": reason
+        })])
+        .expect_err("unsupported finish reason");
+        assert_eq!(error.class(), ProviderErrorClass::ResponseParse);
+    }
+}
+
+#[test]
+fn sse_done_without_finish_reason_is_incomplete() {
+    for choice in [
+        serde_json::json!({"delta": {"content": "answer"}}),
+        serde_json::json!({"delta": {"content": "answer"}, "finish_reason": null}),
+    ] {
+        assert_eq!(
+            sse_choices(&[choice]).unwrap_err(),
+            steerbox::provider_adapter::ProviderAdapterError::IncompleteStream
+        );
+    }
+}
+
+#[test]
+fn sse_keeps_only_visible_text_and_preserves_finish_reason() {
+    for reason in ["stop", "length"] {
+        let events = sse_choices(&[
+            serde_json::json!({"delta": {"reasoning_content": PRIVATE_ACTION}}),
+            serde_json::json!({"delta": {"content": "answer", "tool_calls": []}, "finish_reason": null}),
+            serde_json::json!({"delta": {}, "finish_reason": reason}),
+        ])
+        .expect("visible text with a supported finish reason");
+        assert_eq!(
+            events,
+            vec![
+                ProviderStreamEvent::delta("sse-id", "fixture-model", "answer"),
+                ProviderStreamEvent::completed("sse-id", "fixture-model", reason),
+            ]
+        );
+    }
+}
+
 #[test]
 fn auth_ref_must_be_a_reference_not_credential_body() {
     let adapter = OpenAiCompatibleAdapter::new(
