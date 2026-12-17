@@ -235,17 +235,28 @@ steerbox approval status "$config"
 ## 受控源码发布与对账
 
 模型来源固定构建的集成验证使用合成提案，实际运行隔离编译器、测试程序和数值探针。
-2026-12-17 主代理执行以下目标，分别 7 项、1 项通过，并通过全目标严格 Clippy 和格式检查。
+2026-12-17 较早的 7 项结果只覆盖 build:3 校准候选，已由本节后续 build:4 结果扩展；
+本轮主代理实际执行 CLI 目标 13 项、`finalization_` 库测试 11 项，另执行领域契约测试 7 项，均通过。
+新增 pending-marker 集成回归后，CLI 目标为 14 项，均通过。全量 `cargo test --locked --offline
+--target-dir /tmp/steerbox-phase1-20261217 -j 2 --tests`、全目标严格 Clippy
+`cargo clippy --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --all-targets -- -D warnings`、
+`cargo fmt --all -- --check` 及 `git diff --check` 均通过。
 
 ```sh
 cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test empty_sum_model_source_cli -- --test-threads=1
-cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --lib callback_returning_none_is_invoked_once_after_verified_publication -- --test-threads=1
+cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --lib finalization_
+cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test project_contracts
+cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --tests
+cargo clippy --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
-集成测试覆盖模型来源 build:3 的固定修复成功与注释版功能失败、完整原始清单、当前输入漂移、
-提案历史复核、无来源及非校准候选拒绝、人工 build:2 兼容，分别核对构建和测试审批及防重放。
-预检无编译由执行路径静态审核支持，预检前后产物字节及文件属性不变另有断言；没有独立编译进程计数。
-这些测试仍不证明真实模型调用、一般候选或完整 P13 验收。
+集成测试覆盖 build:3/build:4、正确/错误/语法错误候选、完整原始清单、当前输入漂移、
+提案历史复核、无来源拒绝、人工 build:2 兼容、构建与测试审批、防重放及回执/产物漂移。
+编译器单测覆盖固定输入漂移和编译失败不运行残留；finalization 单测用模拟写入、文件同步、
+目录同步及目录替换故障核对 pending 门禁。故障注入不等同真实断电或 WSL2 崩溃演练。
+领域测试验证 Portfolio/Project 关联、复用现有 Task 的依赖端点及不透明 ID。以上仍不证明
+真实模型调用、一般开发任务或完整 P13 验收。
 
 2026-12-17 发布容量专项已扩展为 66 项。使用
 `cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test source_patch_apply_cli -- --test-threads=1`

@@ -232,9 +232,9 @@ steerbox dev verify-source "$config" fix-002 "$workspace" \
 
 ### 固定样例构建审批
 
-仅适用于 `empty-sum-v1` 已发布的注释版或参考修复版。支持 `apply-source` 人工发布，
-以及带已验证模型来源的 `apply-source-set` 发布；后者须保留原始完整清单
-`src/lib.rs`、`src/totals.rs`，构建时还会核对本地固定的 `checks.rs`。
+适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；
+带已验证模型来源的 `apply-source-set` 发布还允许其它候选字节，仍限定修改 `src/totals.rs`。
+后者须保留原始完整清单 `src/lib.rs`、`src/totals.rs`，构建时还会核对本地固定的 `checks.rs`。
 沿用发布键和工作区，
 先检查预检返回的项目、发布事件、输入和配方，再使用其中的完整 `build_intent_sha256`。
 
@@ -257,13 +257,20 @@ steerbox dev decide-empty-sum-build "$config" "$publication_key" "$workspace" ch
 steerbox dev build-empty-sum "$config" "$publication_key" "$workspace" check-001 "$build_intent_sha256"
 ```
 
-运行目录与工作区须独占。人工发布使用 `empty-sum-v1:build:2` 意图，已验证模型来源使用
-`empty-sum-v1:build:3` 并绑定来源身份和源码清单摘要；旧摘要不能授权新构建。
+运行目录与工作区须独占。人工发布使用 `empty-sum-v1:build:2` 意图，已验证模型来源的两份校准候选使用
+`empty-sum-v1:build:3`；其它已验证模型候选使用 `empty-sum-v1:build:4`，并显式标记
+`artifact_policy=local_build_receipt`。模型路径均绑定来源身份和源码清单摘要，旧摘要不能授权新构建。
 构建按意图占用项目运行目录中的 `.steerbox/build-<摘要的64位十六进制部分>/`。
 该目录保留三份样例输入、独立探针，以及 `planned.json`、`started.json` 和成功后的 `built.json`。
 成功回执的 `artifacts` 包含两份程序相对于该目录的路径、大小和摘要。`tests_run=false` 表示尚未执行功能测试。
 目录已存在或同一意图已有消费记录时，换验证键也不能重跑。若缺少完整成功记录或存在 `uncertain.json`，
 保留目录与审批账本供人工对账，不要删除记录或自行启动产物。
+
+每次构建最多编译一次测试程序和一次探针，任一失败即停止，不执行产物、不自动重试。
+动态候选的产物摘要和大小来自可信本地构建器的实际回读；测试阶段重新核对发布来源、审批、三阶段记录及实际程序。
+该模式依赖可信本地运行存储和工具链，不抵御同 UID 有权限者同时重写记录与产物。
+隔离与资源限制沿用固定配方，限额作用于单个进程，不构成整个进程树的总配额。
+编译失败目前保留不确定记录，不返回可供模型修正的编译诊断。
 
 ### 固定样例测试审批
 
@@ -281,6 +288,8 @@ steerbox dev test-empty-sum "$config" "$publication_key" "$workspace" check-001 
 测试审批独立有效 15 分钟，仅限一次。测试目录位于构建目录的 `test/` 下。
 成功时输出 `tested/passed`，退出 0。确认空输入缺陷时输出 `tested/failed`，内部测试退出 101，
 CLI 退出 1。两者都写入 `tested.json`。只有退出码 1 而无完整结果时，不能认定复现了缺陷。
+动态候选的测试意图也明确记录 `artifact_policy=local_build_receipt`，经独立批准后才运行。
+五项固定数值探针仅覆盖该配方的有限用例，不能证明任意输入正确，也不代表通用软件开发任务验收。
 中断后核对 `approval status` 和计划、启动、终态记录；缺失或有疑问时保留现场，不删除目录重跑。
 
 ### 首次配置与离线 Markdown 预检

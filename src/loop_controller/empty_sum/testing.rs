@@ -1,8 +1,8 @@
 //! Verify the completed build and authorize exactly one isolated test suite.
-use super::runner::{create_private, same_directory, save};
+use super::runner::{create_private, finalization_complete, same_directory, save};
 use super::{
-    build_request, compiler, digest, test_executor, with_intent, BuildIntent, PinnedApprovalLedger,
-    COMMENT, FIXED,
+    build_request, compiler, digest, test_executor, with_intent, ArtifactPolicy, BuildIntent,
+    PinnedApprovalLedger, COMMENT, FIXED,
 };
 use crate::approval_contract::{
     consume_fixed_test, live_fixed_test, record_fixed_test, ApprovalDecision, ApprovalRequest,
@@ -23,8 +23,7 @@ pub enum TestAction {
     Run,
 }
 
-// Only calibrated binaries may run, even if a locally rewritten receipt
-// agrees with an unexpected executable. A toolchain change needs calibration.
+// Known candidates retain their calibrated binaries regardless of the receipt.
 fn calibrated(version: &str) -> Option<[&'static str; 2]> {
     match version {
         COMMENT => Some([
@@ -67,6 +66,9 @@ fn program(dir: &Path, role: &str, expected: &str) -> Option<Vec<u8>> {
         return None;
     }
     let bytes = read_single_link_regular_bounded(&path, 32 * 1024 * 1024).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 != meta.len() {
+        return None;
+    }
     same_directory(&folder, &root)?;
     if crate::recovery_inspector::metadata_changed(&meta, &fs::symlink_metadata(path).ok()?) {
         return None;
@@ -118,6 +120,7 @@ fn verify(
     let store = ledger.parent.directory_metadata().ok()?;
     same_directory(dir.parent()?, &store)?;
     let root = private_dir(&dir)?;
+    finalization_complete(&dir)?;
     absent(&dir.join("uncertain.json"))?;
     absent(&dir.join("test"))?;
     let read = |name: &str| read_build_file(&dir.join(name)).ok();
@@ -162,7 +165,14 @@ fn verify(
             return None;
         }
     }
-    let [checks, probe] = calibrated(version)?;
+    // The re-derived publication, never a receipt field, selects this policy.
+    let [checks, probe] = match build.artifact_policy {
+        ArtifactPolicy::Calibrated => calibrated(version)?,
+        ArtifactPolicy::LocalBuildReceipt => [
+            built["artifacts"]["checks"]["sha256"].as_str()?,
+            built["artifacts"]["probe"]["sha256"].as_str()?,
+        ],
+    };
     let programs = [
         program(&dir, "checks", checks)?,
         program(&dir, "probe", probe)?,
@@ -176,9 +186,10 @@ fn verify(
     if built != expected {
         return None;
     }
+    finalization_complete(&dir)?;
     same_directory(&dir, &root)?;
     same_directory(dir.parent()?, &store)?;
-    let intent = json!({
+    let mut intent = json!({
         "schema": "empty-sum-v1:test:1", "project_id": build.project_id, "verification_key": key,
         "build_intent_sha256": build.sha256, "build_approval_request_id": request.request_id,
         "planned_sha256": digest(&plan), "started_sha256": digest(&start), "built_sha256": digest(&end),
@@ -187,6 +198,9 @@ fn verify(
         "oracle_sha256": build.metadata["recipe"]["oracle"],
         "results_sha256": build.metadata["recipe"]["results"],
     });
+    if build.artifact_policy == ArtifactPolicy::LocalBuildReceipt {
+        intent["artifact_policy"] = json!("local_build_receipt");
+    }
     let sha256 = digest(&serde_json::to_vec(&intent).ok()?);
     Some(VerifiedBuild {
         dir,

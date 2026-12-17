@@ -576,6 +576,25 @@ Phase 1 的 run summary 必须能从 task、attempt、event、verification、che
 
 最小运行摘要至少记录 `project_id`、`goal_id`、`loop_run_id`、`task_run_id`、`final_status`、`step_ids`、`file_changes`、`verification_status`、`event_ids`、`verification_event_ids`、`trace_ids`、`checkpoint_ids`、`side_effect_ids`、`event_count` 和 `generated_at`。当前开发垂直切片只满足已有 loop/event/verification/trace/checkpoint/side-effect 引用的范围；在 Task/Attempt/Evidence schema 和关联事件实现前，不得宣称满足完整反查契约。
 
+### empty-sum-v1 构建与测试证据
+
+该限定配方区分三种构建意图。人工校准候选使用 `empty-sum-v1:build:2`，
+已验证模型来源的校准候选使用 `empty-sum-v1:build:3`，其它已验证模型候选使用
+`empty-sum-v1:build:4` 及 `artifact_policy=local_build_receipt`。
+模式由重新核验的发布来源派生。单独修改回执字段不能取得模型候选资格。
+模型路径保留原始完整源码清单及提案身份，固定接口、检查器、探针和工具配方仍参与意图绑定。
+
+构建与测试分别使用独立的一次性审批。构建最多编译一次检查程序和一次探针，失败即停，
+不执行产物、不自动重试；校准候选继续核对已知程序摘要。
+动态候选由可信本地构建器回读程序并记录实际摘要和大小，测试意图绑定该策略、
+三阶段回执字节及实际产物，执行前重新验证整条来源、审批与文件链。
+构建成功不计为功能通过，缺少完整结果的退出失败不计为缺陷复现。
+不确定现场及已消费审批均不得通过换键或移走目录恢复授权。
+
+该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
+资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，
+编译失败尚无面向模型的诊断反馈。此证据子集不关闭真实模型自主修复或通用开发验收。
+
 ## 九、错误、失败和恢复
 
 Phase 1 最小 failure category：

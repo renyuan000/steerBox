@@ -73,8 +73,7 @@ fn staged_inputs(dir: &Path) -> Option<String> {
     let totals =
         read_single_link_regular_bounded(&dir.join("totals.rs"), MAX_WORKSPACE_VERIFICATION_BYTES)
             .ok()?;
-    let hash = digest(&totals);
-    matches!(hash.as_str(), COMMENT | FIXED).then_some(hash)
+    Some(digest(&totals))
 }
 
 fn build_command(dir: &Path, driver: &str) -> Command {
@@ -180,6 +179,15 @@ fn build(dir: &Path, driver: &str, before: &Metadata) -> Option<String> {
 
 /// The caller owns this exclusive staging tree and the publication/approval binding.
 pub(super) fn compile(dir: &Path, expected: &str) -> Option<(String, String)> {
+    if !matches!(expected, COMMENT | FIXED) {
+        return None;
+    }
+    compile_candidate(dir, expected)
+}
+
+/// The caller owns this exclusive staging tree and verifies provenance and approval
+/// for the exact totals.rs digest.
+pub(super) fn compile_candidate(dir: &Path, expected_sha256: &str) -> Option<(String, String)> {
     if !dir.is_absolute() {
         return None;
     }
@@ -192,7 +200,7 @@ pub(super) fn compile(dir: &Path, expected: &str) -> Option<(String, String)> {
     let checks = empty_output(&dir.join("checks"), meta.uid())?;
     let probe = empty_output(&dir.join("probe"), meta.uid())?;
     let version = staged_inputs(dir)?;
-    if version != expected {
+    if version != expected_sha256 {
         return None;
     }
     let checks_hash = build(dir, "checks", &checks)?;
@@ -216,6 +224,128 @@ pub(super) fn compile(dir: &Path, expected: &str) -> Option<(String, String)> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn stage_candidate(totals: &[u8]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, bytes) in [
+            (
+                "lib.rs",
+                include_bytes!("../../../docs/fixtures/empty-sum-v1/src/lib.rs").as_slice(),
+            ),
+            (
+                "checks.rs",
+                include_bytes!("../../../docs/fixtures/empty-sum-v1/checks.rs").as_slice(),
+            ),
+            (
+                "probe.rs",
+                include_bytes!("../../../scripts/empty_sum_probe.rs").as_slice(),
+            ),
+            ("totals.rs", totals),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for driver in ["checks", "probe"] {
+            let path = dir.path().join(driver);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
+    fn assert_no_artifacts(dir: &Path) {
+        for driver in ["checks", "probe"] {
+            assert!(fs::read_dir(dir.join(driver)).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn candidate_digest_is_unrestricted_but_all_other_inputs_remain_fixed() {
+        let candidate =
+            b"pub fn sum(values: &[i32]) -> i64 { values.iter().map(|&v| i64::from(v)).sum() }\n";
+        let expected = digest(candidate);
+        assert!(!matches!(expected.as_str(), COMMENT | FIXED));
+        let dir = stage_candidate(candidate);
+        assert_eq!(staged_inputs(dir.path()), Some(expected.clone()));
+        for name in ["lib.rs", "checks.rs", "probe.rs"] {
+            let dir = stage_candidate(candidate);
+            fs::write(dir.path().join(name), b"// changed fixed input\n").unwrap();
+            assert_eq!(staged_inputs(dir.path()), None, "{name}");
+            assert_eq!(compile_candidate(dir.path(), &expected), None, "{name}");
+            assert_no_artifacts(dir.path());
+        }
+    }
+
+    #[test]
+    fn legacy_whitelist_and_candidate_digest_mismatch_refuse_before_building() {
+        let candidate = b"pub fn sum(_: &[i32]) -> i64 { 7 }\n";
+        let dir = stage_candidate(candidate);
+        let expected = digest(candidate);
+        assert!(!matches!(expected.as_str(), COMMENT | FIXED));
+        for hash in [&expected, COMMENT, FIXED] {
+            assert_eq!(compile(dir.path(), hash), None);
+            assert_no_artifacts(dir.path());
+        }
+        for hash in ["", "invalid", COMMENT, FIXED] {
+            assert_eq!(compile_candidate(dir.path(), hash), None);
+            assert_no_artifacts(dir.path());
+        }
+    }
+
+    #[test]
+    fn candidate_builds_checks_and_probe_without_running_either() {
+        // Either artifact would fail if executed, while both must compile.
+        let candidate = b"pub fn sum(_: &[i32]) -> i64 { panic!(\"must not execute\") }\n";
+        let dir = stage_candidate(candidate);
+        let expected = digest(candidate);
+        let (checks, probe) = compile_candidate(dir.path(), &expected).unwrap();
+        for (driver, hash) in [("checks", checks), ("probe", probe)] {
+            assert_eq!(
+                hash,
+                digest(&fs::read(dir.path().join(driver).join("program")).unwrap())
+            );
+            assert_eq!(fs::read_dir(dir.path().join(driver)).unwrap().count(), 1);
+        }
+        assert_eq!(staged_inputs(dir.path()), Some(expected.clone()));
+        assert_eq!(compile_candidate(dir.path(), &expected), None);
+    }
+
+    #[test]
+    fn failed_checks_compile_does_not_build_probe() {
+        let candidate = b"pub fn sum(_: &[i32]) -> i64 { this is invalid Rust }\n";
+        let dir = stage_candidate(candidate);
+        assert!(
+            tools_match(),
+            "the fixed build toolchain must be calibrated"
+        );
+        assert_eq!(compile_candidate(dir.path(), &digest(candidate)), None);
+        assert_no_artifacts(dir.path());
+    }
+
+    #[test]
+    fn failed_probe_compile_keeps_checks_artifact_and_refuses_reentry() {
+        let candidate = b"#[cfg(test)]\npub fn sum(_: &[i32]) -> i64 { 0 }\n";
+        let dir = stage_candidate(candidate);
+        let expected = digest(candidate);
+        assert_eq!(compile_candidate(dir.path(), &expected), None);
+        let checks = dir.path().join("checks/program");
+        let checks_hash = executable_hash(
+            &checks,
+            dir.path().metadata().unwrap().uid(),
+            PROGRAM_LIMIT,
+            true,
+        )
+        .unwrap();
+        assert!(fs::read_dir(dir.path().join("probe"))
+            .unwrap()
+            .next()
+            .is_none());
+        assert_eq!(staged_inputs(dir.path()), Some(expected.clone()));
+        assert_eq!(compile_candidate(dir.path(), &expected), None);
+        assert_eq!(digest(&fs::read(checks).unwrap()), checks_hash);
+    }
 
     #[test]
     fn drivers_have_separate_mounts_and_only_checks_uses_libtest() {

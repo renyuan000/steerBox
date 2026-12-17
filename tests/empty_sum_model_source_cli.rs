@@ -850,18 +850,26 @@ fn model_publication_rechecks_every_current_input() {
 }
 
 #[test]
-fn unbound_source_set_and_uncalibrated_model_candidate_are_refused() {
+fn unbound_source_set_is_refused_and_verified_candidate_binds_dynamic_build() {
     let fixture = Fixture::new();
     fixture.publish(&sources(), EXPECTED, FIXED, false);
     fixture.assert_refused();
     let fixture = Fixture::new();
-    fixture.publish(
+    let receipt = fixture.publish(
         &sources(),
         EXPECTED,
         "let mut total = 1_i64;\n    for &value in values {",
         true,
     );
-    fixture.assert_refused();
+    let preflight = assert_ready(&fixture, &receipt, "empty-sum-v1:build:4");
+    assert_eq!(
+        preflight["build_intent"]["artifact_policy"],
+        "local_build_receipt"
+    );
+    assert_eq!(
+        preflight["build_intent"]["source_binding"],
+        "verified_model_proposal"
+    );
 }
 
 #[test]
@@ -938,3 +946,7 @@ fn legacy_calibrated_publication_keeps_original_build_intent_schema() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "empty_sum_model_source/candidate.rs"]
+mod candidate;

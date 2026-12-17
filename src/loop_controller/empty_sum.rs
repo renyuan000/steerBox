@@ -30,10 +30,32 @@ const FIXED: &str = "sha256:1c1e7306578c35e6517eb861f3478a13319b40368ab93e73f75d
 const INTERFACE: &str = "sha256:7e7d116607bd088c29699dd06ee6b3e43f2247966844a392a205baed82464746";
 const CHECKS: &str = "sha256:4b7edd3e9687758415a5f1aa210252a628633c9448a097e1b0d92b8ce58bb43b";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArtifactPolicy {
+    Calibrated,
+    LocalBuildReceipt,
+}
+
+impl ArtifactPolicy {
+    fn for_publication(publication: &VerifiedSourcePublication) -> Option<Self> {
+        if publication.path != TARGET || publication.before_sha256 != ORIGINAL {
+            return None;
+        }
+        let calibrated = matches!(publication.after_sha256.as_str(), COMMENT | FIXED);
+        match (&publication.proposal_source, &publication.source_set_sha256) {
+            (None, None) if calibrated => Some(Self::Calibrated),
+            (Some(_), Some(_)) if calibrated => Some(Self::Calibrated),
+            (Some(_), Some(_)) => Some(Self::LocalBuildReceipt),
+            _ => None,
+        }
+    }
+}
+
 struct BuildIntent {
     metadata: Value,
     sha256: String,
     project_id: String,
+    artifact_policy: ArtifactPolicy,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -63,9 +85,7 @@ fn with_intent<T>(
             workspace,
             versions,
             |publication| {
-                (publication.path == TARGET
-                    && publication.before_sha256 == ORIGINAL
-                    && matches!(publication.after_sha256.as_str(), COMMENT | FIXED)
+                (ArtifactPolicy::for_publication(publication).is_some()
                     && publication.proposal_source.is_some() == versions.is_some())
                 .then_some(())?;
                 read_verified_published_files(
@@ -93,6 +113,7 @@ fn build_intent(
     parent: VerifiedSourcePublication,
     inputs: &BTreeMap<String, String>,
 ) -> Option<BuildIntent> {
+    let artifact_policy = ArtifactPolicy::for_publication(&parent)?;
     // Bind the exact offline recipe (including build limits and expected tools)
     // and its independent drivers. No script or workspace program is invoked.
     let recipe = json!({
@@ -122,10 +143,15 @@ fn build_intent(
         metadata["source_set_sha256"] = json!(parent.source_set_sha256?);
         metadata["proposal_source"] = json!(source);
     }
+    if artifact_policy == ArtifactPolicy::LocalBuildReceipt {
+        metadata["schema"] = json!("empty-sum-v1:build:4");
+        metadata["artifact_policy"] = json!("local_build_receipt");
+    }
     Some(BuildIntent {
         sha256: digest(&serde_json::to_vec(&metadata).ok()?),
         metadata,
         project_id: parent.project_id,
+        artifact_policy,
     })
 }
 
