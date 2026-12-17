@@ -247,6 +247,146 @@ fn pending_for_loop_scan() {
     }
 }
 
+fn cancel(id: &str) -> UserCommand {
+    let mut request = command(id, serde_json::json!({"reason": "fixture"}));
+    request.command_kind = CommandKind::Cancel;
+    request.expected_object_version = Some(7);
+    request
+}
+
+fn observe(
+    inbox: &UserCommandInbox,
+    id: &str,
+) -> Result<Option<steerbox::user_command_inbox::UserCommandEntry>, UserCommandInboxError> {
+    inbox.mark_cancel_waiting_for_boundary("project-1", "goal-1", "task-run-1", "loop-1", id)
+}
+
+#[test]
+fn cancel_observation_keeps_original_queue_position_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    let first = inbox.submit(cancel("z")).unwrap();
+    let pause = inbox
+        .submit(command("pause", serde_json::json!({})))
+        .unwrap();
+    inbox.submit(cancel("a")).unwrap();
+    let second = observe(&inbox, "a").unwrap().unwrap();
+    let observed = observe(&inbox, "z").unwrap().unwrap();
+    assert_eq!(observed.status, CommandStatus::Classified);
+    assert_eq!(observed.command, first.command);
+    let before = fs::read(&path).unwrap();
+    let reopened = UserCommandInbox::open(&path);
+    assert_eq!(observe(&reopened, "z").unwrap(), Some(observed.clone()));
+    assert_eq!(reopened.submit(first.command).unwrap(), observed);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(
+        reopened.pending_for_loop("project-1", "loop-1").unwrap(),
+        [observed, pause.clone(), second.clone()]
+    );
+    let applied = reopened.update_status("z", CommandStatus::Applied).unwrap();
+    assert_eq!(observe(&reopened, "z").unwrap(), Some(applied));
+    assert_eq!(
+        reopened.pending_for_loop("project-1", "loop-1").unwrap(),
+        [pause, second]
+    );
+    assert_eq!(reopened.read_all().unwrap().len(), 6);
+}
+
+#[test]
+fn cancel_observation_requires_exact_target_kind_and_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    assert!(observe(&inbox, "missing").unwrap().is_none());
+    assert!(!path.exists());
+    inbox.submit(cancel("cancel")).unwrap();
+    inbox
+        .submit(command("pause", serde_json::json!({})))
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+    for (project, goal, task, run) in [
+        ("other", "goal-1", "task-run-1", "loop-1"),
+        ("project-1", "other", "task-run-1", "loop-1"),
+        ("project-1", "goal-1", "other", "loop-1"),
+        ("project-1", "goal-1", "task-run-1", "other"),
+    ] {
+        assert!(inbox
+            .mark_cancel_waiting_for_boundary(project, goal, task, run, "cancel")
+            .unwrap()
+            .is_none());
+    }
+    assert!(observe(&inbox, "pause").unwrap().is_none());
+    assert!(observe(&inbox, "missing").unwrap().is_none());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn cancel_observation_never_reopens_non_pending_statuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    for status in [
+        CommandStatus::Classified,
+        CommandStatus::Applied,
+        CommandStatus::Rejected,
+        CommandStatus::Conflict,
+        CommandStatus::Expired,
+        CommandStatus::WaitingHuman,
+        CommandStatus::Superseded,
+    ] {
+        let id = format!("{status:?}");
+        inbox.submit(cancel(&id)).unwrap();
+        let prior = inbox.update_status(&id, status).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(observe(&inbox, &id).unwrap(), Some(prior));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn cancel_observation_serializes_with_other_observers_and_application() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    inbox.submit(cancel("first")).unwrap();
+    let receipts = race_inbox(&path, |other, _| observe(&other, "first").unwrap().unwrap());
+    assert_eq!(receipts[0].status, CommandStatus::Classified);
+    assert!(receipts.iter().all(|entry| entry == &receipts[0]));
+    assert_eq!(inbox.read_all().unwrap().len(), 2);
+
+    inbox.submit(cancel("second")).unwrap();
+    race_inbox(&path, |other, index| {
+        if index == 0 {
+            other
+                .update_status("second", CommandStatus::Applied)
+                .unwrap()
+        } else {
+            observe(&other, "second").unwrap().unwrap()
+        }
+    });
+    assert_eq!(
+        inbox.latest("second").unwrap().status,
+        CommandStatus::Applied
+    );
+    assert!((4..=5).contains(&inbox.read_all().unwrap().len()));
+}
+
+#[test]
+fn cancel_observation_does_not_append_to_malformed_or_unsealed_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    let pending = inbox.submit(cancel("cancel")).unwrap();
+    let mut bytes = serde_json::to_vec(&pending).unwrap();
+    for tail in [b"".as_slice(), b"\nnot-json\n"] {
+        bytes.extend_from_slice(tail);
+        fs::write(&path, &bytes).unwrap();
+        assert!(observe(&inbox, "cancel").is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
 #[test]
 fn pending_scan_uses_latest_global_id_and_rejects_malformed_tail() {
     let dir = tempfile::tempdir().unwrap();

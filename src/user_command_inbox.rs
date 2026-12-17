@@ -508,6 +508,126 @@ impl UserCommandInbox {
         Ok(entry)
     }
 
+    /// Record that the matching cancel request is observed and waiting for a
+    /// safe boundary. Repeated observations do not append duplicate receipts,
+    /// and a terminal state is never downgraded.
+    /// Returns None for a missing or mismatched cancel, otherwise its latest
+    /// receipt. Version and transition checks remain at the application boundary.
+    pub fn mark_cancel_waiting_for_boundary(
+        &self,
+        project_id: &str,
+        goal_id: &str,
+        task_run_id: &str,
+        loop_run_id: &str,
+        command_id: &str,
+    ) -> Result<Option<UserCommandEntry>, UserCommandInboxError> {
+        let Some((parent, lock)) = self.locked_history(false)? else {
+            return Ok(None);
+        };
+        let Some(existing) = Self::latest_locked(&lock, command_id)? else {
+            return Ok(None);
+        };
+        if existing.command.project_id != project_id
+            || existing.command.goal_id != goal_id
+            || existing.command.task_run_id != task_run_id
+            || existing.command.loop_run_id != loop_run_id
+            || existing.command.command_kind != CommandKind::Cancel
+        {
+            return Ok(None);
+        }
+        if existing.status != CommandStatus::Pending {
+            return Ok(Some(existing));
+        }
+        Self::classify_cancel(&parent, &lock, existing).map(Some)
+    }
+
+    fn classify_cancel(
+        parent: &AuditParent,
+        mut lock: &File,
+        existing: UserCommandEntry,
+    ) -> Result<UserCommandEntry, UserCommandInboxError> {
+        existing.command.validate()?;
+        // A parseable last row without a newline must not be joined to our receipt.
+        use std::io::{Seek, SeekFrom};
+        let mut last = [0];
+        lock.seek(SeekFrom::End(-1))
+            .and_then(|_| lock.read_exact(&mut last))
+            .map_err(|error| inbox_io_error("read tail", error))?;
+        if last[0] != b'\n' {
+            return Err(UserCommandInboxError::PartialLineAtEof);
+        }
+        let entry = UserCommandEntry {
+            command: existing.command,
+            status: CommandStatus::Classified,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        Self::append_locked(parent, lock, &entry, &mut InboxDisk)?;
+        Ok(entry)
+    }
+
+    // Observation is advisory. Never wait for a writer, apply a command here,
+    // or turn an observer failure into a retry of a billable provider call.
+    pub(crate) fn observe_during_call<T>(
+        &self,
+        project: &str,
+        goal: &str,
+        task: &str,
+        run: &str,
+        call: impl FnOnce() -> T,
+    ) -> T {
+        use std::sync::mpsc::{channel, RecvTimeoutError, TryRecvError};
+        use std::time::Duration;
+        std::thread::scope(|scope| {
+            let (stop, signal) = channel::<()>();
+            let observer = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut observed_len = 0;
+                while signal.recv_timeout(Duration::from_millis(200))
+                    == Err(RecvTimeoutError::Timeout)
+                {
+                    let Ok(Some(parent)) = AuditParent::open(&self.path, false) else {
+                        continue;
+                    };
+                    let Ok(Some(file)) = parent.open_read() else {
+                        continue;
+                    };
+                    if file.try_lock().is_err() {
+                        continue;
+                    }
+                    let Ok(metadata) = file.metadata() else {
+                        continue;
+                    };
+                    // The inbox is append-only. Scan once per change, not per tick or ID.
+                    if metadata.len() == observed_len {
+                        continue;
+                    }
+                    let Ok(entries) = Self::pending_locked(&file, project, run) else {
+                        break;
+                    };
+                    observed_len = metadata.len();
+                    for entry in entries {
+                        if signal.try_recv() != Err(TryRecvError::Empty) {
+                            return;
+                        }
+                        if entry.status == CommandStatus::Pending
+                            && entry.command.command_kind == CommandKind::Cancel
+                            && entry.command.goal_id == goal
+                            && entry.command.task_run_id == task
+                            && Self::classify_cancel(&parent, &file, entry).is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            });
+            let result = call();
+            drop(stop);
+            if let Ok(observer) = observer {
+                let _ = observer.join();
+            }
+            result
+        })
+    }
+
     pub fn latest(&self, command_id: &str) -> Result<UserCommandEntry, UserCommandInboxError> {
         let missing = || UserCommandInboxError::CommandNotFound {
             command_id: command_id.into(),
@@ -531,8 +651,16 @@ impl UserCommandInbox {
         let Some((_parent, lock)) = self.locked_history(false)? else {
             return Ok(Vec::new());
         };
-        let mut pending = HashMap::new();
-        for (position, row) in Self::history_rows(&lock).enumerate() {
+        Self::pending_locked(&lock, project_id, loop_run_id)
+    }
+
+    fn pending_locked(
+        lock: &File,
+        project_id: &str,
+        loop_run_id: &str,
+    ) -> Result<Vec<UserCommandEntry>, UserCommandInboxError> {
+        let mut pending: HashMap<String, (usize, UserCommandEntry)> = HashMap::new();
+        for (position, row) in Self::history_rows(lock).enumerate() {
             let record = row?;
             if record.command.project_id == project_id
                 && record.command.loop_run_id == loop_run_id
@@ -541,13 +669,23 @@ impl UserCommandInbox {
                     CommandStatus::Pending | CommandStatus::Classified
                 )
             {
+                // A cancel receipt updates the existing queue slot, not the enqueue order.
+                if record.command.command_kind == CommandKind::Cancel
+                    && record.status == CommandStatus::Classified
+                {
+                    if let Some((_, prior)) = pending.get_mut(&record.command.command_id) {
+                        if prior.command == record.command {
+                            *prior = record;
+                            continue;
+                        }
+                    }
+                }
                 pending.insert(record.command.command_id.clone(), (position, record));
             } else {
                 // The latest row wins globally, even if its target differs.
                 pending.remove(&record.command.command_id);
             }
         }
-        drop(lock);
         let mut ordered: Vec<_> = pending.into_values().collect();
         ordered.sort_unstable_by_key(|(position, _)| *position);
         Ok(ordered.into_iter().map(|(_, record)| record).collect())

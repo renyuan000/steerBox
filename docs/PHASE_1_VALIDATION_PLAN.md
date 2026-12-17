@@ -502,6 +502,13 @@ cargo test --offline --locked --test execution_query
 回归检查交错运行的事件归属、启动前事件、缺失序号、模型差异提示和分页边界。测试不设机器相关耗时门槛。
 实际 CLI 每次仍需读取完整日志并重建状态。表中未计入启动、读盘、JSON 编解码或输出，也未测量峰值内存。
 
+## 2026-12-17 在途取消与写入结果
+
+运行 `cargo test --locked --offline --test provider_inflight_cancel --test provider_readonly_cli --test user_command_inbox --test execution_query -- --test-threads=1`。
+阻塞模拟传输直至观察到 `pending → classified`，释放后应为 `applied`，模型只发送一次、
+保留用量、不启动工具。另验 CLI 查询、重复提交与队列顺序。Markdown 取消时核对同一运行和目标的
+写入回执，将未决写入与已完成后验证失败分开。真实网络中断和崩溃后恢复须另验。
+
 ## 2026-12-15 命令收件箱扫描（D294）
 
 这里的收件箱是 steerBox 接收人工控制命令的本地日志。测试在临时目录生成模拟暂停命令，

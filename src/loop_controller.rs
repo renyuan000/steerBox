@@ -3145,25 +3145,38 @@ impl ReadOnlyLoopController {
         // A request for human input must not also dispatch a tool. Keep the
         // response evidence so a rejected action still consumes its usage.
         let tool_run = action_runtime.is_some();
-        let adapter_started = std::time::Instant::now();
-        let proposal = adapter
-            .complete_resolved_with_action(request, pack)
-            .and_then(|reply| {
-                if tool_run
-                    && reply.response.decision == ModelDecision::RequestHuman
-                    && reply.response.action.is_some()
-                {
-                    return Err(ResolvedCallFailure::after_response(
-                        ModelAdapterError::ProviderTextUnmappable,
-                        &reply.input_context_hash,
-                        &reply.provider_response,
-                        pack.model_name(),
-                    ));
-                }
-                Ok(reply)
-            });
-        // Stop before usage settlement, progress callbacks, tools and verification.
-        let latency_ms = u64::try_from(adapter_started.elapsed().as_millis()).ok();
+        let call = || {
+            let adapter_started = std::time::Instant::now();
+            let result = adapter.complete_resolved_with_action(request, pack);
+            (
+                result,
+                u64::try_from(adapter_started.elapsed().as_millis()).ok(),
+            )
+        };
+        let (proposal, latency_ms) = match &self.command_inbox {
+            Some(inbox) => inbox.observe_during_call(
+                &self.goal.project_id,
+                &self.goal.goal_id,
+                &self.loop_run.task_run_id,
+                &self.loop_run.loop_run_id,
+                call,
+            ),
+            None => call(),
+        };
+        let proposal = proposal.and_then(|reply| {
+            if tool_run
+                && reply.response.decision == ModelDecision::RequestHuman
+                && reply.response.action.is_some()
+            {
+                return Err(ResolvedCallFailure::after_response(
+                    ModelAdapterError::ProviderTextUnmappable,
+                    &reply.input_context_hash,
+                    &reply.provider_response,
+                    pack.model_name(),
+                ));
+            }
+            Ok(reply)
+        });
         // Private staging is local I/O, not provider latency. No successful call
         // record or progress callback may precede it. Preserve usage on failure.
         let mut staged = None;

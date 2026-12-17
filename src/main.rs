@@ -30,7 +30,8 @@ use steerbox::stream_reporter::StreamReporter;
 use steerbox::tool_call_store::{ToolCallRecordStore, ToolCallStoreError};
 use steerbox::tool_registry::{SideEffectClass, ToolProfile, ToolRegistry};
 use steerbox::user_command_inbox::{
-    CommandKind, UserCommand, UserCommandEntry, UserCommandInbox, UserCommandInboxError,
+    CommandKind, CommandStatus, UserCommand, UserCommandEntry, UserCommandInbox,
+    UserCommandInboxError,
 };
 use steerbox::workspace_edit::{edit_markdown, verify_written_markdown, WorkspaceEditError};
 
@@ -1689,7 +1690,7 @@ fn append_runtime_event(
 
 fn command_metadata(entry: &UserCommandEntry) -> Value {
     let command = &entry.command;
-    serde_json::json!({
+    let mut metadata = serde_json::json!({
         "command_id": command.command_id,
         "actor_ref": command.actor_ref,
         "project_id": command.project_id,
@@ -1703,7 +1704,11 @@ fn command_metadata(entry: &UserCommandEntry) -> Value {
         "status": entry.status,
         "updated_at": entry.updated_at,
         "payload_omitted": true,
-    })
+    });
+    if command.command_kind == CommandKind::Cancel && entry.status == CommandStatus::Classified {
+        metadata["cancel_receipt"] = Value::from("waiting_for_boundary");
+    }
+    metadata
 }
 
 fn parse_model_decision(value: &str) -> Result<ModelDecision, Box<dyn Error>> {

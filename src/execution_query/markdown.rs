@@ -1,5 +1,6 @@
 use crate::audit_store::{
-    read_jsonl, CheckpointWithIntent, RecoveryCheckpoint, SideEffectLedger, TraceStore,
+    read_jsonl, CheckpointWithIntent, RecoveryCheckpoint, SideEffectAuditStatus, SideEffectLedger,
+    SideEffectRecord, TraceStore,
 };
 use crate::domain::{EventEnvelope, LoopStatus, PlanExecutionStage, ToolCallRecord};
 use crate::model_call_store::ModelCallStore;
@@ -7,6 +8,7 @@ use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use crate::reported_token_budget::ReportedTokenBudget;
 use crate::runtime_config::RuntimeConfig;
 use crate::state_store::StateStore;
+use crate::tool_registry::SideEffectClass;
 use crate::workspace_edit::{check_markdown_link_targets, safe_relative_path};
 use crate::workspace_read::{
     read_single_link_regular_bounded, workspace_content_hash, MAX_WORKSPACE_VERIFICATION_BYTES,
@@ -99,6 +101,9 @@ pub struct MarkdownFailure {
 pub struct ProviderMarkdownSummary {
     pub status: MarkdownResultStatus,
     pub loop_status: LoopStatus,
+    /// Cancellation warning only. Absence does not authorize replay or prove rollback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_effect_state: Option<&'static str>,
     pub plan_stage: Option<PlanExecutionStage>,
     pub verification_status: MarkdownVerificationStatus,
     pub verification_sequence: Option<u64>,
@@ -124,6 +129,69 @@ pub enum MarkdownSummaryError {
 
 const EDIT: &str = "edit_markdown";
 const VERIFY: &str = "markdown_link_check";
+
+fn cancellation_effect_uncertain(events: &[EventEnvelope], effects: &[SideEffectRecord]) -> bool {
+    use SideEffectAuditStatus::{Planned, Started, Uncertain, Unknown};
+
+    if events.iter().any(|e| {
+        matches!(
+            e.event_type.as_str(),
+            "workspace_recovery_required" | "side_effect_uncertain"
+        )
+    }) {
+        return true;
+    }
+    // The caller already scoped rows to one loop and goal. Match the raw write
+    // chains in recovery_input/effects.rs: audit_status folds verification_failed into failed.
+    let mut chains = std::collections::HashMap::new();
+    for row in effects {
+        let tool = row.tool_id.as_str();
+        if !matches!(tool, EDIT | "edit_source" | "restore_workspace_snapshot") {
+            // Read-only tools can reuse a step and record only terminal rows.
+            if matches!(row.audit_status(), Planned | Started | Uncertain | Unknown) {
+                return true;
+            }
+            continue;
+        }
+        if SideEffectClass::from_audit_label(&row.class) != SideEffectClass::WorkspaceWrite {
+            return true;
+        }
+        let (owner, states) = chains
+            .entry(row.side_effect_id.as_str())
+            .or_insert_with(|| (tool, Vec::new()));
+        if *owner != tool || states.len() == 3 {
+            return true;
+        }
+        states.push(row.status.as_str());
+    }
+    let mut edits = std::collections::HashSet::new();
+    for (id, (tool, states)) in chains {
+        match (tool, states.as_slice()) {
+            (
+                EDIT,
+                ["started", "completed" | "failed"]
+                | ["started", "completed", "verification_failed"],
+            ) => {
+                edits.insert(id);
+            }
+            ("edit_source", ["started", "completed" | "failed"])
+            | (
+                "restore_workspace_snapshot",
+                ["planned", "started", "completed" | "failed" | "blocked"],
+            ) => {}
+            // Legacy terminal-only rows never satisfy an edit start.
+            (EDIT | "restore_workspace_snapshot", ["completed" | "failed" | "blocked"]) => {}
+            _ => return true,
+        }
+    }
+    events.iter().any(|e| {
+        e.event_type == "model_action_started"
+            && e.payload["tool_id"] == EDIT
+            && e.local_event_id()
+                .strip_suffix(":action_started")
+                .is_none_or(|step| !edits.remove(format!("{step}:side-effect").as_str()))
+    }) || !edits.is_empty()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1197,7 +1265,11 @@ fn markdown_history(
     } else {
         edit_complete().is_some() && consistent_calls()
     };
-    let status = if execution.status == LoopStatus::Cancelled {
+    let uncertain_cancel = execution.status == LoopStatus::Cancelled
+        && cancellation_effect_uncertain(&events, &effects);
+    let status = if uncertain_cancel {
+        MarkdownResultStatus::Partial
+    } else if execution.status == LoopStatus::Cancelled {
         MarkdownResultStatus::Cancelled
     } else if execution.status == LoopStatus::Failed
         || plan_stage == Some(PlanExecutionStage::Failed)
@@ -1274,6 +1346,7 @@ fn markdown_history(
         status,
         feedback_status,
         loop_status: execution.status,
+        side_effect_state: uncertain_cancel.then_some("side_effect_uncertain"),
         plan_stage,
         verification_status,
         verification_sequence,
@@ -1657,6 +1730,7 @@ mod artifact_tests {
                 refs: MarkdownEvidenceRefs::default(),
                 status: MarkdownResultStatus::Success,
                 loop_status: LoopStatus::Completed,
+                side_effect_state: None,
                 plan_stage: None,
                 verification_status: MarkdownVerificationStatus::Passed,
                 verification_sequence: Some(19),

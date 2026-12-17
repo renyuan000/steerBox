@@ -105,7 +105,8 @@ mod markdown {
                     })).unwrap();
                     append_jsonl(config.side_effects_path(), &json!({
                         "side_effect_id":format!("{step}:side-effect"),"loop_run_id":"loop","goal_id":"goal",
-                        "tool_id":tool,"class":"local","status":status,"summary":"private-body","created_at":"time"
+                        "tool_id":tool,"class":if tool == "edit_markdown" { "workspacewrite" } else { "none" },
+                        "status":status,"summary":"private-body","created_at":"time"
                     })).unwrap();
                 }
             }
@@ -1597,6 +1598,231 @@ mod markdown {
                 MarkdownVerificationStatus::Passed
             );
             assert_eq!(result.verification_sequence, Some(9));
+        }
+    }
+
+    #[test]
+    fn cancelled_markdown_does_not_hide_unresolved_effects() {
+        for (kind, statuses, uncertain) in [
+            ("loop_cancelled", &["uncertain", "completed"][..], true),
+            ("loop_cancelled", &[" SIDE_EFFECT_UNCERTAIN "][..], true),
+            ("loop_cancelled", &["unknown"][..], true),
+            ("loop_cancelled", &["started"][..], true),
+            ("loop_cancelled", &["planned"][..], true),
+            ("workspace_recovery_required", &[][..], true),
+            ("side_effect_uncertain", &[][..], true),
+            ("loop_cancelled", &[][..], false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&root);
+            let mut rows = history();
+            rows[4].event_id = "step-1:action_started".into();
+            let terminal = rows.last_mut().unwrap();
+            terminal.event_type = "loop_cancelled".into();
+            terminal.payload = json!({"command_id":"cancel"});
+            if kind != "loop_cancelled" {
+                rows[9].event_type = kind.into();
+                rows[9].payload = json!({"side_effect_status":"uncertain"});
+            }
+            seed(&c, &rows);
+            let effect = |run: &str, goal: &str, status: &str| {
+                append_jsonl(
+                    c.side_effects_path(),
+                    &json!({
+                        "side_effect_id":"step-2:side-effect","loop_run_id":run,"goal_id":goal,
+                        "tool_id":"edit_markdown","class":"workspacewrite","status":status,
+                        "summary":"private-body","created_at":"time"
+                    }),
+                )
+                .unwrap();
+            };
+            effect("other", "goal", "uncertain");
+            effect("loop", "other", "uncertain");
+            for status in statuses {
+                effect("loop", "goal", status);
+            }
+            let summary = provider_markdown_summary(&c, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(summary.loop_status, LoopStatus::Cancelled);
+            let output = serde_json::to_value(&summary).unwrap();
+            assert!(!output.to_string().contains("private-body"));
+            if uncertain {
+                assert_eq!(
+                    summary.status,
+                    MarkdownResultStatus::Partial,
+                    "{kind} {statuses:?}"
+                );
+                assert_eq!(output["side_effect_state"], "side_effect_uncertain");
+            } else {
+                assert_eq!(summary.status, MarkdownResultStatus::Cancelled);
+                assert!(output.get("side_effect_state").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_markdown_verification_failure_is_not_a_second_write_terminal() {
+        for recovery in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&root);
+            let mut rows = feedback_history();
+            rows[9].event_type = "model_action_failed".into();
+            rows[9].event_id = "step-1:verification_failed".into();
+            rows[9].payload = json!({"tool_id":"edit_markdown","phase":"verification"});
+            if recovery {
+                rows[10].event_type = "workspace_recovery_required".into();
+                rows[10].payload = json!({"side_effect_status":"uncertain"});
+            }
+            rows.truncate(if recovery { 12 } else { 11 });
+            let terminal = rows.last_mut().unwrap();
+            terminal.event_type = "loop_cancelled".into();
+            terminal.event_id = "cancel:cancelled".into();
+            terminal.payload = json!({"command_id":"cancel"});
+            seed(&c, &rows);
+            append_jsonl(
+                c.side_effects_path(),
+                &json!({
+                    "side_effect_id":"step-1:side-effect","loop_run_id":"loop","goal_id":"goal",
+                    "tool_id":"edit_markdown","class":"workspacewrite","status":"verification_failed",
+                    "summary":"","created_at":"time"
+                }),
+            )
+            .unwrap();
+            let result = provider_markdown_summary(&c, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.loop_status, LoopStatus::Cancelled);
+            assert_eq!(
+                result.verification_status,
+                MarkdownVerificationStatus::Failed
+            );
+            assert!(result.verified_artifact.is_none());
+            if recovery {
+                assert_eq!(result.status, MarkdownResultStatus::Partial);
+                assert_eq!(result.side_effect_state, Some("side_effect_uncertain"));
+            } else {
+                assert_eq!(result.status, MarkdownResultStatus::Cancelled);
+                assert_eq!(result.side_effect_state, None);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_markdown_checks_write_classes_and_ordered_receipts() {
+        let edit = "edit_markdown";
+        let restore = "restore_workspace_snapshot";
+        let write = "workspace_write";
+        let mut mismatches = Vec::new();
+        for (tool, class, statuses, uncertain) in [
+            (edit, "workspace_read", "started completed", true),
+            (edit, "local", "started completed", true),
+            (edit, write, "started failed", false),
+            (edit, write, "completed", true),
+            (edit, write, "blocked", true),
+            (edit, write, "started completed completed", true),
+            (edit, write, "started completed failed", true),
+            (edit, write, "started verification_failed", true),
+            (
+                edit,
+                write,
+                "started completed verification_failed verification_failed",
+                true,
+            ),
+            (edit, write, "started blocked", true),
+            (edit, write, "planned started completed", true),
+            (restore, write, "planned", true),
+            (restore, write, "planned started", true),
+            (restore, write, "planned started completed", false),
+            (restore, write, "planned started blocked", false),
+            (restore, write, "planned started completed completed", true),
+            (restore, write, "planned started failed blocked", true),
+            (restore, "none", "planned started completed", true),
+            ("edit_source", write, "started completed completed", true),
+            ("markdown_link_check", "none", "planned", true),
+            ("markdown_link_check", "none", "completed completed", false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&root);
+            let mut rows = history();
+            rows[4].event_id = "step-1:action_started".into();
+            rows.truncate(if tool == edit { 6 } else { 5 });
+            let terminal = rows.last_mut().unwrap();
+            terminal.event_type = "loop_cancelled".into();
+            terminal.event_id = "cancel:cancelled".into();
+            terminal.payload = json!({"command_id":"cancel"});
+            for row in rows {
+                append_jsonl(c.events_path(), &row).unwrap();
+            }
+            let id = if tool == restore {
+                "snap:restore"
+            } else {
+                "step-1:side-effect"
+            };
+            for status in statuses.split_whitespace() {
+                append_jsonl(
+                    c.side_effects_path(),
+                    &json!({
+                        "side_effect_id":id,"loop_run_id":"loop","goal_id":"goal",
+                        "tool_id":tool,"class":class,"status":status,"summary":"","created_at":"time"
+                    }),
+                )
+                .unwrap();
+            }
+            let result = provider_markdown_summary(&c, "loop", "task")
+                .unwrap()
+                .unwrap();
+            let expected = if uncertain {
+                MarkdownResultStatus::Partial
+            } else {
+                MarkdownResultStatus::Cancelled
+            };
+            if result.status != expected
+                || result.side_effect_state != uncertain.then_some("side_effect_uncertain")
+            {
+                mismatches.push((tool, class, statuses, result.status, expected));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
+    #[test]
+    fn cancelled_markdown_requires_an_effect_receipt_only_after_edit_starts() {
+        for (started, step, expected) in [
+            (false, None, MarkdownResultStatus::Cancelled),
+            (true, None, MarkdownResultStatus::Partial),
+            (true, Some("other"), MarkdownResultStatus::Partial),
+            (true, Some("step-1"), MarkdownResultStatus::Cancelled),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&root);
+            let mut rows = history();
+            rows[4].event_id = "step-1:action_started".into();
+            rows.truncate(if started { 6 } else { 5 });
+            let terminal = rows.last_mut().unwrap();
+            terminal.event_type = "loop_cancelled".into();
+            terminal.event_id = "cancel:cancelled".into();
+            terminal.payload = json!({"command_id":"cancel"});
+            for row in rows {
+                append_jsonl(c.events_path(), &row).unwrap();
+            }
+            if let Some(step) = step {
+                for status in ["started", "completed"] {
+                    append_jsonl(
+                        c.side_effects_path(),
+                        &json!({
+                            "side_effect_id":format!("{step}:side-effect"),
+                            "loop_run_id":"loop","goal_id":"goal","tool_id":"edit_markdown",
+                            "class":"workspacewrite","status":status,"summary":"","created_at":"time"
+                        }),
+                    )
+                    .unwrap();
+                }
+            }
+            let summary = provider_markdown_summary(&c, "loop", "task")
+                .unwrap()
+                .unwrap();
+            assert_eq!(summary.status, expected, "started={started} step={step:?}");
         }
     }
 

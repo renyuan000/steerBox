@@ -172,15 +172,34 @@ fn cancel_cli_queues_once_and_replays_the_applied_result() {
     assert!(!cancel(&["loop", "c1", "other"]).status.success());
     assert_eq!(inbox.read_all().unwrap().len(), 1);
 
+    inbox
+        .mark_cancel_waiting_for_boundary("project", "goal", "task", "loop", "c1")
+        .unwrap()
+        .unwrap();
+    let shown = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .current_dir(&fixture.workspace)
+        .args(["command", "show"])
+        .arg(fixture.config.config_path())
+        .arg("c1")
+        .output()
+        .unwrap();
+    assert!(shown.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(receipt["status"], "classified");
+    assert_eq!(receipt["cancel_receipt"], "waiting_for_boundary");
+    assert_eq!(submit(), receipt);
+
     let mut poller = CommandPoller::new(ReadCommandReader::new(std::io::empty()));
     let tick = controller.poll_and_apply_commands(&mut poller, 1).unwrap();
     assert_eq!(tick.applied_count, 1);
     assert_eq!(submit()["status"], "applied");
+    assert!(submit().get("cancel_receipt").is_none());
     assert!(!cancel(&["loop", "c1", "other"]).status.success());
     let terminal = cancel(&["loop", "c2", "user"]);
     assert!(!terminal.status.success());
     assert!(String::from_utf8_lossy(&terminal.stderr).contains("already terminal"));
-    assert_eq!(inbox.read_all().unwrap().len(), 2);
+    assert_eq!(inbox.read_all().unwrap().len(), 3);
 }
 
 #[test]
