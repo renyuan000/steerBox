@@ -1,5 +1,15 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-17 MemoryRecord/MemoryPromotion v1 schema
+
+新增 project-scoped `MemoryRecord` 与 `MemoryPromotion` 序列化类型及局部校验，
+从 crate 公开导出。校验覆盖未知字段/版本、project 可见性与引用边界、脱敏且有界的 UTF-8 摘要及摘要 hash、
+artifact hash 形状、验证事件的 support 引用形状、UTC 时间顺序、环境指纹组合和 promotion 基本形状。
+`cargo test --locked --offline --test memory_record_contracts` 的 11 项通过；
+`cargo clippy --locked --offline --test memory_record_contracts -- -D warnings`、
+`cargo fmt --check` 与 `git diff --check` 通过。此 schema 不解析 EventLog/artifact，
+不证明来源真实性或授权，不创建 MemoryRecord，不接入检索激活/lifecycle 投影，也不关闭记忆闭环验收。
+
 ## 2026-12-17 固定测试诊断与当前全量复验
 
 固定测试执行器现在把阶段、失败类别、退出码/信号、errno 和输出字节数写入不确定回执，
@@ -658,7 +668,7 @@ lib/bin build、fmt/diff 通过，独立只读质量复审无剩余阻断。
    既有 inbox/safe-boundary 测试不等于完整 OS 用户接口。
 5. 崩溃恢复：已有日志/私有恢复输入等基础；跨 store 对账、controller 跨进程 resume、
    fencing 与副作用安全恢复仍未交付。
-6. 记忆闭环：scoped retrieval 与候选审计已有；promotion、WorkingMemory/Wiki 完整生命周期待补。
+6. 记忆闭环：scoped retrieval 与候选审计已有；MemoryRecord/MemoryPromotion v1 schema 和局部校验已实现；promotion 实体化、WorkingMemory/Wiki 生命周期与 accepted-memory 检索激活仍待补。
 
 详细协议范围见 `PROVIDER_PROTOCOL_MATRIX.md`。上述阻塞仍在时，不宣称完整 Phase 1 完成。
 

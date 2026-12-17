@@ -68,11 +68,14 @@ MemoryRecord {
   task_run_id?
   title
   content_ref               # 结构化内容或受控 artifact 引用，不默认保存敏感原文
-  source_event_ids[]
-  source_artifact_refs[]
+  content_digest            # sha256:<64 hex> of the redacted content bytes
+  source_event_refs[]       # {event_id, relation}
+  source_artifact_refs[]    # {artifact_ref, relation, repository_binding?}
   provenance
   confidence
   applicability
+  validated_at
+  fresh_until
   visibility
   lifecycle_state
   supersedes_memory_id?
@@ -83,6 +86,57 @@ MemoryRecord {
 ```
 
 `content_ref` 不允许成为绕过 EventLog、PolicyGate 或 secret redaction 的自由文本通道。高敏感正文只能保存为经授权的 artifact 引用。
+
+#### Phase 1 MemoryRecord 序列化子集（代码已实现；运行时使用未完成）
+
+本节定义 v1 数据结构及局部校验；代码入口为 `src/memory_record.rs`，测试为
+`tests/memory_record_contracts.rs`。这些类型不表示当前仓库已完成记忆发布或使用闭环。
+Phase 1 的 `MemoryRecord` 只接受
+`scope=project`，并要求 `project_id`。字段不隐含访问授权；读取仍须由宿主从授权项目日志重建记录，
+执行当前 PolicyGate、生命周期、来源和适用性检查。单条记录的 lifecycle 值只是投影输入，不是状态证明。
+其它 scope 在该版本拒绝，不能把 global 或 cross-project 记录投影成项目记录。
+`source_project_id` 和 `target_project_id` 若提供，必须与 `project_id` 相同；跨项目关系由单独的
+`CrossProjectLink` 表达，不通过 project-scoped memory 隐式携带。
+
+`content_ref` 使用带判别标签的两种表示：
+
+```json
+{"kind":"redacted_summary","value":"已脱敏的项目经验摘要"}
+{"kind":"artifact","artifact_ref":"调用方提供的不透明引用"}
+```
+
+第一种仅允许经过现有 Redactor 的有界摘要；第二种只保留不透明引用，不在本对象解析或读取 artifact。
+记录的 `content_digest` 使用仓库既有 `sha256:<64 hex>` 格式。摘要形式计算 Redactor 输出的精确 UTF-8 字节；
+artifact 形式保存 artifact 原始字节摘要，由受控宿主 resolver 验证授权、所属 project、数据分类及摘要。
+schema 只验证摘要格式，并对摘要形式重算；它不读取 artifact，也不证明其来源或授权。
+
+`provenance` 固定包含非空 `producer`、`source_kind`、UTC `observed_at` 和
+`validation_event_id`。
+`source_kind` 为 `tool_failure`、`verification_result`、`user_confirmation` 或
+`repository_evidence`。`source_event_refs[]` 每项为 `{event_id, relation}`；
+`source_artifact_refs[]` 每项为 `{artifact_ref, relation, repository_binding?}`。`relation` 为
+`origin`、`support` 或 `counterevidence`。必须引用至少一个来源事件。同项目验证通过事件以
+`validation_event_id` 单独标识，并必须作为 `support` 来源事件之一。宿主必须在同一授权项目快照中
+唯一解析事件、核对项目身份、事件类型、事件顺序和验证结果；数据类型校验本身不解析事件或证明来源真实性。
+当 `source_kind=repository_evidence` 时，至少一个 artifact 引用必须提供 repository binding；binding
+要求完整 40 或 64 位十六进制 commit、非空仓库引用、相对路径和 `sha256` 内容摘要。相对路径拒绝绝对路径、
+反斜杠及空、`.`、`..` 路径段。此格式校验不证明 commit 存在或 artifact 内容与仓库相符。
+
+`applicability` 固定包含 project scope、`environment_independent`、可选仓库绑定和环境指纹列表。
+环境指纹列表为空时 `environment_independent=true`；非空时必须为 false。仓库绑定同时提供不透明
+`repository_ref` 与不透明 `revision_ref`；环境指纹包含 `kind`（`tool_version` 或
+`configuration`）、不透明 `subject_ref` 与调用方给出的非空 `fingerprint`。空指纹列表明确表示
+来源方声明该经验不依赖额外工具/配置指纹；只有绑定的通过验证事件也明确声明环境独立时才接受该声明。
+非空列表中的每项均为适用必需条件。消费端须按当前仓库、工具和配置重新核对适用性。
+`validated_at` 必须等于验证事件时间；`fresh_until` 为 UTC 时间且必须晚于 `validated_at`。
+
+Phase 1 `visibility` 仅允许 `project_only`，表示不得跨 project 返回；它不表示项目成员身份、
+数据读取权限或 PolicyGate 许可。检索仍需另行授权。
+
+版本 1 的 `lifecycle_state` 只允许 `accepted`、`active`、`stale`、`superseded`、
+`expired`、`revoked`、`archived`。宿主必须以当前日志位置重建状态；较新撤销、过期、替代或归档事件
+优先于记录快照。`active` 只表示可进入进一步过滤，仍须重新核验来源、验证事件、`fresh_until`、
+`expires_at`、project 和环境指纹。accepted 只证明曾通过显式审核，不等于当前有效或获准使用。
 
 ### MemoryCandidate
 
@@ -115,6 +169,7 @@ MemoryCandidate {
 
 ```text
 MemoryPromotion {
+  schema_version
   promotion_id
   candidate_id
   from_scope
@@ -129,6 +184,17 @@ MemoryPromotion {
   created_at
 }
 ```
+
+Phase 1 的 `MemoryPromotion` 是 `schema_version=1` 的已实现类型；局部校验不证明候选身份或来源，且它不是当前的
+`memory_promotion_requested`/`memory_promoted` 事件，也不是 `record_memory_promotion_decision`
+已经写入的决策载荷。现有入口不会持久化所有下列字段，不得把决策记录当作生成目标 MemoryRecord 的证明。
+`decision` 使用
+`accept | reject | defer | supersede`，`from_scope` 使用现有的 project/goal/task scope 枚举，
+`to_scope` 仅允许 project。ID、策略/审核/审批/回滚及验证引用均为非空不透明标识，
+不规定 URI 语法。`decision_basis` 是经过 Redactor 的有界摘要。accept 必须带验证引用及
+`target_memory_id`；但该 typed 对象仍不替代真实的候选指纹、审核、策略、一次性审批、来源事件顺序和
+持久化核验，也不自动产生可检索 MemoryRecord。当前的决策记录入口未校验 `to_scope`，项目发布 API
+则独立限定为项目范围；后续实现 typed decision 时必须显式拒绝非 project 目标。
 
 ### CrossProjectLink
 
@@ -255,7 +321,7 @@ Phase 1 不实现：
 
 | 对象或字段 | Phase 1 写入与校验规则 |
 | --- | --- |
-| `provenance`、`source_event_ids[]`、`source_artifact_refs[]` | 记录 `producer`、`source_kind`、`observed_at`。`source_kind` 区分工具失败、验证结果、用户确认与仓库证据。至少有一个来源事件。仓库证据由同项目事件引用受控 artifact，绑定仓库标识、完整 commit、相对路径和脱敏内容摘要的 hash。每条引用标注 `origin`、`support` 或 `counterevidence`，可附多条。失败事件或用户确认可触发候选，发布还需独立验证证据。 |
+| `provenance`、`source_event_refs[]`、`source_artifact_refs[]` | 记录 `producer`、`source_kind`、`observed_at`、`validation_event_id`。`source_kind` 区分工具失败、验证结果、用户确认与仓库证据。至少有一个同项目来源事件；验证事件必须以 support 角色引用。仓库证据由同项目事件引用受控 artifact，绑定仓库标识、完整 commit、相对路径和脱敏内容摘要的 hash。每条引用标注 `origin`、`support` 或 `counterevidence`，可附多条。失败事件或用户确认可触发候选，发布还需独立验证证据。 |
 | 来源与发布回链 | 宿主在授权项目快照内解析引用，校验唯一性、project/goal/task 约束和事件类型。证据必须先于引用它的审核或发布事件。缺失、越界、重复歧义或已撤销的必需证据阻断发布与采用，留下固定原因码。仅记录受控引用、脱敏摘要与其 hash。 |
 | `schema_version`、`memory_id`、`object_version`、`content_digest` | `schema_version` 解释数据格式，未知格式返回 `unsupported_schema`。`memory_id` 标识逻辑记录，`object_version` 从 1 递增。发布绑定候选 ID、候选现有指纹、审核和接受事件引用。内容、证据、适用条件或时效更新时追加新版本，同时写入被替代的 `(memory_id, object_version)`。同一版本的证据和内容不可覆盖。`supersedes_memory_id` 用于跨记录替代。`content_digest` 包含算法标识，校验脱敏后内容的精确字节。历史记录仍按原版本回放。 |
 | `applicability`、`validated_at`、`fresh_until`、`expires_at?` | `applicability` 声明作用范围，以及验证实际依赖的仓库 revision、工具版本或配置指纹。`validated_at` 来自通过验收的验证事件。`fresh_until` 由该次验证和版本化时效策略确定，须晚于 `validated_at`。`expires_at` 是可选的保留截止时间，存在时不得早于 `fresh_until`。缺少验证、时效或必需环境指纹的旧记录仅供审阅。 |

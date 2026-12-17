@@ -17,6 +17,7 @@ pub mod execution_strategy;
 pub mod http_transport;
 pub mod loop_controller;
 pub mod memory;
+pub mod memory_record;
 pub mod memory_store;
 pub mod model_adapter;
 pub mod model_call_store;
