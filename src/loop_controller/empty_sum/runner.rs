@@ -152,10 +152,25 @@ pub fn build(
     };
     same_directory(dir.parent()?, &store)?;
     same_directory(&dir, &stage)?;
-    let Some((checks, probe)) = result else {
-        evidence["status"] = json!("uncertain");
-        save(&dir, "uncertain.json", &evidence)?;
-        return None;
+    let (checks, probe) = match result {
+        Ok(hashes) => hashes,
+        Err(failure) => {
+            evidence["status"] = json!("uncertain");
+            evidence["delivery_status"] = json!("incomplete");
+            match failure {
+                compiler::CompileFailure::StageFailed { stage, exit_code } => {
+                    evidence["incomplete_reason"] = json!("compile_stage_failed");
+                    evidence["failure"] = json!({
+                        "stage":stage, "category":"nonzero_exit", "exit_code":exit_code,
+                    });
+                }
+                compiler::CompileFailure::Uncertain => {
+                    evidence["incomplete_reason"] = json!("build_uncertain");
+                }
+            }
+            save(&dir, "uncertain.json", &evidence)?;
+            return None;
+        }
     };
     let artifact = |role: &str, hash: String| {
         let folder = dir.join(role);

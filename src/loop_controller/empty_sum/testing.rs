@@ -387,6 +387,10 @@ fn finish(exec: Execution) -> Option<Value> {
     evidence["tests_run"] = json!(true);
     evidence["completed_at"] = json!(Utc::now());
     evidence["verdict"] = result["verdict"].clone();
+    if result["verdict"] == "failed" {
+        evidence["delivery_status"] = json!("incomplete");
+        evidence["incomplete_reason"] = json!("functional_test_failed");
+    }
     evidence["test_exit"] = result["test_exit"].clone();
     evidence["result"] = result;
     save(&dir, "tested.json", &evidence)?;
@@ -395,6 +399,8 @@ fn finish(exec: Execution) -> Option<Value> {
 
 fn uncertain_evidence(mut evidence: Value, failure: test_executor::Failure) -> Value {
     evidence["status"] = json!("uncertain");
+    evidence["delivery_status"] = json!("incomplete");
+    evidence["incomplete_reason"] = json!("test_execution_uncertain");
     evidence["failure"] = json!(failure);
     evidence
 }
@@ -410,6 +416,7 @@ mod tests {
             uncertain_evidence(json!({"status":"started"}), failure),
             json!({
                 "status":"uncertain",
+                "delivery_status":"incomplete", "incomplete_reason":"test_execution_uncertain",
                 "failure":{
                     "stage":"checks_artifact", "category":"missing", "case":null,
                     "exit_code":null, "signal":null, "errno":null,
@@ -450,6 +457,7 @@ mod tests {
             decode_strict::<Value>(&record).unwrap(),
             json!({
                 "status":"uncertain", "approval_request_id":"synthetic",
+                "delivery_status":"incomplete", "incomplete_reason":"test_execution_uncertain",
                 "failure":{
                     "stage":stage, "category":category, "case":null,
                     "exit_code":null, "signal":null, "errno":null,

@@ -582,6 +582,16 @@ fn assert_receipt_stages(dir: &Path, receipt: &Value) {
     }
     let mut started = receipt.clone();
     let object = started.as_object_mut().unwrap();
+    if receipt["verdict"] == "failed" {
+        assert_eq!(object.remove("delivery_status"), Some(json!("incomplete")));
+        assert_eq!(
+            object.remove("incomplete_reason"),
+            Some(json!("functional_test_failed"))
+        );
+    } else {
+        assert!(!object.contains_key("delivery_status"));
+        assert!(!object.contains_key("incomplete_reason"));
+    }
     for field in [
         "completed_at",
         "artifacts",

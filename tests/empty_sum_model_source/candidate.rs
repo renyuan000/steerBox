@@ -248,6 +248,61 @@ fn compilable_noncalibrated_candidate_can_fail_independent_functional_tests() {
 }
 
 #[test]
+fn unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay() {
+    let source = format!(
+        "#[cfg(test)]\n{CORRECT}#[cfg(not(test))]\npub fn sum(_: &[i32]) -> i64 {{ eprintln!(\"PRIVATE_PROBE\"); 0 }}\n"
+    );
+    let candidate = Candidate::new(&source);
+    candidate.build();
+    let fixture = &candidate.fixture;
+    let report = candidate.test_preflight();
+    let hash = report["test_intent_sha256"].as_str().unwrap();
+    fixture.approve_verification("test", VERIFY, hash);
+    let output = fixture
+        .verification_command("test-empty-sum", VERIFY, hash)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("PRIVATE_PROBE"));
+    let dir = candidate.dir.join("test");
+    let receipt = read_receipt(&dir, "uncertain.json");
+    assert_eq!(receipt["status"], "uncertain");
+    assert_eq!(receipt["delivery_status"], "incomplete");
+    assert_eq!(receipt["incomplete_reason"], "test_execution_uncertain");
+    assert_eq!(receipt["failure"]["stage"], "probe");
+    assert_eq!(receipt["failure"]["category"], "stderr_present");
+    assert!(!receipt.to_string().contains("PRIVATE_PROBE"));
+    assert!(receipt.get("verdict").is_none());
+    assert!(!dir.join("tested.json").exists());
+    fixture.assert_grant("test", VERIFY, hash, ApprovalStatus::Consumed);
+    fixture.verification_refused("test-empty-sum", VERIFY, hash);
+    assert_eq!(consumed(fixture, "test"), 1);
+}
+
+fn assert_compile_failure(candidate: &Candidate, stage: &str, output: Output) -> Value {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.lines().next(),
+        Some("steerbox: fixed build unavailable; inspect approval and build records before retry")
+    );
+    for marker in ["pub fn sum", "let total = ;", "error[E", "/src-check/"] {
+        assert!(!stderr.contains(marker));
+    }
+    let mut expected = read_receipt(&candidate.dir, "started.json");
+    expected["status"] = json!("uncertain");
+    expected["delivery_status"] = json!("incomplete");
+    expected["incomplete_reason"] = json!("compile_stage_failed");
+    expected["failure"] = json!({"stage":stage, "category":"nonzero_exit", "exit_code":1});
+    let receipt = read_receipt(&candidate.dir, "uncertain.json");
+    assert_eq!(receipt["delivery_status"], "incomplete");
+    assert_eq!(receipt, expected);
+    receipt
+}
+
+#[test]
 fn syntax_error_consumes_build_once_without_probe_artifact_or_test_approval() {
     let candidate = Candidate::new(SYNTAX_ERROR);
     let fixture = &candidate.fixture;
@@ -255,9 +310,7 @@ fn syntax_error_consumes_build_once_without_probe_artifact_or_test_approval() {
         .verification_command("build-empty-sum", VERIFY, &candidate.hash)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(output.stdout.is_empty());
-    let uncertain = read_receipt(&candidate.dir, "uncertain.json");
+    let uncertain = assert_compile_failure(&candidate, "checks", output);
     assert_eq!(uncertain["status"], "uncertain");
     assert_eq!(uncertain["build_intent"], candidate.intent);
     assert_eq!(uncertain["tests_run"], false);
@@ -289,9 +342,7 @@ fn failed_probe_compile_keeps_checks_and_consumes_build_once_without_test_approv
         .verification_command("build-empty-sum", VERIFY, &candidate.hash)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(output.stdout.is_empty());
-    let uncertain = read_receipt(&candidate.dir, "uncertain.json");
+    let uncertain = assert_compile_failure(&candidate, "probe", output);
     assert_eq!(uncertain["status"], "uncertain");
     assert_eq!(uncertain["build_intent"], candidate.intent);
     assert_eq!(uncertain["build_intent_sha256"], candidate.hash);

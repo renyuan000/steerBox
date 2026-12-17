@@ -162,68 +162,102 @@ fn empty_output(path: &Path, owner: u32) -> Option<Metadata> {
     Some(meta)
 }
 
-fn build(dir: &Path, driver: &str, before: &Metadata) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CompileFailure {
+    StageFailed { stage: &'static str, exit_code: i32 },
+    Uncertain,
+}
+
+fn build(dir: &Path, driver: &'static str, before: &Metadata) -> Result<String, CompileFailure> {
     let output = dir.join(driver);
-    if !tools_match() || metadata_changed(before, &fs::symlink_metadata(&output).ok()?) {
-        return None;
+    if !tools_match()
+        || metadata_changed(
+            before,
+            &fs::symlink_metadata(&output).map_err(|_| CompileFailure::Uncertain)?,
+        )
+    {
+        return Err(CompileFailure::Uncertain);
     }
-    if !build_command(dir, driver).status().ok()?.success() {
-        return None;
+    // This is the wrapper's exit status, not a diagnosis of the candidate source.
+    let status = build_command(dir, driver)
+        .status()
+        .map_err(|_| CompileFailure::Uncertain)?;
+    if !status.success() {
+        return Err(match status.code() {
+            Some(exit_code) => CompileFailure::StageFailed {
+                stage: driver,
+                exit_code,
+            },
+            None => CompileFailure::Uncertain,
+        });
     }
-    let after = fs::symlink_metadata(&output).ok()?;
+    let after = fs::symlink_metadata(&output).map_err(|_| CompileFailure::Uncertain)?;
     if (after.dev(), after.ino()) != (before.dev(), before.ino()) {
-        return None;
+        return Err(CompileFailure::Uncertain);
     }
     executable_hash(&output.join("program"), before.uid(), PROGRAM_LIMIT, true)
+        .ok_or(CompileFailure::Uncertain)
 }
 
 /// The caller owns this exclusive staging tree and the publication/approval binding.
-pub(super) fn compile(dir: &Path, expected: &str) -> Option<(String, String)> {
+pub(super) fn compile(dir: &Path, expected: &str) -> Result<(String, String), CompileFailure> {
     if !matches!(expected, COMMENT | FIXED) {
-        return None;
+        return Err(CompileFailure::Uncertain);
     }
     compile_candidate(dir, expected)
 }
 
 /// The caller owns this exclusive staging tree and verifies provenance and approval
 /// for the exact totals.rs digest.
-pub(super) fn compile_candidate(dir: &Path, expected_sha256: &str) -> Option<(String, String)> {
+pub(super) fn compile_candidate(
+    dir: &Path,
+    expected_sha256: &str,
+) -> Result<(String, String), CompileFailure> {
     if !dir.is_absolute() {
-        return None;
+        return Err(CompileFailure::Uncertain);
     }
-    let root = AuditParent::open(&dir.join("checks.rs"), false).ok()??;
-    let meta = root.directory_metadata().ok()?;
+    let root = AuditParent::open(&dir.join("checks.rs"), false)
+        .ok()
+        .flatten()
+        .ok_or(CompileFailure::Uncertain)?;
+    let meta = root
+        .directory_metadata()
+        .map_err(|_| CompileFailure::Uncertain)?;
     // SAFETY: geteuid has no arguments and cannot fail.
     if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o700 {
-        return None;
+        return Err(CompileFailure::Uncertain);
     }
-    let checks = empty_output(&dir.join("checks"), meta.uid())?;
-    let probe = empty_output(&dir.join("probe"), meta.uid())?;
-    let version = staged_inputs(dir)?;
+    let checks = empty_output(&dir.join("checks"), meta.uid()).ok_or(CompileFailure::Uncertain)?;
+    let probe = empty_output(&dir.join("probe"), meta.uid()).ok_or(CompileFailure::Uncertain)?;
+    let version = staged_inputs(dir).ok_or(CompileFailure::Uncertain)?;
     if version != expected_sha256 {
-        return None;
+        return Err(CompileFailure::Uncertain);
     }
     let checks_hash = build(dir, "checks", &checks)?;
     let program = dir.join("checks/program");
-    let first = fs::symlink_metadata(&program).ok()?;
-    if staged_inputs(dir)? != version {
-        return None;
+    let first = fs::symlink_metadata(&program).map_err(|_| CompileFailure::Uncertain)?;
+    if staged_inputs(dir).as_deref() != Some(version.as_str()) {
+        return Err(CompileFailure::Uncertain);
     }
     let probe_hash = build(dir, "probe", &probe)?;
-    root.sync_directory().ok()?;
-    if metadata_changed(&meta, &fs::symlink_metadata(dir).ok()?)
-        || metadata_changed(&first, &fs::symlink_metadata(program).ok()?)
-        || staged_inputs(dir)? != version
+    root.sync_directory()
+        .map_err(|_| CompileFailure::Uncertain)?;
+    let final_dir = fs::symlink_metadata(dir).map_err(|_| CompileFailure::Uncertain)?;
+    let final_program = fs::symlink_metadata(program).map_err(|_| CompileFailure::Uncertain)?;
+    if metadata_changed(&meta, &final_dir)
+        || metadata_changed(&first, &final_program)
+        || staged_inputs(dir).as_deref() != Some(version.as_str())
     {
-        return None;
+        return Err(CompileFailure::Uncertain);
     }
-    Some((checks_hash, probe_hash))
+    Ok((checks_hash, probe_hash))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+    use CompileFailure::{StageFailed, Uncertain};
 
     fn stage_candidate(totals: &[u8]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -273,7 +307,11 @@ mod tests {
             let dir = stage_candidate(candidate);
             fs::write(dir.path().join(name), b"// changed fixed input\n").unwrap();
             assert_eq!(staged_inputs(dir.path()), None, "{name}");
-            assert_eq!(compile_candidate(dir.path(), &expected), None, "{name}");
+            assert_eq!(
+                compile_candidate(dir.path(), &expected),
+                Err(Uncertain),
+                "{name}"
+            );
             assert_no_artifacts(dir.path());
         }
     }
@@ -285,11 +323,11 @@ mod tests {
         let expected = digest(candidate);
         assert!(!matches!(expected.as_str(), COMMENT | FIXED));
         for hash in [&expected, COMMENT, FIXED] {
-            assert_eq!(compile(dir.path(), hash), None);
+            assert_eq!(compile(dir.path(), hash), Err(Uncertain));
             assert_no_artifacts(dir.path());
         }
         for hash in ["", "invalid", COMMENT, FIXED] {
-            assert_eq!(compile_candidate(dir.path(), hash), None);
+            assert_eq!(compile_candidate(dir.path(), hash), Err(Uncertain));
             assert_no_artifacts(dir.path());
         }
     }
@@ -309,7 +347,7 @@ mod tests {
             assert_eq!(fs::read_dir(dir.path().join(driver)).unwrap().count(), 1);
         }
         assert_eq!(staged_inputs(dir.path()), Some(expected.clone()));
-        assert_eq!(compile_candidate(dir.path(), &expected), None);
+        assert_eq!(compile_candidate(dir.path(), &expected), Err(Uncertain));
     }
 
     #[test]
@@ -320,7 +358,13 @@ mod tests {
             tools_match(),
             "the fixed build toolchain must be calibrated"
         );
-        assert_eq!(compile_candidate(dir.path(), &digest(candidate)), None);
+        assert_eq!(
+            compile_candidate(dir.path(), &digest(candidate)),
+            Err(StageFailed {
+                stage: "checks",
+                exit_code: 1,
+            })
+        );
         assert_no_artifacts(dir.path());
     }
 
@@ -329,7 +373,13 @@ mod tests {
         let candidate = b"#[cfg(test)]\npub fn sum(_: &[i32]) -> i64 { 0 }\n";
         let dir = stage_candidate(candidate);
         let expected = digest(candidate);
-        assert_eq!(compile_candidate(dir.path(), &expected), None);
+        assert_eq!(
+            compile_candidate(dir.path(), &expected),
+            Err(StageFailed {
+                stage: "probe",
+                exit_code: 1,
+            })
+        );
         let checks = dir.path().join("checks/program");
         let checks_hash = executable_hash(
             &checks,
@@ -343,7 +393,7 @@ mod tests {
             .next()
             .is_none());
         assert_eq!(staged_inputs(dir.path()), Some(expected.clone()));
-        assert_eq!(compile_candidate(dir.path(), &expected), None);
+        assert_eq!(compile_candidate(dir.path(), &expected), Err(Uncertain));
         assert_eq!(digest(&fs::read(checks).unwrap()), checks_hash);
     }
 
