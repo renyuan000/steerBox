@@ -31,6 +31,7 @@ pub mod provider_adapter;
 pub mod provider_model_adapter;
 pub mod provider_recovery;
 pub mod provider_runner;
+pub mod recipe_candidate;
 pub mod recovery_input;
 pub mod recovery_inspector;
 pub mod recovery_rebuild;

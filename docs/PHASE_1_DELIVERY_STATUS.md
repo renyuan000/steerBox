@@ -1,5 +1,15 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-17 P11 失败工具经验候选
+
+对已持久化的只读工具失败，调用 `ReadOnlyLoopController::recipe_candidate_for_failure(event_id)`，
+或在控制器退出后用 `recipe_candidate::project_recipe_candidate(events_path, scope, event_id)`
+显式重建项目内的低置信度待审候选。新请求和失败事件写入实际 Task 身份及步骤、配方引用。
+查询核对请求序号与工具调用 ID、失败事件与 LessonCandidate、运行及 Attempt 身份，
+不复制工具参数、输出或错误正文。旧记录缺少必要身份时拒绝生成，不回填。
+只校验日志内部一致性，不证明记录来自可信注册表快照或完整 Attempt 生命周期。
+此入口不会自动注册、执行或晋升为已验证配方，也不关闭交付包 6。
+
 ## 2026-12-17 安装版离线复验
 
 提交 `21c81e9` 的安装版通过工具发现、初始化防覆盖、中转 profile 导入、发送前取消零调用、

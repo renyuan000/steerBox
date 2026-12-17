@@ -708,6 +708,27 @@ impl ReadOnlyLoopController {
         &self.task_run
     }
 
+    /// Explicit, read-only projection. Does not generate or activate a recipe.
+    pub fn recipe_candidate_for_failure(
+        &self,
+        source_event_id: &str,
+    ) -> Result<
+        crate::recipe_candidate::RecipeCandidate,
+        crate::recipe_candidate::RecipeCandidateError,
+    > {
+        crate::recipe_candidate::project_recipe_candidate(
+            self.event_log.path(),
+            crate::recipe_candidate::RecipeCandidateScope {
+                project_id: &self.goal.project_id,
+                goal_id: &self.goal.goal_id,
+                task_id: &self.task_run.task_id,
+                task_run_id: &self.task_run.task_run_id,
+                loop_run_id: &self.loop_run.loop_run_id,
+            },
+            source_event_id,
+        )
+    }
+
     pub(crate) fn inherit_repair_budget(
         &mut self,
         budget: ReportedTokenBudget,
@@ -4404,6 +4425,8 @@ impl ReadOnlyLoopController {
             &format!("{step_id}:tool_requested"),
             json!({
                 "tool_id": tool_id,
+                "step_id": step_id,
+                "recipe_ref": tool_recipe_ref(registry, &tool_id),
                 "side_effect_class": result.side_effect_class,
                 "risk_level": result.risk_level,
             }),
@@ -4506,6 +4529,7 @@ impl ReadOnlyLoopController {
                         &evidence_id,
                         &tool_call_id,
                         &input.tool_id,
+                        &step_id,
                         recipe_ref.as_deref(),
                         &error,
                     ),
@@ -6095,6 +6119,9 @@ impl ReadOnlyLoopController {
         event.task_run_id = Some(self.loop_run.task_run_id.clone());
         event.attempt_id = self.task_run.current_attempt_id.clone();
         event.loop_run_id = Some(self.loop_run.loop_run_id.clone());
+        if matches!(event_type, "tool_call_requested" | "tool_call_failed") {
+            event.task_id = Some(self.task_run.task_id.clone());
+        }
         Ok(event)
     }
 
@@ -6692,6 +6719,7 @@ fn tool_failure_payload(
     failure_event_id: &str,
     tool_call_id: &str,
     tool_id: &str,
+    step_id: &str,
     recipe_ref: Option<&str>,
     error: &ToolExecutionError,
 ) -> serde_json::Value {
@@ -6712,6 +6740,7 @@ fn tool_failure_payload(
     json!({
         "tool_id": tool_id,
         "tool_call_id": tool_call_id,
+        "step_id": step_id,
         "recipe_ref": recipe_ref,
         "failure_category": category,
         "summary": redact_audit_text(&error.to_string()),

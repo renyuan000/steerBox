@@ -3836,6 +3836,17 @@ fn controller_records_tool_failure_after_policy_allows_request() {
     assert_eq!(events[3].event_type, "tool_call_failed");
     assert_eq!(events[3].payload["failure_category"], "permission");
     assert_eq!(events[3].payload["recipe_ref"], "git-status-readonly");
+    for event in [&events[2], &events[3]] {
+        assert_eq!(event.task_id.as_deref(), Some("task-run-tool-failure"));
+        assert!(event.step_id.is_none());
+        assert_eq!(event.payload["step_id"], "step-tool-failure");
+        assert_eq!(event.payload["recipe_ref"], "git-status-readonly");
+    }
+    let projected = controller
+        .recipe_candidate_for_failure(&events[3].event_id)
+        .expect("persisted lesson projects to pending review");
+    assert_eq!(projected.lifecycle_state, "pending_review");
+    assert_eq!(projected.source_event.event_id, events[3].event_id);
     let tool_call_id = events[3].payload["tool_call_id"]
         .as_str()
         .expect("tool call identity is a string");
