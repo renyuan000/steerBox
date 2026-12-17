@@ -317,6 +317,21 @@ steerbox approval status "$config"
 
 ## 受控源码发布与对账
 
+固定样例的失败回执需要区分四种未完成原因。运行下方 CLI 测试以及
+`cargo test --locked --offline --lib loop_controller::empty_sum:: -- --test-threads=1` 复验。
+下表只适用于成功保存的失败回执。进程中断或持久化失败仍可能仅留下计划或启动记录。
+
+| `incomplete_reason` | 证据和退出行为 |
+| --- | --- |
+| `compile_stage_failed` | 构建 `uncertain.json` 保存 checks 或 probe 包装进程的非零退出码，不能据此断言源码有误 |
+| `build_uncertain` | 构建 `uncertain.json` 不虚构退出码或成功产物，单测直接注入不确定结果并回读文件 |
+| `test_execution_uncertain` | 测试 `uncertain.json` 保存受限失败元数据，无功能结论 |
+| `functional_test_failed` | 测试 `tested.json` 和标准输出 JSON 同步新增未完成字段，保留原有 failed 结论 |
+
+四种回执均带 `delivery_status=incomplete`，CLI 退出 1。前三种标准输出为空。
+成功回执不增加失败字段。构建配方绑定执行器源码，升级后须按当前意图重新预检和审批。
+不能自动重放已消费的批准。历史 `build_decide` 间歇失败根因待核实。
+
 模型来源固定构建的集成验证使用合成提案，实际运行隔离编译器、测试程序和数值探针。
 2026-12-17 较早的 7 项结果只覆盖 build:3 校准候选，已由本节后续 build:4 结果扩展；
 本轮主代理实际执行 CLI 目标 13 项、`finalization_` 库测试 11 项，另执行领域契约测试 7 项，均通过。

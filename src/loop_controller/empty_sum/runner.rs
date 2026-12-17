@@ -61,6 +61,27 @@ fn finalize_build_with_io(
     same_directory(dir, stage)
 }
 
+fn save_compile_failure(
+    dir: &Path,
+    mut evidence: Value,
+    failure: compiler::CompileFailure,
+) -> Option<()> {
+    evidence["status"] = json!("uncertain");
+    evidence["delivery_status"] = json!("incomplete");
+    match failure {
+        compiler::CompileFailure::StageFailed { stage, exit_code } => {
+            evidence["incomplete_reason"] = json!("compile_stage_failed");
+            evidence["failure"] = json!({
+                "stage":stage, "category":"nonzero_exit", "exit_code":exit_code,
+            });
+        }
+        compiler::CompileFailure::Uncertain => {
+            evidence["incomplete_reason"] = json!("build_uncertain");
+        }
+    }
+    save(dir, "uncertain.json", &evidence)
+}
+
 pub fn build(
     config: &Path,
     publication_key: &str,
@@ -155,20 +176,7 @@ pub fn build(
     let (checks, probe) = match result {
         Ok(hashes) => hashes,
         Err(failure) => {
-            evidence["status"] = json!("uncertain");
-            evidence["delivery_status"] = json!("incomplete");
-            match failure {
-                compiler::CompileFailure::StageFailed { stage, exit_code } => {
-                    evidence["incomplete_reason"] = json!("compile_stage_failed");
-                    evidence["failure"] = json!({
-                        "stage":stage, "category":"nonzero_exit", "exit_code":exit_code,
-                    });
-                }
-                compiler::CompileFailure::Uncertain => {
-                    evidence["incomplete_reason"] = json!("build_uncertain");
-                }
-            }
-            save(&dir, "uncertain.json", &evidence)?;
+            save_compile_failure(&dir, evidence, failure)?;
             return None;
         }
     };
@@ -215,6 +223,22 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn uncertain_build_persists_incomplete_without_inventing_an_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("build");
+        create_private(&dir).unwrap();
+        let started = json!({"status":"started","tests_run":false});
+        save_compile_failure(&dir, started, compiler::CompileFailure::Uncertain).unwrap();
+        let bytes = crate::recovery_input::read_build_file(&dir.join("uncertain.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"status":"uncertain", "tests_run":false,
+                   "delivery_status":"incomplete", "incomplete_reason":"build_uncertain"})
+        );
+        assert!(!dir.join("built.json").exists());
+    }
 
     #[derive(Clone, Copy)]
     enum SaveFailure {
