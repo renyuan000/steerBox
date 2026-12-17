@@ -247,6 +247,7 @@ fn model_call_record(id: &str) -> ModelCallRecord {
         latency_ms: Some(5),
         input_tokens: Some(10),
         output_tokens: Some(12),
+        reasoning_tokens: None,
         reported_total_tokens: None,
         cache_read_tokens: None,
         cache_write_tokens: None,

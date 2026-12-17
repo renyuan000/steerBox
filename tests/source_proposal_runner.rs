@@ -151,6 +151,7 @@ fn sum_response(reason: &str) -> ProviderResponse {
         completion_tokens: Some(13),
         total_tokens: Some(34),
         cache_read_tokens: None,
+        reasoning_tokens: None,
         cache_write_tokens: None,
     });
     response

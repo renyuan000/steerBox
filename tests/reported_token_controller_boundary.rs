@@ -59,6 +59,7 @@ impl ResolvedModelAdapter for KnownUsageAdapter {
                     prompt_tokens: Some(7),
                     completion_tokens: Some(3),
                     total_tokens: Some(10),
+                    reasoning_tokens: Some(2),
                     cache_read_tokens: None,
                     cache_write_tokens: None,
                 }),
@@ -312,7 +313,9 @@ fn known_nonzero_usage_allows_new_ids_but_never_replays_settled_ids() {
     }
     assert_eq!(controller.budget(), &before);
     assert_eq!(adapter.0.load(Ordering::SeqCst), 2);
-    assert_eq!(directory.store().read_all().unwrap().len(), 2);
+    let records = directory.store().read_all().unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|call| call.reasoning_tokens == Some(2)));
 }
 
 #[test]

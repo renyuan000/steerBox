@@ -90,6 +90,9 @@ pub struct ProviderUsage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    /// Reported subset of completion_tokens, never an additional charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,6 +268,7 @@ pub struct GenerationRejectionEvidence {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub reported_total_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
 }
@@ -279,6 +283,7 @@ impl GenerationRejectionEvidence {
             input_tokens: usage.and_then(|usage| usage.prompt_tokens),
             output_tokens: usage.and_then(|usage| usage.completion_tokens),
             reported_total_tokens: usage.and_then(|usage| usage.total_tokens),
+            reasoning_tokens: usage.and_then(|usage| usage.reasoning_tokens),
             cache_read_tokens: usage.and_then(|usage| usage.cache_read_tokens),
             cache_write_tokens: usage.and_then(|usage| usage.cache_write_tokens),
         }
@@ -605,6 +610,7 @@ impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
                         input_tokens: None,
                         output_tokens: None,
                         reported_total_tokens: None,
+                        reasoning_tokens: None,
                         cache_read_tokens: None,
                         cache_write_tokens: None,
                     })
@@ -654,8 +660,28 @@ struct WireUsage {
     completion_tokens: Option<u64>,
     total_tokens: Option<u64>,
     prompt_tokens_details: Option<serde_json::Value>,
+    completion_tokens_details: Option<ReasoningDetails>,
     prompt_cache_hit_tokens: Option<serde_json::Value>,
     prompt_cache_miss_tokens: Option<serde_json::Value>,
+}
+
+// Decode before conversion to Value, which would silently collapse duplicate counts.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ReasoningDetails {
+    Count { reasoning_tokens: u64 },
+    Invalid(serde::de::IgnoredAny),
+}
+
+impl ReasoningDetails {
+    pub(crate) fn subset(self, output: Option<u64>) -> Option<u64> {
+        match self {
+            Self::Count { reasoning_tokens } if reasoning_tokens <= output? => {
+                Some(reasoning_tokens)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ProviderUsage {
@@ -704,6 +730,9 @@ impl From<WireUsage> for ProviderUsage {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
+            reasoning_tokens: usage
+                .completion_tokens_details
+                .and_then(|details| details.subset(usage.completion_tokens)),
             cache_read_tokens,
             cache_write_tokens: None,
         }
@@ -830,6 +859,7 @@ fn parse_completion_response(
                 input_tokens: None,
                 output_tokens: None,
                 reported_total_tokens: None,
+                reasoning_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             })

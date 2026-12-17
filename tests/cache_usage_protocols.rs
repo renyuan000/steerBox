@@ -62,6 +62,68 @@ fn chat(mut usage: Value) -> ProviderUsage {
 }
 
 #[test]
+fn reasoning_is_an_optional_subset_of_output_not_an_extra_charge() {
+    for (count, expected) in [
+        (json!(2), json!(2)),
+        (json!(0), json!(0)),
+        (json!(3), Value::Null),
+        (json!(-1), Value::Null),
+        (json!("1"), Value::Null),
+        (Value::Null, Value::Null),
+    ] {
+        let usage = chat(json!({"completion_tokens_details":{"reasoning_tokens":count}}));
+        assert_eq!(json!(usage)["reasoning_tokens"], expected);
+        assert_eq!(usage.completion_tokens, Some(2));
+        assert_eq!(usage.total_tokens, Some(12));
+    }
+}
+
+#[test]
+fn duplicate_reasoning_counts_do_not_poison_the_reply_or_the_output_total() {
+    struct Raw(&'static str);
+    impl ProviderTransport for Raw {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: Duration,
+            _: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            Ok(TransportResponse::body(200, self.0.to_owned()))
+        }
+    }
+
+    for (protocol, body) in [
+        (
+            OpenAiWireProtocol::ChatCompletions,
+            r#"{"id":"chat","model":"fixture",
+                "choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,
+                "completion_tokens_details":{"reasoning_tokens":2,"reasoning_tokens":1}}}"#,
+        ),
+        (
+            OpenAiWireProtocol::Responses,
+            r#"{"object":"response","id":"resp","model":"fixture","status":"completed",
+                "output":[{"type":"message","role":"assistant","status":"completed",
+                "content":[{"type":"output_text","text":"ok"}]}],
+                "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,
+                "output_tokens_details":{"reasoning_tokens":2,"reasoning_tokens":1}}}"#,
+        ),
+    ] {
+        let usage = OpenAiCompatibleAdapter::new("fixture", "https://example.test/v1", Raw(body))
+            .with_wire_protocol(protocol)
+            .complete(request())
+            .unwrap()
+            .usage
+            .unwrap();
+        assert_eq!(usage.reasoning_tokens, None);
+        assert_eq!(usage.completion_tokens, Some(2));
+        assert_eq!(usage.total_tokens, Some(12));
+    }
+}
+
+#[test]
 fn chat_counts_the_same_read_once_and_discards_conflicts() {
     for (details, relay, expected) in [
         (json!({"cached_tokens":4}), Value::Null, Some(4)),
@@ -136,7 +198,8 @@ fn responses_keeps_inclusive_input_and_ignores_invalid_details() {
             "output":[{"type":"message","role":"assistant","status":"completed",
                        "content":[{"type":"output_text","text":"ok"}]}],
             "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,
-                     "input_tokens_details":{"cached_tokens":cached}}
+                     "input_tokens_details":{"cached_tokens":cached},
+                     "output_tokens_details":{"reasoning_tokens":1}}
         }));
         let usage = OpenAiCompatibleAdapter::new("fixture", "https://example.test/v1", reply)
             .with_wire_protocol(OpenAiWireProtocol::Responses)
@@ -145,6 +208,7 @@ fn responses_keeps_inclusive_input_and_ignores_invalid_details() {
             .usage
             .unwrap();
         assert_eq!(usage.cache_read_tokens, expected);
+        assert_eq!(usage.reasoning_tokens, Some(1));
         assert_eq!(usage.cache_write_tokens, None);
         assert_eq!(usage.prompt_tokens, Some(10));
         assert_eq!(usage.total_tokens, Some(12));
@@ -208,6 +272,7 @@ fn assert_conflict(protocol: OpenAiWireProtocol, input: u64, total: u64) {
             prompt_tokens: Some(input),
             completion_tokens: Some(2),
             cache_read_tokens: Some(6),
+            reasoning_tokens: None,
             cache_write_tokens: None,
             total_tokens: Some(total),
         },
@@ -253,6 +318,7 @@ fn openai_keeps_components_without_a_reported_total() {
                 prompt_tokens: Some(10),
                 completion_tokens: Some(2),
                 cache_read_tokens: Some(6),
+                reasoning_tokens: None,
                 cache_write_tokens: None,
                 total_tokens: None,
             },

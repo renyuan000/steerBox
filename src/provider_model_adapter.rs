@@ -45,6 +45,7 @@ pub struct ResolvedCallEvidence {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     reported_total_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
     cache_write_tokens: Option<u64>,
     finish_reason: Option<&'static str>,
@@ -77,6 +78,10 @@ impl ResolvedCallEvidence {
                 .as_ref()
                 .and_then(|usage| usage.completion_tokens),
             reported_total_tokens: response.usage.as_ref().and_then(|usage| usage.total_tokens),
+            reasoning_tokens: response
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.reasoning_tokens),
             cache_read_tokens: response
                 .usage
                 .as_ref()
@@ -115,6 +120,10 @@ impl ResolvedCallEvidence {
         self.reported_total_tokens
     }
 
+    pub fn reasoning_tokens(&self) -> Option<u64> {
+        self.reasoning_tokens
+    }
+
     pub fn cache_read_tokens(&self) -> Option<u64> {
         self.cache_read_tokens
     }
@@ -151,6 +160,7 @@ impl ResolvedCallFailure {
                 input_tokens: usage.prompt_tokens,
                 output_tokens: usage.completion_tokens,
                 reported_total_tokens: usage.total_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
                 cache_read_tokens: usage.cache_read_tokens,
                 cache_write_tokens: usage.cache_write_tokens,
                 finish_reason: None,
@@ -172,6 +182,7 @@ impl ResolvedCallFailure {
                 input_tokens: evidence.input_tokens,
                 output_tokens: evidence.output_tokens,
                 reported_total_tokens: evidence.reported_total_tokens,
+                reasoning_tokens: evidence.reasoning_tokens,
                 cache_read_tokens: evidence.cache_read_tokens,
                 cache_write_tokens: evidence.cache_write_tokens,
                 finish_reason: None,
@@ -633,6 +644,7 @@ mod tests {
                 prompt_tokens: Some(11),
                 completion_tokens: Some(7),
                 total_tokens,
+                reasoning_tokens: Some(3),
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             });
@@ -649,6 +661,7 @@ mod tests {
                     "fixture",
                 ),
             ] {
+                assert_eq!(failure.evidence().unwrap().reasoning_tokens(), Some(3));
                 assert_eq!(
                     failure.evidence().unwrap().reported_total_tokens(),
                     total_tokens

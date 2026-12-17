@@ -3260,6 +3260,9 @@ impl ReadOnlyLoopController {
                     reported_total_tokens: evidence
                         .as_ref()
                         .and_then(|evidence| evidence.reported_total_tokens()),
+                    reasoning_tokens: evidence
+                        .as_ref()
+                        .and_then(|evidence| evidence.reasoning_tokens()),
                     cache_read_tokens: evidence
                         .as_ref()
                         .and_then(|evidence| evidence.cache_read_tokens()),
@@ -3492,6 +3495,11 @@ impl ReadOnlyLoopController {
                 .usage
                 .as_ref()
                 .and_then(|usage| usage.total_tokens),
+            reasoning_tokens: resolved
+                .provider_response
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.reasoning_tokens),
             cache_read_tokens: resolved
                 .provider_response
                 .usage

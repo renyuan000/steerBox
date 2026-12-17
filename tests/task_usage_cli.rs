@@ -146,10 +146,43 @@ fn task_usage_includes_failed_primary_and_separates_runs_in_sorted_order() {
 }
 
 #[test]
+fn reasoning_samples_include_failures_without_double_charging_or_filling_gaps() {
+    let fixture = Fixture::new("a-fail");
+    let [ok, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+    let mut success = call("a-ok", "run-a", "backup", false);
+    success["output_tokens"] = json!(1_000_000);
+    success["reasoning_tokens"] = json!(0);
+    let mut failure = call("a-fail", "run-a", "primary", true);
+    failure["output_tokens"] = json!(2_000_000);
+    failure["reasoning_tokens"] = json!(1_500_000);
+    let mut invalid = call("b-ok", "run-b", "backup", false);
+    invalid["reasoning_tokens"] = json!(1);
+    fs::write(ok, jsonl(&[success, invalid])).unwrap();
+    fs::write(failed, jsonl(&[failure])).unwrap();
+    let rows = fixture.report(
+        true,
+        &[price("a-ok", "backup", 2), price("a-fail", "primary", 3)],
+    );
+    assert_eq!(rows[0]["complete_estimate_usd"], 8.0);
+    assert_eq!(
+        rows[0]["usage"]["reasoning"],
+        json!({"measured_calls":2,"reasoning_tokens":1_500_000,"output_tokens":3_000_000})
+    );
+    let models = rows[0]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    for row in models {
+        assert_eq!(row["usage"]["reasoning"]["measured_calls"], 1);
+    }
+    assert!(rows[1]["usage"].get("reasoning").is_none());
+}
+
+#[test]
 fn conflicting_counters_prevent_complete_task_estimate_even_with_prices() {
     let fixture = Fixture::new("a-fail");
     let [_, failed, ..] = ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
     let mut row = call("a-fail", "run-a", "primary", true);
+    row["output_tokens"] = json!(2);
+    row["reasoning_tokens"] = json!(1);
     row["reported_total_tokens"] = json!(1_000_001);
     fs::write(failed, jsonl(&[row])).unwrap();
     let rows = fixture.report(
@@ -163,6 +196,7 @@ fn conflicting_counters_prevent_complete_task_estimate_even_with_prices() {
     let mut expected = usage(1, 1, 1, Some(2.0));
     expected["token_conflict_calls"] = json!(1);
     assert_eq!(rows[0]["usage"], expected);
+    assert!(rows[0]["usage"].get("reasoning").is_none());
     assert_eq!(rows[0]["unpriced_calls"], 1);
     assert_eq!(rows[0].get("complete_estimate_usd"), Some(&Value::Null));
     assert_eq!(rows[1]["complete_estimate_usd"], 7.0);

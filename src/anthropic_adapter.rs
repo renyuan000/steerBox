@@ -561,6 +561,7 @@ impl From<AnthropicUsage> for ProviderUsage {
             prompt_tokens,
             completion_tokens: usage.output_tokens,
             total_tokens: None,
+            reasoning_tokens: None,
             cache_read_tokens,
             cache_write_tokens,
         }
@@ -611,6 +612,7 @@ fn parse_response(body: &str) -> Result<AnthropicResponse, AnthropicAdapterError
                 input_tokens: None,
                 output_tokens: None,
                 reported_total_tokens: None,
+                reasoning_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             })
@@ -724,6 +726,7 @@ fn map_transport_error(error: AnthropicTransportError) -> AnthropicAdapterError 
                 input_tokens: None,
                 output_tokens: None,
                 reported_total_tokens: None,
+                reasoning_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             })

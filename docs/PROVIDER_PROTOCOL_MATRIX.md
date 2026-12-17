@@ -321,7 +321,15 @@ STEERBOX_TEST_INSTALLED_BIN="$(command -v steerbox)" cargo test --offline --lock
 比较验证成功率、耗时、重试与每个成功任务的实际账单。缺失账单时单列估价覆盖率。
 
 依据 [Chat 计量字段](https://api-docs.deepseek.com/api/create-chat-completion)，
-`completion_tokens_details.reasoning_tokens` 为输出细分，当前只统计 `completion_tokens` 一次。
+`completion_tokens_details.reasoning_tokens` 为输出细分，预算和估价只统计 `completion_tokens` 一次。
+非流式 Chat 和 Responses（`output_tokens_details.reasoning_tokens`）分别从各自的明细提取数字，
+在成功或保留用量的失败记录中以可选 `reasoning_tokens` 保存，旧记录缺失时不补零。
+旧版严格读取器可能拒绝带新字段的记录，升级前保留账本快照，不要让新旧版本共写。
+`steerbox model-call usage "$config" --by-task` 的任务和模型均可显示 `usage.reasoning`：
+`measured_calls` 是有可信分项的调用数，`reasoning_tokens` 与 `output_tokens` 是同批样本的推理与总输出。
+明确零值进入样本；缺少输出、推理分项重复、非法或大于输出、总量冲突时不采样。没有样本时省略整个对象。
+仅当样本输出合计大于零时才可计算推理占比。该比例不代表有效工作量或任务成功率，
+不能把剩余输出直接当成有用 Token；应与独立验证结果、失败重试、耗时和实付账单一起比较。
 Chat 已报命中量且提供非空 `prompt_cache_miss_tokens` 时，检查未命中量为非负整数、相加不溢出，
 且两者之和与已报 `prompt_tokens` 一致。异常时缓存读取量未知，保留输入、输出和总量。
 未命中量不计作写缓存，不用于倒算缺失命中量。计数自洽无法证明中转实际转发的内容或上游账单。
@@ -445,7 +453,9 @@ steerbox model-call usage "$config" --by-task --reconcile --bills call-bills.jso
 - 保持 Anthropic Messages 独立 adapter；当前 fake/injected bounded Markdown 覆盖不等于 live 验收。
 - 保持显式 endpoint protocol 分派；进一步补足逐能力声明和验证，不在运行时用 provider 名称或 URL 猜协议。
 - 增补受限 `openai-responses`：无原生工具、非流式、无续接，复用已有 decision/action、只读与 Markdown controller 门禁；固定 effect 可用，自动 effect upgrade 仍仅限 Chat。
-- 暂不实现 Gemini 原生、Bedrock、Realtime 或跨协议 fallback。Responses live 验收单独记录，不以离线通过代替。
+- 纯观察入口支持显式指定一至两个备用模型，共用总期限；受限 Markdown 断链草案可按授权切换备用模型修正一次。
+  这些跨协议路径不是通用自动换模或原生工具会话迁移。暂不实现 Gemini 原生、Bedrock 或 Realtime。
+  Responses live 验收单独记录，不以离线通过代替。
 
 ### Phase 2
 

@@ -82,6 +82,7 @@ struct Usage {
     output_tokens: Option<u64>,
     total_tokens: Option<u64>,
     input_tokens_details: Option<serde_json::Value>,
+    output_tokens_details: Option<crate::provider_adapter::ReasoningDetails>,
 }
 
 // A relay may omit a component, but an explicit null is still malformed.
@@ -95,6 +96,9 @@ impl From<Usage> for ProviderUsage {
             prompt_tokens: usage.input_tokens,
             completion_tokens: usage.output_tokens,
             total_tokens: usage.total_tokens,
+            reasoning_tokens: usage
+                .output_tokens_details
+                .and_then(|details| details.subset(usage.output_tokens)),
             cache_read_tokens: usage
                 .input_tokens_details
                 .as_ref()
@@ -131,6 +135,7 @@ fn parse_response(body: &str) -> Result<ProviderResponse, ProviderAdapterError> 
                 input_tokens: None,
                 output_tokens: None,
                 reported_total_tokens: None,
+                reasoning_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
             })

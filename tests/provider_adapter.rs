@@ -109,7 +109,7 @@ fn complete_sends_openai_compatible_json_without_auth_body() {
 }
 
 #[test]
-fn completion_accepts_upstream_usage_extensions_without_retaining_them() {
+fn completion_keeps_only_supported_usage_counters() {
     let body = serde_json::json!({
         "id": "chatcmpl-usage", "model": "fixture-model",
         "choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
@@ -135,7 +135,7 @@ fn completion_accepts_upstream_usage_extensions_without_retaining_them() {
         serde_json::to_value(response.usage.expect("usage")).unwrap(),
         serde_json::json!({
             "prompt_tokens": 305, "completion_tokens": 93, "total_tokens": 398,
-            "cache_read_tokens": 0
+            "cache_read_tokens": 0, "reasoning_tokens": 80
         })
     );
 }

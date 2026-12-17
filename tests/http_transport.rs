@@ -381,6 +381,7 @@ fn malformed_and_empty_success_bodies_are_response_parse_errors_without_body_ech
                         input_tokens: None,
                         output_tokens: None,
                         reported_total_tokens: None,
+                        reasoning_tokens: None,
                         cache_read_tokens: None,
                         cache_write_tokens: None,
                     },

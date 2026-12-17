@@ -154,6 +154,13 @@ pub struct CacheWriteTotals {
 }
 
 #[derive(Default, Serialize)]
+pub struct ReasoningTotals {
+    pub measured_calls: u64,
+    pub reasoning_tokens: u128,
+    pub output_tokens: u128,
+}
+
+#[derive(Default, Serialize)]
 pub struct UsageTotals {
     pub successful_calls: u64,
     pub failed_calls: u64,
@@ -167,6 +174,8 @@ pub struct UsageTotals {
     pub cache_hit_rate_by_input_token: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_writes: Option<CacheWriteTotals>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningTotals>,
     pub priced_calls: u64,
     pub estimated_usd: Option<f64>,
 }
@@ -234,6 +243,12 @@ pub fn usage_by_task(
             writes.write_tokens += sample.write_tokens;
             writes.input_tokens += sample.input_tokens;
         }
+        if let Some(sample) = &row.reasoning {
+            let reasoning = total.reasoning.get_or_insert_default();
+            reasoning.measured_calls += sample.measured_calls;
+            reasoning.reasoning_tokens += sample.reasoning_tokens;
+            reasoning.output_tokens += sample.output_tokens;
+        }
         if let Some(cost) = row.estimated_usd {
             total.add_cost(cost, row.priced_calls)?;
         }
@@ -285,6 +300,7 @@ fn aggregate_usage<'a, K: Ord>(
             call.reported_total_tokens,
             call.cache_read_tokens,
             call.cache_write_tokens,
+            call.reasoning_tokens,
             true,
         )
     });
@@ -300,11 +316,24 @@ fn aggregate_usage<'a, K: Ord>(
             call.reported_total_tokens,
             call.cache_read_tokens,
             call.cache_write_tokens,
+            call.reasoning_tokens,
             false,
         )
     });
-    for (task, id, provider, endpoint, model, input, output, total, read, write, success) in
-        success.chain(failures)
+    for (
+        task,
+        id,
+        provider,
+        endpoint,
+        model,
+        input,
+        output,
+        total,
+        read,
+        write,
+        reasoning,
+        success,
+    ) in success.chain(failures)
     {
         if !observed_ids.insert(id) {
             return Err("duplicate model call ID in usage history");
@@ -325,12 +354,21 @@ fn aggregate_usage<'a, K: Ord>(
             prompt_tokens: input,
             completion_tokens: output,
             total_tokens: total,
+            reasoning_tokens: reasoning,
             cache_read_tokens: read,
             cache_write_tokens: write,
         };
         if usage.has_token_conflict() {
             group.token_conflict_calls += 1;
             continue;
+        }
+        if let (Some(count), Some(output)) = (reasoning, output) {
+            if count <= output {
+                let sample = group.reasoning.get_or_insert_default();
+                sample.measured_calls += 1;
+                sample.reasoning_tokens += u128::from(count);
+                sample.output_tokens += u128::from(output);
+            }
         }
         if let Some(input) = input {
             // Check the known components together without inferring a missing measurement.

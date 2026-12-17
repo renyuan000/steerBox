@@ -56,7 +56,10 @@ fn token_usage_transport(input: Option<u64>, output: Option<u64>, valid: bool) -
                 "choices": [{"message": {"role": "assistant", "content": if valid {
                     r#"{"decision":"continue_observation","summary":"fixture observed"}"#
                 } else { "not decision JSON" }}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": input, "completion_tokens": output, "total_tokens": 999}
+                "usage": {
+                    "prompt_tokens": input, "completion_tokens": output, "total_tokens": 999,
+                    "completion_tokens_details": {"reasoning_tokens": 1}
+                }
             })
             .to_string(),
         )),
@@ -372,6 +375,8 @@ fn mixed_budget_run() -> (TestDirectory, ReadOnlyLoopController) {
         10
     );
     let store = ModelCallStore::open(directory.model_calls()).unwrap();
+    assert_eq!(store.read_all().unwrap()[0].reasoning_tokens, Some(1));
+    assert_eq!(store.read_failures().unwrap()[0].reasoning_tokens, Some(1));
     assert_eq!(
         store.read_all().unwrap()[0].reported_total_tokens,
         Some(999)
