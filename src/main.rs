@@ -39,6 +39,7 @@ mod model_coverage_cli;
 mod model_usage_cli;
 mod profile_cli;
 mod provider_cli;
+mod provider_credential_check_cli;
 mod provider_markdown_cli;
 mod provider_readonly_cli;
 mod recovery_inspect_cli;
@@ -48,6 +49,9 @@ fn main() {
     if let Err(error) = run(env::args().skip(1)) {
         if error.is::<recovery_inspect_cli::FindingsReported>() {
             process::exit(2);
+        }
+        if error.is::<provider_credential_check_cli::CredentialCheckFailed>() {
+            process::exit(1);
         }
         eprintln!("steerbox: {error}");
         eprintln!();
@@ -119,6 +123,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         }
         (Some("config"), Some("profiles")) => profile_cli::profiles(args)?,
         (Some("config"), Some("token-limit")) => profile_cli::token_limit(args)?,
+        (Some("config"), Some("check-credential")) => {
+            provider_credential_check_cli::run(args)?;
+        }
         (Some("config"), Some("import-profile")) => {
             let invalid = "expected config import-profile <config.json> --template <template.json> --model <id>";
             let path = args.next().ok_or(invalid)?;
@@ -1451,6 +1458,7 @@ fn print_usage() {
     eprintln!("  steerbox setup <project_ref> [--template <config.json>] (alias for init)");
     eprintln!("  steerbox runtime init <project_ref>");
     eprintln!("  steerbox config validate <config.json>");
+    eprintln!("  steerbox config check-credential <config.json> <model_id>");
     eprintln!("  steerbox config token-limit <config.json> [--expect <unset|N> --set <N>]");
     eprintln!("  steerbox config profiles <config.json>");
     eprintln!("  steerbox tool list");

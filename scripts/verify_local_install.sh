@@ -225,6 +225,14 @@ cli config profiles "$import_config" | jq -e '
     length == 1 and .[0].model_id == "relay-chat" and .[0].credential_ref_configured == true
 ' >/dev/null || fail 'expected exactly one imported relay-chat profile'
 diff -qr -- "$tmp/import-before" "$import_runtime" || fail 'listing imported profiles changed the project'
+status=0
+result=$(cli config check-credential "$import_config" relay-chat 2>"$tmp/err") || status=$?
+[[ $status == 1 && ! -s $tmp/err && $result == '{"credential":"missing","network_used":false}' ]] || fail 'unexpected missing credential result'
+result=$(env -i HOME="$tmp/home" STEERBOX_EXAMPLE_RELAY_KEY=synthetic-only \
+    "$binary" config check-credential "$import_config" relay-chat 2>"$tmp/err")
+[[ ! -s $tmp/err && $result == '{"credential":"ready","network_used":false}' ]] || fail 'unexpected synthetic credential result'
+diff -qr -- "$tmp/import-before" "$import_runtime" || fail 'checking credentials changed the project'
+printf 'credential_check=passed input=synthetic network_used=false\n'
 result=$(cli loop preflight-markdown "$import_config" "$import_project" goal-import loop-import task-import \
     relay-chat "Add a heading" "The synthetic README.md is empty." \
     --workspace "$tmp/workspace" --path README.md)

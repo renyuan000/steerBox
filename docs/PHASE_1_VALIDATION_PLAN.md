@@ -1,5 +1,12 @@
 # Phase 1 Validation Plan
 
+## 2026-12-16 离线凭据诊断
+
+`config check-credential <config.json> <model_id>` 使用合成凭据分别检查 ready、missing、rejected 和 unavailable，
+并确认只有 ready 以 0 退出。子进程集成测试确认固定单行 JSON、失败无 stderr、不会连接本机监听端口、
+不会改动配置或运行目录；无效配置也返回不泄密的 unavailable。安装脚本在隔离环境检查缺失及合成凭据可解析，
+并确认运行目录不变。该检查不访问中转站，不验证远端认证或真实调用；provider CLI 的 env 凭据解析仍需显式授权参数。
+
 ## 2026-12-16 真实中转认证失败记录
 
 对合成 `/tmp/steerbox-live-acceptance-20261216/README.md` 的单文件追加执行，离线
