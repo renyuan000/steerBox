@@ -35,6 +35,7 @@ pub mod recovery_input;
 pub mod recovery_inspector;
 pub mod recovery_rebuild;
 pub mod redaction;
+pub mod reflection_summary;
 pub mod reported_token_budget;
 pub mod resolved_prompt;
 mod responses_wire;

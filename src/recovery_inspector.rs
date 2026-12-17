@@ -166,6 +166,10 @@ fn empty_report(compare_state: bool) -> RecoveryInspectionReport {
 }
 
 pub(crate) fn sealed_events(file: &mut File) -> Option<Vec<EventEnvelope>> {
+    sealed_events_allow_empty(file).filter(|events| !events.is_empty())
+}
+
+pub(crate) fn sealed_events_allow_empty(file: &mut File) -> Option<Vec<EventEnvelope>> {
     let limits = InspectLimits::default();
     let input = read_open_file(file, limits.events_bytes, |_| {});
     if input.status != "complete" {
@@ -173,7 +177,7 @@ pub(crate) fn sealed_events(file: &mut File) -> Option<Vec<EventEnvelope>> {
     }
     let mut report = empty_report(false);
     let events = scan_events(&input.bytes, true, limits, &mut report);
-    (report.events.status == "complete" && !events.is_empty()).then_some(events)
+    (report.events.status == "complete").then_some(events)
 }
 
 pub(crate) fn bounded_state(path: &Path) -> Result<Option<Vec<u8>>, &'static str> {

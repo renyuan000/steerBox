@@ -291,7 +291,7 @@ Memory 最小实现：
 - [x] 实现 `plan_execute_loop` 的最小阶段状态（显式 `Planning -> Executing -> Verifying -> Completed` 生命周期；活动阶段可失败，阶段推进先通过审计再更新 controller 内存状态；不执行计划内容、不自动重规划、不代表持久恢复）
 - [ ] 支持统一的 step start / complete / fail（`LoopStep` 领域对象已有 complete/fail 终态方法；model step 有 start/complete/fail 事件，observation 已补进度/审计错误的运行终态封口，不以 step_failed 覆盖已尝试记录的完成事件；审计不可写时仅保证进程内封口，不代表持久恢复；plan_execute 的统一接线仍待完成）
 - [ ] 支持 stop condition（controller 已提供显式评估 API：识别 loop 终态、策略审批标记、step/tool/model-call 预算耗尽及 no-progress，并为连续相同条件去重写入 metadata-only 事件；bounded `run_resolved_model_loop` 已在完成、typed 停止错误及迭代预算出口调用该 API，审计成功时保留原决策/错误。预算停止关联实际 step/pack，零次迭代及较低 caller 上限有审计；pause→resume 清除旧暂停去重标记。R02 已保留原停止错误、审计错误和只读 Provider 收尾错误。仍未统一接入所有执行入口，也未自动迁移所有 loop 状态；human-required/side-effect-uncertain、审计失败后的安全恢复与整体 stop 闭环仍待完成）
-- [ ] 支持失败后 reflection summary
+- [ ] 支持失败后 reflection summary（`reflection_summary` 提供 metadata-only builder 和只读 CLI 查询 `execution reflection <config.json> <goal_id> <loop_run_id> <task_run_id>`，按完整 EventLog 连续序号回链失败/验证事件并校验初始 Attempt 身份；验证阶段失败同时进入两类引用，fallback/recovery/upgrade/draft-switch 转换在无完整持久 lineage 时 fail-closed。查询不创建/修复日志，缺失或不完整日志固定报错；尚未由失败运行自动调用或持久化，也不推断终止原因，故正式验收仍未完成）
 - [x] 实现 LoopBudget 与 NoProgressTracker 的领域级停止规则
 - [x] 实现 `UserCommandInbox` 持久化、command_id 幂等和按 loop 的 pending 读取；LoopController 已在安全边界应用 `pause` / `resume` / `cancel`，`takeover` 和 side-effect 不确定分支仍待完成
 - [x] 增加注入式完整行 `CommandPoller`，并提供 poll → validate → submit → 下一安全边界 apply 的 controller API；真实 OS stdin、后台 polling 和 takeover 仍待完成

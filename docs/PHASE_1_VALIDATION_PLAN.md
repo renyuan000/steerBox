@@ -1,5 +1,22 @@
 # Phase 1 Validation Plan
 
+## 2026-12-17 Reflection 摘要只读查询
+
+```sh
+cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test reflection_summary -- --test-threads=1
+cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --test reflection_query_paths -- --test-threads=1
+cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --lib recovery_inspector::tests
+cargo clippy --locked --offline --target-dir /tmp/steerbox-phase1-20261217 -j 2 --all-targets -- -D warnings
+cargo fmt --all -- --check
+git diff --check
+git diff --cached --check
+```
+
+摘要专项 21 项、路径专项 11 项、共享读取器专项 3 项通过，全目标严格 Clippy、fmt 与 diff 检查通过。
+本单元未重跑全量测试。CLI 仅从完整、受限 EventLog 生成固定 metadata 摘要；缺失或不完整历史报固定错误，
+不创建日志，不回显失败正文或路径。有效空历史/未知目标与已知但未失败目标分别返回
+`execution_not_found` 和 `no_failure_summary`。摘要仍由调用者手动查询，自动生成、持久化和完整 Attempt lineage 未验收。
+
 ## 2026-12-17 源码发布状态投影
 
 ```sh

@@ -90,6 +90,7 @@
 - StateStore 以 loop＋step 双身份投影步骤，不同运行的同名 `step-1` 不再冲突；查询接口为 `step(loop_run_id, step_id)`。投影 JSON 的 `steps` 改为嵌套布局，旧非空扁平投影须由宿主从原 EventLog 重建，不自动迁移或重新执行任务，见 [步骤投影边界](./docs/LOOP_SCOPED_STEP_PROJECTION_CONTRACT.md)。
 - 候选记忆已有 JSONL metadata 持久化、`read_catalog()` 和 controller project/goal/task 范围检索；requested/filtered/used 事件不包含摘要正文，used 仅表示返回候选 metadata。尚不注入 prompt、提升为 active memory、授予权限或形成 Wiki/EvidencePack 完整链
 - 历史查询支持 metadata-only `execution list/show/page`，分页是读取全量事件后的 detached snapshot，不是流式读取或 live cursor；CLI 生命周期输出仅在真实完成时报告 loop completed
+- `execution reflection <config.json> <goal_id> <loop_run_id> <task_run_id>` 从有界完整日志查询固定 metadata 失败摘要；结果状态为 `summary`、`no_failure_summary` 或 `execution_not_found`。缺失/损坏历史会固定报错且不创建日志，不自动生成或保存反思记录
 - 执行策略已有可验证的库 API 切片：按显式任务特征选择策略，记录选择/调整事件，将倍率分配限制在既有授权预算内，并在需审批时拒绝动作；调整不清零消耗或重复动作历史。验证频率与协作/专业领域策略目前只是需求元数据，不代表自动验证、多 agent 编排或专业操作已执行
 - 用户中途接入后台任务已有设计契约，但没有常驻后台 worker 或可连接它的交互控制面；见 [Human Steering Modes](./docs/HUMAN_STEERING_MODES.md) 与 [Control Plane Discussion](./docs/CONTROL_PLANE_DISCUSSION.md)
 
@@ -123,6 +124,7 @@ cargo run -- loop readonly /temp/steerbox/demo-project/config.json demo-project 
 cargo run -- loop fixture /temp/steerbox/demo-project/config.json demo-project goal-1 loop-2 task-run-2 local-fixture complete_loop 'repository inspected' 'fixture complete'
 cargo run -- execution list /temp/steerbox/demo-project/config.json
 cargo run -- execution show /temp/steerbox/demo-project/config.json loop-1
+cargo run -- execution reflection /temp/steerbox/demo-project/config.json goal-1 loop-1 task-run-1
 cargo run -- execution page /temp/steerbox/demo-project/config.json loop-1 0 10
 ```
 

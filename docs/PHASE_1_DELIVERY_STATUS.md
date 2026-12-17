@@ -1,5 +1,19 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-17 失败反思摘要 builder
+
+新增公开 `reflection_summary` 模块，从调用方提供的完整 EventLog 快照生成 metadata-only 失败摘要，
+仅保存 project/goal/loop/task/attempt 身份、终态序号、失败与验证事件序号及固定摘要码，不复制错误正文或原始事件 ID。
+builder 校验全日志序号连续、作用域事件身份、唯一 running `loop_started`、同一初始 Attempt 和唯一失败终态；
+验证阶段 `model_action_failed` 同时列为失败与验证证据。fallback、recovery、effect upgrade 与 Markdown draft switch
+在当前缺少可验证持久 Attempt lineage 时明确拒绝。终止原因保持 `Unknown`，不将同一 Attempt 中的任一操作失败推断为 loop 终止原因。
+独立审核修正验证失败引用遗漏与未识别 Attempt 转换；CLI
+`steerbox execution reflection <config.json> <goal_id> <loop_run_id> <task_run_id>`
+使用受限、无创建的配置与日志读取器，缺失/不完整日志固定报错，不输出正文或路径。
+21 项 `reflection_summary` 专项测试通过，覆盖 builder 与 CLI。有效空日志和未知目标返回 `execution_not_found`，
+已知未失败目标返回 `no_failure_summary`，避免用一个 `null` 混淆状态。失败运行尚未自动生成或持久化摘要，
+因此 P6 reflection summary 正式验收仍未完成；不能把手动查询入口等同自动 reflection 生命周期。
+
 ## 2026-12-17 源码发布后的状态投影
 
 `dev apply-source` 与共享发布路径的 `apply-source-set` 在运行写锁内，执行后从 EventLog 重建并持久化 StateStore。

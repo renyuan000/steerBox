@@ -41,6 +41,11 @@ one Portfolio
 - 从事件重建只读 BoardProjection
 - `ToolUseErrorEvent -> LessonCandidate -> verified local recipe` 的候选链，但不自动提升全局 policy
 
+失败反思查询必须读取完整且有界的本地 EventLog，不得创建、修复或续写日志；只输出固定摘要码、
+作用域身份及事件序号引用，不复制错误正文或原始事件 ID。当前仅支持可验证的初始 Attempt；
+未建立完整持久 Attempt lineage 的 fallback/recovery 转换必须拒绝摘要。未结构化记录的终止原因保持 Unknown。
+只读 CLI 查询不代表失败时自动生成或持久化 reflection。
+
 明确不实现：
 
 - 真实多项目并行调度

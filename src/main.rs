@@ -315,6 +315,19 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| format!("execution not found: {loop_run_id}"))?;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
         }
+        (Some("execution"), Some("reflection")) => {
+            let args: Vec<_> = args.collect();
+            let [path, goal_id, loop_id, task_id] = args.as_slice() else {
+                return Err("invalid execution reflection arguments".into());
+            };
+            let summary = steerbox::reflection_summary::query_failure_reflection_summary(
+                std::path::Path::new(path),
+                goal_id,
+                loop_id,
+                task_id,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
         (Some("execution"), Some("summary")) => {
             let path = args.next().ok_or("missing config path")?;
             let loop_run_id = args.next().ok_or("missing loop_run_id")?;
@@ -1567,6 +1580,9 @@ fn print_usage() {
     eprintln!("  steerbox execution list <config.json>");
     eprintln!("  steerbox execution show <config.json> <loop_run_id>");
     eprintln!("  steerbox execution summary <config.json> <loop_run_id> <task_run_id>");
+    eprintln!(
+        "  steerbox execution reflection <config.json> <goal_id> <loop_run_id> <task_run_id>"
+    );
     eprintln!("  steerbox execution verify-markdown <config.json> <loop_run_id> <task_run_id> <absolute-workspace> <relative-path>");
     eprintln!("  steerbox execution diagnose-markdown <same arguments as verify-markdown>");
     eprintln!("  steerbox agent status <config.json> <heartbeat_timeout_ms>");
