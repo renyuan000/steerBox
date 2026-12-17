@@ -69,6 +69,7 @@ fn success(stage: &str, output: Output) -> Value {
 }
 
 struct Fixture {
+    installed: Option<PathBuf>,
     project: tempfile::TempDir,
     workspace: tempfile::TempDir,
     private: tempfile::TempDir,
@@ -77,6 +78,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let installed = std::env::var_os("STEERBOX_TEST_INSTALLED_BIN").map(PathBuf::from);
+        if let Some(path) = &installed {
+            assert!(path.is_absolute(), "installed binary must be absolute");
+            let meta = fs::symlink_metadata(path).expect("installed binary missing");
+            assert!(meta.is_file() && meta.mode() & 0o111 != 0);
+        }
         fs::create_dir_all("/temp/steerbox").unwrap();
         let project = tempfile::Builder::new()
             .prefix("empty-sum-model-")
@@ -93,6 +100,7 @@ impl Fixture {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         }
         Self {
+            installed,
             project,
             workspace,
             private: tempfile::tempdir().unwrap(),
@@ -101,7 +109,11 @@ impl Fixture {
     }
 
     fn command(&self, subcommand: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+        let mut command = Command::new(
+            self.installed
+                .as_deref()
+                .unwrap_or(Path::new(env!("CARGO_BIN_EXE_steerbox"))),
+        );
         command
             .env_clear()
             .current_dir(self.project.path())
@@ -145,6 +157,17 @@ impl Fixture {
                 self.turn.set(turn + 1);
                 let content = match turn {
                     0 => json!({
+                        "decision":"continue_observation", "summary":"Locate sum",
+                        "action":{
+                            "schema_version":1, "action_id":"locate-sum", "tool_id":"rg_fixed",
+                            "parameters":{"path":TARGET,"query":"pub fn sum","expected_sha256":digest(SOURCE)},
+                            "path_scope":{"root":self.root, "allowed_paths":[TARGET]},
+                            "verification":{"verifier_tool_id":"file_write_verification",
+                                "parameters":{"path":TARGET,"expected_sha256":digest(SOURCE)}}
+                        }
+                    })
+                    .to_string(),
+                    1 => json!({
                         "decision":"continue_observation", "summary":"Inspect sum",
                         "action":{
                             "schema_version":1, "action_id":"inspect-sum", "tool_id":"read_file",
@@ -155,7 +178,7 @@ impl Fixture {
                         }
                     })
                     .to_string(),
-                    1 => self.raw.to_owned(),
+                    2 => self.raw.to_owned(),
                     _ => panic!("unexpected extra provider request"),
                 };
                 Ok(TransportResponse::body(200, json!({
@@ -203,7 +226,7 @@ impl Fixture {
                     .iter()
                     .map(|(path, _)| (*path).to_owned())
                     .collect(),
-                max_iterations: 2,
+                max_iterations: 3,
             },
             "openai-compatible",
             manifest.iter().map(|(_, text)| digest(text)).collect(),
@@ -224,8 +247,8 @@ impl Fixture {
                 StreamReporter::new(Vec::new()),
             )
             .unwrap();
-        assert_eq!(outcome.budget().model_calls_used, 2);
-        assert_eq!(outcome.budget().tool_calls_used, 2);
+        assert_eq!(outcome.budget().model_calls_used, 3);
+        assert_eq!(outcome.budget().tool_calls_used, 4);
         assert_eq!(snapshot(self.workspace.path()), original);
         assert!(ApprovalStore::inspect(config.approvals_path())
             .unwrap()
@@ -237,6 +260,20 @@ impl Fixture {
             .unwrap()
             .read_all()
             .unwrap();
+        let tools: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "tool_call_requested")
+            .map(|e| e.payload["tool_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                "rg_fixed",
+                "file_write_verification",
+                "read_file",
+                "file_write_verification"
+            ]
+        );
         let started = events
             .iter()
             .find(|event| {
@@ -911,6 +948,9 @@ fn model_fixed_and_comment_run_isolated_build_and_test_once() {
             4
         );
         eprintln!("model-source verdict={verdict} build_receipts=verified test_receipts=verified replays=refused");
+        if fixture.installed.is_some() {
+            println!("installed_model_source=verified proposal=synthetic verdict={verdict}");
+        }
     }
 }
 

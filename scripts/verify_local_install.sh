@@ -3,11 +3,16 @@ set -euo pipefail
 umask 077
 mode=${1-}
 calibrate=false
+model_source=false
+if [[ $# == 7 && $6 == --authorize-model-source && $7 == once ]]; then
+    model_source=true
+    set -- "${@:1:5}"
+fi
 if [[ $# == 5 && ( $mode == --committed || $mode == --release-package ) &&
       $2 == --authorize-build && $3 == once && $4 == --authorize-tests && $5 == once ]]; then
     calibrate=true
 elif [[ $# -gt 1 || ( $# -eq 1 && $mode != --committed && $mode != --release-package ) ]]; then
-    printf 'usage: %s [--committed | --release-package] [--authorize-build once --authorize-tests once]\n' "${0##*/}" >&2
+    printf 'usage: %s [--committed | --release-package] [--authorize-build once --authorize-tests once [--authorize-model-source once]]\n' "${0##*/}" >&2
     exit 2
 fi
 if [[ $mode == --release-package ]]; then
@@ -780,6 +785,20 @@ if [[ $calibrate == true ]]; then
     [[ $(grep -Fo 'installed_sum_delivery=passed billing=synthetic' "$sum_test_log" | wc -l) -eq 1 ]] ||
         fail 'expected exactly one installed sum delivery check'
     unset sum_manifest
+fi
+
+if [[ $model_source == true ]]; then
+    source_test=model_fixed_and_comment_run_isolated_build_and_test_once
+    source_log="$tmp/installed-model-source.out"
+    isolated_cargo test --offline --locked --jobs 2 --manifest-path "$repo/Cargo.toml" --test empty_sum_model_source_cli \
+        -- --exact "$source_test" --nocapture --test-threads=1 --color never --format pretty | tee "$source_log"
+    grep -Fxq 'running 1 test' "$source_log" || fail 'expected one model source test'
+    grep -Fq "test $source_test ..." "$source_log" || fail 'missing model source test'
+    grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$source_log" || fail 'model source test did not pass'
+    for verdict in passed failed; do
+        [[ $(grep -Fo "installed_model_source=verified proposal=synthetic verdict=$verdict" "$source_log" | wc -l) -eq 1 ]] ||
+            fail 'missing or duplicate installed model source verdict'
+    done
 fi
 
 if [[ $mode == --committed || $mode == --release-package ]]; then
