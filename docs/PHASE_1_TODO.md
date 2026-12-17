@@ -238,7 +238,7 @@ Memory 最小实现：
 - [x] 记录候选写入、检索三阶段、发布决策及项目接受事件。显式发布要求审核、策略和一次性审批，见 `tests/memory_store.rs`。
 - [x] 从可信存储快照复核项目接受证据（`21ff9b1`），保留候选原生命周期。
 - [ ] 将接受记录接入检索激活，验证跨存储一致性和失效处理。
-- [ ] 明确 Phase 1 不启用 vector index、graph index、global auto-promotion 或 cross-project implicit visibility
+- [x] 明确 Phase 1 不启用 vector index、graph index、global auto-promotion 或 cross-project implicit visibility（[Contracts §十三](PHASE_1_CONTRACTS.md) 与 [Memory Scope Contracts](MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md) 均明确列为非目标）
 - [ ] 定义 `EvidencePack`、`WikiPage`、`WikiRevision` 的 Phase 1 子集
 - [ ] 实现通过验证结果生成项目范围 `WikiPageCandidate`
 - [ ] 实现 wiki-first 查询、source citation、expiry 和 revalidation 事件
