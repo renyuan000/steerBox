@@ -12,12 +12,15 @@ use steerbox::provider_runner::{
 };
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
-use steerbox::stream_reporter::{ProgressEvent, ProgressSink, StreamReporter};
+use steerbox::stream_reporter::{
+    ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject, StreamReporter,
+};
 
 pub(crate) struct ProviderProgress<S, W> {
     inner: S,
     warnings: W,
     notified: bool,
+    observation_history: Option<std::path::PathBuf>,
 }
 
 impl<S, W> ProviderProgress<S, W> {
@@ -26,12 +29,27 @@ impl<S, W> ProviderProgress<S, W> {
             inner,
             warnings,
             notified: false,
+            observation_history: None,
+        }
+    }
+
+    fn observation(inner: S, warnings: W, events: &EventLog) -> Self {
+        Self {
+            observation_history: Some(events.path().to_owned()),
+            ..Self::new(inner, warnings)
         }
     }
 }
 
 impl<S: ProgressSink, W: std::io::Write> ProgressSink for ProviderProgress<S, W> {
     fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+        if event.subject == ProgressSubject::Loop && event.status == ProgressStatus::Started {
+            if let Some(path) = self.observation_history.take() {
+                // loop_started is durable; command checks and step accounting still follow.
+                // Only the closing projection determines CLI errors.
+                let _ = project_running_loop(&path, &event.subject_id);
+            }
+        }
         self.inner.report(event)
     }
 
@@ -49,6 +67,16 @@ impl<S: ProgressSink, W: std::io::Write> ProgressSink for ProviderProgress<S, W>
 
 const INVALID: &str = "invalid provider options; use [--credential-source env] [--recover-once --total-timeout-ms <1..120000> | --fallback-model <id> [--fallback-model <id>] [--total-timeout-ms <1..120000>]]; no inline credentials";
 const MAX_TIMEOUT_MS: u64 = 120_000;
+
+fn project_running_loop(path: &std::path::Path, loop_id: &str) -> Result<(), Box<dyn Error>> {
+    let history = EventLog::read_existing(path)?;
+    let state = StateStore::rebuild(&history)?;
+    if state.loop_run(loop_id).map(|run| run.status) == Some(steerbox::domain::LoopStatus::Running)
+    {
+        state.persist(path.with_file_name("state.json"))?;
+    }
+    Ok(())
+}
 
 enum Mode {
     Single,
@@ -178,7 +206,11 @@ pub fn preflight(args: impl Iterator<Item = String>) -> Result<String, Box<dyn E
 
 pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>> {
     run_with(args, |prepared, credentials, events, calls| {
-        let sink = ProviderProgress::new(StreamReporter::new(std::io::stdout()), std::io::stderr());
+        let sink = ProviderProgress::observation(
+            StreamReporter::new(std::io::stdout()),
+            std::io::stderr(),
+            &events,
+        );
         match prepared {
             Prepared::Single(run) => run.run_with_resolver(credentials, events, calls, sink),
             Prepared::Recovering(run) => run.run_with_resolver(credentials, events, calls, sink),
@@ -709,6 +741,222 @@ mod tests {
             assert_eq!(sends.get(), 0);
             assert_eq!(fs::read(fixture.config.events_path()).unwrap(), before);
             assert_eq!(fixture.calls().read_all().unwrap().len(), 1);
+        }
+    }
+
+    fn projected_observation(
+        fixture: &Fixture,
+        transport: impl ProviderTransport,
+    ) -> Result<String, Box<dyn Error>> {
+        run_with(fixture.args(false), |prepared, _, events, calls| {
+            let Prepared::Single(run) = prepared else {
+                panic!("expected single observation");
+            };
+            let sink =
+                ProviderProgress::observation(StreamReporter::new(Vec::new()), vec![], &events);
+            run.run_with_transport(transport, events, calls, sink)
+        })
+    }
+
+    #[test]
+    fn observation_is_running_during_send_and_completed_after_response() {
+        use steerbox::domain::{LoopStatus, LoopStepStatus};
+
+        struct WaitingTransport(std::path::PathBuf);
+
+        impl ProviderTransport for WaitingTransport {
+            fn send(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+                _: Duration,
+                _: bool,
+            ) -> Result<TransportResponse, TransportError> {
+                let path = self.0.clone();
+                // Hold the response until an independent reader has loaded the on-disk state.
+                let running = std::thread::spawn(move || StateStore::load(path))
+                    .join()
+                    .unwrap()
+                    .expect("state must be visible before the first response");
+                let active = running.loop_run("loop").unwrap();
+                assert_eq!(active.status, LoopStatus::Running);
+                assert!(active.current_step_id.is_none());
+                assert!(running.step("loop", "step-1").is_none());
+                answer(PROTOCOLS[0], "complete_loop")
+            }
+        }
+
+        let fixture = Fixture::new(PROTOCOLS[0]);
+        let transport = WaitingTransport(fixture.config.state_path());
+        projected_observation(&fixture, transport).unwrap();
+        let final_state = StateStore::load(fixture.config.state_path()).unwrap();
+        assert_eq!(final_state, StateStore::rebuild(&fixture.events()).unwrap());
+        assert_eq!(
+            final_state.loop_run("loop").unwrap().status,
+            LoopStatus::Completed
+        );
+        assert_eq!(
+            final_state.step("loop", "step-1").unwrap().status,
+            LoopStepStatus::Completed
+        );
+    }
+
+    #[test]
+    fn cancel_after_running_projection_stops_before_step_and_send() {
+        use steerbox::domain::LoopStatus;
+        use steerbox::user_command_inbox::{
+            CommandKind, CommandStatus, UserCommand, UserCommandInbox,
+        };
+
+        struct CancelBeforeSend {
+            state: std::path::PathBuf,
+            inbox: UserCommandInbox,
+        }
+
+        impl ProgressSink for CancelBeforeSend {
+            fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+                // The last start callback precedes the final command check.
+                if event.subject == ProgressSubject::Model
+                    && event.status == ProgressStatus::Started
+                {
+                    let state = StateStore::load(&self.state).unwrap();
+                    assert_eq!(state.loop_run("loop").unwrap().status, LoopStatus::Running);
+                    assert!(state.step("loop", "step-1").is_none());
+                    let cancel = UserCommand::new(
+                        "cancel",
+                        "fixture-user",
+                        "project",
+                        "goal",
+                        "task",
+                        "loop",
+                        CommandKind::Cancel,
+                        "cancel",
+                        serde_json::json!({}),
+                    )
+                    .unwrap();
+                    self.inbox.submit(cancel).unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let fixture = Fixture::new(PROTOCOLS[0]);
+        let (transport, sends) = Transport::new(vec![]);
+        let error = run_with(fixture.args(false), |prepared, _, events, calls| {
+            let Prepared::Single(run) = prepared else {
+                panic!("expected single observation");
+            };
+            let cancel = CancelBeforeSend {
+                state: fixture.config.state_path(),
+                inbox: UserCommandInbox::open(fixture.config.commands_path()),
+            };
+            let sink = ProviderProgress::observation(cancel, vec![], &events);
+            run.run_with_transport(transport, events, calls, sink)
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ProviderRunError>(),
+            Some(ProviderRunError::Cancelled)
+        ));
+        let inbox = UserCommandInbox::open(fixture.config.commands_path());
+        assert_eq!(
+            inbox.latest("cancel").unwrap().status,
+            CommandStatus::Applied
+        );
+        assert_eq!(sends.get(), 0);
+        assert!(fixture.calls().read_all().unwrap().is_empty());
+        assert!(fixture.calls().read_failures().unwrap().is_empty());
+        let events = fixture.events();
+        assert!(!events.iter().any(|event| matches!(
+            event.event_type.as_str(),
+            "step_started" | "model_call_started" | "model_call_failed"
+        )));
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        assert_eq!(state, StateStore::rebuild(&events).unwrap());
+        assert_eq!(
+            state.loop_run("loop").unwrap().status,
+            LoopStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn closing_projection_repairs_a_transient_start_failure() {
+        struct RecoveringPath(std::path::PathBuf);
+
+        impl ProviderTransport for RecoveringPath {
+            fn send(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+                _: Duration,
+                _: bool,
+            ) -> Result<TransportResponse, TransportError> {
+                fs::rename(&self.0, self.0.with_extension("obstruction")).unwrap();
+                answer(PROTOCOLS[0], "complete_loop")
+            }
+        }
+
+        let fixture = Fixture::new(PROTOCOLS[0]);
+        let path = fixture.config.state_path();
+        fs::create_dir(&path).unwrap();
+        projected_observation(&fixture, RecoveringPath(path.clone())).unwrap();
+        assert_eq!(fixture.calls().read_all().unwrap().len(), 1);
+        assert!(fixture.calls().read_failures().unwrap().is_empty());
+        assert_eq!(
+            StateStore::load(path).unwrap(),
+            StateStore::rebuild(&fixture.events()).unwrap()
+        );
+    }
+
+    #[test]
+    fn unavailable_initial_projection_does_not_change_provider_accounting() {
+        use steerbox::state_store::StateStoreError;
+
+        for timeout in [false, true] {
+            let fixture = Fixture::new(PROTOCOLS[0]);
+            fs::create_dir(fixture.config.state_path()).unwrap();
+            let reply = if timeout {
+                Err(TransportError::Timeout)
+            } else {
+                answer(fixture.protocol, "complete_loop")
+            };
+            let (transport, sends) = Transport::new(vec![reply]);
+            let error = projected_observation(&fixture, transport).unwrap_err();
+            assert_eq!(sends.get(), 1);
+            let failures = fixture.calls().read_failures().unwrap();
+            assert_eq!(failures.len(), usize::from(timeout));
+            assert_eq!(
+                fixture.calls().read_all().unwrap().len(),
+                usize::from(!timeout)
+            );
+            if timeout {
+                assert_eq!(failures[0].failure_class, "timeout");
+                let both = error
+                    .downcast_ref::<ExecutionAndProjectionFailed>()
+                    .unwrap();
+                assert_eq!(both.projection().0, "state persist");
+                assert!(matches!(
+                    both.original(),
+                    ProviderRunError::Controller(LoopControllerError::ModelAdapter(
+                        ModelAdapterError::Provider {
+                            class: ProviderErrorClass::Timeout
+                        }
+                    ))
+                ));
+            } else {
+                assert!(error.is::<StateStoreError>());
+            }
+            let events = fixture.events();
+            let kinds: Vec<_> = events.iter().map(|e| e.event_type.as_str()).collect();
+            assert!(kinds.contains(&"loop_started"));
+            assert!(kinds.contains(&"step_started"));
+            assert!(kinds.contains(&"model_call_started"));
+            assert!(!kinds.contains(&"model_recovery_planned"));
+            assert_eq!(kinds.contains(&"model_call_failed"), timeout);
+            assert_eq!(kinds.contains(&"loop_completed"), !timeout);
+            StateStore::rebuild(&events).unwrap();
         }
     }
 

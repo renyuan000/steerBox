@@ -125,46 +125,10 @@ impl EventLog {
             }
         };
         let mut owners = std::collections::HashMap::new();
-        let next_sequence = {
-            let mut reader = BufReader::new(file);
-            let mut last_sequence = 0;
-            let mut line_number = 0;
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if reader
-                    .read_line(&mut line)
-                    .map_err(|error| event_io_error("history read", error))?
-                    == 0
-                {
-                    break;
-                }
-                line_number += 1;
-                // A complete JSON value without its newline is not a sealed
-                // record: appending would concatenate the next event onto it.
-                // Refuse to open for append, preserving all recovery evidence.
-                if !line.ends_with('\n') {
-                    return Err(EventLogError::UnterminatedRecord { line: line_number });
-                }
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let event = serde_json::from_str::<EventEnvelope>(&line).map_err(|source| {
-                    EventLogError::InvalidEvent {
-                        line: line_number,
-                        source,
-                    }
-                })?;
-                visit(&event);
-                owners.insert(event.event_id, event.loop_run_id);
-                if let Some(sequence) = event.sequence_no {
-                    last_sequence = last_sequence.max(sequence);
-                }
-            }
-            last_sequence
-                .checked_add(1)
-                .ok_or(EventLogError::SequenceOverflow)?
-        };
+        let next_sequence = Self::scan_records(file, |event| {
+            visit(&event);
+            owners.insert(event.event_id, event.loop_run_id);
+        })?;
         Ok(Self {
             path,
             owners,
@@ -172,6 +136,61 @@ impl EventLog {
             uncertain_append: false,
             writer: None,
         })
+    }
+
+    /// Read sealed records once, without creating a missing log or its parent.
+    pub fn read_existing(path: impl AsRef<Path>) -> Result<Vec<EventEnvelope>, EventLogError> {
+        let file = AuditParent::open(path.as_ref(), false)?
+            .map(|parent| parent.open_read())
+            .transpose()?
+            .flatten()
+            .ok_or_else(|| event_io_error("history open", io::ErrorKind::NotFound.into()))?;
+        let mut events = Vec::new();
+        Self::scan_records(file, |event| events.push(event))?;
+        Ok(events)
+    }
+
+    fn scan_records(
+        file: File,
+        mut visit: impl FnMut(EventEnvelope),
+    ) -> Result<u64, EventLogError> {
+        let mut reader = BufReader::new(file);
+        let mut last_sequence = 0;
+        let mut line_number = 0;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader
+                .read_line(&mut line)
+                .map_err(|error| event_io_error("history read", error))?
+                == 0
+            {
+                break;
+            }
+            line_number += 1;
+            // A complete JSON value without its newline is not a sealed
+            // record: appending would concatenate the next event onto it.
+            // Refuse to open for append, preserving all recovery evidence.
+            if !line.ends_with('\n') {
+                return Err(EventLogError::UnterminatedRecord { line: line_number });
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let event = serde_json::from_str::<EventEnvelope>(&line).map_err(|source| {
+                EventLogError::InvalidEvent {
+                    line: line_number,
+                    source,
+                }
+            })?;
+            if let Some(sequence) = event.sequence_no {
+                last_sequence = last_sequence.max(sequence);
+            }
+            visit(event);
+        }
+        last_sequence
+            .checked_add(1)
+            .ok_or(EventLogError::SequenceOverflow)
     }
 
     /// Called under the approval ledger lock. Recover the sequence even if a
@@ -398,6 +417,32 @@ mod tests {
             serde_json::json!({}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn existing_history_requires_a_sealed_log_and_never_initializes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let path = parent.join("events.jsonl");
+        assert!(EventLog::read_existing(&path).is_err());
+        assert!(!parent.exists());
+        fs::create_dir(&parent).unwrap();
+        assert!(EventLog::read_existing(&path).is_err());
+        assert!(!path.exists());
+        let bytes = serde_json::to_vec(&event()).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            EventLog::read_existing(&path),
+            Err(EventLogError::UnterminatedRecord { line: 1 })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let mut sealed = bytes;
+        sealed.push(b'\n');
+        fs::write(&path, &sealed).unwrap();
+        let history = EventLog::read_existing(&path).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].event_id, "event");
+        assert_eq!(fs::read(&path).unwrap(), sealed);
     }
 
     #[test]
