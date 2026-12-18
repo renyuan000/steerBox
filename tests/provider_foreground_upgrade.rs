@@ -164,6 +164,72 @@ impl Harness {
             LoopStatus::Completed
         );
     }
+
+    fn assert_host_rejection(&self, sends: usize, status: &str, signal: &str, reason: &str) {
+        assert_eq!(self.transport.bodies.borrow().len(), sends);
+        let calls = self.calls.read_all().unwrap();
+        assert_eq!(calls.len(), sends);
+        let events = self.events().read_all().unwrap();
+        let mut host = events.iter().filter(|event| {
+            event.event_type == "model_quality_assessed"
+                && event.payload["evidence_kind"] == "host_quality"
+        });
+        if sends == 2 {
+            let first = host.next().unwrap();
+            assert_eq!(
+                first.payload["route_decision_id"],
+                calls[0].route_decision_id
+            );
+            assert_eq!(first.payload["status"], "needs_upgrade");
+            assert_eq!(first.payload["signal"], "low_quality");
+        }
+        let rejected = host.next().unwrap();
+        assert!(host.next().is_none());
+        let route = calls[sends - 1].route_decision_id.as_str();
+        assert_eq!(rejected.payload["route_decision_id"], route);
+        assert_eq!(rejected.payload["status"], status);
+        assert_eq!(rejected.payload["signal"], signal);
+        assert!(rejected.payload.get("measurements").is_none());
+
+        let mut stops = events
+            .iter()
+            .filter(|event| event.event_type == "model_adaptation_stopped");
+        let stop = stops.next().unwrap();
+        assert!(stops.next().is_none());
+        assert_eq!(
+            stop.payload,
+            json!({
+                "route_decision_id": route,
+                "step_id": if sends == 1 { "step-1" } else { "step-1:upgrade:1" },
+                "action": "stop",
+                "reason": reason,
+                "status": status,
+                "signal": signal,
+            })
+        );
+        let failed = events
+            .iter()
+            .find(|event| event.event_type == "loop_failed")
+            .unwrap();
+        let stopped_at = stop.sequence_no.unwrap();
+        assert!(rejected.sequence_no.unwrap() < stopped_at);
+        assert!(stopped_at < failed.sequence_no.unwrap());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "model_effect_upgraded")
+                .count(),
+            sends - 1
+        );
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "loop_completed"));
+        let state = StateStore::rebuild(&events).unwrap();
+        assert_eq!(
+            state.loop_run("loop-upgrade").unwrap().status,
+            LoopStatus::Failed
+        );
+    }
 }
 
 fn accepted(_: &ModelResponse) -> QualityObservation {
@@ -449,26 +515,54 @@ fn child_low_quality_or_missing_evidence_never_causes_a_third_call() {
         });
         assert!(result.is_err());
         assert_eq!(evaluations, 2);
-        assert_eq!(harness.transport.bodies.borrow().len(), 2);
-        assert_eq!(harness.calls.read_all().unwrap().len(), 2);
-        harness.assert_no_completed_loop();
+        let (status, signal) = if missing_evidence {
+            ("failed", "insufficient_evidence")
+        } else {
+            ("needs_upgrade", "low_quality")
+        };
+        harness.assert_host_rejection(2, status, signal, "upgrade_exhausted");
     }
 }
 
 #[test]
 fn security_or_missing_host_evidence_does_not_upgrade() {
-    for observation in [
-        QualityObservation::default(),
-        QualityObservation {
-            security_boundary: true,
-            low_quality: true,
-            ..QualityObservation::default()
-        },
+    for (observation, status, signal, reason) in [
+        (
+            QualityObservation::default(),
+            "failed",
+            "insufficient_evidence",
+            "quality_status_not_upgradeable",
+        ),
+        (
+            QualityObservation {
+                security_boundary: true,
+                low_quality: true,
+                ..QualityObservation::default()
+            },
+            "blocked",
+            "security_boundary",
+            "upgrade_observation_not_authorized",
+        ),
+        (
+            QualityObservation {
+                accepted: true,
+                verification_passed: true,
+                ..QualityObservation::default()
+            },
+            "failed",
+            "insufficient_evidence",
+            "upgrade_observation_not_authorized",
+        ),
     ] {
         let harness = Harness::new(vec![response("complete_loop", true)]);
-        assert!(harness.run(&config(), |_| observation).is_err());
-        assert_eq!(harness.transport.bodies.borrow().len(), 1);
-        harness.assert_no_completed_loop();
+        let mut evaluations = 0;
+        let result = harness.run(&config(), |_| {
+            evaluations += 1;
+            observation
+        });
+        assert!(result.is_err());
+        assert_eq!(evaluations, 1);
+        harness.assert_host_rejection(1, status, signal, reason);
     }
 }
 
