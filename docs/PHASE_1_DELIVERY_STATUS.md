@@ -1,5 +1,15 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-18 安装版 Markdown 追加回环验收增量
+
+工作树模式的 `bash scripts/verify_local_install.sh` 退出码为 0，输出
+`local_install=passed`。独立安装的 CLI 在回环 HTTP 服务停止后，对 OpenAI-compatible Chat、
+OpenAI Responses、Anthropic Messages 三种协议分别核验追加成功和写后缺链接失败；
+每种场景各恰好一次请求，合计 6 次安装版只读证据回查。追加成功核对完整 artifact，
+失败核对 `post_write_verification/missing_local_links`，且安装版查询前后项目工作区保持不变。
+这是合成 localhost 与工作树源码证据，不代表提交版、真实中转或收费 LLM 验收；
+P1–P4 联合验收仍未关闭。
+
 ## 2026-12-18 P13 发布后原版对照校准
 
 固定 `empty-sum-v1` 新增发布后原版反事实构建、测试审批和双侧回执核验。本轮以临时安装版执行一次获批校准，

@@ -1401,6 +1401,47 @@ fn check_http_append(protocol: &str, append: &str, expected_suffix: &str, succee
             assert!(!text.contains(marker), "unexpected audit echo: {marker}");
         }
     }
+
+    // The test has stopped its loopback server. The installed CLI only reads evidence.
+    if let Some(bin) = std::env::var_os("STEERBOX_TEST_INSTALLED_BIN") {
+        let workspace_before = snapshot(&fixture.workspace);
+        let status = if succeeds {
+            LoopStatus::Completed
+        } else {
+            LoopStatus::Failed
+        };
+        let installed = installed_history(&fixture, &bin, &calls, status);
+        assert_eq!(installed["verification_sequence"], sequence);
+        if succeeds {
+            assert_verified_artifact(installed, &events, 1);
+            let before = snapshot(&fixture.config.data_root);
+            let output = std::process::Command::new(&bin)
+                .env_clear()
+                .args(["execution", "verify-markdown"])
+                .arg(fixture.config.config_path())
+                .args(["loop", "task"])
+                .arg(&fixture.workspace)
+                .arg("README.md")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{protocol}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report, serde_json::to_value(artifact).unwrap());
+            assert_eq!(report["artifact_status"], "matches_checkpoint");
+            assert_eq!(report["missing_local_links"], 0);
+            assert_eq!(snapshot(&fixture.config.data_root), before);
+            println!("installed_append_success=passed protocol={protocol} http=test_loopback");
+        } else {
+            let failure = &installed["failure"];
+            assert_eq!(failure["stage"], "post_write_verification");
+            assert_eq!(failure["reason"], "missing_local_links");
+            assert_eq!(failure["missing_local_links"], 2);
+            assert_eq!(failure["write_recorded"], true);
+            assert_eq!(failure["next_step"], "diagnose_markdown");
+            println!("installed_append_failure=passed protocol={protocol} http=test_loopback");
+        }
+        assert_eq!(snapshot(&fixture.workspace), workspace_before, "{protocol}");
+    }
 }
 
 #[test]

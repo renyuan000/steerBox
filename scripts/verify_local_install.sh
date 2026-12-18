@@ -822,6 +822,11 @@ check_installed_markdown real_http_cancel_during_first_request_preserves_usage_a
     installed_inflight_cancel 3
 check_installed_markdown real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_success \
     installed_post_write_failure 3
+# Append HTTP runs in the test; each marker requires an independent installed CLI evidence check.
+check_installed_markdown real_http_markdown_append_only_three_protocols_preserve_private_source \
+    installed_append_success 3
+check_installed_markdown real_http_markdown_append_only_broken_links_fail_after_write_without_retry \
+    installed_append_failure 3
 
 if [[ $mode == --release-package ]]; then
     printf 'release_package=passed sha=%s package_sha256=%s binary_sha256=%s template_sha256=%s published=false\n' \
