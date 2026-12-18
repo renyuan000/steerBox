@@ -1,5 +1,21 @@
 # Phase 1 Validation Plan
 
+## 2026-12-18 已接受项目记忆激活
+
+`91456b9` 在离线锁定依赖条件下验证：
+
+```bash
+cargo test --locked --offline -j 2 --lib --test memory_store --test memory --test memory_record_contracts --test working_memory --test event_log_paths --test event_log_recovery --test tool_policy --test loop_controller -- --test-threads=2 --quiet
+cargo clippy --locked --offline -j 2 --all-targets -- -D warnings
+cargo fmt --all -- --check
+git diff --check
+```
+
+库 310 项，8 个集成目标 191 项，共 501 项通过；Clippy、格式和差异检查通过。
+验证了删除来源后重审、未封口候选、已确认日志截断、持锁时坏尾行、跨运行序号、
+同项目撤销与外项目隔离、过期边界、工具变化、三库替换及审批非法转换。
+非全仓测试；未验收模型消费、实际效果或整机掉电恢复。
+
 ## 2026-12-18 安装版 Markdown 终态回查
 
 `bash scripts/verify_local_install.sh --committed` 从 `1ee2210` 归档安装程序、模板并运行同版测试。

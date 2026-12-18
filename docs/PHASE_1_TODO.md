@@ -232,14 +232,14 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 
 Memory 最小实现：
 
-- [x] 定义 `MemoryRecord`、`MemoryCandidate`、`MemoryPromotion` 的 Phase 1 子集（`MemoryRecord`/`MemoryPromotion` v1 序列化类型及局部 fail-closed 校验见 `src/memory_record.rs`、`tests/memory_record_contracts.rs`；来源事件解析、实际 promotion 实体化、检索激活和 lifecycle 投影仍未完成）
+- [x] 定义 `MemoryRecord`、`MemoryCandidate`、`MemoryPromotion` 的 Phase 1 子集（局部校验见 `src/memory_record.rs`、`tests/memory_record_contracts.rs`；项目版本 1 激活另见下文）
 - [x] 定义 `WorkingMemory` 与 project-scoped candidate 的可见性边界（当前运行仅投影步骤事件序号，项目候选独立按范围查询，不互转；见 `tests/working_memory.rs` 与 `MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md`。不代表完整内容记忆、PolicyGate 或跨进程恢复验收）
 - [x] 实现 candidate 的 provenance、confidence、lifecycle state 和 source event refs（MemoryCandidate 最小领域子集）
 - [x] 实现按 project / goal / task 的确定性 metadata retrieval（`MemoryCatalog` 稳定过滤/排序；controller 显式接口约束当前运行 scope，在安全边界后返回 metadata，记录 requested/filtered/used；used 仅表示 returned_metadata_only，不是模型使用、prompt 注入或授权，PolicyGate 接线仍待完成）
 - [x] 为 candidate 提供本地 JSONL metadata persistence（`MemoryStore` 在锁内校验并拒绝重复 ID，`read_catalog()` 复用 catalog insert，保留 lifecycle，错误按物理行报告；整份加载，不做 source-event 自动解析、promotion 或授权）
 - [x] 记录候选写入、检索三阶段、发布决策及项目接受事件。显式发布要求审核、策略和一次性审批，见 `tests/memory_store.rs`。
 - [x] 从可信存储快照复核项目接受证据（`21ff9b1`），保留候选原生命周期。
-- [ ] 将接受记录接入检索激活，验证跨存储一致性和失效处理。
+- [x] 将接受记录接入检索激活，验证跨存储一致性和失效处理（`91456b9`，可信宿主按 ID 检索项目版本 1；三库快照、撤销、时效和工具版本回归见 `tests/memory_store.rs` 与库单测。不是自动采用或跨库原子事务）。
 - [x] 明确 Phase 1 不启用 vector index、graph index、global auto-promotion 或 cross-project implicit visibility（[Contracts §十三](PHASE_1_CONTRACTS.md) 与 [Memory Scope Contracts](MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md) 均明确列为非目标）
 - [ ] 定义 `EvidencePack`、`WikiPage`、`WikiRevision` 的 Phase 1 子集
 - [ ] 实现通过验证结果生成项目范围 `WikiPageCandidate`

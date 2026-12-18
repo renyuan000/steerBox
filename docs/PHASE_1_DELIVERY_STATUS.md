@@ -1,5 +1,15 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-18 项目记忆激活与安装版证据（P3、P1–P4）
+
+`91456b9` 支持宿主显式记录已通过的独立验证、审核发布、激活及按 ID 检索。
+验证来源、候选指纹、项目、适用范围和有效期绑定；旧记录无新验证证明时只能重建历史。
+先复现跨运行旧句柄重复写入序号 6（预期 7），修复后通过回归。详见
+[记忆合同](MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md) 和 [验收记录](PHASE_1_VALIDATION_PLAN.md)。
+
+`1ee2210` 已通过归档离线安装与 12 次终态检查。当前真实中转离线检查仍返回
+`environment_missing`、`network_used=false`；未发送请求，P1–P4 联合验收仍未通过。
+
 ## 2026-12-18 运行内工作记忆可见性（P3）
 
 宿主可按当前运行查询最近 32 步的来源序号，项目候选仍单独查询。先复现合法 JSONL
@@ -733,7 +743,7 @@ steerbox recovery rebuild-state "$config" --apply
 | [用户取消](BOUNDED_READONLY_PROVIDER_CLI.md#查询与取消) | 只读循环、[单次观察和一次恢复](PROVIDER_OBSERVATION_CLI.md#取消纯观察任务)、[受限 Markdown 编辑](BOUNDED_MARKDOWN_EXECUTION_CLI.md#动作验证与结果)在安全边界处理排队命令 | HTTP 等待期间的即时响应、进程退出后的命令处理、跨文件崩溃一致性 |
 | [写入核对](RECOVERY_INPUT_CONTRACT.md#markdown-write-comparison) | `recovery compare-markdown` 用明确指定的工作区和文件核对写前哈希与预期哈希，结果始终保留 `resume_authorized: false` | 关联审批和副作用历史、跨进程续跑 |
 | 计划修订 | 宿主调用 `revise_plan_objective` 校验目标和计划版本，保留累计预算和原工作区范围。审计成功后进入新规划阶段。已解析请求引用旧目标时在发送前拒绝 | 从用户指令判断是否属于原任务、自动分流和重排、跨进程恢复计划 |
-| 项目记忆 | 显式发布校验候选指纹、审核、策略和一次性审批。宿主可用原目标、可信项目日志和审批记录通过 [reconstruct_project_memory](../src/memory_store/reconstruction.rs) 只读重建接受证据 | 跨存储一致快照、检索激活、Wiki 和配套验证 |
+| 项目记忆 | 显式审核、一次性审批、三库证据重建、项目版本 1 激活和当前策略约束下的元数据检索 | 新版本再验证、实际采用与效果、Wiki 和配套验证 |
 
 宿主使用 `begin_markdown_plan` 后，先进入 `Executing`，再调用
 `begin_markdown_verification(expected_content)` 进入验证阶段。原先直接调用
@@ -814,7 +824,7 @@ lib/bin build、fmt/diff 通过，独立只读质量复审无剩余阻断。
    既有 inbox/safe-boundary 测试不等于完整 OS 用户接口。
 5. 崩溃恢复：已有日志/私有恢复输入等基础；跨 store 对账、controller 跨进程 resume、
    fencing 与副作用安全恢复仍未交付。
-6. 记忆闭环：scoped retrieval 与候选审计已有；MemoryRecord/MemoryPromotion v1 schema 和局部校验已实现；promotion 实体化、WorkingMemory/Wiki 生命周期与 accepted-memory 检索激活仍待补。
+6. 记忆闭环：已有运行内步骤投影、候选审计、项目版本 1 显式发布及检索激活；完整版本替代、实际消费、效果评价和 Wiki 仍待补。
 
 详细协议范围见 `PROVIDER_PROTOCOL_MATRIX.md`。上述阻塞仍在时，不宣称完整 Phase 1 完成。
 

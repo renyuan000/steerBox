@@ -45,7 +45,10 @@ routed 路径的 EventLog 或 ProgressSink 故障会将仍 Running 的 Attempt/T
 
 只读模型动作已接入 `PolicyGate → ReadOnlyToolExecutor → verification`。任意文件写入/Bash、真实 profile/live provider 和完整恢复仍未验收。`ModelRegistry` / `RuntimeConfig` 的 auth_ref 与 endpoint 认证材料校验、本地 `Redactor` 和 provider 出站脱敏均是已测规则边界，不是任意敏感正文的通用 DLP 保证。
 
-`MemoryCandidate` / `MemoryCatalog` 已提供 project/goal/task 隔离、来源/provenance/confidence/lifecycle 校验、schema v1 校验、本地摘要脱敏及确定性候选查询（`tests/memory.rs`）。返回的仍是候选 metadata，不等于 accepted/active `MemoryRecord`；候选 JSONL 持久化和 retrieval EventLog 子切片已有，正式 promotion、PolicyGate、写入/promotion 审计及 Wiki/EvidencePack 链尚未完成，也不自动生成 global memory 或跨项目权限。
+`MemoryCandidate` / `MemoryCatalog` 已提供 project/goal/task 隔离、来源/provenance/confidence/lifecycle 校验、schema v1 校验、本地摘要脱敏及确定性候选查询（`tests/memory.rs`）。候选不等于 accepted/active `MemoryRecord`。
+独立的项目记忆路径要求宿主显式验证、审核、策略和一次性审批，激活后通过
+`ReadOnlyLoopController::retrieve_project_memory` 按 ID 查询当前适用版本的元数据。
+该路径不授权模型使用正文，不自动生成 global memory 或跨项目权限，Wiki/EvidencePack 链尚未完成。
 
 `MemoryCandidate::validate_source_events` 另提供显式来源身份校验：调用方传入已获授权的事件集合，检查每个引用唯一存在且 project/goal/task 与候选 scope 相符。不读取日志或 payload，不证明事件真实持久化、payload 真实性或来源可信度；`MemoryCatalog::insert` 不自动执行此校验，校验通过也不 promotion 或授予权限。
 
