@@ -520,8 +520,37 @@ report_pair() {
     ' -r "$dir/test/tested.json" || fail pair_receipts
 }
 
+run_product_build() {
+    local stage=$1 output=$2 config=$3 label=$4 key=$6 intent=$7 rc=0
+    local dir=$runtime/.steerbox/build-${intent#sha256:}
+    local approval marker observed=none
+    shift 2
+    cli dev build-empty-sum "$@" </dev/null >"$output" || rc=$?
+    if [[ $rc == 0 ]]; then return 0; fi
+
+    # The temporary project is removed on exit. Report only bounded observations,
+    # never ledger contents or a guessed reason for the failed build.
+    approval=$(cli approval status "$config" </dev/null 2>/dev/null |
+        jq -ers --arg id "verify-$key:build:approval" '
+            select(length == 1) | .[0] | arrays
+            | map(select(.request_id == $id and .tool_id == "build_empty_sum_v1"))
+            | select(length == 1) | .[0].effective_status
+            | select(. == "approved" or . == "consumed" or . == "expired")
+        ' 2>/dev/null) || approval=unknown
+    if [[ -d $dir && ! -L $dir ]]; then
+        observed=directory
+        for marker in planned started uncertain built finalization-pending; do
+            if [[ -f $dir/$marker.json && ! -L $dir/$marker.json ]]; then
+                observed+=,$marker
+            fi
+        done
+    fi
+    printf 'empty_sum_build_observed case=%s approval=%s markers=%s\n' "$label" "$approval" "$observed" >&2
+    fail "$stage"
+}
+
 verify_build_approvals() {
-    local label=fixed run=$tmp/fixed config=$runtime/config.json
+    local label=fixed run=$tmp/fixed config=$runtime/config.json rc=unknown
     local ledger=$runtime/.steerbox/approvals.jsonl events=$runtime/.steerbox/events.jsonl
     local intent events_hash ledger_hash key=calibration-approve-once other=calibration-other-key
 
@@ -536,7 +565,7 @@ verify_build_approvals() {
     verify_inputs "$run" "$fixed"
     printf 'empty_sum_build_approval=passed input=synthetic build_run=false tests_run=false\n'
 
-    cli dev build-empty-sum "${args[@]}" </dev/null >"$tmp/product-build" || fail product_build
+    run_product_build product_build "$tmp/product-build" "${args[@]}"
     local build_dir=$runtime/.steerbox/build-${intent#sha256:}
     local snapshot canonical hash checks_binary probe_binary checks_bytes probe_bytes
     snapshot=$(product_snapshot "$build_dir") || fail product_build_evidence
@@ -574,7 +603,7 @@ verify_build_approvals() {
     verify_build_status "$config" consumed
     verify_build_decision "${alternate[@]}" approve-once
     ledger_hash=$(digest "$ledger") || fail product_build_history
-    local replay_key rc diagnostic
+    local replay_key diagnostic
     for replay_key in "$key" "$other"; do
         verify_build_status "$config" consumed true
         [[ $(digest "$ledger") == "$ledger_hash" && $(digest "$events") == "$events_hash" &&
@@ -587,6 +616,7 @@ verify_build_approvals() {
         [[ $rc == 1 && ! -s $tmp/replay.stdout &&
            $diagnostic == 'steerbox: fixed build unavailable; inspect approval and build records before retry' ]] ||
             fail product_build_replay
+        rc=unknown
         verify_build_status "$config" consumed true
         [[ $(digest "$ledger") == "$ledger_hash" && $(digest "$events") == "$events_hash" &&
            $(product_snapshot "$build_dir") == "$snapshot" ]] || fail product_build_history
@@ -596,12 +626,13 @@ verify_build_approvals() {
 
     verify_product_test "$config" "$label" "$run" "$key" "$intent" "$fixed" 0
 
+    label=comment
     local comment_key=calibration-comment comment_run=$tmp/comment comment_intent comment_dir
     comment_intent=$(verify_preflight comment "$comment_run" "$comment") || fail product_comment_preflight
     [[ $comment_intent != "$intent" ]] || fail product_comment_preflight
     local -a comment_args=("$config" comment "$comment_run" "$comment_key" "$comment_intent")
     verify_build_decision "${comment_args[@]}" approve-once
-    cli dev build-empty-sum "${comment_args[@]}" </dev/null >"$tmp/product-comment-build" || fail product_comment_build
+    run_product_build product_comment_build "$tmp/product-comment-build" "${comment_args[@]}"
     comment_dir=$runtime/.steerbox/build-${comment_intent#sha256:}
     jq -es --arg key "$comment_key" --arg intent "$comment_intent" --slurpfile built "$comment_dir/built.json" '
         length == 1 and . == $built and (.[0] | .status == "built" and .verification_key == $key
@@ -609,6 +640,7 @@ verify_build_approvals() {
             and .tests_authorized == false and .tests_run == false)
     ' "$tmp/product-comment-build" >/dev/null || fail product_comment_build_evidence
     verify_product_test "${comment_args[@]}" "$comment" 101 "$build_dir"
+    label=fixed
     [[ $(digest "$events") == "$events_hash" &&
        $(product_snapshot "$build_dir" "$comment_dir") == "$snapshot" ]] || fail product_build_history
     verify_inputs "$tmp/fixed" "$fixed"

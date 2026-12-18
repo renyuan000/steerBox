@@ -1584,6 +1584,18 @@ inspect BoardProjection / JSON board fixture
 
 边界：本次复核未改动 Wiki 源码，因为该解析和拒绝逻辑已存在；此回归仅证明引用元数据语法，不证明引用能解析到真实事件或其访问受授权。
 
+### V32. 固定样例产品 build/test 校准未完成
+
+执行 `./scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`，提交快照为 `3d13c462c7cd9965cba53ac9894c8de266163236`。独立校准脚本报告 `empty_sum_calibration=passed autonomous_deliveries=0`；固定候选产品 build 与固定候选测试故障注入也报告通过。随后 comment-only 对照候选产品 build 返回通用错误 `steerbox: fixed build unavailable; inspect approval and build records before retry`，脚本报告 `empty_sum=blocked stage=product_comment_build case=fixed exit=1` 并以 1 退出。脚本清理临时目录，具体拒绝分支与运行账本现不可回查，根因待定位。
+
+边界：该运行不计为安装校准通过，也不关闭 TODO 518；不能依据被清理后的运行态臆断为审批过期、源码发布无效或编译失败。未调用真实供应商或收费模型；此记录不构成远程网络验收。
+
+### V33. build 失败诊断与状态码隔离回归
+
+`bash -n scripts/verify_empty_sum.sh`、`bash -n scripts/test_empty_sum_build_diagnostics.sh`、`bash scripts/test_empty_sum_build_diagnostics.sh` 通过；`cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 1 --test source_patch_apply_cli identical_repairs_in_different_workspaces_have_distinct_build_intents` 通过 1 项。合成诊断覆盖唯一/重复/缺失审批状态、审批查询失败、敏感状态内容不回显、构建成功不查询审批，以及已有 `built.json` 同时存在 `finalization-pending.json` 时仍保持未决；产品构建仅调用一次且错误摘要保留原退出码。
+
+边界：只验证本地合成诊断和意图绑定回归，不证明上次 comment-only 产品构建失败的根因，也未重跑收费/真实供应商验收。`verify_empty_sum.sh` 内容被编入 build intent；本次脚本变更后必须重新构建并预检，不能复用旧 intent、审批或回执。
+
 ## 验证通过标准
 
 第一阶段验证通过必须满足：
