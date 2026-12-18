@@ -1,5 +1,17 @@
 # Phase 1 Validation Plan
 
+## 2026-12-18 安装版 Markdown 终态回查
+
+`bash scripts/verify_local_install.sh --committed` 从 `1ee2210` 归档安装程序、模板并运行同版测试。
+三组精确过滤均各运行一项测试。草稿纠错成功 6 次、在途取消 3 次、写后验证失败 3 次，
+输出 `local_install=passed`，退出 0。测试进程驱动合成回环 HTTP，安装版独立回查：
+
+- 逐条对照原始事件序号、ID 和类型，校对调用记录、终态、工具、检查点及副作用引用。
+- 取消已应用且无写入；失败只写一次，验证失败与动作失败各一条，诊断报告两条缺失链接，
+  `verify-markdown` 输出 `verified=false` 并退出 2。成功路径核对产物回链及合成价格下的调用用量。
+
+这证明安装版查询能解释上述本机运行，不代表安装版向真实供应商成功发起开发任务。
+
 ## 2026-12-17 安装版工具发现
 
 用本轮工作区的 `bash scripts/verify_local_install.sh --committed` 验证提交 `21c81e9` 的二进制和模板。
