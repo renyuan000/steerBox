@@ -113,6 +113,26 @@ fn unknown_model_is_unavailable_even_with_a_ready_credential() {
 }
 
 #[test]
+fn explain_without_a_model_is_an_argument_error_not_a_credential_result() {
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .args([
+            "config",
+            "check-credential",
+            "fixture-private.json",
+            "--explain",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(output
+        .stderr
+        .starts_with(b"steerbox: invalid check-credential arguments\n"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-private"));
+}
+
+#[test]
 fn invalid_config_is_unavailable_without_diagnostics() {
     fs::create_dir_all("/temp/steerbox").unwrap();
     let directory = tempfile::Builder::new()

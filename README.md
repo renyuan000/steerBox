@@ -353,7 +353,8 @@ steerbox config check-credential "$config" relay-chat --explain
 `missing` 表示缺少引用或当前进程未获得相应环境变量，`rejected` 表示引用或值被本地解析器拒绝，
 `unavailable` 表示配置无法加载、找不到唯一的本地模型或解析器不可用。该命令只接受 `env:NAME` 引用；真实 provider 命令默认不解析凭据，须按命令说明显式传 `--credential-source env`。不要把密钥写进命令行或日志。
 
-可选的 `--explain` 仅在 `missing` 时增加 `reason`，不显示变量名、引用或值，退出码不变。
+可选的 `--explain` 必须放在本地模型 ID 之后。省略模型 ID 直接传此选项会报参数错误，不输出凭据状态。
+该选项仅在 `missing` 时增加 `reason`，不显示变量名、引用或值，退出码不变。
 `reference_missing` 表示需为所选 profile 配置凭据引用；`environment_missing` 表示需让启动
 steerBox 的进程继承该引用对应的环境变量。配置后在同一运行环境重新检查。
 

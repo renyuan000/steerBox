@@ -124,7 +124,11 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         Some("--explain") => true,
         _ => return Err(INVALID.into()),
     };
-    if args.next().is_some() || config_path.is_empty() || model_id.trim().is_empty() {
+    if args.next().is_some()
+        || config_path.is_empty()
+        || model_id.trim().is_empty()
+        || model_id == "--explain"
+    {
         return Err(INVALID.into());
     }
     let state = match RuntimeConfig::load_bounded(config_path) {
