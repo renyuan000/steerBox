@@ -1572,6 +1572,18 @@ inspect BoardProjection / JSON board fixture
 
 边界：`PairExpectation` 通过独立参数提供，但该数据类型本身不认证调用方；输入证据的真实性和摘要来源仍由调用方负责。本模块没有接入 `inspect` 或事件日志，也不运行外部修前样例或产品 build/test，不证明同一任务的真实修前失败、修后独立通过，不关闭 TODO 518。`101` 是当前固定 empty-sum 检查器的目标失败码，不是通用测试失败语义。
 
+### V30. 当前提交版隔离安装回归
+
+在提交 `37c912adbd49a9ba3ed25ee27104ff2aa0829c5f` 上运行 `./scripts/verify_local_install.sh --committed`，输出 `local_install=passed`、`credentials_disabled=failed recorded_failures=1 workspace=unchanged`。安装后二进制通过跨协议草稿修正、请求中取消及写后验证失败三个 loopback HTTP 场景；脚本在隔离临时目录安装并验证，未请求真实 provider。Cargo 对 Cargo.lock 中若干 yanked 依赖输出警告，但命令退出码为 0。
+
+边界：这是当前提交的本地合成/loopback 安装证据，不是远程安装、真实模型调用、成功软件开发任务或 P1–P4 联合验收。
+
+### V31. Wiki scoped event citation regression
+
+`cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 1 --test wiki_contracts` 通过 16 项测试。`event:@loop:<run>:<local-id>` 作为事件来源引用可通过校验；缺失 run/local ID 或将 scoped ID 标记为 artifact 会被拒绝。
+
+边界：本次复核未改动 Wiki 源码，因为该解析和拒绝逻辑已存在；此回归仅证明引用元数据语法，不证明引用能解析到真实事件或其访问受授权。
+
 ## 验证通过标准
 
 第一阶段验证通过必须满足：
