@@ -940,9 +940,10 @@ mod reconcile {
             fixture: &Fixture,
             bills: &[Value],
             deliveries: &[Value],
-            expected: Value,
+            mut expected: Value,
             events_complete: bool,
         ) {
+            expected["cost_basis"] = json!("submitted_model_call_bills");
             let tasks = report(fixture, bills, &[]);
             let output = delivery_query(fixture, bills, deliveries);
             assert!(output.status.success(), "{:?}", output.stderr);
@@ -1057,6 +1058,10 @@ mod reconcile {
             let fixture = covered();
             let bills = delivery_bills();
             for (outcome, accepted, failed) in [("failed", 1, 1), ("accepted", 2, 0)] {
+                let mut costs = vec![json!({"task_run_count":1,"complete_usd_nanos":160})];
+                if accepted == 2 {
+                    costs.push(json!({"task_run_count":1,"complete_usd_nanos":40}));
+                }
                 check_delivery_cost(
                     &fixture,
                     &bills,
@@ -1067,11 +1072,39 @@ mod reconcile {
                     json!({
                         "outcome_source":"external", "deliveries":2, "accepted":accepted,
                         "failed":failed, "cancelled":0, "pending":0, "complete_usd_nanos":200,
-                        "per_accepted_delivery":{"usd_nanos":200, "divisor":accepted}
+                        "per_accepted_delivery":{"usd_nanos":200, "divisor":accepted},
+                        "accepted_delivery_costs":costs
                     }),
                     true,
                 );
             }
+        }
+
+        #[test]
+        fn accepted_delivery_costs_follow_manifest_order_not_the_cohort_average() {
+            let fixture = covered();
+            let bills = delivery_bills();
+            let deliveries = [
+                delivery("b", &["run-b"], "accepted"),
+                delivery("a", &["run-a"], "accepted"),
+            ];
+            // The cohort average is 100, but run-a includes both 123 and the failed call's 37.
+            let mut expected = json!({
+                "outcome_source":"external", "deliveries":2, "accepted":2,
+                "failed":0, "cancelled":0, "pending":0, "complete_usd_nanos":200,
+                "per_accepted_delivery":{"usd_nanos":200,"divisor":2},
+                "accepted_delivery_costs":[
+                    {"task_run_count":1,"complete_usd_nanos":40},
+                    {"task_run_count":1,"complete_usd_nanos":160}
+                ]
+            });
+            check_delivery_cost(&fixture, &bills, &deliveries, expected.clone(), true);
+
+            let [ok, _, backup] = bills;
+            expected["complete_usd_nanos"] = Value::Null;
+            expected["per_accepted_delivery"] = Value::Null;
+            expected["accepted_delivery_costs"][1]["complete_usd_nanos"] = Value::Null;
+            check_delivery_cost(&fixture, &[ok, backup], &deliveries, expected, true);
         }
 
         #[test]
@@ -1082,11 +1115,14 @@ mod reconcile {
             let mut expected = json!({
                 "outcome_source":"external", "deliveries":1, "accepted":1,
                 "failed":0, "cancelled":0, "pending":0, "complete_usd_nanos":200,
-                "per_accepted_delivery":{"usd_nanos":200, "divisor":1}
+                "per_accepted_delivery":{"usd_nanos":200, "divisor":1},
+                "accepted_delivery_costs":[{"task_run_count":2,"complete_usd_nanos":200}]
             });
             check_delivery_cost(&fixture, &bills, &deliveries, expected.clone(), true);
             expected["complete_usd_nanos"] = Value::Null;
             expected["per_accepted_delivery"] = Value::Null;
+            expected["accepted_delivery_costs"] =
+                json!([{"task_run_count":2,"complete_usd_nanos":null}]);
             let [ok, _, backup] = bills;
             check_delivery_cost(&fixture, &[ok, backup], &deliveries, expected, true);
         }
@@ -1195,18 +1231,21 @@ mod reconcile {
             assert_eq!(
                 query_cost(comment, &bills[..1]),
                 json!({
+                    "cost_basis":"submitted_model_call_bills",
                     "outcome_source":"external", "deliveries":1, "accepted":0, "failed":1,
                     "cancelled":0, "pending":0, "complete_usd_nanos":37,
-                    "per_accepted_delivery":null
+                    "per_accepted_delivery":null, "accepted_delivery_costs":[]
                 })
             );
 
             fs::write(&ok, jsonl(&calls)).unwrap();
             record_events(&calls[1]);
             let mut accepted = json!({
+                "cost_basis":"submitted_model_call_bills",
                 "outcome_source":"external", "deliveries":1, "accepted":1, "failed":0,
                 "cancelled":0, "pending":0, "complete_usd_nanos":160,
-                "per_accepted_delivery":{"usd_nanos":160, "divisor":1}
+                "per_accepted_delivery":{"usd_nanos":160, "divisor":1},
+                "accepted_delivery_costs":[{"task_run_count":2,"complete_usd_nanos":160}]
             });
             assert_eq!(query_cost(fixed, &bills), accepted);
             // Keep both calls and bills unchanged so call count cannot stand in for acceptance.
@@ -1215,13 +1254,16 @@ mod reconcile {
             assert_eq!(
                 query_cost(&rejected.to_string(), &bills),
                 json!({
+                    "cost_basis":"submitted_model_call_bills",
                     "outcome_source":"external", "deliveries":1, "accepted":0, "failed":1,
                     "cancelled":0, "pending":0, "complete_usd_nanos":160,
-                    "per_accepted_delivery":null
+                    "per_accepted_delivery":null, "accepted_delivery_costs":[]
                 })
             );
             accepted["complete_usd_nanos"] = Value::Null;
             accepted["per_accepted_delivery"] = Value::Null;
+            accepted["accepted_delivery_costs"] =
+                json!([{"task_run_count":2,"complete_usd_nanos":null}]);
             assert_eq!(query_cost(fixed, &bills[1..]), accepted);
             if installed {
                 println!("installed_sum_delivery=passed billing=synthetic");
@@ -1253,7 +1295,8 @@ mod reconcile {
                     json!({
                         "outcome_source":"external", "deliveries":1, "accepted":1,
                         "failed":0, "cancelled":0, "pending":0, "complete_usd_nanos":null,
-                        "per_accepted_delivery":null
+                        "per_accepted_delivery":null,
+                        "accepted_delivery_costs":[{"task_run_count":2,"complete_usd_nanos":null}]
                     }),
                     false,
                 );
@@ -1277,7 +1320,8 @@ mod reconcile {
                 json!({
                     "outcome_source":"external", "deliveries":2, "accepted":1,
                     "failed":1, "cancelled":0, "pending":0, "complete_usd_nanos":null,
-                    "per_accepted_delivery":null
+                    "per_accepted_delivery":null,
+                    "accepted_delivery_costs":[{"task_run_count":2,"complete_usd_nanos":200}]
                 }),
                 false,
             );
@@ -1286,9 +1330,14 @@ mod reconcile {
         #[test]
         fn pending_or_no_accepted_delivery_keeps_total_without_unit_cost() {
             let fixture = covered();
-            for (first, second, counts) in [
-                ("failed", "cancelled", [0, 1, 1, 0]),
-                ("accepted", "pending", [1, 0, 0, 1]),
+            for (first, second, counts, costs) in [
+                ("failed", "cancelled", [0, 1, 1, 0], json!([])),
+                (
+                    "accepted",
+                    "pending",
+                    [1, 0, 0, 1],
+                    json!([{"task_run_count":1,"complete_usd_nanos":160}]),
+                ),
             ] {
                 let [accepted, failed, cancelled, pending] = counts;
                 check_delivery_cost(
@@ -1301,7 +1350,8 @@ mod reconcile {
                     json!({
                         "outcome_source":"external", "deliveries":2, "accepted":accepted,
                         "failed":failed, "cancelled":cancelled, "pending":pending,
-                        "complete_usd_nanos":200, "per_accepted_delivery":null
+                        "complete_usd_nanos":200, "per_accepted_delivery":null,
+                        "accepted_delivery_costs":costs
                     }),
                     true,
                 );

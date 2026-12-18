@@ -409,24 +409,31 @@ steerbox model-call usage "$config" --by-task --reconcile --bills call-bills.jso
 未进入调用对账的运行无法单独列入。全项目报表只适合比较任务范围和验收标准一致的样本。
 
 指定 `--deliveries` 时，输出为 JSON 对象。`tasks` 保留原任务数组，`delivery_cost` 汇总交付成本。
+`cost_basis` 固定为 `submitted_model_call_bills`，明确金额只代表调用方提交并与本地调用对账的模型账单。
+`accepted_delivery_costs` 按清单输入顺序，仅列出 `accepted` 交付；每项提供其关联 TaskRun 数和自身完整模型账单金额。
+任一关联 TaskRun 缺少完整账单时，该项金额为 `null`。此金额包含关联运行中的失败调用与重试。
 假设三个运行的完整对账金额依次为 80、70、50 纳美元，失败委托的 50 纳美元也计入总额。
 两份委托中有一份验收合格，预期的 `delivery_cost` 字段如下。
 
 ```json
 {
   "outcome_source": "external",
+  "cost_basis": "submitted_model_call_bills",
   "deliveries": 2,
   "accepted": 1,
   "failed": 1,
   "cancelled": 0,
   "pending": 0,
   "complete_usd_nanos": 200,
-  "per_accepted_delivery": {"usd_nanos": 200, "divisor": 1}
+  "per_accepted_delivery": {"usd_nanos": 200, "divisor": 1},
+  "accepted_delivery_costs": [
+    {"task_run_count": 2, "complete_usd_nanos": 150}
+  ]
 }
 ```
 
 总额只累加已完整对账的任务行，包含失败和取消产生的费用。下属模型行不重复计入。
-累加溢出时拒绝生成报表。单价用总额 `usd_nanos` 除以验收合格的委托数 `divisor` 表示。
+累加溢出时拒绝生成报表。`per_accepted_delivery` 是整批总费用除以验收合格委托数的均摊值，不代表某份交付自身费用；逐份金额见 `accepted_delivery_costs`。
 
 - 存在无法归属到任务运行的事件、缺失事件或缺失账单等金额不完整的情况时，
   `complete_usd_nanos` 和 `per_accepted_delivery` 均为 `null`。

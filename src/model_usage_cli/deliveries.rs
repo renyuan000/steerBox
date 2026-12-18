@@ -1,6 +1,6 @@
 use super::{read_strict_jsonl, safe_id, BillObject, TaskReport};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +17,12 @@ pub(super) struct Report<'a> {
     tasks: &'a [TaskReport],
     delivery_cost: DeliveryCost,
     delivery_tokens: DeliveryTokens,
+}
+
+#[derive(Serialize)]
+struct AcceptedDeliveryCost {
+    task_run_count: usize,
+    complete_usd_nanos: Option<u64>,
 }
 
 #[derive(Default, Serialize)]
@@ -39,6 +45,7 @@ struct TokenRatio {
 #[derive(Serialize)]
 struct DeliveryCost {
     outcome_source: &'static str,
+    cost_basis: &'static str,
     deliveries: usize,
     accepted: usize,
     failed: usize,
@@ -46,6 +53,7 @@ struct DeliveryCost {
     pending: usize,
     complete_usd_nanos: Option<u64>,
     per_accepted_delivery: Option<CostRatio>,
+    accepted_delivery_costs: Vec<AcceptedDeliveryCost>,
 }
 
 // Preserve fractions of a nanodollar without floating-point conversion.
@@ -64,7 +72,7 @@ pub(super) fn report<'a>(path: &str, tasks: &'a [TaskReport]) -> Result<Report<'
 
     // Billing already includes all attempts, including unsuccessful calls.
     // Model rows are breakdowns of the same charges.
-    let mut remaining = BTreeSet::new();
+    let mut remaining = BTreeMap::new();
     let mut total = 0_u64;
     let mut complete = true;
     let mut tokens = DeliveryTokens::default();
@@ -85,14 +93,14 @@ pub(super) fn report<'a>(path: &str, tasks: &'a [TaskReport]) -> Result<Report<'
             *tokens.input_tokens.get_or_insert(0) += sample.input_tokens;
             *tokens.output_tokens.get_or_insert(0) += sample.output_tokens;
         }
-        if !remaining.insert(id) {
-            return Err("duplicate task in delivery report");
-        }
-        match task
+        let task_cost = task
             .billing
             .as_ref()
-            .and_then(|bill| bill.complete_usd_nanos)
-        {
+            .and_then(|bill| bill.complete_usd_nanos);
+        if remaining.insert(id, task_cost).is_some() {
+            return Err("duplicate task in delivery report");
+        }
+        match task_cost {
             Some(amount) => total = total.checked_add(amount).ok_or("delivery cost overflow")?,
             None => complete = false,
         }
@@ -100,6 +108,7 @@ pub(super) fn report<'a>(path: &str, tasks: &'a [TaskReport]) -> Result<Report<'
 
     let mut cost = DeliveryCost {
         outcome_source: "external",
+        cost_basis: "submitted_model_call_bills",
         deliveries: rows.len(),
         accepted: 0,
         failed: 0,
@@ -107,6 +116,7 @@ pub(super) fn report<'a>(path: &str, tasks: &'a [TaskReport]) -> Result<Report<'
         pending: 0,
         complete_usd_nanos: complete.then_some(total),
         per_accepted_delivery: None,
+        accepted_delivery_costs: Vec::new(),
     };
     let mut deliveries = BTreeSet::new();
     let mut evidence = BTreeSet::new();
@@ -117,15 +127,29 @@ pub(super) fn report<'a>(path: &str, tasks: &'a [TaskReport]) -> Result<Report<'
             || !deliveries.insert(row.delivery_id)
             || !evidence.insert(row.evidence_ref)
             || row.task_run_ids.is_empty()
-            || row
-                .task_run_ids
-                .iter()
-                .any(|id| !remaining.remove(id.as_str()))
         {
             return Err("invalid or conflicting delivery record");
         }
+        let mut amount = Some(0_u64);
+        for id in &row.task_run_ids {
+            let task_cost = remaining
+                .remove(id.as_str())
+                .ok_or("invalid or conflicting delivery record")?;
+            amount = match (amount, task_cost) {
+                (Some(sum), Some(charge)) => {
+                    Some(sum.checked_add(charge).ok_or("delivery cost overflow")?)
+                }
+                _ => None,
+            };
+        }
         match row.outcome.as_str() {
-            "accepted" => cost.accepted += 1,
+            "accepted" => {
+                cost.accepted += 1;
+                cost.accepted_delivery_costs.push(AcceptedDeliveryCost {
+                    task_run_count: row.task_run_ids.len(),
+                    complete_usd_nanos: amount,
+                });
+            }
             "failed" => cost.failed += 1,
             "cancelled" => cost.cancelled += 1,
             "pending" => cost.pending += 1,

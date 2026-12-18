@@ -1604,6 +1604,17 @@ inspect BoardProjection / JSON board fixture
 
 边界：测量字段只记录事实，不改变 `status`/`signal`、route、retry、upgrade、审批或预算；调用费用/usage 的权威账本仍是 ModelCallStore 与 TaskRun token ledger。`latency_ms` 是 adapter-call elapsed time，不是首 token、纯网络或服务端耗时。普通 ModelAdapter 的测量、更多截断来源及测量驱动策略未完成；P12.3 与 Phase 1 验收仍保持未完成。未调用真实供应商或收费模型。
 
+### V35. 合格交付的逐份账单与整批均摊
+
+在 `587e7cd` 后的工作树执行
+`cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 1 --test task_usage_cli --test model_coverage_cli --test cache_usage_protocols --bin steerbox --quiet`，
+分别通过 42、35、19、132 项，合计 228 项。格式检查与 `--bin steerbox --tests -- -D warnings` 的 Clippy 检查通过。
+
+合成清单按输入顺序返回两份合格交付的 40、160 纳美元，后者包含失败调用的 37 纳美元。
+整批均摊为 200 / 2。去掉失败调用账单后，前一份仍为 40，后一份及整批完整金额与均摊均为 `null`。
+另覆盖多次运行合并、待定结果、重复归属、事件缺失、溢出和私有标识不回显。
+本次使用测试构建的 CLI 和合成数据，不代替安装版校准、真实模型账单或独立功能验收。
+
 ## 验证通过标准
 
 第一阶段验证通过必须满足：
