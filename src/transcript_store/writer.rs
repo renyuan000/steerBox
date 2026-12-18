@@ -7,6 +7,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub(super) const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SyncPolicy {
     pub interval: Duration,
@@ -28,7 +30,7 @@ impl SyncPolicy {
     pub fn validate(&self) -> Result<(), WriterError> {
         if !(Duration::from_millis(1)..=Duration::from_secs(60)).contains(&self.interval)
             || !(1..=4 * 1024 * 1024).contains(&self.byte_threshold)
-            || !(1..=1024 * 1024 * 1024).contains(&self.max_total_bytes)
+            || !(1..=MAX_FILE_BYTES).contains(&self.max_total_bytes)
         {
             return Err(WriterError::InvalidPolicy);
         }
@@ -622,6 +624,41 @@ mod tests {
         assert_eq!(writer.sync(), Err(WriterError::Io(io::ErrorKind::Other)));
         assert_eq!(observation.lock().unwrap().bytes, b"okta");
         assert_eq!(observation.lock().unwrap().syncs, 1);
+    }
+
+    #[test]
+    fn durable_reference_is_not_issued_after_partial_write_or_failed_sync() {
+        use crate::transcript_store::{
+            TranscriptEntry, TranscriptError, TranscriptKind, TranscriptStore,
+        };
+
+        for fail_sync in [false, true] {
+            let (writer, observation) = writer(slow_policy());
+            if fail_sync {
+                observation.lock().unwrap().fail_sync = true;
+            } else {
+                observation.lock().unwrap().write_limit = Some(3);
+            }
+            let store = TranscriptStore {
+                session_id: "session".into(),
+                file_id: (1, 2),
+                append_lock: Mutex::new(()),
+                writer,
+            };
+            for _ in 0..2 {
+                let result = store.append_durable(TranscriptEntry {
+                    message_id: "message".into(),
+                    model_call_id: None,
+                    kind: TranscriptKind::AssistantChunk,
+                    content: "example".into(),
+                });
+                assert!(matches!(
+                    result,
+                    Err(TranscriptError::Writer(WriterError::Io(_)))
+                ));
+            }
+            assert_eq!(observation.lock().unwrap().syncs, usize::from(fail_sync));
+        }
     }
 
     #[test]

@@ -204,7 +204,7 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 ### P3. Local Storage
 
 - [x] 私有 transcript 存储库基础：fresh-session JSONL、逐条写入、默认 1s/64KiB 批量同步、关键正文同步后 ACK、容量/敏感信息门禁及进程 SIGKILL 回归；仅库接口，详见 `PRIVATE_TRANSCRIPT_STORE.md`
-- [ ] 安全 transcript 运行时接线：获准正文来源、整流敏感检查、受保护 reader/引用、轮转和 opt-in provider/CLI 采集；目前不会自动保存实际聊天或模型正文
+- [ ] 安全 transcript 运行时接线：已支持同步后进程内引用和受保护的只读核验（见 `PRIVATE_TRANSCRIPT_STORE.md` T1）；仍需获准正文来源、整流敏感检查、跨重启引用、受控正文读取、轮转和 opt-in provider/CLI 采集；目前不会自动保存实际聊天或模型正文
 - [x] EventLog 重开拒绝未换行封口的尾行，保留异常历史原字节；合成坏尾/UTF-8/CRLF 及已确认 append 后 SIGKILL 重开回归通过。仅检测拒绝，不自动修复、不证明 OS 掉电恢复，见 `CRASH_RECOVERY_BOUNDARIES.md`
 - [x] 2026-11-12 审计文件同步片：checkpoint/ledger/trace 共用追加路径在完整记录及换行写入后，同一文件 `sync_data` 成功才返回；同步失败传播并阻止写前编辑，定向回归通过。该片本身不包含目录/路径加固、跨 store 事务或完整恢复，详见 `CRASH_RECOVERY_BOUNDARIES.md`
 - [x] checkpoint/ledger/trace 共享 JSONL 安全 I/O 片：逐组件 NOFOLLOW、dirfd-relative 打开，同 fd 验证 regular/nlink=1；每次追加写前同步遍历目录链（含既有目录），完整追加后文件 `sync_data` 再父目录同步。缺失读取不创建，拒绝 symlink/hardlink/device/FIFO/`..`/无 basename 路径，非 Unix fail-closed；每次访问独立 pin，不是生命周期绑定。Linux 模块13/集成54/全量987通过；目录同步性能成本未测，详见 `CRASH_RECOVERY_BOUNDARIES.md`

@@ -1,11 +1,14 @@
 //! Opt-in private body history; not wired into a provider, CLI, or model-visible tool.
 mod private_file;
+mod reader;
 mod writer;
+pub use reader::TranscriptReader;
 pub use writer::{DurabilityReceipt, SyncPolicy, WriterError};
 
 use crate::redaction::Redactor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -40,9 +43,11 @@ impl TranscriptKind {
 /// Trusted callers must approve whole-body/whole-stream safety before submitting chunks.
 /// No transport/configuration fields are provided. The store validates content;
 /// the string type itself is not proof that a caller supplied safe text.
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TranscriptEntry {
     pub message_id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub model_call_id: Option<String>,
     pub kind: TranscriptKind,
     pub content: String,
@@ -69,23 +74,56 @@ pub enum TranscriptError {
     Unsupported,
     #[error("transcript encoding failed")]
     Encoding,
+    #[error("private transcript record is missing or failed integrity verification")]
+    InvalidRecord,
     #[error(transparent)]
     Writer(#[from] WriterError),
 }
 
-/// A fresh-session write-only store. There is deliberately no reopen, read or export API.
+/// Fresh-session writer. References do not confer permission to read bodies.
 pub struct TranscriptStore {
     session_id: String,
+    file_id: private_file::FileId,
     append_lock: Mutex<()>,
     writer: TimedWriter,
 }
 
-#[derive(Serialize)]
-struct Record<'a> {
-    schema_version: u32,
-    session_id: &'a str,
+/// Opaque evidence issued only after the owning store confirms durable sync.
+#[derive(Clone)]
+pub struct TranscriptRef {
+    session_id: String,
     sequence: u64,
-    entry: &'a TranscriptEntry,
+    message_id: String,
+    model_call_id: Option<String>,
+    kind: TranscriptKind,
+    record_sha256: [u8; 32],
+    file_id: private_file::FileId,
+}
+
+impl TranscriptRef {
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+}
+
+impl fmt::Debug for TranscriptRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscriptRef")
+            .field("sequence", &self.sequence)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Record<S, E> {
+    schema_version: u32,
+    session_id: S,
+    sequence: u64,
+    entry: E,
 }
 
 impl TranscriptStore {
@@ -102,16 +140,48 @@ impl TranscriptStore {
         if !valid_id(session_id) {
             return Err(TranscriptError::InvalidEntry);
         }
-        let file = private_file::create(root.as_ref(), workspace.as_ref(), session_id)?;
+        let (file, file_id) = private_file::create(root.as_ref(), workspace.as_ref(), session_id)?;
         Ok(Self {
             session_id: session_id.into(),
+            file_id,
             append_lock: Mutex::new(()),
             writer: TimedWriter::new(file, policy)?,
         })
     }
 
     pub fn append(&self, entry: TranscriptEntry) -> Result<DurabilityReceipt, TranscriptError> {
-        validate_entry(&entry)?;
+        self.with_record(&entry, |_, encoded| {
+            Ok(self.writer.append(encoded, entry.kind.immediate())?)
+        })
+    }
+
+    /// Force sync even for a chunk. Hash exactly what is submitted, including LF.
+    pub fn append_durable(&self, entry: TranscriptEntry) -> Result<TranscriptRef, TranscriptError> {
+        let (sequence, record_sha256) = self.with_record(&entry, |sequence, encoded| {
+            let digest = Sha256::digest(&encoded).into();
+            let receipt = self.writer.append(encoded, true)?;
+            if receipt.written_sequence != sequence || receipt.durable_sequence != sequence {
+                return Err(TranscriptError::InvalidRecord);
+            }
+            Ok((sequence, digest))
+        })?;
+        Ok(TranscriptRef {
+            session_id: self.session_id.clone(),
+            sequence,
+            message_id: entry.message_id,
+            model_call_id: entry.model_call_id,
+            kind: entry.kind,
+            record_sha256,
+            file_id: self.file_id,
+        })
+    }
+
+    fn with_record<T>(
+        &self,
+        entry: &TranscriptEntry,
+        write: impl FnOnce(u64, Vec<u8>) -> Result<T, TranscriptError>,
+    ) -> Result<T, TranscriptError> {
+        validate_entry(entry)?;
         // Allocation, encoding and write share this lock: concurrent callers cannot
         // encode the same sequence. The sync worker never allocates sequences.
         let _guard = self
@@ -125,14 +195,14 @@ impl TranscriptStore {
             .checked_add(1)
             .ok_or(WriterError::CapacityExceeded)?;
         let mut encoded = serde_json::to_vec(&Record {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             session_id: &self.session_id,
             sequence,
-            entry: &entry,
+            entry,
         })
         .map_err(|_| TranscriptError::Encoding)?;
         encoded.push(b'\n');
-        Ok(self.writer.append(encoded, entry.kind.immediate())?)
+        write(sequence, encoded)
     }
 
     pub fn status(&self) -> Result<DurabilityReceipt, TranscriptError> {

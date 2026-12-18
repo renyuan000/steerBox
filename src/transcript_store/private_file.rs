@@ -2,8 +2,10 @@ use super::TranscriptError;
 use std::fs::File;
 use std::path::Path;
 
+pub(super) type FileId = (u64, u64);
+
 #[cfg(not(unix))]
-pub(super) fn create(_: &Path, _: &Path, _: &str) -> Result<File, TranscriptError> {
+pub(super) fn create(_: &Path, _: &Path, _: &str) -> Result<(File, FileId), TranscriptError> {
     Err(TranscriptError::Unsupported)
 }
 
@@ -12,7 +14,26 @@ pub(super) fn create(
     root: &Path,
     workspace: &Path,
     session: &str,
-) -> Result<File, TranscriptError> {
+) -> Result<(File, FileId), TranscriptError> {
+    open_private(root, workspace, session, true)
+}
+
+#[cfg(unix)]
+pub(super) fn open_read(
+    root: &Path,
+    workspace: &Path,
+    session: &str,
+) -> Result<(File, FileId), TranscriptError> {
+    open_private(root, workspace, session, false)
+}
+
+#[cfg(unix)]
+fn open_private(
+    root: &Path,
+    workspace: &Path,
+    session: &str,
+    create: bool,
+) -> Result<(File, FileId), TranscriptError> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::MetadataExt;
@@ -33,19 +54,18 @@ pub(super) fn create(
     }
     let name =
         CString::new(format!("{session}.jsonl")).map_err(|_| TranscriptError::InvalidEntry)?;
-    // SAFETY: directory is an owned open directory, name is NUL-terminated, and
-    // O_CREAT supplies its mode argument. O_EXCL never opens an existing inode.
+    let access = if create {
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_APPEND
+    } else {
+        libc::O_RDONLY | libc::O_NOCTTY
+    };
+    // SAFETY: owned directory, NUL-terminated name, mode supplied for O_CREAT
+    // and ignored by openat for read-only descriptors.
     let fd = unsafe {
         libc::openat(
             directory.as_raw_fd(),
             name.as_ptr(),
-            libc::O_WRONLY
-                | libc::O_CREAT
-                | libc::O_EXCL
-                | libc::O_APPEND
-                | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC
-                | libc::O_NONBLOCK,
+            access | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             0o600 as libc::mode_t,
         )
     };
@@ -63,9 +83,11 @@ pub(super) fn create(
     {
         return Err(TranscriptError::InvalidRoot);
     }
-    file.sync_all().map_err(io_error)?;
-    directory.sync_all().map_err(io_error)?;
-    Ok(file)
+    if create {
+        file.sync_all().map_err(io_error)?;
+        directory.sync_all().map_err(io_error)?;
+    }
+    Ok((file, (metadata.dev(), metadata.ino())))
 }
 
 #[cfg(unix)]

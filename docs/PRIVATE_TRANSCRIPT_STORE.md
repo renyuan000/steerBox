@@ -20,6 +20,24 @@
 没有无界正文队列；每个活动 store 有一个条件变量等待的线程，空闲时不定期 fsync。
 大量并发会话的线程/吞吐开销尚未基准测试，不能据此宣称性能提升比例。
 
+## 持久化引用与只读核验（2026-12-18，T1）
+
+`store.append_durable(entry)` 显式要求本条同步，连同已写的前序分片一起落盘。
+仅当本次写入与同步水位都等于该条序号时才签发进程内 `TranscriptRef`。普通
+`append` 不增加摘要和读取开销；公开水位不能换取引用。引用不可反序列化，
+不含正文或路径；绑定文件设备号和 inode、会话、序号、消息及调用标识、种类和
+含 schema 与末尾 LF 的原始整行 SHA-256。引用不授予正文访问权。
+
+`TranscriptReader::verify(root, workspace, session, &reference)` 只返回核验状态。
+可信宿主指定目录和预期会话，按下述私有文件约束只读打开。按初始长度扫描，
+文件上限 1 GiB，单行上限 6 × 64 KiB + 1 KiB（转义和元数据）。逐行检查对象结构、
+会话、连续序号和单条敏感门禁，检查目标行摘要，再复核路径身份和文件元数据。
+即使目标行已经匹配，损坏尾行也会导致拒绝。不创建、修复或导出历史。
+
+每次核验时间随文件大小线性增长，内存受单行限制。只对目标行核对原始字节，
+不为其它行证明真实性或持久性，也不能检测所有合法尾部的删除。并发变化可能导致
+核验失败；不提供原子快照、跨重启可信引用登记或任意同 UID 篡改防护。
+
 ## 私有文件与敏感边界
 
 Unix：root/workspace 是已存在的绝对目录；拒绝歧义路径、任一级符号链接与重叠目录树。
@@ -59,13 +77,14 @@ Unicode 转义回归先复现失败，再修复后通过。
 ```sh
 cargo test --locked --offline --lib transcript_store::writer::tests -- --test-threads=1
 cargo test --locked --offline --test transcript_store -- --test-threads=1
+cargo test --locked --offline --test transcript_reader -- --test-threads=1
 ```
 
 提交态和合入后复验：最终交付收据记录，本段不将未运行检查标为已通过。
 SIGKILL 测试仅杀自建子进程，不证明 OS/VM/磁盘掉电。
 阻塞 I/O/线程调度可能超过 1s；provider 已执行却本地未记录的窗口仍不能盲重试。
 
-后续：整流敏感处理、受保护 reader/引用、轮转/去重、明确 opt-in 的真实入口接线。
+后续：整流敏感处理、受控正文读取和跨重启引用、轮转/去重、明确 opt-in 的真实入口接线。
 2026-11-12 共享 audit 追加已补齐 checkpoint/ledger/trace 的同文件同步屏障，见
 `CRASH_RECOVERY_BOUNDARIES.md`；目录项/路径安全及跨 store 原子性仍待完成。
 现有 runtime 安全 I/O、持久 TaskRun/预算/授权与对账恢复仍独立待办；
