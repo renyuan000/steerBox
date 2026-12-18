@@ -216,6 +216,8 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 - [ ] 补齐其余实际 runtime I/O：审批 A1 已验证数据及锁文件符号链接、父目录链接和回退、数据硬链接、数据及锁文件 FIFO；真实降权权限、其余真实锁及 State/workspace 替换端仍须独立验收，各已交付切片不能单独解除 live 写 CLI 的安全阻断
 - [ ] 只读崩溃恢复检查、持久 TaskRun/Attempt/预算/授权输入与对账式受控续跑；按[无预警停机要求](CRASH_RECOVERY_BOUNDARIES.md)核对子任务、人工暂停、未决费用和审批。不能以 inbox Resume、顺序 reopen 或显式单文件 restore 冒充进程重启恢复
 - [x] 实现从 EventLog 重建 loop/step current state 的最小 StateStore fixture
+  2026-12-18：本地 `dev markdown` 已从 `goal_created` 投影 GoalContract；可复用相同合同、
+  拒绝冲突并显式重建仅含 Goal 的历史前缀。统一状态更新和跨进程续跑仍未完成。
 - [x] 实现 StateStore JSON 持久化与 reopen 恢复测试
 - [x] 从 EventLog 重建 BoardProjection 的最小 fixture（只读 CLI 输出；完整依赖/Attempt 投影仍待实现）
 

@@ -191,8 +191,11 @@ pub(crate) fn bounded_state(path: &Path) -> Result<Option<Vec<u8>>, &'static str
 
 pub(crate) fn decode_state_strict(bytes: &[u8]) -> Option<StateStore> {
     let stored: StateStore = crate::recovery_input::decode_strict(bytes).ok()?;
-    // Reject any fields lost or filled in when the state is serialized again.
-    let raw = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    // Accept the one additive field introduced after older StateStore records.
+    let mut raw = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    raw.as_object_mut()?
+        .entry("goals")
+        .or_insert_with(|| serde_json::json!({}));
     (raw == serde_json::to_value(&stored).ok()?).then_some(stored)
 }
 
@@ -301,7 +304,8 @@ fn scan_events(
             }
             if !matches!(
                 event.event_type.as_str(),
-                "loop_started"
+                "goal_created"
+                    | "loop_started"
                     | "loop_completed"
                     | "loop_failed"
                     | "loop_paused"

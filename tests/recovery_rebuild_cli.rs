@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::fs;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use steerbox::domain::{EventEnvelope, GoalContract};
 use steerbox::event_log::EventLog;
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
@@ -13,6 +14,12 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
+        let project = Self::empty();
+        project.record("loop-a", "task-a");
+        project
+    }
+
+    fn empty() -> Self {
         fs::create_dir_all("/temp/steerbox").unwrap();
         let root = tempfile::Builder::new()
             .prefix("rebuild-state-")
@@ -22,12 +29,10 @@ impl Project {
         let config = RuntimeConfig::default_for_project(name).unwrap();
         assert_eq!(config.data_root, root.path());
         config.write_json(config.config_path()).unwrap();
-        let project = Self {
+        Self {
             _root: root,
             config,
-        };
-        project.record("loop-a", "task-a");
-        project
+        }
     }
 
     fn cli(&self, group: &str, action: &str) -> Command {
@@ -120,6 +125,60 @@ fn rebuilds_an_exact_earlier_prefix() {
     project.record("loop-b", "task-b");
     assert_ne!(prefix, fs::read(&path).unwrap());
     fs::write(path, prefix).unwrap();
+    project.expect_status("rebuilt");
+}
+
+#[test]
+fn rebuilds_goal_only_prefix_after_a_later_event_was_appended() {
+    let project = Project::empty();
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    let goal = GoalContract::new(
+        "goal-only",
+        "project",
+        "persist a goal before loop start",
+        vec![".".into()],
+        vec![".steerbox".into()],
+        vec!["verify".into()],
+    );
+    let mut event = EventEnvelope::new(
+        "goal",
+        "goal-only:created",
+        "goal_created",
+        &goal.goal_id,
+        "loop-goal-only",
+        serde_json::json!({"goal":goal}),
+    )
+    .unwrap();
+    event.goal_id = Some("goal-only".into());
+    event.project_id = Some("project".into());
+    event.loop_run_id = Some("loop-goal-only".into());
+    log.append(event).unwrap();
+    let events = log.read_all().unwrap();
+    StateStore::rebuild(&events)
+        .unwrap()
+        .persist(project.config.state_path())
+        .unwrap();
+    let prefix = fs::read(project.config.state_path()).unwrap();
+
+    project.record("loop-b", "task-b");
+    fs::write(project.config.state_path(), prefix).unwrap();
+    project.expect_status("rebuilt");
+    assert!(StateStore::load(project.config.state_path())
+        .unwrap()
+        .goal("goal-only")
+        .is_some());
+}
+
+#[test]
+fn rebuild_accepts_legacy_state_without_goals_field_as_prefix() {
+    let project = Project::new();
+    let mut legacy =
+        serde_json::to_value(StateStore::load(project.config.state_path()).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("goals");
+    let path = project.config.state_path();
+
+    project.record("loop-b", "task-b");
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     project.expect_status("rebuilt");
 }
 

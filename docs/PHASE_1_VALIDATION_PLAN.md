@@ -1,5 +1,21 @@
 # Phase 1 Validation Plan
 
+## 2026-12-18 V1 GoalContract 运行时持久化
+
+本地 `dev markdown` 入口以 `goal_created` 先于 `loop_started` 记录完整 Goal，
+包括 objective、scope、out_of_scope、success_criteria 和 verification_plan；
+StateStore 从事件重建完整 GoalContract 并持久化，TraceStore 保存关联 goal/loop 的
+人类可读摘要，RunSummary 引用两条 trace。成功与功能验证失败的子进程回归均重开
+State/EventLog/Trace；检查点写前失败后 Goal 仍可从事件重建并在投影可用时重新打开。
+StateStore 专项 9/9，`runtime_cli dev_markdown` 8/8，`recovery_rebuild_cli` 14/14
+通过。覆盖必需字段缺失/空白、同 ID 内容冲突、相同 Goal 跨 Loop 复用、不同合同在写入前拒绝、
+Goal-only 状态前缀恢复、含非空 Loop/Step 的旧 State JSON（无 `goals` 字段）严格前缀恢复，
+以及 `human_steering_mode` 与实际执行模式一致。`provider_foreground_upgrade` 专项 24/24 通过，
+覆盖自动质量升级被拒绝时的事件序列与最终状态。
+
+本验证只覆盖本地 Markdown 入口；不证明所有 provider/CLI 入口统一 Goal 生命周期、
+Goal 修订/恢复，或跨存储事务。全局 current-state update 与进程崩溃恢复仍待验收。
+
 ## 2026-12-18 ApprovalStore A1 路径和进程复验
 
 ```sh
@@ -1103,7 +1119,7 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 | 用例 | 当前状态 | 当前证据 |
 |---|---|---|
 | V0 Core Contract | 部分验证 | domain/EventEnvelope 序列化与敏感字段测试；完整 V0 仍待补齐 |
-| V1 GoalContract | 部分验证 | `tests/domain_contracts.rs` |
+| V1 GoalContract | 本地 Markdown 切片已验证；全局生命周期仍未验收 | `tests/state_store.rs`、`tests/runtime_cli.rs` |
 | V2 LoopRun | 部分验证 | `tests/loop_controller.rs` |
 | V3 ToolRegistry/PolicyGate | 已验证切片 | `tests/tool_policy.rs`、`tests/loop_controller.rs` |
 | V4 EventLog | 已验证切片 | EventLog append/reopen 测试 |

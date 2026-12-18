@@ -1,5 +1,5 @@
 use crate::audit_store::AuditParent;
-use crate::domain::{EventEnvelope, LoopStatus, LoopStepStatus};
+use crate::domain::{EventEnvelope, GoalContract, LoopStatus, LoopStepStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -109,6 +109,8 @@ pub struct StepState {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateStore {
+    #[serde(default)]
+    goals: BTreeMap<String, GoalContract>,
     loops: BTreeMap<String, LoopState>,
     // Nonempty legacy flat projections must be rebuilt from EventLog.
     steps: BTreeMap<String, BTreeMap<String, StepState>>,
@@ -186,6 +188,10 @@ impl StateStore {
         self.loops.get(loop_run_id)
     }
 
+    pub fn goal(&self, goal_id: &str) -> Option<&GoalContract> {
+        self.goals.get(goal_id)
+    }
+
     /// Finds a step by its loop-scoped identity.
     pub fn step(&self, loop_run_id: &str, step_id: &str) -> Option<&StepState> {
         self.steps.get(loop_run_id)?.get(step_id)
@@ -201,6 +207,7 @@ impl StateStore {
 
     fn apply(&mut self, event: &EventEnvelope) -> Result<(), StateStoreError> {
         match event.event_type.as_str() {
+            "goal_created" => self.apply_goal_created(event),
             "loop_started" => self.apply_loop_started(event),
             "loop_completed" | "loop_failed" => self.apply_loop_terminal(event),
             "loop_paused" | "loop_resumed" | "loop_cancelled" => self.apply_loop_control(event),
@@ -208,6 +215,58 @@ impl StateStore {
             "step_completed" | "step_failed" => self.apply_step_terminal(event),
             _ => Ok(()),
         }
+    }
+
+    fn apply_goal_created(&mut self, event: &EventEnvelope) -> Result<(), StateStoreError> {
+        let payload = event
+            .payload
+            .get("goal")
+            .ok_or_else(|| invalid_field(event, "goal", "missing goal contract"))?;
+        let goal = GoalContract::deserialize(payload)
+            .map_err(|_| invalid_field(event, "goal", "invalid goal contract"))?;
+        check_identity(
+            event,
+            "goal_id",
+            &goal.goal_id,
+            &required_string(event, "goal_id", event.goal_id.as_deref())?,
+        )?;
+        check_identity(event, "aggregate_id", &goal.goal_id, &event.aggregate_id)?;
+        check_identity(
+            event,
+            "project_id",
+            &goal.project_id,
+            &required_string(event, "project_id", event.project_id.as_deref())?,
+        )?;
+        if goal.objective.trim().is_empty()
+            || [
+                &goal.scope,
+                &goal.out_of_scope,
+                &goal.success_criteria,
+                &goal.verification_plan,
+            ]
+            .iter()
+            .any(|items| items.is_empty() || items.iter().any(|item| item.trim().is_empty()))
+        {
+            return Err(StateStoreError::InvalidField {
+                event_id: event.event_id.clone(),
+                field: "goal".into(),
+                reason: "required goal criteria are empty".into(),
+            });
+        }
+        if let Some(existing) = self.goals.get(&goal.goal_id) {
+            if existing == &goal {
+                return Ok(());
+            }
+            return Err(StateStoreError::InvalidTransition {
+                event_id: event.event_id.clone(),
+                reason: format!(
+                    "goal {} was created with conflicting content",
+                    existing.goal_id
+                ),
+            });
+        }
+        self.goals.insert(goal.goal_id.clone(), goal);
+        Ok(())
     }
 
     fn apply_loop_started(&mut self, event: &EventEnvelope) -> Result<(), StateStoreError> {

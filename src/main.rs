@@ -1199,13 +1199,82 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 vec![".steerbox".into()],
                 vec!["markdown_link_check".into()],
             );
+            goal.success_criteria = vec!["markdown_link_check".into()];
             goal.allowed_tools = vec!["write_file".into()];
-            let mut plan = PlanExecutionState::new(PlanRevision::initial(
-                format!("{loop_run_id}:markdown"),
-                &goal_id,
-                1,
-            ))?;
+            goal.human_steering_mode = human_steering_mode;
+            let history = log.read_all()?;
+            let current = StateStore::rebuild(&history)?;
+            if current.loop_run(&loop_run_id).is_some() {
+                return Err("loop ID already exists".into());
+            }
+            if [&project_id, &goal_id, &loop_run_id, &task_run_id, &step_id]
+                .iter()
+                .any(|id| id.trim().is_empty())
+            {
+                return Err("empty markdown execution identity".into());
+            }
+            let creation_loop = if let Some(existing) = current.goal(&goal_id) {
+                goal.created_at = existing.created_at.clone();
+                goal.updated_at = existing.updated_at.clone();
+                if &goal != existing {
+                    return Err("goal ID already exists with a different contract".into());
+                }
+                let created = history
+                    .iter()
+                    .find(|e| e.event_type == "goal_created" && e.aggregate_id == goal_id)
+                    .ok_or("missing goal creation event")?;
+                Some(created.loop_run_id.clone())
+            } else {
+                None
+            };
+            drop(history);
+            drop(current);
+            let goal_trace_id = format!("{goal_id}:created");
             let result = (|| -> Result<_, Box<dyn Error>> {
+                let mut plan = PlanExecutionState::new(PlanRevision::initial(
+                    format!("{loop_run_id}:markdown"),
+                    &goal_id,
+                    1,
+                ))?;
+                if creation_loop.is_none() {
+                    append_runtime_event(
+                        &mut log,
+                        "goal",
+                        &goal_id,
+                        "goal_created",
+                        &project_id,
+                        &goal_id,
+                        &loop_run_id,
+                        None,
+                        serde_json::json!({"goal":goal}),
+                    )?;
+                }
+                let traces = TraceStore::open(config.traces_path());
+                let origin = creation_loop.unwrap_or_else(|| Some(loop_run_id.clone()));
+                let summary = format!("Goal created: {}", goal.objective);
+                let records = traces.read_all()?;
+                let mut matches = records.iter().filter(|t| t.trace_id == goal_trace_id);
+                if let Some(trace) = matches.next() {
+                    if matches.next().is_some()
+                        || trace.goal_id.as_ref() != Some(&goal_id)
+                        || trace.loop_run_id != origin
+                        || trace.step_id.is_some()
+                        || trace.kind != "goal"
+                        || trace.summary != summary
+                    {
+                        return Err("conflicting goal trace".into());
+                    }
+                } else {
+                    traces.append(&TraceRecord {
+                        trace_id: goal_trace_id.clone(),
+                        goal_id: Some(goal_id.clone()),
+                        loop_run_id: origin,
+                        step_id: None,
+                        kind: "goal".into(),
+                        summary,
+                        occurred_at: chrono::Utc::now().to_rfc3339(),
+                    })?;
+                }
                 append_runtime_event(
                     &mut log,
                     "loop_run",
@@ -1508,7 +1577,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     .filter(|event| event.event_type == "verification_completed")
                     .map(|event| event.event_id.clone())
                     .collect(),
-                trace_ids: vec![trace_id],
+                trace_ids: vec![goal_trace_id, trace_id],
                 checkpoint_ids: vec![checkpoint_id],
                 side_effect_ids: vec![side_effect_id],
                 event_count: run_events.len(),

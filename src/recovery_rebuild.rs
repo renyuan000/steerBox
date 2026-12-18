@@ -32,10 +32,22 @@ pub fn rebuild_state(
         if stored == rebuilt {
             return Ok("unchanged");
         }
+        // Goal contracts carry no sequence. Locate their first creation, then
+        // verify the entire proposed prefix below, including contract contents.
+        let mut seen = std::collections::BTreeSet::new();
+        let goal_sequences = events.iter().filter_map(|event| {
+            let id = &event.aggregate_id;
+            if event.event_type == "goal_created" && stored.goal(id).is_some() && seen.insert(id) {
+                event.sequence_no
+            } else {
+                None
+            }
+        });
         let last = stored
             .loops()
             .filter_map(|row| row.last_sequence_no)
             .chain(stored.steps().filter_map(|row| row.last_sequence_no))
+            .chain(goal_sequences)
             .max()
             .ok_or(CONFLICT)?;
         let end = usize::try_from(last).map_err(|_| CONFLICT)?;

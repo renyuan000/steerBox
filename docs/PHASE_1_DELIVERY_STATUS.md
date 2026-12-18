@@ -1,5 +1,20 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-18 V1 Goal 创建证据链
+
+本地 `dev markdown` 入口现先追加完整 `goal_created` EventLog，再创建 loop；
+`StateStore::rebuild` 投影并可查询序列化后的 `GoalContract`，并向 TraceStore
+写入带 goal/loop 关联的人类可读摘要。成功、验证失败和检查点写前失败路径均有
+CLI 回归核对事件顺序及重开状态；Goal 内容冲突/必需字段缺失拒绝，旧格式 State
+JSON（没有 `goals` 字段）仍可加载。专项结果见 [V1 验收记录](PHASE_1_VALIDATION_PLAN.md)。
+
+相同 Goal ID 可跨 Loop 复用原合同和创建 trace；合同不匹配时在任何 workspace 修改及新事件前拒绝，
+避免把冲突 Goal 写入 append-only EventLog。Goal-only 状态前缀可由显式恢复流程识别；旧 State
+缺少新增 `goals` 字段时仍接受严格恢复核验。
+
+该切片只验收本地 Markdown 开发入口，不代表所有 CLI/Provider 都统一创建 Goal，
+不提供 GoalRevision 冲突解决或完整跨进程恢复。其他入口的统一状态更新仍未完成。
+
 ## 2026-12-18 ApprovalStore A1 特殊路径扩展
 
 在原 A1 限定实现上，公开入口的合成路径矩阵现覆盖 data/lock symlink、父目录

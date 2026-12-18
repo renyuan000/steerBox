@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use steerbox::domain::{EventEnvelope, LoopStatus, LoopStepStatus};
+use steerbox::domain::{EventEnvelope, GoalContract, LoopStatus, LoopStepStatus};
 use steerbox::state_store::StateStore;
 
 fn temp_path(name: &str) -> PathBuf {
@@ -28,6 +28,117 @@ fn event(
         payload,
     )
     .expect("fixture event is safe")
+}
+
+fn goal_created(goal: &GoalContract, event_id: &str) -> EventEnvelope {
+    let mut created = EventEnvelope::new(
+        "goal",
+        event_id,
+        "goal_created",
+        &goal.goal_id,
+        "loop-goal",
+        serde_json::json!({"goal":goal}),
+    )
+    .unwrap();
+    created.project_id = Some(goal.project_id.clone());
+    created.goal_id = Some(goal.goal_id.clone());
+    created.loop_run_id = Some("loop-goal".into());
+    created
+}
+
+#[test]
+fn rebuilds_persists_and_reopens_goal_contract_from_creation_event() {
+    let goal = GoalContract::new(
+        "goal-persisted",
+        "project-persisted",
+        "update README and verify links",
+        vec!["README.md".into()],
+        vec!["src".into()],
+        vec!["markdown_link_check".into()],
+    );
+    let state =
+        StateStore::rebuild(&[goal_created(&goal, "goal-created")]).expect("goal event rebuilds");
+    assert_eq!(state.goal("goal-persisted"), Some(&goal));
+
+    let path = temp_path("goal-reopen");
+    state.persist(&path).expect("goal state persists");
+    let reopened = StateStore::load(&path).expect("goal state reopens");
+    assert_eq!(reopened.goal("goal-persisted"), Some(&goal));
+    fs::remove_file(path).expect("temporary goal state removes");
+}
+
+#[test]
+fn goal_creation_rejects_conflicting_content_and_missing_criteria() {
+    let goal = GoalContract::new(
+        "goal-conflict",
+        "project-conflict",
+        "first objective",
+        vec!["README.md".into()],
+        vec!["src".into()],
+        vec!["link check".into()],
+    );
+    let mut conflicting = goal.clone();
+    conflicting.objective = "different objective".into();
+    let error = StateStore::rebuild(&[
+        goal_created(&goal, "goal-created-first"),
+        goal_created(&conflicting, "goal-created-second"),
+    ])
+    .expect_err("conflicting goal content must not overwrite the projection");
+    assert!(error.to_string().contains("conflicting content"));
+
+    for key in [
+        "scope",
+        "out_of_scope",
+        "success_criteria",
+        "verification_plan",
+    ] {
+        let mut missing = goal_created(&goal, "missing");
+        missing.payload["goal"].as_object_mut().unwrap().remove(key);
+        assert!(StateStore::rebuild(&[missing]).is_err(), "{key}");
+        let mut blank = goal_created(&goal, "blank");
+        blank.payload["goal"][key] = serde_json::json!([" "]);
+        assert!(StateStore::rebuild(&[blank]).is_err(), "{key}");
+    }
+
+    let mut incomplete = goal;
+    incomplete.success_criteria.clear();
+    assert!(StateStore::rebuild(&[goal_created(&incomplete, "goal-created-incomplete")]).is_err());
+}
+
+#[test]
+fn old_state_json_without_goal_projection_remains_readable() {
+    let path = temp_path("legacy-goals");
+    let previous = StateStore::rebuild(&[
+        event(
+            "legacy-loop-start",
+            "loop_started",
+            "loop_run",
+            "legacy-loop",
+            serde_json::json!({"goal_id":"legacy-goal","task_run_id":"legacy-task"}),
+        ),
+        event(
+            "legacy-step-start",
+            "step_started",
+            "loop_step",
+            "legacy-step",
+            serde_json::json!({"loop_run_id":"legacy-loop","step_no":1,"phase":"observe"}),
+        ),
+    ])
+    .unwrap();
+    let mut legacy = serde_json::to_value(&previous).unwrap();
+    legacy.as_object_mut().unwrap().remove("goals");
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let state = StateStore::load(&path).expect("legacy state without goals loads");
+    assert!(state.goal("missing").is_none());
+    assert_eq!(
+        state.loop_run("legacy-loop"),
+        previous.loop_run("legacy-loop")
+    );
+    assert_eq!(
+        state.step("legacy-loop", "legacy-step"),
+        previous.step("legacy-loop", "legacy-step")
+    );
+    fs::remove_file(path).unwrap();
 }
 
 #[test]

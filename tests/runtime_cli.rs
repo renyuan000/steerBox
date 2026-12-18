@@ -970,6 +970,82 @@ fn dev_markdown_checkpoint_failure_projects_recorded_running_state() {
 }
 
 #[test]
+fn dev_markdown_goal_trace_failure_projects_the_already_recorded_goal() {
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("markdown-goal-trace-failure-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = dir.path().file_name().unwrap().to_str().unwrap();
+    let config = RuntimeConfig::default_for_project(project).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let target = dir.path().join("README.md");
+    fs::write(&target, "before\n").unwrap();
+    fs::create_dir_all(config.traces_path()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .args(["dev", "markdown"])
+        .arg(config.config_path())
+        .args([
+            project,
+            "goal",
+            "loop",
+            "task",
+            "step",
+            "README.md",
+            "before\n",
+            "after\n",
+            "auto",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(fs::read(&target).unwrap(), b"before\n");
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>(),
+        ["goal_created"]
+    );
+    let state = StateStore::load(config.state_path()).unwrap();
+    assert!(state.goal("goal").is_some());
+    assert!(!state.loops().any(|loop_run| loop_run.loop_run_id == "loop"));
+
+    fs::remove_dir(config.traces_path()).unwrap();
+    let resumed = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .args(["dev", "markdown"])
+        .arg(config.config_path())
+        .args([
+            project,
+            "goal",
+            "next",
+            "next-task",
+            "next-step",
+            "README.md",
+            "before\n",
+            "after\n",
+            "auto",
+        ])
+        .output()
+        .unwrap();
+    assert!(resumed.status.success(), "{resumed:?}");
+    let traces = TraceStore::open(config.traces_path()).read_all().unwrap();
+    assert_eq!(traces.len(), 2);
+    assert_eq!(traces[0].trace_id, "goal:created");
+    assert_eq!(traces[0].loop_run_id.as_deref(), Some("loop"));
+    let summary = RunSummary::read_json(config.run_summary_path("next")).unwrap();
+    assert_eq!(
+        summary.trace_ids,
+        ["goal:created", "next-step:verification"]
+    );
+}
+
+#[test]
 fn dev_markdown_checkpoint_failure_keeps_primary_error_when_projection_fails() {
     assert_dev_markdown_checkpoint_failure(true);
 }
@@ -1034,6 +1110,13 @@ fn assert_dev_markdown_checkpoint_failure(block_projection: bool) {
             | "file_change_recorded"
     )));
     let expected = StateStore::rebuild(&events).unwrap();
+    assert!(expected.goal("goal").is_some());
+    let traces = TraceStore::open(config.traces_path())
+        .read_all()
+        .expect("goal trace reads after the failed step");
+    assert!(traces.iter().any(|trace| {
+        trace.trace_id == "goal:created" && trace.goal_id.as_deref() == Some("goal")
+    }));
     // Running describes the incomplete event history after the child exited.
     assert_eq!(
         expected.loop_run("loop").unwrap().status,
@@ -1057,6 +1140,7 @@ fn assert_dev_markdown_checkpoint_failure(block_projection: bool) {
         let persisted = StateStore::load(config.state_path())
             .expect("checkpoint failure should persist the recorded loop and step state");
         assert_eq!(persisted, expected);
+        assert!(persisted.goal("goal").is_some());
     }
 }
 
@@ -1220,6 +1304,55 @@ fn dev_markdown_cli_runs_guarded_edit_and_persists_verification() {
         .expect("event log opens")
         .read_all()
         .expect("events read");
+    let goal_event = events
+        .iter()
+        .find(|event| event.event_type == "goal_created")
+        .expect("goal creation is recorded");
+    let loop_start = events
+        .iter()
+        .find(|event| event.event_type == "loop_started")
+        .expect("loop start is recorded");
+    assert!(goal_event.sequence_no < loop_start.sequence_no);
+    assert_eq!(
+        goal_event.payload["goal"]["objective"],
+        "update a Markdown document and verify links"
+    );
+    assert_eq!(
+        goal_event.payload["goal"]["scope"],
+        serde_json::json!(["."])
+    );
+    assert_eq!(
+        goal_event.payload["goal"]["out_of_scope"],
+        serde_json::json!([".steerbox"])
+    );
+    assert_eq!(
+        goal_event.payload["goal"]["success_criteria"],
+        serde_json::json!(["markdown_link_check"])
+    );
+    assert_eq!(
+        goal_event.payload["goal"]["verification_plan"],
+        serde_json::json!(["markdown_link_check"])
+    );
+    assert_eq!(
+        goal_event.payload["goal"]["human_steering_mode"],
+        "human_steerable_loop"
+    );
+    let state = StateStore::load(config.state_path()).expect("goal state reopens");
+    let goal = state.goal("goal-dev").expect("goal projection exists");
+    assert_eq!(goal.project_id, "project-dev");
+    assert_eq!(
+        goal.objective,
+        goal_event.payload["goal"]["objective"].as_str().unwrap()
+    );
+    let goal_trace = TraceStore::open(config.traces_path())
+        .read_all()
+        .expect("goal trace reads")
+        .into_iter()
+        .find(|trace| trace.trace_id == "goal-dev:created")
+        .expect("goal trace exists");
+    assert_eq!(goal_trace.goal_id.as_deref(), Some("goal-dev"));
+    assert_eq!(goal_trace.loop_run_id.as_deref(), Some("loop-dev"));
+    assert!(goal_trace.summary.contains("update a Markdown document"));
     assert!(events
         .iter()
         .any(|event| event.event_type == "checkpoint_created"));
@@ -1327,7 +1460,7 @@ fn dev_markdown_cli_completes_and_writes_run_summary_when_verification_passes() 
     assert_eq!(summary.verification_status, "passed");
     assert_eq!(summary.step_ids, vec!["step-dev-pass"]);
     assert_eq!(summary.file_changes, vec!["README.md"]);
-    assert_eq!(summary.event_count, 8);
+    assert_eq!(summary.event_count, 9);
     let events = EventLog::open(config.events_path())
         .unwrap()
         .read_all()
@@ -1346,6 +1479,37 @@ fn dev_markdown_cli_completes_and_writes_run_summary_when_verification_passes() 
         assert_eq!(plans[i]["plan_revision"], plans[0]["plan_revision"]);
     }
     assert_eq!(plans[0]["plan_revision"]["goal_id"], "goal-dev-pass");
+    let goal_event = events
+        .iter()
+        .find(|event| event.event_type == "goal_created")
+        .expect("goal creation is recorded");
+    let loop_start = events
+        .iter()
+        .find(|event| event.event_type == "loop_started")
+        .expect("loop start is recorded");
+    assert!(goal_event.sequence_no < loop_start.sequence_no);
+    let goal = StateStore::load(config.state_path())
+        .expect("state reopens")
+        .goal("goal-dev-pass")
+        .cloned()
+        .expect("goal projection exists");
+    assert_eq!(goal.project_id, "project-dev-pass");
+    assert_eq!(
+        goal.human_steering_mode,
+        steerbox::domain::HumanSteeringMode::AutonomousLoop
+    );
+    assert_eq!(goal.success_criteria, ["markdown_link_check"]);
+    assert_eq!(goal.scope, ["."]);
+    assert_eq!(goal.out_of_scope, [".steerbox"]);
+    let traces = TraceStore::open(config.traces_path())
+        .read_all()
+        .expect("traces reopen");
+    let goal_trace = traces
+        .iter()
+        .find(|trace| trace.trace_id == "goal-dev-pass:created")
+        .expect("goal trace exists");
+    assert_eq!(goal_trace.kind, "goal");
+    assert_eq!(goal_trace.loop_run_id.as_deref(), Some("loop-dev-pass"));
     let verification_event = events
         .iter()
         .find(|event| event.event_type == "verification_completed")
@@ -1361,7 +1525,82 @@ fn dev_markdown_cli_completes_and_writes_run_summary_when_verification_passes() 
         summary.verification_event_ids,
         vec!["README.md:verification_completed"]
     );
-    assert_eq!(summary.trace_ids, vec!["step-dev-pass:verification"]);
+    assert_eq!(
+        summary.trace_ids,
+        vec!["goal-dev-pass:created", "step-dev-pass:verification"]
+    );
+
+    let second = Command::new(binary)
+        .args([
+            "dev",
+            "markdown",
+            &config.config_path().display().to_string(),
+            "project-dev-pass",
+            "goal-dev-pass",
+            "loop-dev-pass-2",
+            "task-dev-pass-2",
+            "step-dev-pass-2",
+            "README.md",
+            "See [guide](guide.md) and [guide2](guide.md).\n",
+            "Second [guide](guide.md).\n",
+            "auto",
+        ])
+        .output()
+        .expect("second loop for the same goal starts");
+    assert!(
+        second.status.success(),
+        "second loop stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "goal_created")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "loop_started")
+            .count(),
+        2
+    );
+    StateStore::rebuild(&events).expect("reused goal history remains rebuildable");
+
+    let history_before_conflict = fs::read(config.events_path()).unwrap();
+    let readme_before_conflict = fs::read(config.data_root.join("README.md")).unwrap();
+    let conflict = Command::new(binary)
+        .args([
+            "dev",
+            "markdown",
+            &config.config_path().display().to_string(),
+            "project-dev-pass",
+            "goal-dev-pass",
+            "loop-dev-pass-conflict",
+            "task-dev-pass-conflict",
+            "step-dev-pass-conflict",
+            "README.md",
+            "Second [guide](guide.md).\n",
+            "must not write\n",
+            "approved",
+        ])
+        .output()
+        .expect("conflicting goal reuse is rejected");
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("different contract"));
+    assert_eq!(
+        fs::read(config.events_path()).unwrap(),
+        history_before_conflict
+    );
+    assert_eq!(
+        fs::read(config.data_root.join("README.md")).unwrap(),
+        readme_before_conflict
+    );
 
     let _ = fs::remove_dir_all(PathBuf::from("/temp/steerbox").join(project_ref));
 }
