@@ -801,21 +801,27 @@ if [[ $model_source == true ]]; then
     done
 fi
 
-if [[ $mode == --committed || $mode == --release-package ]]; then
-    # Run the fixture from the same archive as the installed binary, not the working tree.
-    command -v git >/dev/null || fail 'git required for installed draft verification'
-    [[ $binary == /* && -x $binary ]] || fail 'expected an absolute installed binary path'
-    draft_test=provider_markdown_cli::tests::http_tests::cross_protocol_draft_correction_writes_once_and_preserves_attempts
-    draft_log="$tmp/installed-draft.out"
+# The test process drives loopback HTTP; the installed binary independently queries the evidence.
+command -v git >/dev/null || fail 'git required for installed Markdown verification'
+[[ $binary == /* && -x $binary ]] || fail 'expected an absolute installed binary path'
+check_installed_markdown() {
+    local test_name="provider_markdown_cli::tests::http_tests::$1" marker=$2 expected=$3
+    local log="$tmp/$marker.out"
     isolated_cargo test --offline --locked --jobs 2 --manifest-path "$repo/Cargo.toml" --bin steerbox \
-        -- --exact "$draft_test" --nocapture --test-threads=1 --color never --format pretty | tee "$draft_log"
-    # A missing test filter match or an unset binary hook can otherwise exit successfully.
-    grep -Fxq 'running 1 test' "$draft_log" || fail 'expected exactly one draft test'
-    grep -Fq "test $draft_test ..." "$draft_log" || fail 'missing installed draft test'
-    grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$draft_log" || fail 'draft test did not pass'
-    [[ $(grep -Fo 'installed_draft_delivery=passed' "$draft_log" | wc -l) -eq 6 ]] || \
-        fail 'expected exactly six installed draft delivery checks'
-fi
+        -- --exact "$test_name" --nocapture --test-threads=1 --color never --format pretty | tee "$log"
+    # Neither a zero-match filter nor a skipped installed-binary hook is a pass.
+    grep -Fxq 'running 1 test' "$log" || fail "expected exactly one test for $marker"
+    grep -Fq "test $test_name ..." "$log" || fail "missing test for $marker"
+    grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log" || fail "$marker test did not pass"
+    [[ $(grep -Fo "$marker=passed" "$log" | wc -l) -eq $expected ]] || \
+        fail "expected exactly $expected checks for $marker"
+}
+check_installed_markdown cross_protocol_draft_correction_writes_once_and_preserves_attempts \
+    installed_draft_delivery 6
+check_installed_markdown real_http_cancel_during_first_request_preserves_usage_and_prevents_edit \
+    installed_inflight_cancel 3
+check_installed_markdown real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_success \
+    installed_post_write_failure 3
 
 if [[ $mode == --release-package ]]; then
     printf 'release_package=passed sha=%s package_sha256=%s binary_sha256=%s template_sha256=%s published=false\n' \

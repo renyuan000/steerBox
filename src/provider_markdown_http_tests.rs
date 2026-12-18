@@ -1775,6 +1775,8 @@ fn run_cross_protocol_drafts(
             .unwrap();
             assert!(artifact.verified);
             if let Some(bin) = std::env::var_os("STEERBOX_TEST_INSTALLED_BIN") {
+                let installed = installed_history(&fixture, &bin, &calls, LoopStatus::Completed);
+                assert_verified_artifact(installed, &events, 2);
                 verify_installed_report(
                     &fixture,
                     &calls,
@@ -1785,6 +1787,140 @@ fn run_cross_protocol_drafts(
             }
         }
     }
+}
+
+// Each fixture owns one fresh runtime, including its workspace. Check the installed
+// queries against the fixture's call journal and the exact rows for this outcome.
+fn installed_history(
+    fixture: &Fixture,
+    bin: &std::ffi::OsStr,
+    calls: &[steerbox::model_contracts::ModelCallRecord],
+    status: LoopStatus,
+) -> Value {
+    use std::process::Command;
+
+    assert!(Path::new(bin).is_absolute());
+    let before = snapshot(&fixture.config.data_root);
+    let query_with_exit = |command: [&str; 2], args: &[&str], code: i32| -> Value {
+        let output = Command::new(bin)
+            .env_clear()
+            .args(command)
+            .arg(fixture.config.config_path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{command:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let query = |command, args: &[&str]| query_with_exit(command, args, 0);
+    let show = query(["execution", "show"], &["loop"]);
+    let summary = query(["execution", "summary"], &["loop", "task"]);
+    let page = query(["model-call", "page"], &["0", "3"]);
+    let execution = &show["execution"];
+    assert_eq!(execution["loop_run_id"], "loop");
+    assert_eq!(execution["task_run_id"], "task");
+    assert_eq!(execution["status"], json!(status));
+    assert_eq!(summary["loop_status"], execution["status"]);
+    assert_eq!(page["count"], calls.len());
+    assert!(page["model_calls"] == json!(calls));
+
+    let events = show["events"].as_array().unwrap();
+    let history = EventLog::read_existing(fixture.config.events_path()).unwrap();
+    let expected: Vec<_> = history
+        .iter()
+        .filter(|e| e.loop_run_id.as_deref() == Some("loop"))
+        .collect();
+    assert_eq!(events.len(), expected.len());
+    for (event, raw) in events.iter().zip(expected) {
+        assert_eq!(event["sequence_no"], raw.sequence_no.unwrap());
+        assert_eq!(event["event_id"], raw.event_id);
+        assert_eq!(event["event_type"], raw.event_type);
+    }
+    let sequences: Vec<_> = events
+        .iter()
+        .map(|e| e["sequence_no"].as_u64().unwrap())
+        .collect();
+    let count = |kind: &str| events.iter().filter(|e| e["event_type"] == kind).count();
+    assert_eq!(count("model_call_started"), calls.len());
+    let refs = &summary["refs"];
+    assert_eq!(refs["event_sequences"], json!(sequences));
+    let model_rows: Vec<_> = (1..=calls.len()).collect();
+    assert_eq!(refs["model_rows"], json!(model_rows));
+    assert_eq!(refs["failure_rows"], json!([]));
+    // A failed link check adds a verification_failed audit row, not a second write.
+    let (result, verification, audit_count) = match status {
+        LoopStatus::Completed => ("success", "passed", 3),
+        LoopStatus::Failed => ("failed", "failed", 4),
+        LoopStatus::Cancelled => ("cancelled", "unconfirmed", 0),
+        _ => panic!("expected a terminal Markdown fixture"),
+    };
+    assert_eq!(summary["status"], result);
+    assert_eq!(summary["verification_status"], verification);
+    let audit_rows: Vec<usize> = (1..=audit_count).collect();
+    assert_eq!(refs["trace_rows"], json!(audit_rows));
+    assert_eq!(refs["side_effect_rows"], json!(audit_rows));
+    assert_eq!(summary["evidence"]["effects"], audit_count);
+    assert_eq!(summary["evidence"]["trace"], audit_count);
+    if status != LoopStatus::Completed {
+        assert!(summary.get("verified_artifact").is_none());
+    }
+    if status == LoopStatus::Cancelled {
+        let command = query(["command", "show"], &["cancel"]);
+        assert_eq!(command["status"], "applied");
+        assert_eq!(command["loop_run_id"], "loop");
+        assert_eq!(command["task_run_id"], "task");
+        assert_eq!(count("user_command_applied"), 1);
+        assert_eq!(count("model_action_started"), 0);
+        assert_eq!(count("file_change_recorded"), 0);
+        assert_eq!(count("loop_cancelled"), 1);
+        assert_eq!(summary.get("side_effect_state"), None);
+        assert_eq!(refs["tool_rows"], json!([]));
+        assert_eq!(refs["checkpoint_rows"], json!([]));
+        assert_eq!(summary.get("verification_sequence"), Some(&Value::Null));
+    } else {
+        assert_eq!(count("model_action_started"), 1);
+        assert_eq!(count("file_change_recorded"), 1);
+        assert_eq!(refs["tool_rows"], json!([1, 2, 3, 4]));
+        assert_eq!(refs["checkpoint_rows"], json!([1, 2]));
+        let check = summary["verification_sequence"].as_u64().unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e["sequence_no"] == check && e["event_type"] == "tool_call_completed"));
+        if status == LoopStatus::Failed {
+            // One failed verification and its enclosing action, not a second attempt.
+            let failures: Vec<_> = events
+                .iter()
+                .filter(|e| e["event_type"] == "model_action_failed")
+                .collect();
+            assert_eq!(failures.len(), 2);
+            assert_eq!(failures[0]["event_id"], "step-1:verification_failed");
+            assert_eq!(failures[1]["event_id"], "step-1:action_failed");
+            assert!(failures[0]["sequence_no"].as_u64().unwrap() > check);
+            assert_eq!(count("model_call_verification_failed"), 1);
+            let workspace = fixture.workspace.to_str().unwrap();
+            let diagnostic = query(
+                ["execution", "diagnose-markdown"],
+                &["loop", "task", workspace, "README.md"],
+            );
+            assert_eq!(diagnostic["history_status"], "failed");
+            assert_eq!(diagnostic["verification_sequence"], check);
+            assert_eq!(diagnostic["artifact_status"], "links_failed");
+            assert_eq!(diagnostic["missing_local_links"], 2);
+            assert_eq!(diagnostic["verified"], false);
+            let rejected = query_with_exit(
+                ["execution", "verify-markdown"],
+                &["loop", "task", workspace, "README.md"],
+                2,
+            );
+            assert_eq!(rejected["history_status"], "failed");
+            assert_eq!(rejected["artifact_status"], "insufficient_evidence");
+            assert_eq!(rejected["verified"], false);
+        } else {
+            assert_eq!(summary["verified_artifact"]["verification_sequence"], check);
+        }
+    }
+    assert_eq!(snapshot(&fixture.config.data_root), before);
+    summary
 }
 
 fn verify_installed_report(
@@ -2393,6 +2529,10 @@ fn real_http_cancel_during_first_request_preserves_usage_and_prevents_edit() {
         assert_eq!(calls[0].tool_call_count, 0);
         assert_eq!(calls[0].verification_status, "not_run");
         assert_state(&fixture, LoopStatus::Cancelled, false);
+        if let Some(bin) = std::env::var_os("STEERBOX_TEST_INSTALLED_BIN") {
+            installed_history(&fixture, &bin, &calls, LoopStatus::Cancelled);
+            println!("installed_inflight_cancel=passed");
+        }
     }
 }
 
@@ -2928,6 +3068,12 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
         };
 
         check_artifact(MarkdownArtifactStatus::LinksFailed, Some(2));
+        if let Some(bin) = std::env::var_os("STEERBOX_TEST_INSTALLED_BIN") {
+            let installed = installed_history(&fixture, &bin, &calls, LoopStatus::Failed);
+            assert_eq!(installed["verification_sequence"], sequence);
+            assert_eq!(installed["failure"], expected_failure);
+            println!("installed_post_write_failure=passed");
+        }
         // Change one piece of evidence per replay, never the original run.
         let workspace_before = snapshot(&fixture.workspace);
         for case in [
