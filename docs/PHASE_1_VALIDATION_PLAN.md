@@ -1566,6 +1566,12 @@ inspect BoardProjection / JSON board fixture
 
 边界：该用例不是 RAG 来源认证、通用文档 candidate、Wiki 查询、PolicyGate 发布授权、expiry/revalidation 或自动发布验收。schema snapshot 自校验不能作为来源真实性证明。
 
+### V29. 修前/修后声明绑定（不替代真实修前执行验收）
+
+`cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 1 --lib repair_pair` 通过 6 项测试；本轮 `cargo clippy --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 1 --lib --tests -- -D warnings` 通过，目标源码 `rustfmt --edition 2021 src/loop_controller/empty_sum/repair_pair.rs` 和 `git diff --check` 通过。测试覆盖可信调用方期望绑定、同一 project/TaskRun/workspace 和测试定义/输入/oracle；固定修前退出码 101；修后 host receipt 与 build intent/receipt/artifact 绑定。负向覆盖联合身份改写、测试定义漂移、其他退出码、外部自带宿主产物字段、失败 build、receipt 不匹配及错误成功声明。
+
+边界：`PairExpectation` 通过独立参数提供，但该数据类型本身不认证调用方；输入证据的真实性和摘要来源仍由调用方负责。本模块没有接入 `inspect` 或事件日志，也不运行外部修前样例或产品 build/test，不证明同一任务的真实修前失败、修后独立通过，不关闭 TODO 518。`101` 是当前固定 empty-sum 检查器的目标失败码，不是通用测试失败语义。
+
 ## 验证通过标准
 
 第一阶段验证通过必须满足：

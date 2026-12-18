@@ -8,6 +8,7 @@ use crate::approval_contract::{
 use crate::workspace_read::read_verified_published_files;
 #[cfg(target_os = "linux")]
 mod compiler;
+pub mod repair_pair;
 #[cfg(target_os = "linux")]
 mod runner;
 #[cfg(target_os = "linux")]
