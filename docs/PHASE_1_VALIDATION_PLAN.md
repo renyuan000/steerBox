@@ -1638,6 +1638,17 @@ inspect BoardProjection / JSON board fixture
 控制器同时保留原错误和审计错误，三层运行状态在进程内终结，不引用未成功追加的事件。
 这些模拟测试不证明跨进程恢复、所有供应商的统一事件矩阵或真实服务验收。
 
+### V38. 2026-12-18 提交版安装及固定样例扩展校准
+
+经单次授权执行 `bash scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`。
+脚本确认归档来源为 `2961039b26b3abe39b3769810c0030d125372835`，退出 0，输出 `local_install=passed`。
+本次包含外部原版复现、人工发布注释版与参考修复版的产品构建和独立测试；
+V32 的间歇性失败本次未复现，不能由单次通过推断根因已解决。未启用 `--authorize-model-source`，
+不覆盖工作树中的产品原版复测功能。安装时仍有锁定依赖被撤回的警告。
+
+另用开发版 `config check-credential … deepseek-v4.1-flash-1017 --explain` 离线检查原中转配置，
+结果为 `environment_missing`、`network_used=false`。此次未访问真实中转，不证明上游认证成功或失败。
+
 ## 验证通过标准
 
 第一阶段验证通过必须满足：
