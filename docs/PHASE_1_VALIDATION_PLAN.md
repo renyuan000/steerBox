@@ -1615,6 +1615,17 @@ inspect BoardProjection / JSON board fixture
 另覆盖多次运行合并、待定结果、重复归属、事件缺失、溢出和私有标识不回显。
 本次使用测试构建的 CLI 和合成数据，不代替安装版校准、真实模型账单或独立功能验收。
 
+### V36. e8c879a 提交版标准离线安装
+
+执行 `bash scripts/verify_local_install.sh --committed`，脚本确认归档提交
+`e8c879a78d590b806f8bec7c317a0f8051f54f16`，最终输出 `local_install=passed`。
+安装版回归覆盖初始化与防覆盖、中转 profile 导入及预检、发送前取消零调用、禁用凭据时单次认证失败、
+跨协议草案修正、在途取消、写后验证失败及源码发布只读复验。Cargo 对锁文件内 yanked 依赖有警告，
+命令成功退出。
+
+边界：这是本地归档构建及合成/loopback 安装证据，不使用真实供应商，不是 P1–P4 联合验收。
+扩展固定样例 build/test 校准需要单独的一次 build/test 授权，本次没有运行该校准。
+
 ## 验证通过标准
 
 第一阶段验证通过必须满足：
