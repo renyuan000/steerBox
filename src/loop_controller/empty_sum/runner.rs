@@ -1,6 +1,8 @@
 //! One exclusive build directory per published intent. A partial directory is
 //! reconciliation evidence, never permission to resume or start another build.
-use super::{build_request, compiler, digest, with_intent, ArtifactPolicy, TARGET};
+use super::{
+    build_request, compiler, digest, with_intent, ArtifactPolicy, Mode, ORIGINAL_BYTES, TARGET,
+};
 use crate::approval_contract::{
     consume_fixed_build, live_fixed_build, ApprovalStatus, FIXED_BUILD_TOOL,
 };
@@ -89,6 +91,41 @@ pub fn build(
     verification_key: &str,
     expected: &str,
 ) -> Option<Value> {
+    build_for_mode(
+        config,
+        publication_key,
+        workspace,
+        verification_key,
+        expected,
+        Mode::Published,
+    )
+}
+
+pub fn baseline_build(
+    config: &Path,
+    publication_key: &str,
+    workspace: &Path,
+    verification_key: &str,
+    expected: &str,
+) -> Option<Value> {
+    build_for_mode(
+        config,
+        publication_key,
+        workspace,
+        verification_key,
+        expected,
+        Mode::Baseline,
+    )
+}
+
+fn build_for_mode(
+    config: &Path,
+    publication_key: &str,
+    workspace: &Path,
+    verification_key: &str,
+    expected: &str,
+    mode: Mode,
+) -> Option<Value> {
     if publication_key == verification_key {
         return None;
     }
@@ -97,6 +134,7 @@ pub fn build(
         publication_key,
         workspace,
         |intent, ledger, sources| {
+            let intent = intent.for_mode(mode)?;
             let request = build_request(&intent, verification_key, expected)?;
             live_fixed_build(ledger.records, &request).ok()?;
             // Also catch an orphaned consumption if the build directory was lost.
@@ -112,7 +150,7 @@ pub fn build(
                 .runtime
                 .join(".steerbox")
                 .join(format!("build-{}", expected.strip_prefix("sha256:")?));
-            let version = intent.metadata["after_sha256"].as_str()?.to_owned();
+            let version = intent.source_sha256()?.to_owned();
             let mut evidence = json!({
                 "schema": "empty-sum-v1:build-run:1",
                 "verification_key": verification_key,
@@ -136,7 +174,11 @@ pub fn build(
                 ("src/lib.rs", "lib.rs"),
                 ("checks.rs", "checks.rs"),
             ] {
-                persist_build_file(&dir.join(name), sources.get(path)?.as_bytes()).ok()?;
+                let bytes = match (mode, path) {
+                    (Mode::Baseline, TARGET) => ORIGINAL_BYTES,
+                    _ => sources.get(path)?.as_bytes(),
+                };
+                persist_build_file(&dir.join(name), bytes).ok()?;
             }
             persist_build_file(
                 &dir.join("probe.rs"),

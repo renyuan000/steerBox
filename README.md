@@ -309,6 +309,31 @@ steerbox dev inspect-empty-sum "$config" "$publication_key" "$workspace" check-0
 缺少终态、证据冲突、当前源码或配方发生变化等情况可能导致退出 1 且无 JSON。
 请保留现场对账。不要据此自动重试。通用成本报表仍使用独立验收方提供的交付结论。
 
+### 固定样例发布后原版对照复验
+
+Linux 固定配方支持显式 `--baseline`，从仓库内置原版重建独立意图、审批、构建和测试回执；
+随后 `inspect-empty-sum-pair` 只读核验该反事实原版与同一发布候选的回执、测试定义和运行顺序。
+此对照发生在候选发布之后，不证明 Agent 在修复前执行过原版、观察到失败或基于失败反馈完成修复；
+它不能替代真实自主开发验收。基线的构建和测试必须像候选一样分别预检、申请和消费一次性人工批准。
+
+在独立项目和工作区中，用独立于发布键的 `sum-before` 作为基线验证键。对应命令为：
+
+```bash
+steerbox dev preflight-empty-sum --baseline "$config" "$publication_key" "$workspace"
+steerbox dev request-empty-sum-build --baseline "$config" "$publication_key" "$workspace" sum-before "$baseline_build_intent_sha256"
+steerbox dev decide-empty-sum-build --baseline "$config" "$publication_key" "$workspace" sum-before "$baseline_build_intent_sha256" approve-once
+steerbox dev build-empty-sum --baseline "$config" "$publication_key" "$workspace" sum-before "$baseline_build_intent_sha256"
+steerbox dev preflight-empty-sum-test --baseline "$config" "$publication_key" "$workspace" sum-before "$baseline_build_intent_sha256"
+steerbox dev request-empty-sum-test --baseline "$config" "$publication_key" "$workspace" sum-before "$baseline_test_intent_sha256"
+steerbox dev decide-empty-sum-test --baseline "$config" "$publication_key" "$workspace" sum-before "$baseline_test_intent_sha256" approve-once
+steerbox dev test-empty-sum --baseline "$config" "$publication_key" "$workspace" sum-before "$baseline_test_intent_sha256"
+steerbox dev inspect-empty-sum-pair "$config" "$publication_key" "$workspace" sum-before "$candidate_verification_key" "$candidate_build_intent_sha256"
+```
+
+每个摘要必须取自紧邻的只读预检输出，不得复用候选侧摘要。固定原版预期测试失败时，测试命令会以非零状态结束，
+但完整 `tested.json` 仍须由 `inspect-empty-sum-pair` 重新核验；保留现场，不因非零退出自动重跑。
+基线与候选需要不同验证键及隔离运行目录。该固定配方仅用于有限的数值对照，不证明通用代码质量。
+
 ### 首次配置与离线 Markdown 预检
 
 不带模板初始化时，`model_profiles` 为空。此时 `config validate` 可以通过，`config profiles` 返回

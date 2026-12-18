@@ -1649,6 +1649,26 @@ V32 的间歇性失败本次未复现，不能由单次通过推断根因已解�
 另用开发版 `config check-credential … deepseek-v4.1-flash-1017 --explain` 离线检查原中转配置，
 结果为 `environment_missing`、`network_used=false`。此次未访问真实中转，不证明上游认证成功或失败。
 
+### V39. 2026-12-18 发布后原版对照复验
+
+用户单次批准在临时项目中分别隔离编译并运行固定原版和发布候选，不联网、不重试。
+用当前工作树构建的临时安装版 `/tmp/steerbox-p13-ToBqwJ6h/bin/steerbox` 执行唯一校准用例：
+
+```text
+env STEERBOX_TEST_INSTALLED_BIN=/tmp/steerbox-p13-ToBqwJ6h/bin/steerbox cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 1 --test empty_sum_model_source_cli -- --ignored --exact candidate::baseline::installed_pair_verifies_original_failure_then_published_repair --nocapture
+test result: ok. 1 passed; 0 failed; 0 ignored
+```
+
+该用例核对原版真实测试结果为 failed/101、发布候选为 passed/0，并通过只读配对命令校验双侧回执、来源和顺序；
+一次性校准通过。另行运行 `candidate::baseline::` 普通测试，3 项通过、1 项授权校准保持 ignored；
+`cargo fmt --all -- --check`、严格 Clippy 和 `git diff --check` 通过。
+测试于临时固定样例中运行，未调用真实 LLM 或产生模型费用。
+
+边界：本次是发布后重建原版的反事实对照，不是 Agent 修复前观察到的失败，不证明模型据失败反馈修复，
+也不关闭 P13 的同一受控 TaskRun 真实修前/修后闭环或 P1-P4 联合验收。此校准的一次性授权已使用，不重跑。
+真实中转单次请求本轮未发出：离线凭据检查仍返回 `environment_missing`、`network_used=false`；
+该结果只说明本次进程环境未解析到凭据，不说明中转认证、余额或上游健康状态。
+
 ## 验证通过标准
 
 第一阶段验证通过必须满足：

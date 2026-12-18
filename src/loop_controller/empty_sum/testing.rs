@@ -1,7 +1,7 @@
 //! Verify the completed build and authorize exactly one isolated test suite.
 use super::runner::{create_private, finalization_complete, same_directory, save};
 use super::{
-    build_request, compiler, digest, test_executor, with_intent, ArtifactPolicy, BuildIntent,
+    build_request, compiler, digest, test_executor, with_intent, ArtifactPolicy, BuildIntent, Mode,
     PinnedApprovalLedger, COMMENT, FIXED,
 };
 use crate::approval_contract::{
@@ -17,7 +17,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 mod inspection;
-pub use inspection::inspect;
+pub use inspection::{baseline_inspect, inspect, inspect_pair};
 
 pub enum TestAction {
     Preflight,
@@ -42,6 +42,7 @@ fn calibrated(version: &str) -> Option<[&'static str; 2]> {
 }
 
 struct VerifiedBuild {
+    mode: Mode,
     dir: PathBuf,
     completed_at: DateTime<Utc>,
     root: Metadata,
@@ -183,7 +184,7 @@ fn verified_build(
     if decode_strict::<Value>(&start).ok()? != expected {
         return None;
     }
-    let version = build.metadata["after_sha256"].as_str()?;
+    let version = build.source_sha256()?;
     for (file, hash) in [
         ("lib.rs", super::INTERFACE),
         ("totals.rs", version),
@@ -230,8 +231,14 @@ fn verified_build(
     if build.artifact_policy == ArtifactPolicy::LocalBuildReceipt {
         intent["artifact_policy"] = json!("local_build_receipt");
     }
+    if build.mode == Mode::Baseline {
+        intent["schema"] = json!("empty-sum-v1:baseline-test:1");
+        intent["publication_task_run_id"] = build.metadata["task_run_id"].clone();
+        intent["source_sha256"] = json!(version);
+    }
     let sha256 = digest(&serde_json::to_vec(&intent).ok()?);
     Some(VerifiedBuild {
+        mode: build.mode,
         dir,
         completed_at: completed,
         root,
@@ -318,18 +325,28 @@ enum Outcome {
     Execute(Box<Execution>),
 }
 
-fn test_request(project: &str, key: &str, expected: &str) -> Option<ApprovalRequest> {
+fn test_request(build: &BuildIntent, key: &str, expected: &str) -> Option<ApprovalRequest> {
     let now = Utc::now();
     let session = format!("verify-{key}");
+    let (capability, summary) = match build.mode {
+        Mode::Published => (
+            "empty-sum-test-v1",
+            "Run the fixed empty-sum test suite and numerical probe in isolation",
+        ),
+        Mode::Baseline => (
+            "empty-sum-baseline-test-v1",
+            "Run the original empty-sum baseline tests and numerical probe in isolation",
+        ),
+    };
     ApprovalRequest::at(
         format!("{session}:test:approval"),
-        project,
+        &build.project_id,
         &session,
         &session,
         FIXED_TEST_TOOL,
-        format!("empty-sum-test-v1:{expected}"),
+        format!("{capability}:{expected}"),
         "metadata_only",
-        "Run the fixed empty-sum test suite and numerical probe in isolation",
+        summary,
         now,
         now + FIXED_BUILD_TTL,
     )
@@ -344,10 +361,50 @@ pub fn test_stage(
     expected: &str,
     action: TestAction,
 ) -> Option<Value> {
+    test_for(
+        config,
+        publication_key,
+        workspace,
+        key,
+        expected,
+        action,
+        Mode::Published,
+    )
+}
+
+pub fn baseline_test_stage(
+    config: &Path,
+    publication_key: &str,
+    workspace: &Path,
+    key: &str,
+    expected: &str,
+    action: TestAction,
+) -> Option<Value> {
+    test_for(
+        config,
+        publication_key,
+        workspace,
+        key,
+        expected,
+        action,
+        Mode::Baseline,
+    )
+}
+
+fn test_for(
+    config: &Path,
+    publication_key: &str,
+    workspace: &Path,
+    key: &str,
+    expected: &str,
+    action: TestAction,
+    mode: Mode,
+) -> Option<Value> {
     if key == publication_key {
         return None;
     }
     let outcome = with_intent(config, publication_key, workspace, |build, ledger, _| {
+        let build = build.for_mode(mode)?;
         let verified = verify(&build, &ledger, key)?;
         if matches!(action, TestAction::Preflight) {
             return (expected == build.sha256).then(|| {
@@ -360,7 +417,7 @@ pub fn test_stage(
         if expected != verified.sha256 {
             return None;
         }
-        let request = test_request(&build.project_id, key, expected)?;
+        let request = test_request(&build, key, expected)?;
         let decision = match action {
             TestAction::Request => None,
             TestAction::Decide(decision) => Some(decision),
@@ -388,11 +445,26 @@ pub fn test_stage(
     })?;
     match outcome {
         Outcome::Report(report) => Some(report),
-        Outcome::Execute(exec) => finish(*exec),
+        Outcome::Execute(exec) => match mode {
+            Mode::Published => finish(*exec),
+            Mode::Baseline => finish_for(*exec, Mode::Baseline),
+        },
+    }
+}
+
+fn incomplete_reason(mode: Mode, passed: bool) -> Option<&'static str> {
+    match (mode, passed) {
+        (_, false) => Some("functional_test_failed"),
+        (Mode::Baseline, true) => Some("baseline_expected_failure_not_observed"),
+        (Mode::Published, true) => None,
     }
 }
 
 fn finish(exec: Execution) -> Option<Value> {
+    finish_for(exec, Mode::Published)
+}
+
+fn finish_for(exec: Execution, mode: Mode) -> Option<Value> {
     let Execution {
         dir,
         stage,
@@ -421,13 +493,17 @@ fn finish(exec: Execution) -> Option<Value> {
     evidence["tests_run"] = json!(true);
     evidence["completed_at"] = json!(Utc::now());
     evidence["verdict"] = result["verdict"].clone();
-    if result["verdict"] == "failed" {
+    if let Some(reason) = incomplete_reason(mode, result["verdict"] == "passed") {
         evidence["delivery_status"] = json!("incomplete");
-        evidence["incomplete_reason"] = json!("functional_test_failed");
+        evidence["incomplete_reason"] = json!(reason);
     }
     evidence["test_exit"] = result["test_exit"].clone();
     evidence["result"] = result;
     save(&dir, "tested.json", &evidence)?;
+    // Preserve the observed verdict even when the baseline did not reproduce the defect.
+    if mode == Mode::Baseline && (evidence["verdict"] != "failed" || evidence["test_exit"] != 101) {
+        return None;
+    }
     Some(evidence)
 }
 

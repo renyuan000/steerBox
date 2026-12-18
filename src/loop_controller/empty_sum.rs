@@ -17,14 +17,17 @@ mod test_executor;
 mod testing;
 use chrono::Utc;
 #[cfg(target_os = "linux")]
-pub use runner::build;
+pub use runner::{baseline_build, build};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 #[cfg(target_os = "linux")]
-pub use testing::{inspect, test_stage, TestAction};
+pub use testing::{
+    baseline_inspect, baseline_test_stage, inspect, inspect_pair, test_stage, TestAction,
+};
 
 const TARGET: &str = "src/totals.rs";
+const ORIGINAL_BYTES: &[u8] = include_bytes!("../../docs/fixtures/empty-sum-v1/src/totals.rs");
 const ORIGINAL: &str = "sha256:b4e2df7be1472b3ae67c4c13c781df7d861cd77de9e363a22715222f84f40ed5";
 const COMMENT: &str = "sha256:23d9eca3ea10366e65e07ccca7ffa419619c4cebe859797e45813f93a13b3b65";
 const FIXED: &str = "sha256:1c1e7306578c35e6517eb861f3478a13319b40368ab93e73f75dcc28731c8980";
@@ -52,11 +55,52 @@ impl ArtifactPolicy {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Published,
+    Baseline,
+}
+
+#[derive(Clone)]
 struct BuildIntent {
     metadata: Value,
     sha256: String,
     project_id: String,
     artifact_policy: ArtifactPolicy,
+    mode: Mode,
+}
+
+impl BuildIntent {
+    // A post-publication counterfactual, not a new publication or evidence
+    // that the model observed a failure before proposing its change.
+    fn for_mode(mut self, mode: Mode) -> Option<Self> {
+        if self.mode != Mode::Published {
+            return None;
+        }
+        if mode == Mode::Baseline {
+            if digest(ORIGINAL_BYTES) != ORIGINAL
+                || self.metadata["before_sha256"] != ORIGINAL
+                || self.metadata["after_sha256"].as_str()? == ORIGINAL
+            {
+                return None;
+            }
+            self.metadata["schema"] = json!("empty-sum-v1:baseline:1");
+            self.metadata["published_intent_sha256"] = json!(self.sha256);
+            self.metadata["source_sha256"] = json!(ORIGINAL);
+            self.artifact_policy = ArtifactPolicy::LocalBuildReceipt;
+            self.sha256 = digest(&serde_json::to_vec(&self.metadata).ok()?);
+            self.mode = mode;
+        }
+        Some(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn source_sha256(&self) -> Option<&str> {
+        match self.mode {
+            Mode::Published => self.metadata["after_sha256"].as_str(),
+            Mode::Baseline => Some(ORIGINAL),
+        }
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -153,13 +197,22 @@ fn build_intent(
         metadata,
         project_id: parent.project_id,
         artifact_policy,
+        mode: Mode::Published,
     })
 }
 
 /// The intent is a review reference. Execution must recheck the actual
 /// toolchain, isolation, inputs, and approval.
 pub fn preflight(config: &Path, key: &str, workspace: &Path) -> Option<Value> {
-    let intent = with_intent(config, key, workspace, |intent, _, _| Some(intent))?;
+    preflight_for(config, key, workspace, Mode::Published)
+}
+
+pub fn baseline_preflight(config: &Path, key: &str, workspace: &Path) -> Option<Value> {
+    preflight_for(config, key, workspace, Mode::Baseline)
+}
+
+fn preflight_for(config: &Path, key: &str, workspace: &Path, mode: Mode) -> Option<Value> {
+    let intent = with_intent(config, key, workspace, |intent, _, _| intent.for_mode(mode))?;
     Some(json!({
         "status": "ready_for_approval",
         "build_authorized": false, "tests_authorized": false,
@@ -180,16 +233,27 @@ fn build_request(
         return None;
     }
     let now = Utc::now();
+    // Shared IDs make reusing a key with the other capability a conflict.
     let session = format!("verify-{verification_key}");
+    let (capability, summary) = match intent.mode {
+        Mode::Published => (
+            "empty-sum-build-v1",
+            "Compile the fixed empty-sum verification inputs in isolation",
+        ),
+        Mode::Baseline => (
+            "empty-sum-baseline-build-v1",
+            "Compile the original empty-sum baseline in isolation",
+        ),
+    };
     ApprovalRequest::at(
         format!("{session}:build:approval"),
         &intent.project_id,
         &session,
         &session,
         FIXED_BUILD_TOOL,
-        format!("empty-sum-build-v1:{expected}"),
+        format!("{capability}:{expected}"),
         "metadata_only",
-        "Compile the fixed empty-sum verification inputs in isolation",
+        summary,
         now,
         now + FIXED_BUILD_TTL,
     )
@@ -205,10 +269,50 @@ pub fn build_approval(
     expected: &str,
     decision: Option<ApprovalDecision>,
 ) -> Option<Value> {
+    build_approval_for(
+        config,
+        publication_key,
+        workspace,
+        verification_key,
+        expected,
+        decision,
+        Mode::Published,
+    )
+}
+
+pub fn baseline_build_approval(
+    config: &Path,
+    publication_key: &str,
+    workspace: &Path,
+    verification_key: &str,
+    expected: &str,
+    decision: Option<ApprovalDecision>,
+) -> Option<Value> {
+    build_approval_for(
+        config,
+        publication_key,
+        workspace,
+        verification_key,
+        expected,
+        decision,
+        Mode::Baseline,
+    )
+}
+
+fn build_approval_for(
+    config: &Path,
+    publication_key: &str,
+    workspace: &Path,
+    verification_key: &str,
+    expected: &str,
+    decision: Option<ApprovalDecision>,
+    mode: Mode,
+) -> Option<Value> {
     if !valid_key(verification_key) || verification_key == publication_key {
         return None;
     }
     with_intent(config, publication_key, workspace, |intent, ledger, _| {
+        let intent = intent.for_mode(mode)?;
         let request = build_request(&intent, verification_key, expected)?;
         let record = record_fixed_build(
             ledger.parent,

@@ -1,7 +1,7 @@
 //! Structural pairing for fixed-recipe repair evidence.
 //!
-//! This validator checks supplied metadata only. It does not authenticate an
-//! external baseline or independently verify the referenced receipt contents.
+//! The external claim validator checks supplied metadata only. Product pairs
+//! use two independently inspected host runs, never a deserialized claim.
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +21,57 @@ pub struct PairExpectation {
 pub enum TestVerdict {
     Failed,
     Passed,
+}
+
+/// Only produced by inspection after checking a completed build and test.
+/// The baseline is a post-publication counterfactual, not model feedback.
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+pub(super) struct ProductRun {
+    pub project_id: String,
+    pub publication_task_run_id: String,
+    pub workspace_root_hash: String,
+    pub source_sha256: String,
+    pub test_definition_sha256: String,
+    pub test_input_sha256: String,
+    pub oracle_sha256: String,
+    pub build_intent_sha256: String,
+    pub build_receipt_sha256: String,
+    pub artifact_sha256: String,
+    pub test_intent_sha256: String,
+    pub test_receipt_sha256: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub completed_at: chrono::DateTime<chrono::Utc>,
+    pub verdict: TestVerdict,
+    pub test_exit: i32,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn product_pair(before: ProductRun, after: ProductRun) -> Option<serde_json::Value> {
+    if before.project_id != after.project_id
+        || before.publication_task_run_id != after.publication_task_run_id
+        || before.workspace_root_hash != after.workspace_root_hash
+        || before.test_definition_sha256 != after.test_definition_sha256
+        || before.test_input_sha256 != after.test_input_sha256
+        || before.oracle_sha256 != after.oracle_sha256
+        || before.source_sha256 != super::ORIGINAL
+        || before.source_sha256 == after.source_sha256
+        || before.build_intent_sha256 == after.build_intent_sha256
+        || before.test_intent_sha256 == after.test_intent_sha256
+        || before.completed_at > after.started_at
+        || (before.verdict, before.test_exit) != (TestVerdict::Failed, 101)
+        || (after.verdict, after.test_exit) != (TestVerdict::Passed, 0)
+    {
+        return None;
+    }
+    Some(serde_json::json!({
+        "schema": "empty-sum-v1:repair-pair:1",
+        "status": "repair_verified",
+        "baseline_kind": "post_publication_counterfactual",
+        "publication_task_run_id": after.publication_task_run_id,
+        "before": before,
+        "after": after,
+    }))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

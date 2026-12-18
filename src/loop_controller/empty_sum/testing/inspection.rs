@@ -1,9 +1,11 @@
 //! Read-only reconciliation against the same publication and approval snapshot as execution.
+use super::super::repair_pair::{product_pair, ProductRun, TestVerdict};
 use super::*;
 
 struct Inspection {
     receipt_sha256: String,
     reason: Option<&'static str>,
+    tested: Option<ProductRun>,
 }
 
 /// Recheck the current fixed recipe. No test execution, approval or retry is implied.
@@ -14,24 +16,50 @@ pub fn inspect(
     key: &str,
     expected: &str,
 ) -> Option<Value> {
+    inspect_for(
+        config,
+        publication_key,
+        workspace,
+        key,
+        expected,
+        Mode::Published,
+    )
+}
+
+pub fn baseline_inspect(
+    config: &Path,
+    publication_key: &str,
+    workspace: &Path,
+    key: &str,
+    expected: &str,
+) -> Option<Value> {
+    inspect_for(
+        config,
+        publication_key,
+        workspace,
+        key,
+        expected,
+        Mode::Baseline,
+    )
+}
+
+fn inspect_for(
+    config: &Path,
+    publication_key: &str,
+    workspace: &Path,
+    key: &str,
+    expected: &str,
+    mode: Mode,
+) -> Option<Value> {
     if publication_key == key || !super::super::valid_key(key) {
         return None;
     }
     with_intent(config, publication_key, workspace, |build, ledger, _| {
+        let build = build.for_mode(mode)?;
         if build.sha256 != expected {
             return None;
         }
-        let dir = build_directory(&build, &ledger)?;
-        let root = private_dir(&dir)?;
-        let result = if absent(&dir.join("uncertain.json")).is_some() {
-            let verified = verified_build(&build, &ledger, key, dir.clone())?;
-            test_result(&build, &ledger, key, &verified)?
-        } else {
-            build_failure(&build, &ledger, key, &dir)?
-        };
-        finalization_complete(&dir)?;
-        same_directory(&dir, &root)?;
-        same_directory(dir.parent()?, &ledger.parent.directory_metadata().ok()?)?;
+        let result = inspect_run(&build, &ledger, key)?;
         Some(json!({
             "schema":"empty-sum-v1:inspection:1",
             "build_intent_sha256":build.sha256,
@@ -42,6 +70,58 @@ pub fn inspect(
             "incomplete_reason":result.reason,
         }))
     })
+}
+
+/// Compare a post-publication counterfactual with the published candidate
+/// under one locked snapshot. Neither inspection starts or resumes execution.
+pub fn inspect_pair(
+    config: &Path,
+    publication_key: &str,
+    workspace: &Path,
+    baseline_key: &str,
+    candidate_key: &str,
+    candidate_digest: &str,
+) -> Option<Value> {
+    if baseline_key == candidate_key
+        || [baseline_key, candidate_key]
+            .iter()
+            .any(|&key| key == publication_key || !super::super::valid_key(key))
+    {
+        return None;
+    }
+    with_intent(
+        config,
+        publication_key,
+        workspace,
+        |candidate, ledger, _| {
+            if candidate.sha256 != candidate_digest {
+                return None;
+            }
+            let baseline = candidate.clone().for_mode(Mode::Baseline)?;
+            let before = inspect_run(&baseline, &ledger, baseline_key)?.tested?;
+            let after = inspect_run(&candidate, &ledger, candidate_key)?.tested?;
+            product_pair(before, after)
+        },
+    )
+}
+
+fn inspect_run(
+    build: &BuildIntent,
+    ledger: &PinnedApprovalLedger<'_>,
+    key: &str,
+) -> Option<Inspection> {
+    let dir = build_directory(build, ledger)?;
+    let root = private_dir(&dir)?;
+    let result = if absent(&dir.join("uncertain.json")).is_some() {
+        let verified = verified_build(build, ledger, key, dir.clone())?;
+        test_result(build, ledger, key, &verified)?
+    } else {
+        build_failure(build, ledger, key, &dir)?
+    };
+    finalization_complete(&dir)?;
+    same_directory(&dir, &root)?;
+    same_directory(dir.parent()?, &ledger.parent.directory_metadata().ok()?)?;
+    Some(result)
 }
 
 fn read(dir: &Path, file: &str) -> Option<(Value, String)> {
@@ -126,6 +206,7 @@ fn build_failure(
     (receipt == expected).then_some(Inspection {
         receipt_sha256,
         reason: Some(reason),
+        tested: None,
     })
 }
 
@@ -137,7 +218,7 @@ fn test_result(
 ) -> Option<Inspection> {
     let dir = verified.dir.join("test");
     let root = private_dir(&dir)?;
-    let request = test_request(&build.project_id, key, &verified.sha256)?;
+    let request = test_request(build, key, &verified.sha256)?;
     if ledger.records.get(&request.request_id)?.request.created_at < verified.completed_at {
         return None;
     }
@@ -190,7 +271,7 @@ fn test_result(
         expected["result"] = receipt["result"].clone();
         expected["verdict"] = receipt["result"]["verdict"].clone();
         expected["test_exit"] = receipt["result"]["test_exit"].clone();
-        (!passed).then_some("functional_test_failed")
+        incomplete_reason(verified.mode, passed)
     };
     if let Some(reason) = reason {
         expected["delivery_status"] = json!("incomplete");
@@ -198,9 +279,68 @@ fn test_result(
     }
     same_directory(&dir, &root)?;
     same_directory(&verified.dir, &verified.root)?;
-    (receipt == expected).then_some(Inspection {
+    if receipt != expected {
+        return None;
+    }
+    let tested = if uncertain {
+        None
+    } else {
+        Some(product_run(build, verified, &receipt, &receipt_sha256)?)
+    };
+    Some(Inspection {
         receipt_sha256,
         reason,
+        tested,
+    })
+}
+
+fn product_run(
+    build: &BuildIntent,
+    verified: &VerifiedBuild,
+    receipt: &Value,
+    receipt_sha256: &str,
+) -> Option<ProductRun> {
+    let intent = &verified.intent;
+    let definition = json!({
+        "schema": "empty-sum-v1:definition:1",
+        "fixed_inputs": build.metadata["fixed_inputs"],
+        "probe": build.metadata["recipe"]["probe"],
+        "results": intent["results_sha256"],
+        "executor": intent["executor_sha256"],
+    });
+    // check_results already matched every ordered probe. The suite digest
+    // also contains outcomes, so it cannot identify the shared inputs.
+    let cases: Vec<_> = receipt["result"]["probes"]
+        .as_array()?
+        .iter()
+        .map(|row| json!({"case":row["case"], "argv":row["argv"]}))
+        .collect();
+    let inputs = json!({
+        "schema": "empty-sum-v1:inputs:1",
+        "checks_argv": ["--test-threads=1"],
+        "probes": cases,
+    });
+    Some(ProductRun {
+        project_id: build.project_id.clone(),
+        publication_task_run_id: build.metadata["task_run_id"].as_str()?.to_owned(),
+        workspace_root_hash: build.metadata["workspace_root_hash"].as_str()?.to_owned(),
+        source_sha256: build.source_sha256()?.to_owned(),
+        test_definition_sha256: digest(&serde_json::to_vec(&definition).ok()?),
+        test_input_sha256: digest(&serde_json::to_vec(&inputs).ok()?),
+        oracle_sha256: intent["oracle_sha256"].as_str()?.to_owned(),
+        build_intent_sha256: build.sha256.clone(),
+        build_receipt_sha256: intent["built_sha256"].as_str()?.to_owned(),
+        artifact_sha256: digest(&serde_json::to_vec(&intent["artifacts"]).ok()?),
+        test_intent_sha256: verified.sha256.clone(),
+        test_receipt_sha256: receipt_sha256.to_owned(),
+        started_at: timestamp(receipt, "started_at")?,
+        completed_at: timestamp(receipt, "completed_at")?,
+        verdict: match receipt["verdict"].as_str()? {
+            "failed" => TestVerdict::Failed,
+            "passed" => TestVerdict::Passed,
+            _ => return None,
+        },
+        test_exit: receipt["test_exit"].as_i64()?.try_into().ok()?,
     })
 }
 

@@ -1,5 +1,16 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-18 P13 发布后原版对照校准
+
+固定 `empty-sum-v1` 新增发布后原版反事实构建、测试审批和双侧回执核验。本轮以临时安装版执行一次获批校准，
+原版测试得到 failed/101，发布候选 passed/0，配对核验通过；普通基线 CLI 回归 3 项通过，
+严格 Clippy、格式及 diff 检查通过。详细命令与边界见 [V39](PHASE_1_VALIDATION_PLAN.md#v39-2026-12-18-发布后原版对照复验)。
+
+这不是模型在修复前观察到失败并据此修复的真实开发任务，不关闭 P13 闭环或 P1–P4 联合验收。
+历史上真实 Chat 与只读工具 live 成功见 [2026-11-25 记录](LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md)；
+随后 2026-12-16 的真实追加请求以 authentication 分类失败。本轮再次离线检查为
+`environment_missing`、`network_used=false`，尚未使用本轮单次费用授权，不能据此判断上游认证或余额。
+
 ## 2026-12-18 Resolved provider 测量事件增量（P12.3）
 
 在 `6ad8b1a` 后，resolved provider call 的 `model_quality_assessed` 事件可带有与实际 `model_call_id` 绑定的 metadata-only 测量：可选 input/output/total/reasoning/cache token、适配器耗时、明确截断和运行内无进展计数。未知仍为 null，不把零当缺失；失败截断只有 typed `OutputTruncated` 才标记 true。122 controller audit、132 binary、47 execution-query 和两项三协议截断/中断回归通过，见 [V34 验收记录](PHASE_1_VALIDATION_PLAN.md#v34-resolved-provider-测量关联质量事件)。

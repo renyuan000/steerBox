@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "baseline.rs"]
+mod baseline;
+
 const CORRECT: &str = "pub fn sum(values: &[i32]) -> i64 {\n    values.iter().fold(0_i64, |total, &value| total + i64::from(value))\n}\n";
 const WRONG: &str = "pub fn sum(values: &[i32]) -> i64 {\n    let (first, rest) = values.split_first().unwrap();\n    rest.iter().fold(i64::from(*first), |total, &value| total + i64::from(value))\n}\n";
 const SYNTAX_ERROR: &str = "pub fn sum(values: &[i32]) -> i64 {\n    let total = ;\n    total\n}\n";
@@ -56,6 +59,17 @@ struct Candidate {
 
 impl Candidate {
     fn new(source: &str) -> Self {
+        let candidate = Self::published(source);
+        let fixture = &candidate.fixture;
+        fixture.verification_refused("build-empty-sum", VERIFY, &candidate.hash);
+        fixture.approve_verification("build", VERIFY, &candidate.hash);
+        fixture.approve_verification("build", OTHER, &candidate.hash);
+        assert!(!candidate.dir.exists());
+        assert_eq!(consumed(fixture, "build"), 0);
+        candidate
+    }
+
+    fn published(source: &str) -> Self {
         for legacy in [
             SOURCE.to_owned(),
             SOURCE.replacen(EXPECTED, FIXED, 1),
@@ -90,11 +104,6 @@ impl Candidate {
             .join(format!("build-{}", hash.strip_prefix("sha256:").unwrap()));
         assert_eq!(consumed(&fixture, "build"), 0);
         assert_eq!(consumed(&fixture, "test"), 0);
-        fixture.verification_refused("build-empty-sum", VERIFY, &hash);
-        fixture.approve_verification("build", VERIFY, &hash);
-        fixture.approve_verification("build", OTHER, &hash);
-        assert!(!dir.exists());
-        assert_eq!(consumed(&fixture, "build"), 0);
         Self {
             fixture,
             hash,
