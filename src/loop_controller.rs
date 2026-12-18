@@ -4204,18 +4204,36 @@ impl ReadOnlyLoopController {
         );
         let mut attempted_models = vec![primary_model];
         let mut result = primary_result;
+        let mut fallback_ids = None;
         loop {
             let Err(error) = result else {
                 return result;
             };
             if !is_retryable_model_error(&error) {
-                if matches!(
-                    error,
-                    LoopControllerError::ModelAdapter(_) | LoopControllerError::BudgetExhausted(_)
-                ) {
-                    self.close_failed_routed_run()?;
-                }
-                return Err(error);
+                let mut payload = match &error {
+                    LoopControllerError::ModelAdapter(_) => json!({
+                        "reason": "non_retryable_model_error",
+                        "category": "model_adapter",
+                        "attempted_models": attempted_models,
+                    }),
+                    LoopControllerError::BudgetExhausted(kind) => json!({
+                        "reason": "budget_exhausted",
+                        "category": "budget",
+                        "budget_kind": format!("{kind:?}"),
+                    }),
+                    _ => return Err(error),
+                };
+                let (route_id, failed_step) =
+                    fallback_ids.unwrap_or((route_decision.route_decision_id, step_id));
+                payload["route_decision_id"] = json!(route_id);
+                payload["step_id"] = json!(failed_step);
+                payload["action"] = json!("stop");
+                let audit = self.append_model_event(
+                    "model_adaptation_stopped",
+                    &format!("{route_id}:adaptation_stopped"),
+                    payload,
+                );
+                return Err(self.stop_routed_after_audit(error, audit));
             }
             let Some(next_candidate) =
                 next_fallback_model(&route_decision, &attempted_models).map(str::to_owned)
@@ -4345,7 +4363,7 @@ impl ReadOnlyLoopController {
             attempted_models.push(fallback_model.clone());
             result = self.run_model_step_with_route_and_action(
                 fallback_model,
-                fallback_step_id,
+                fallback_step_id.as_str(),
                 observation.clone(),
                 Some(&fallback_route_id),
                 None,
@@ -4360,6 +4378,7 @@ impl ReadOnlyLoopController {
                         })
                 },
             );
+            fallback_ids = Some((fallback_route_id, fallback_step_id));
         }
     }
 

@@ -1626,6 +1626,18 @@ inspect BoardProjection / JSON board fixture
 边界：这是本地归档构建及合成/loopback 安装证据，不使用真实供应商，不是 P1–P4 联合验收。
 扩展固定样例 build/test 校准需要单独的一次 build/test 授权，本次没有运行该校准。
 
+### V37. 普通路由停止审计
+
+在 `b71978f` 后的工作树执行
+`cargo test --locked --offline -j 1 --test loop_model_routing --test model_call_controller_audit --test adaptive_routing --test provider_foreground_upgrade`，
+分别通过 24、122、26、24 项。普通路由的主模型或备用模型返回不可重试错误时，
+`model_adaptation_stopped` 绑定实际路由、步骤和 Attempt，不追加调用。
+预算不足时记录预算类别，不将尚未发送的备用模型列为已尝试调用。
+
+步骤失败后阻断日志写入，以及仅让末笔 `loop_failed` 的事件 ID 冲突，两种故障分别验证。
+控制器同时保留原错误和审计错误，三层运行状态在进程内终结，不引用未成功追加的事件。
+这些模拟测试不证明跨进程恢复、所有供应商的统一事件矩阵或真实服务验收。
+
 ## 验证通过标准
 
 第一阶段验证通过必须满足：

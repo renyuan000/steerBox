@@ -1044,9 +1044,111 @@ fn non_retryable_routed_failure_does_not_use_fallback() {
     ));
     assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
     assert_eq!(backup_calls.load(Ordering::SeqCst), 0);
-    assert!(read_events(&events_path)
+    let events = read_events(&events_path);
+    let route = events
+        .iter()
+        .find(|event| event.event_type == "model_route_decided")
+        .expect("route decision is audited");
+    let route_decision_id = route.payload["route_decision_id"]
+        .as_str()
+        .expect("route decision id is present");
+    let stopped: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "model_adaptation_stopped")
+        .collect();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(
+        stopped[0].payload,
+        json!({
+            "route_decision_id": route_decision_id,
+            "attempted_models": ["fixture-model"],
+            "step_id": "step-routing",
+            "action": "stop",
+            "reason": "non_retryable_model_error",
+            "category": "model_adapter",
+        })
+    );
+    let stop_event = serde_json::to_string(stopped[0]).expect("stop event serializes");
+    assert!(!stop_event.contains(&ModelAdapterError::EmptyObjective.to_string()));
+    assert!(!stop_event.contains("EmptyObjective"));
+    assert!(events
         .iter()
         .all(|event| event.event_type != "model_route_fallback"));
+}
+
+#[test]
+fn non_retryable_fallback_failure_stops_with_the_fallback_route_identity() {
+    let directory = TestDirectory::new();
+    let events_path = directory.join("events.jsonl");
+    let registry = fallback_registry();
+    let router = ModelRouter::new(&registry, fallback_profiles()).expect("router builds");
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let backup_calls = Arc::new(AtomicUsize::new(0));
+    let last_calls = Arc::new(AtomicUsize::new(0));
+    let mut adapters = ModelAdapterRegistry::default();
+    adapters
+        .register(
+            "fixture-model",
+            Box::new(RetryableAdapter {
+                calls: Arc::clone(&primary_calls),
+                class: ProviderErrorClass::Upstream,
+            }),
+        )
+        .expect("primary adapter registers");
+    adapters
+        .register(
+            "backup-model",
+            Box::new(CountingAdapter {
+                calls: Arc::clone(&backup_calls),
+                fail: true,
+            }),
+        )
+        .expect("backup adapter registers");
+    adapters
+        .register(
+            "last-model",
+            Box::new(CountingAdapter {
+                calls: Arc::clone(&last_calls),
+                fail: false,
+            }),
+        )
+        .expect("last adapter registers");
+
+    let error = fallback_controller(&events_path, LoopBudget::new(3, 0, 3, 3, 0, 3, 3, 1))
+        .run_routed_model_step(&router, &adapters, route_request(), "step-routing", "ready")
+        .expect_err("non-retryable fallback error is propagated");
+    assert!(matches!(
+        error,
+        LoopControllerError::ModelAdapter(ModelAdapterError::EmptyObjective)
+    ));
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(last_calls.load(Ordering::SeqCst), 0);
+    let events = read_events(&events_path);
+    let fallback = events
+        .iter()
+        .find(|event| event.event_type == "model_route_fallback")
+        .expect("fallback is audited");
+    let stopped: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "model_adaptation_stopped")
+        .collect();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(
+        stopped[0].payload["route_decision_id"],
+        fallback.payload["fallback_route_decision_id"]
+    );
+    assert_eq!(
+        stopped[0].payload["attempted_models"],
+        json!(["fixture-model", "backup-model"])
+    );
+    assert_eq!(stopped[0].payload["step_id"], "step-routing:fallback:1");
+    assert_eq!(stopped[0].payload["action"], "stop");
+    assert_eq!(stopped[0].payload["reason"], "non_retryable_model_error");
+    assert_eq!(stopped[0].payload["category"], "model_adapter");
+    assert!(!serde_json::to_string(stopped[0])
+        .expect("stop event serializes")
+        .contains("EmptyObjective"));
 }
 
 #[test]
@@ -1295,6 +1397,23 @@ fn fallback_budget_rejection_does_not_invent_model_lifecycle_events() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let events = read_events(&events_path);
     let child = &controller.task_run().attempts[1];
+    let stop = events
+        .iter()
+        .find(|event| event.event_type == "model_adaptation_stopped")
+        .unwrap();
+    assert!(child.evidence_refs.contains(&stop.event_id));
+    assert_eq!(stop.attempt_id.as_ref(), Some(&child.attempt_id));
+    assert_eq!(
+        stop.payload,
+        json!({
+            "route_decision_id": child.route_decision_id,
+            "step_id": "budget:fallback:1",
+            "action": "stop",
+            "reason": "budget_exhausted",
+            "category": "budget",
+            "budget_kind": "ModelCalls",
+        })
+    );
     assert!(child
         .evidence_refs
         .iter()
@@ -1432,7 +1551,16 @@ fn fallback_event_failure_finishes_the_child_and_blocks_further_calls() {
 }
 
 #[test]
+fn non_retryable_stop_audit_failure_preserves_both_errors_without_fake_event() {
+    assert_non_retryable_audit_failure(false);
+}
+
+#[test]
 fn loop_failed_event_failure_keeps_the_run_terminal_without_fake_evidence() {
+    assert_non_retryable_audit_failure(true);
+}
+
+fn assert_non_retryable_audit_failure(fail_close: bool) {
     let directory = TestDirectory::new();
     let events_path = directory.join("events.jsonl");
     let registry = registry();
@@ -1448,11 +1576,30 @@ fn loop_failed_event_failure_keeps_the_run_terminal_without_fake_evidence() {
             }),
         )
         .unwrap();
-    let mut controller = fallback_controller(&events_path, LoopBudget::new(6, 0, 6, 3, 0, 6, 6, 1))
-        .with_progress_sink(BlockAuditAfterStepFailure {
+    if fail_close {
+        // Reserve only the final event ID so the preceding stop audit can succeed.
+        let mut reserved = EventEnvelope::new(
+            "loop_run",
+            "loop-routing:failed",
+            "fixture_reserved",
+            "loop-routing",
+            "loop-routing",
+            json!({}),
+        )
+        .unwrap();
+        reserved.loop_run_id = Some("loop-routing".into());
+        EventLog::open(&events_path)
+            .unwrap()
+            .append(reserved)
+            .unwrap();
+    }
+    let mut controller = fallback_controller(&events_path, LoopBudget::new(6, 0, 6, 3, 0, 6, 6, 1));
+    if !fail_close {
+        controller = controller.with_progress_sink(BlockAuditAfterStepFailure {
             path: events_path.clone(),
             blocked: false,
         });
+    }
 
     let result = controller.run_routed_model_step(
         &router,
@@ -1461,14 +1608,48 @@ fn loop_failed_event_failure_keeps_the_run_terminal_without_fake_evidence() {
         "close-audit-fault",
         "ready",
     );
-    restore_blocked_event_log(&events_path);
+    if !fail_close {
+        restore_blocked_event_log(&events_path);
+    }
 
-    assert!(matches!(result, Err(LoopControllerError::EventLog(_))));
+    let Err(LoopControllerError::StopConditionAuditFailed {
+        original_error,
+        audit_error,
+    }) = result
+    else {
+        panic!("expected adapter and audit errors");
+    };
+    assert!(matches!(
+        *original_error,
+        LoopControllerError::ModelAdapter(ModelAdapterError::EmptyObjective)
+    ));
+    assert!(matches!(
+        (fail_close, *audit_error),
+        (
+            true,
+            LoopControllerError::EventLog(steerbox::event_log::EventLogError::DuplicateId)
+        ) | (
+            false,
+            LoopControllerError::EventLog(steerbox::event_log::EventLogError::Io(_))
+        )
+    ));
     assert_eq!(controller.status(), LoopStatus::Failed);
     assert_eq!(controller.task_run().status, TaskRunStatus::Failed);
     let attempt = &controller.task_run().attempts[0];
     assert_eq!(attempt.status, AttemptStatus::Failed);
     let events = read_events(&events_path);
+    let stops: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "model_adaptation_stopped")
+        .collect();
+    assert_eq!(stops.len(), usize::from(fail_close));
+    if fail_close {
+        assert!(attempt.evidence_refs.contains(&stops[0].event_id));
+        assert!(!attempt
+            .evidence_refs
+            .iter()
+            .any(|id| id == "loop-routing:failed"));
+    }
     assert!(events.iter().all(|event| event.event_type != "loop_failed"));
     assert!(attempt
         .evidence_refs
