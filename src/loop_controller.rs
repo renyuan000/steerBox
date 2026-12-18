@@ -20,8 +20,8 @@ use crate::memory::{
 };
 use crate::memory_store::{MemoryStore, MemoryStoreError};
 use crate::model_adapter::{
-    ModelAdapter, ModelAdapterError, ModelAdapterRegistry, ModelDecision, ModelRequest,
-    ModelResponseWithAction,
+    DecisionOutputRejection, ModelAdapter, ModelAdapterError, ModelAdapterRegistry, ModelDecision,
+    ModelRequest, ModelResponseWithAction,
 };
 use crate::model_call_store::{ModelCallStore, ModelCallStoreError};
 use crate::model_contracts::{
@@ -69,6 +69,23 @@ pub use project_memory::ProjectMemoryHit;
 pub use working_memory::{WorkingMemory, WorkingStep};
 
 const MAX_MODEL_TOOL_CONTEXT_BYTES: usize = 64 * 1024;
+
+// Only resolved calls have a matching call ledger row. Host evaluations must
+// not repeat usage or expose provider response text.
+#[derive(serde::Serialize)]
+struct CallMeasurements<'a> {
+    model_call_id: &'a str,
+    latency_ms: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reported_total_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    output_truncated: Option<bool>,
+    no_progress_steps: Option<u32>,
+    same_action_repetitions: Option<u32>,
+}
 
 #[derive(Debug, Error)]
 pub enum LoopControllerError {
@@ -3171,6 +3188,10 @@ impl ReadOnlyLoopController {
             ),
             None => call(),
         };
+        // Sample the dispatch counters before any action resets the tracker.
+        let no_progress_steps = check_no_progress.then_some(self.no_progress.no_progress_steps);
+        let same_action_repetitions =
+            check_no_progress.then_some(self.no_progress.same_action_repetitions);
         let proposal = proposal.and_then(|reply| {
             if tool_run
                 && reply.response.decision == ModelDecision::RequestHuman
@@ -3367,6 +3388,25 @@ impl ReadOnlyLoopController {
                     }),
                     "provider_failure",
                     reported_model_differs,
+                    Some(CallMeasurements {
+                        model_call_id: &failure_record.model_call_id,
+                        latency_ms,
+                        input_tokens: failure_record.input_tokens,
+                        output_tokens: failure_record.output_tokens,
+                        reported_total_tokens: failure_record.reported_total_tokens,
+                        reasoning_tokens: failure_record.reasoning_tokens,
+                        cache_read_tokens: failure_record.cache_read_tokens,
+                        cache_write_tokens: failure_record.cache_write_tokens,
+                        output_truncated: matches!(
+                            error,
+                            ModelAdapterError::DecisionOutputRejected {
+                                reason: DecisionOutputRejection::OutputTruncated
+                            }
+                        )
+                        .then_some(true),
+                        no_progress_steps,
+                        same_action_repetitions,
+                    }),
                 )?;
                 append_step_event(
                     &mut self.event_log,
@@ -3605,6 +3645,19 @@ impl ReadOnlyLoopController {
                 "structured_provider_response"
             },
             reported_model_differs,
+            Some(CallMeasurements {
+                model_call_id: &record.model_call_id,
+                latency_ms: record.latency_ms,
+                input_tokens: record.input_tokens,
+                output_tokens: record.output_tokens,
+                reported_total_tokens: record.reported_total_tokens,
+                reasoning_tokens: record.reasoning_tokens,
+                cache_read_tokens: record.cache_read_tokens,
+                cache_write_tokens: record.cache_write_tokens,
+                output_truncated: None,
+                no_progress_steps,
+                same_action_repetitions,
+            }),
         )?;
         if let Some(error) = action_failure {
             let failure_payload = if let LoopControllerError::MarkdownDraftRejected {
@@ -5520,6 +5573,7 @@ impl ReadOnlyLoopController {
             assessment,
             evidence_kind,
             false,
+            None,
         )
     }
 
@@ -5530,6 +5584,7 @@ impl ReadOnlyLoopController {
         assessment: QualityAssessment,
         evidence_kind: &str,
         reported_model_differs: bool,
+        measurements: Option<CallMeasurements<'_>>,
     ) -> Result<u64, LoopControllerError> {
         let mut payload = json!({
             "route_decision_id": route_decision_id,
@@ -5540,6 +5595,9 @@ impl ReadOnlyLoopController {
         });
         if reported_model_differs {
             payload["reported_model_differs"] = json!(true);
+        }
+        if let Some(measurements) = measurements {
+            payload["measurements"] = json!(measurements);
         }
         self.append_model_event(
             "model_quality_assessed",

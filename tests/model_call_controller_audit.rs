@@ -145,6 +145,43 @@ fn reported_token_budget_settles_before_followup_and_rejects_duplicate_send() {
         let budget = controller.task_run().reported_token_budget().unwrap();
         assert_eq!(budget.records()[0].input_tokens(), usage.0);
         assert_eq!(budget.records()[0].output_tokens(), usage.1);
+        let records = ModelCallStore::open(directory.model_calls())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.model_call_id, budget.records()[0].model_call_id());
+        assert_eq!((record.input_tokens, record.output_tokens), usage);
+        assert_eq!(record.reported_total_tokens, Some(999));
+        // The fixture reports one reasoning token, invalid for zero output.
+        assert_eq!(record.reasoning_tokens, (usage.1 != Some(0)).then_some(1));
+        let events = EventLog::open(directory.events())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let quality = events
+            .iter()
+            .find(|event| event.event_type == "model_quality_assessed")
+            .expect("resolved success quality event");
+        assert_eq!(quality.payload["status"], "acceptable");
+        assert_eq!(quality.payload["signal"], "accepted");
+        assert_eq!(
+            quality.payload["measurements"],
+            json!({
+                "model_call_id": record.model_call_id,
+                "latency_ms": record.latency_ms.expect("success latency"),
+                "input_tokens": usage.0,
+                "output_tokens": usage.1,
+                "cache_read_tokens": null,
+                "cache_write_tokens": null,
+                "reported_total_tokens": record.reported_total_tokens,
+                "reasoning_tokens": record.reasoning_tokens,
+                "no_progress_steps": 1,
+                "same_action_repetitions": 1,
+                "output_truncated": null
+            })
+        );
         assert_eq!(
             budget.known_total_tokens(),
             usage.0.unwrap_or(0) + usage.1.unwrap_or(0)
@@ -1662,6 +1699,7 @@ fn resolved_effect_upgrade_audits_non_upgradeable_quality_without_another_call()
         assert!(quality_index < stopped_index && stopped_index < failed_index);
         assert_eq!(events[quality_index].payload["status"], expected_status);
         assert_eq!(events[quality_index].payload["signal"], expected_signal);
+        assert!(events[quality_index].payload.get("measurements").is_none());
         assert_eq!(
             events
                 .iter()
@@ -4028,11 +4066,54 @@ fn provider_failure_persists_only_failure_contract_and_keeps_success_log_empty()
     assert!(failure.input_tokens.is_none());
     assert!(failure.output_tokens.is_none());
     assert!(failure.estimated_cost.is_none());
+    let events = EventLog::open(directory.events())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_first_failure_measurements(&events, failure, None);
 
     let failure_json = fs::read_to_string(directory.model_calls().with_extension("failures.jsonl"))
         .expect("failure JSONL reads");
     assert!(!failure_json.contains("network"));
     assert!(!failure_json.contains("error"));
+}
+
+fn assert_first_failure_measurements(
+    events: &[steerbox::domain::EventEnvelope],
+    failure: &steerbox::model_contracts::ModelCallFailureRecord,
+    output_truncated: Option<bool>,
+) {
+    let quality = events
+        .iter()
+        .find(|event| event.event_type == "model_quality_assessed")
+        .expect("resolved failure quality event");
+    assert_eq!(quality.payload["evidence_kind"], "provider_failure");
+    let (status, signal) = match failure.failure_class.as_str() {
+        "transport" => ("retryable", "provider_unavailable"),
+        _ => ("failed", "insufficient_evidence"),
+    };
+    assert_eq!(quality.payload["status"], status);
+    assert_eq!(quality.payload["signal"], signal);
+    let measurements = &quality.payload["measurements"];
+    let latency_ms = measurements["latency_ms"]
+        .as_u64()
+        .expect("failure latency");
+    assert_eq!(
+        measurements,
+        &json!({
+            "model_call_id": failure.model_call_id,
+            "latency_ms": latency_ms,
+            "input_tokens": failure.input_tokens,
+            "output_tokens": failure.output_tokens,
+            "cache_read_tokens": failure.cache_read_tokens,
+            "cache_write_tokens": failure.cache_write_tokens,
+            "reported_total_tokens": failure.reported_total_tokens,
+            "reasoning_tokens": failure.reasoning_tokens,
+            "no_progress_steps": 1,
+            "same_action_repetitions": 1,
+            "output_truncated": output_truncated
+        })
+    );
 }
 
 fn assert_resolved_chat_parse_failure_usage(choices: Value) {
@@ -4103,6 +4184,7 @@ fn assert_resolved_chat_parse_failure_usage(choices: Value) {
         ),
         (Some(11), Some(3), Some(17), Some(5), None)
     );
+    assert_first_failure_measurements(&events, failure, None);
 }
 
 #[test]
@@ -4247,6 +4329,25 @@ fn anthropic_cache_counts_persist_on_success_and_failure_without_double_counting
     assert_eq!(failures[0].input_tokens, Some(9));
     assert_eq!(failures[0].cache_read_tokens, Some(5));
     assert_eq!(failures[0].cache_write_tokens, Some(0));
+    let events = EventLog::open(directory.events())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let mut measurements = events
+        .iter()
+        .filter(|event| event.event_type == "model_quality_assessed")
+        .map(|event| &event.payload["measurements"]);
+    let first = measurements.next().expect("success measurements");
+    assert_eq!(first["model_call_id"], successes[0].model_call_id);
+    assert_eq!(first["cache_read_tokens"], 2);
+    assert_eq!(first["cache_write_tokens"], 3);
+    let second = measurements.next().expect("failure measurements");
+    assert_eq!(second["model_call_id"], failures[0].model_call_id);
+    assert_eq!(second["cache_read_tokens"], 5);
+    assert_eq!(second["cache_write_tokens"], 0);
+    assert_eq!(second["no_progress_steps"], 2);
+    assert_eq!(second["same_action_repetitions"], 2);
+    assert!(measurements.next().is_none());
     let budget = controller.task_run().reported_token_budget().unwrap();
     assert_eq!(budget.known_total_tokens(), 22);
 }
@@ -4257,7 +4358,18 @@ fn anthropic_parse_failure_preserves_partial_usage_and_filters_finish_before_aud
 
     let private_finish =
         "https://fixture-private.invalid/finish\n\u{1b}[31mfixture-synthetic-secret-marker";
-    for finish in ["max_tokens", private_finish] {
+    for (finish, reason, truncated) in [
+        (
+            "max_tokens",
+            DecisionOutputRejection::OutputTruncated,
+            Some(true),
+        ),
+        (
+            private_finish,
+            DecisionOutputRejection::UnsafeTermination,
+            None,
+        ),
+    ] {
         let directory = TestDirectory::new();
         let (pack, route) =
             resolved_fixture_for_protocol("logical-model", "route-fixture", vec![], "anthropic");
@@ -4295,8 +4407,8 @@ fn anthropic_parse_failure_preserves_partial_usage_and_filters_finish_before_aud
         assert!(matches!(
             result,
             Err(LoopControllerError::ModelAdapter(
-                ModelAdapterError::DecisionOutputRejected { .. }
-            ))
+                ModelAdapterError::DecisionOutputRejected { reason: actual }
+            )) if actual == reason
         ));
         let bodies = sends.lock().unwrap();
         assert_eq!(bodies.len(), 1);
@@ -4321,6 +4433,7 @@ fn anthropic_parse_failure_preserves_partial_usage_and_filters_finish_before_aud
             .unwrap()
             .read_all()
             .unwrap();
+        assert_first_failure_measurements(&events, &failures[0], truncated);
         let error = result.as_ref().unwrap_err();
         for diagnostic in [
             format!("{error}\n{error:?}"),

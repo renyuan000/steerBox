@@ -1,5 +1,11 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-18 Resolved provider 测量事件增量（P12.3）
+
+在 `6ad8b1a` 后，resolved provider call 的 `model_quality_assessed` 事件可带有与实际 `model_call_id` 绑定的 metadata-only 测量：可选 input/output/total/reasoning/cache token、适配器耗时、明确截断和运行内无进展计数。未知仍为 null，不把零当缺失；失败截断只有 typed `OutputTruncated` 才标记 true。122 controller audit、132 binary、47 execution-query 和两项三协议截断/中断回归通过，见 [V34 验收记录](PHASE_1_VALIDATION_PLAN.md#v34-resolved-provider-测量关联质量事件)。
+
+此增量不改变质量判定或路由，不改写 usage/费用账本，也不覆盖普通适配器的测量。P12.3 和 Phase 1 正式验收保持未完成。
+
 ## 2026-12-18 项目记忆激活与安装版证据（P3、P1–P4）
 
 `91456b9` 支持宿主显式记录已通过的独立验证、审核发布、激活及按 ID 检索。

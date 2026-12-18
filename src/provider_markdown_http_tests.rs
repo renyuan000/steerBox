@@ -2536,6 +2536,28 @@ fn real_http_cancel_during_first_request_preserves_usage_and_prevents_edit() {
     }
 }
 
+fn assert_failed_call_measurements(fixture: &Fixture, call_id: &str, truncated: Option<bool>) {
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let mut quality = events
+        .iter()
+        .filter(|event| event.event_type == "model_quality_assessed");
+    let payload = &quality.next().unwrap().payload;
+    assert!(quality.next().is_none());
+    let measurements = &payload["measurements"];
+    assert_eq!(measurements["model_call_id"], call_id);
+    assert!(measurements["latency_ms"].is_u64());
+    assert_eq!(
+        measurements.get("output_truncated"),
+        Some(&json!(truncated))
+    );
+    if truncated.is_some() {
+        assert_eq!(payload["status"], "failed");
+    }
+}
+
 #[test]
 fn real_http_incomplete_markdown_action_never_mutates_or_retries() {
     for protocol in PROTOCOLS {
@@ -2562,6 +2584,7 @@ fn real_http_incomplete_markdown_action_never_mutates_or_retries() {
         let failures = calls.read_failures().unwrap();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].model_id, LOCAL_MODEL_ID);
+        assert_failed_call_measurements(&fixture, &failures[0].model_call_id, Some(true));
         assert_state(&fixture, LoopStatus::Failed, false);
         assert_request(&server.finish(), protocol);
     }
@@ -2589,6 +2612,7 @@ fn real_http_interrupted_markdown_body_never_mutates_or_retries() {
         let failures = calls.read_failures().unwrap();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].model_id, LOCAL_MODEL_ID);
+        assert_failed_call_measurements(&fixture, &failures[0].model_call_id, None);
         assert_state(&fixture, LoopStatus::Failed, false);
         assert_request(&server.finish(), protocol);
     }

@@ -1596,6 +1596,14 @@ inspect BoardProjection / JSON board fixture
 
 边界：只验证本地合成诊断和意图绑定回归，不证明上次 comment-only 产品构建失败的根因，也未重跑收费/真实供应商验收。`verify_empty_sum.sh` 内容被编入 build intent；本次脚本变更后必须重新构建并预检，不能复用旧 intent、审批或回执。
 
+### V34. Resolved provider 测量关联质量事件
+
+本轮在 `6ad8b1a` 后的工作树增加 controller metadata-only 测量：同一 resolved call 的 `model_call_id`、适配器耗时、可选 usage/cache/reasoning 数值、截断标记和已启用时的无进展计数与 `model_quality_assessed` 关联。Chat、Responses、Messages 的截断与 HTTP 中断回归验证：仅明确 typed `OutputTruncated` 写入 `true`，中断保持 `null`；均无文件写入或重试。
+
+复验：`cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 1 --test model_call_controller_audit` 通过 122 项；同参数 `--bin steerbox` 通过 132 项；`--test execution_query` 通过 47 项；`--bin steerbox never_mutates_or_retries` 通过 2 项；`cargo fmt --all -- --check` 和 `git diff --check` 通过。测试覆盖成功/失败账本关联、部分 usage 与实际零、cache 计数、latency 和明确截断分类。
+
+边界：测量字段只记录事实，不改变 `status`/`signal`、route、retry、upgrade、审批或预算；调用费用/usage 的权威账本仍是 ModelCallStore 与 TaskRun token ledger。`latency_ms` 是 adapter-call elapsed time，不是首 token、纯网络或服务端耗时。普通 ModelAdapter 的测量、更多截断来源及测量驱动策略未完成；P12.3 与 Phase 1 验收仍保持未完成。未调用真实供应商或收费模型。
+
 ## 验证通过标准
 
 第一阶段验证通过必须满足：
