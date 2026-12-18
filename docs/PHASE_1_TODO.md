@@ -473,6 +473,8 @@ Phase 1 不实现跨任务在线学习、并行 quorum、自动修改全局路�
 
 ### P13. Dev Agent Vertical Slice
 
+失败反馈的实现顺序、诊断投影、Attempt/预算绑定及回归要求见[专项合同](P13_FAILURE_FEEDBACK_CONTRACT.md)。该合同描述目标，不表示闭环已实现。
+
 - [x] 输出只读 BoardProjection / JSON board fixture
 
 - [x] 定义一个小型真实开发任务（Markdown 修改与链接验证）
