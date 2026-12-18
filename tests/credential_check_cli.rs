@@ -25,12 +25,15 @@ fn check(model: &str, value: Option<&str>, expected: &str) {
             "capabilities": ["text"]
         })
     };
+    let mut no_reference = profile("fixture/no-reference", "STEERBOX_UNUSED_REFERENCE");
+    no_reference.as_object_mut().unwrap().remove("auth_ref");
     let config = json!({
         "schema_version": 1,
         "project_ref": root.file_name().unwrap().to_str().unwrap(),
         "data_root": root,
         "model_profiles": [
             profile("fixture/other", "STEERBOX_SYNTHETIC_CHECK_OTHER"),
+            no_reference,
             profile(MODEL, REFERENCE)
         ]
     })
@@ -50,6 +53,7 @@ fn check(model: &str, value: Option<&str>, expected: &str) {
         cmd.env(REFERENCE, value);
     }
     let output = cmd.output().unwrap();
+    let explained = cmd.arg("--explain").output().unwrap();
 
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     assert_eq!(modified(), before);
@@ -67,6 +71,18 @@ fn check(model: &str, value: Option<&str>, expected: &str) {
         output.stdout == line.as_bytes(),
         "unexpected JSON for {expected}"
     );
+    assert_eq!(explained.status.code(), output.status.code());
+    assert!(explained.stderr.is_empty());
+    let explain_line = match expected {
+        "missing" if model == "fixture/no-reference" => {
+            b"{\"credential\":\"missing\",\"network_used\":false,\"reason\":\"reference_missing\"}\n".as_slice()
+        }
+        "missing" => {
+            b"{\"credential\":\"missing\",\"network_used\":false,\"reason\":\"environment_missing\"}\n".as_slice()
+        }
+        _ => line.as_bytes(),
+    };
+    assert_eq!(explained.stdout, explain_line);
 }
 
 #[test]
@@ -77,6 +93,11 @@ fn selected_credential_is_ready_offline() {
 #[test]
 fn unset_credential_is_missing() {
     check(MODEL, None, "missing");
+}
+
+#[test]
+fn absent_reference_is_missing_without_resolving_an_environment_variable() {
+    check("fixture/no-reference", Some(VALUE), "missing");
 }
 
 #[test]
@@ -100,18 +121,25 @@ fn invalid_config_is_unavailable_without_diagnostics() {
         .unwrap();
     let path = directory.path().join("config.json");
     fs::write(&path, b"{").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+    command
         .env_clear()
         .current_dir(directory.path())
         .args(["config", "check-credential"])
         .arg(path)
-        .arg(MODEL)
-        .output()
-        .unwrap();
+        .arg(MODEL);
+    let output = command.output().unwrap();
+    let explained = command.arg("--explain").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stderr.is_empty());
     assert_eq!(
         output.stdout,
+        b"{\"credential\":\"unavailable\",\"network_used\":false}\n"
+    );
+    assert_eq!(explained.status.code(), Some(1));
+    assert!(explained.stderr.is_empty());
+    assert_eq!(
+        explained.stdout,
         b"{\"credential\":\"unavailable\",\"network_used\":false}\n"
     );
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);

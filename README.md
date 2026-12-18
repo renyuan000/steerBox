@@ -320,12 +320,17 @@ steerbox dev inspect-empty-sum "$config" "$publication_key" "$workspace" check-0
 
 ```sh
 steerbox config check-credential "$config" relay-chat
+steerbox config check-credential "$config" relay-chat --explain
 ```
 
 参数有效且输出成功时，命令输出一行 JSON，例如 `{"credential":"ready","network_used":false}`。它不会联系中转站或写入运行历史。
 `ready`（退出 0）只表示本地凭据可解析，不能证明远端接受、余额充足或模型可用。其余状态退出 1。
 `missing` 表示缺少引用或当前进程未获得相应环境变量，`rejected` 表示引用或值被本地解析器拒绝，
 `unavailable` 表示配置无法加载、找不到唯一的本地模型或解析器不可用。该命令只接受 `env:NAME` 引用；真实 provider 命令默认不解析凭据，须按命令说明显式传 `--credential-source env`。不要把密钥写进命令行或日志。
+
+可选的 `--explain` 仅在 `missing` 时增加 `reason`，不显示变量名、引用或值，退出码不变。
+`reference_missing` 表示需为所选 profile 配置凭据引用；`environment_missing` 表示需让启动
+steerBox 的进程继承该引用对应的环境变量。配置后在同一运行环境重新检查。
 
 [合成 Chat 中转配置](./examples/relay-profile.json) 可直接用 `config validate` 检查。
 其中的 `relay.example.invalid`、模型名和 `env:` 引用均为演练占位值。已有项目可以单独

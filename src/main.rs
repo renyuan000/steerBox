@@ -1587,7 +1587,7 @@ fn print_usage() {
     eprintln!("  steerbox setup <project_ref> [--template <config.json>] (alias for init)");
     eprintln!("  steerbox runtime init <project_ref>");
     eprintln!("  steerbox config validate <config.json>");
-    eprintln!("  steerbox config check-credential <config.json> <model_id>");
+    eprintln!("  steerbox config check-credential <config.json> <model_id> [--explain]");
     eprintln!("  steerbox config token-limit <config.json> [--expect <unset|N> --set <N>]");
     eprintln!("  steerbox config profiles <config.json>");
     eprintln!("  steerbox tool list");

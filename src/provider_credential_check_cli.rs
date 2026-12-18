@@ -25,19 +25,51 @@ impl Error for CredentialCheckFailed {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Availability {
     Ready,
+    NoReference,
     Missing,
     Rejected,
     Unavailable,
 }
 
 impl Availability {
-    fn json(self) -> &'static str {
+    fn json(self, explain: bool) -> &'static str {
         match self {
             Self::Ready => r#"{"credential":"ready","network_used":false}"#,
-            Self::Missing => r#"{"credential":"missing","network_used":false}"#,
+            Self::NoReference if explain => {
+                r#"{"credential":"missing","network_used":false,"reason":"reference_missing"}"#
+            }
+            Self::Missing if explain => {
+                r#"{"credential":"missing","network_used":false,"reason":"environment_missing"}"#
+            }
+            Self::NoReference | Self::Missing => r#"{"credential":"missing","network_used":false}"#,
             Self::Rejected => r#"{"credential":"rejected","network_used":false}"#,
             Self::Unavailable => r#"{"credential":"unavailable","network_used":false}"#,
         }
+    }
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::Availability;
+
+    #[test]
+    fn explain_only_adds_fixed_missing_reason_codes() {
+        assert_eq!(
+            Availability::NoReference.json(true),
+            r#"{"credential":"missing","network_used":false,"reason":"reference_missing"}"#
+        );
+        assert_eq!(
+            Availability::Missing.json(true),
+            r#"{"credential":"missing","network_used":false,"reason":"environment_missing"}"#
+        );
+        assert_eq!(
+            Availability::NoReference.json(false),
+            r#"{"credential":"missing","network_used":false}"#
+        );
+        assert_eq!(
+            Availability::Ready.json(true),
+            r#"{"credential":"ready","network_used":false}"#
+        );
     }
 }
 
@@ -58,7 +90,7 @@ fn check(
         return Availability::Unavailable;
     }
     let Some(reference) = profile.auth_ref.as_deref() else {
-        return Availability::Missing;
+        return Availability::NoReference;
     };
     if !valid_environment_reference(reference) {
         return Availability::Rejected;
@@ -71,8 +103,12 @@ fn check(
     }
 }
 
-fn report(state: Availability, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    writeln!(output, "{}", state.json()).map_err(|_| OUTPUT_FAILED)?;
+fn report(
+    state: Availability,
+    explain: bool,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
+    writeln!(output, "{}", state.json(explain)).map_err(|_| OUTPUT_FAILED)?;
     output.flush().map_err(|_| OUTPUT_FAILED)?;
     if state != Availability::Ready {
         return Err(Box::new(CredentialCheckFailed));
@@ -83,6 +119,11 @@ fn report(state: Availability, output: &mut impl Write) -> Result<(), Box<dyn Er
 pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let config_path = args.next().ok_or(INVALID)?;
     let model_id = args.next().ok_or(INVALID)?;
+    let explain = match args.next().as_deref() {
+        None => false,
+        Some("--explain") => true,
+        _ => return Err(INVALID.into()),
+    };
     if args.next().is_some() || config_path.is_empty() || model_id.trim().is_empty() {
         return Err(INVALID.into());
     }
@@ -90,7 +131,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         Ok(config) => check(&config, &model_id, &EnvironmentCredentialResolver),
         Err(_) => Availability::Unavailable,
     };
-    report(state, &mut io::stdout().lock())
+    report(state, explain, &mut io::stdout().lock())
 }
 
 #[cfg(test)]
@@ -141,7 +182,7 @@ mod tests {
             let state = check(&fixture(), "synthetic-model", &resolver);
             assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
             let mut output = Vec::new();
-            let result = report(state, &mut output);
+            let result = report(state, false, &mut output);
             assert_eq!(result.is_ok(), expected == "ready");
             if let Err(error) = result {
                 assert!(error.is::<CredentialCheckFailed>());
@@ -166,7 +207,7 @@ mod tests {
         );
         let lookup = |config: &RuntimeConfig| check(config, "synthetic-model", &resolver);
         config.model_profiles[0].auth_ref = None;
-        assert_eq!(lookup(&config), Availability::Missing);
+        assert_eq!(lookup(&config), Availability::NoReference);
         config.model_profiles[0].auth_ref = Some("vault:synthetic".into());
         assert_eq!(lookup(&config), Availability::Rejected);
         config.model_profiles[0].auth_ref = Some("env:INVALID-NAME".into());
@@ -179,9 +220,27 @@ mod tests {
         let error = run(std::iter::empty()).unwrap_err();
         assert!(!error.is::<CredentialCheckFailed>());
         assert_eq!(error.to_string(), INVALID);
+        for args in [
+            vec![
+                "config".into(),
+                "model".into(),
+                "--explain".into(),
+                "--explain".into(),
+            ],
+            vec!["config".into(), "model".into(), "--unknown".into()],
+            vec![
+                "config".into(),
+                "model".into(),
+                "--explain".into(),
+                "private".into(),
+            ],
+        ] {
+            let error = run(args.into_iter()).unwrap_err();
+            assert_eq!(error.to_string(), INVALID);
+        }
 
         let mut full: &mut [u8] = &mut [];
-        let error = report(Availability::Missing, &mut full).unwrap_err();
+        let error = report(Availability::Missing, true, &mut full).unwrap_err();
         assert!(!error.is::<CredentialCheckFailed>());
         assert_eq!(error.to_string(), OUTPUT_FAILED);
     }
