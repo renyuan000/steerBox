@@ -7,7 +7,9 @@
 追加成功和写后缺链接失败；每协议各 1 次请求，安装后二进制独立查询，核对执行摘要、
 事件序号、调用账本及 artifact/失败证据。只读查询前后比较账本和项目工作区快照。
 之后以既有安装版再运行这两个精确测试，2/2 通过。未使用凭据、未连接真实供应商。
-这是工作树证据；提交快照仍需单独执行 `bash scripts/verify_local_install.sh --committed`。
+随后在提交 `504996bf6d303e855d9939d4b55ad6de68f693ca` 上执行
+`bash scripts/verify_local_install.sh --committed`，退出码同为 0，最终输出
+`local_install=passed`，新增两场景均各核验三协议。
 
 ## 2026-12-18 已接受项目记忆激活
 
