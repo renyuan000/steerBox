@@ -1558,6 +1558,14 @@ inspect task state and allowed transition result
 inspect BoardProjection / JSON board fixture
 ```
 
+### V28. Wiki 候选回链切片（不替代完整 Wiki 验收）
+
+复现：`cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 1 --lib --test wiki_contracts --test source_patch_apply_cli`。本轮结果：314 library tests、16 Wiki contract tests、76 source-patch integration tests passed。
+
+必须覆盖 Wiki snapshot 的引用/摘要绑定、未知字段/重复键、生命周期/UTC expiry、脱敏与 scoped event ID；候选必须来自当前字节匹配的已完成 source readback，拒绝撤销、验证事件 ID 别名、时间倒置、工作区漂移、候选篡改、未完成运行、锁不可用或未封口日志；重复调用必须幂等且不修改源文件。写入或同步结果不确定时返回专用错误，要求先核对事件日志再重试。candidate 文案必须明确功能测试未运行。
+
+边界：该用例不是 RAG 来源认证、通用文档 candidate、Wiki 查询、PolicyGate 发布授权、expiry/revalidation 或自动发布验收。schema snapshot 自校验不能作为来源真实性证明。
+
 ## 验证通过标准
 
 第一阶段验证通过必须满足：

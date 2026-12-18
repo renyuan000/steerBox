@@ -348,6 +348,7 @@ pub(crate) struct VerifiedSourcePublication {
     pub(crate) attempt_id: String,
     pub(crate) verification_event_id: String,
     pub(crate) verification_sequence: u64,
+    pub(crate) completion_sequence: u64,
     pub(crate) workspace_root_hash: String,
     pub(crate) path: String,
     pub(crate) before_sha256: String,
@@ -357,6 +358,9 @@ pub(crate) struct VerifiedSourcePublication {
 }
 
 pub(super) struct PinnedApprovalLedger<'a> {
+    event_path: &'a Path,
+    event_metadata: &'a std::fs::Metadata,
+    events: &'a [EventEnvelope],
     pub(super) runtime: &'a Path,
     pub(super) parent: &'a crate::audit_store::AuditParent,
     pub(super) metadata: &'a std::fs::Metadata,
@@ -434,6 +438,7 @@ pub(super) fn verified_source_publication<T, I>(
         attempt_id: verified.attempt_id?,
         verification_event_id: verified.event_id,
         verification_sequence: verified.sequence_no?,
+        completion_sequence: history.completion_sequence,
         workspace_root_hash: root,
         path: path.to_owned(),
         before_sha256: auth.payload["before_sha256"].as_str()?.to_owned(),
@@ -457,6 +462,9 @@ pub(super) fn verified_source_publication<T, I>(
     finish(
         publication,
         PinnedApprovalLedger {
+            event_path: &config.events_path(),
+            event_metadata: &event_meta,
+            events: &history.events,
             runtime: &config.data_root,
             parent: &approval_parent,
             metadata: &approval_meta,
@@ -465,6 +473,108 @@ pub(super) fn verified_source_publication<T, I>(
         },
         inputs,
     )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EvidenceWriteUncertain;
+
+fn persist_source_evidence<W: std::io::Write>(
+    file: &mut W,
+    pending: Option<&[u8]>,
+    confirm: impl FnOnce(&W) -> Option<()>,
+) -> Result<(), EvidenceWriteUncertain> {
+    if let Some(bytes) = pending {
+        file.write_all(bytes).map_err(|_| EvidenceWriteUncertain)?;
+    }
+    // A replay may follow a complete write whose sync was not acknowledged.
+    confirm(file).ok_or(EvidenceWriteUncertain)
+}
+
+/// None rejects before writing. An inner error requires reconciliation.
+/// Keep the verified history and both locks together for the derived record.
+pub(crate) fn with_source_evidence<T>(
+    config_path: &Path,
+    key: &str,
+    workspace: &Path,
+    versions: Option<&BTreeMap<String, String>>,
+    derive: impl FnOnce(
+        &VerifiedSourcePublication,
+        &[EventEnvelope],
+    ) -> Option<(T, Option<EventEnvelope>)>,
+) -> Option<Result<T, EvidenceWriteUncertain>> {
+    verified_source_publication(
+        config_path,
+        key,
+        workspace,
+        versions,
+        |_| Some(()),
+        |publication, ledger, ()| {
+            let (result, pending) = derive(&publication, ledger.events)?;
+            let parent = crate::audit_store::AuditParent::open(ledger.event_path, false).ok()??;
+            let mut file = parent.open_existing_append().ok()?;
+            let metadata = file.metadata().ok()?;
+            if crate::recovery_inspector::metadata_changed(ledger.event_metadata, &metadata) {
+                return None;
+            }
+            let pending = if let Some(mut event) = pending {
+                let count = ledger.events.len() as u64;
+                if !crate::recovery_input::memory_events_fit(metadata.len(), count, 1)
+                    || event.project_id.as_ref() != Some(&publication.project_id)
+                    || ledger.events.iter().any(|e| e.event_id == event.event_id)
+                {
+                    return None;
+                }
+                event.sequence_no = Some(count + 1);
+                let mut bytes = serde_json::to_vec(&event).ok()?;
+                bytes.push(b'\n');
+                if bytes.len() > RECOVERY_LINE_LIMIT {
+                    return None;
+                }
+                Some(bytes)
+            } else {
+                None
+            };
+            let persisted = persist_source_evidence(&mut file, pending.as_deref(), |file| {
+                file.sync_data().ok()?;
+                parent.sync_directory().ok()?;
+                let current = crate::audit_store::AuditParent::open(ledger.event_path, false)
+                    .ok()??
+                    .open_read()
+                    .ok()??;
+                (!crate::recovery_inspector::metadata_changed(
+                    &file.metadata().ok()?,
+                    &current.metadata().ok()?,
+                ))
+                .then_some(())
+            });
+            Some(persisted.map(|()| result))
+        },
+    )
+}
+
+#[test]
+fn partial_source_evidence_write_is_uncertain() {
+    let mut buffer = [0; 2];
+    let result = persist_source_evidence(&mut buffer.as_mut_slice(), Some(b"{}\n"), |_| {
+        panic!("partial write must not be confirmed")
+    });
+    assert_eq!(result, Err(EvidenceWriteUncertain));
+    assert_eq!(&buffer, b"{}");
+}
+
+#[test]
+fn source_evidence_requires_confirmation_even_on_replay() {
+    let mut file = Vec::new();
+    for pending in [Some(b"{}\n".as_slice()), None] {
+        let result = persist_source_evidence(&mut file, pending, |_| None);
+        assert_eq!(result, Err(EvidenceWriteUncertain));
+        assert_eq!(file, b"{}\n");
+    }
+    assert_eq!(
+        persist_source_evidence(&mut file, None, |_| Some(())),
+        Ok(())
+    );
+    assert_eq!(file, b"{}\n");
 }
 
 /// Both trusted digests must come from the operator, outside the patch document.

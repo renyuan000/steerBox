@@ -2891,3 +2891,275 @@ fn apply_source_set_rejects_approval_for_another_run_key() {
     let root = fixture.workspace.path();
     fixture.assert_set_rejected(root, "other-sum-fix", &approval, SOURCES, &decision);
 }
+
+mod source_wiki_candidate {
+    use super::*;
+    use steerbox::wiki::{record_source_wiki_candidate, WikiError};
+
+    fn record(fixture: &Fixture) -> Result<Value, WikiError> {
+        let candidate = record_source_wiki_candidate(
+            &fixture.config.config_path(),
+            "sum-fix",
+            fixture.workspace.path(),
+            None,
+        )?;
+        let value = serde_json::to_value(candidate).unwrap();
+        assert_no_body(&serde_json::to_vec(&value).unwrap());
+        Ok(value)
+    }
+
+    #[test]
+    fn records_project_evidence_once_without_claiming_tests_ran() {
+        let fixture = published_source();
+        let path = fixture.config.events_path();
+        let workspace = snapshot(fixture.workspace.path());
+        let candidate = record(&fixture).unwrap();
+        assert_eq!(candidate["candidate_state"], "new");
+        assert_eq!(candidate["proposed_scope"], "project");
+        assert_eq!(candidate["project_id"], fixture.config.project_ref);
+        let claim = &candidate["proposed_claims"][0];
+        let summary = claim["summary"].as_str().unwrap();
+        assert!(summary.is_ascii() && summary.contains("not tested"));
+
+        let pack = &candidate["evidence_pack"];
+        assert!(pack.is_object());
+        assert_eq!(pack["project_id"], candidate["project_id"]);
+        let pack_id = pack["evidence_pack_id"].as_str().unwrap();
+        assert!(!pack_id.is_empty());
+        assert_eq!(candidate["evidence_pack_ids"], json!([pack_id]));
+        let refs = candidate["source_refs"].as_array().unwrap();
+        let citations = claim["source_refs"].as_array().unwrap();
+        assert!(!citations.is_empty());
+        assert!(citations.iter().all(|citation| refs.contains(citation)));
+        let sources = pack["sources"].as_array().unwrap();
+        for reference in refs {
+            assert!(!reference.as_str().unwrap().is_empty());
+            assert!(sources.iter().any(|s| &s["source_ref"] == reference));
+        }
+
+        let events = EventLog::read_existing(&path).unwrap();
+        let created = events.last().unwrap();
+        assert_eq!(created.event_type, "wiki_page_candidate_created");
+        assert_eq!(
+            created.project_id.as_ref(),
+            Some(&fixture.config.project_ref)
+        );
+        let history = fs::read(&path).unwrap();
+        assert_no_body(&history);
+        assert_eq!(record(&fixture).unwrap(), candidate);
+        assert_eq!(fs::read(&path).unwrap(), history);
+        assert_eq!(snapshot(fixture.workspace.path()), workspace);
+    }
+
+    fn assert_refused(fixture: &Fixture) {
+        let project = snapshot(fixture.project.path());
+        let workspace = snapshot(fixture.workspace.path());
+        let error = record(fixture).unwrap_err();
+        assert_eq!(error, WikiError::Invalid);
+        assert_no_body(format!("{error:?} {error}").as_bytes());
+        assert_eq!(snapshot(fixture.project.path()), project);
+        assert_eq!(snapshot(fixture.workspace.path()), workspace);
+    }
+
+    #[test]
+    fn changed_source_bytes_block_creation_and_replay() {
+        for replay in [false, true] {
+            let fixture = published_source();
+            if replay {
+                record(&fixture).unwrap();
+            }
+            let path = fixture.workspace.path().join(TARGET);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[0] ^= 1;
+            fs::write(path, bytes).unwrap();
+            assert_refused(&fixture);
+        }
+    }
+
+    #[test]
+    fn revoked_verification_blocks_creation_and_replay() {
+        for replay in [false, true] {
+            let fixture = published_source();
+            if replay {
+                record(&fixture).unwrap();
+            }
+            let mut log = EventLog::open(fixture.config.events_path()).unwrap();
+            let verified = log
+                .read_all()
+                .unwrap()
+                .into_iter()
+                .find(|event| event.event_type == "source_bytes_verified")
+                .unwrap();
+            let mut revoked = EventEnvelope::new(
+                "verification",
+                "revoke-source-verification",
+                "verification_revoked",
+                "source",
+                "revoke",
+                json!({"source_event_id": verified.event_id}),
+            )
+            .unwrap();
+            revoked.project_id = Some(fixture.config.project_ref.clone());
+            log.append(revoked).unwrap();
+            assert_refused(&fixture);
+
+            // The first run cannot acquire a scoped alias after revocation.
+            let path = fixture.config.events_path();
+            let mut rows = EventLog::read_existing(&path).unwrap();
+            let source = rows
+                .iter_mut()
+                .find(|e| e.event_type == "source_bytes_verified")
+                .unwrap();
+            assert_eq!(source.event_id, "step-1:bytes_verified");
+            source.event_id = "@loop:loop-sum-fix:step-1:bytes_verified".into();
+            write_history(&path, &rows);
+            assert_refused(&fixture);
+        }
+    }
+
+    fn write_history(path: &Path, rows: &[EventEnvelope]) {
+        let mut bytes = Vec::new();
+        for row in rows {
+            serde_json::to_writer(&mut bytes, row).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn candidate_timestamp_must_not_precede_completion() {
+        let fixture = published_source();
+        record(&fixture).unwrap();
+        let path = fixture.config.events_path();
+        let mut rows = EventLog::read_existing(&path).unwrap();
+        let end = rows
+            .iter_mut()
+            .find(|e| e.event_type == "loop_completed")
+            .unwrap();
+        end.occurred_at = "2099-01-01T00:00:00Z".into();
+        end.recorded_at = end.occurred_at.clone();
+        write_history(&path, &rows);
+        assert_refused(&fixture);
+    }
+
+    #[test]
+    fn candidate_cannot_precede_completion_even_with_interleaved_events() {
+        let fixture = published_source();
+        record(&fixture).unwrap();
+        let path = fixture.config.events_path();
+        let mut rows = EventLog::read_existing(&path).unwrap();
+        let candidate = rows.pop().unwrap();
+        let completed = rows.pop().unwrap();
+        assert_eq!(completed.event_type, "loop_completed");
+        rows.push(
+            EventEnvelope::new("other", "interleaved", "note", "other", "other", json!({}))
+                .unwrap(),
+        );
+        rows.push(candidate);
+        rows.push(completed);
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.sequence_no = Some(index as u64 + 1);
+        }
+        write_history(&path, &rows);
+        assert!(fixture
+            .verify_source("sum-fix", fixture.workspace.path())
+            .status
+            .success());
+        assert_refused(&fixture);
+    }
+
+    #[test]
+    fn unavailable_writer_or_unsealed_log_never_appends_a_candidate() {
+        let fixture = published_source();
+        let path = fixture.config.events_path();
+        let mut lock = fixture.config.approvals_path().into_os_string();
+        lock.push(".lock");
+        for entry in [path.clone(), PathBuf::from(lock)] {
+            let held = fs::File::open(entry).unwrap();
+            held.try_lock().unwrap();
+            assert_refused(&fixture);
+        }
+        let history = fs::read_to_string(&path).unwrap();
+        fs::write(&path, history.strip_suffix('\n').unwrap()).unwrap();
+        assert_refused(&fixture);
+    }
+
+    #[test]
+    fn rewritten_candidate_payload_blocks_replay_without_repair() {
+        let fixture = published_source();
+        let candidate = record(&fixture).unwrap();
+        let path = fixture.config.events_path();
+        let history = fs::read_to_string(&path).unwrap();
+        let (prefix, last) = history
+            .strip_suffix('\n')
+            .unwrap()
+            .rsplit_once('\n')
+            .unwrap();
+        let mut event: Value = serde_json::from_str(last).unwrap();
+        assert_eq!(event["event_type"], "wiki_page_candidate_created");
+        let payload = event["payload"].as_object_mut().unwrap();
+        assert!(payload.insert("unexpected".into(), json!(true)).is_none());
+        fs::write(&path, format!("{prefix}\n{event}\n")).unwrap();
+        assert_refused(&fixture);
+
+        // Removing the extra field alone must restore the original replay.
+        fs::write(&path, &history).unwrap();
+        assert_eq!(record(&fixture).unwrap(), candidate);
+        assert_eq!(fs::read_to_string(&path).unwrap(), history);
+    }
+
+    #[test]
+    fn independent_runs_replay_distinct_candidates_with_scoped_verification_ids() {
+        let fixture = published_source();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        seed_workspace(root);
+        seed_units(root);
+        let decision = source_decision(REPLACEMENT);
+        let review = fixture.run_set(root, "second", None, SOURCES, &decision);
+        assert!(review.status.success(), "{review:?}");
+        let proposal: Value = serde_json::from_slice(&review.stdout).unwrap();
+        let approval = proposal["approval_sha256"].as_str().unwrap();
+        let applied = fixture.run_set(root, "second", Some(approval), SOURCES, &decision);
+        assert!(applied.status.success(), "{applied:?}");
+        let receipt: Value = serde_json::from_slice(&applied.stdout).unwrap();
+        assert_eq!(
+            receipt["verification_event_id"],
+            "@loop:loop-second:step-1:bytes_verified"
+        );
+
+        let versions = SOURCES
+            .iter()
+            .map(|&(path, contents)| (path.to_owned(), digest(contents)))
+            .collect::<BTreeMap<_, _>>();
+        let record_second = || {
+            let candidate = record_source_wiki_candidate(
+                &fixture.config.config_path(),
+                "second",
+                root,
+                Some(&versions),
+            )
+            .unwrap();
+            let value = serde_json::to_value(candidate).unwrap();
+            assert_no_body(&serde_json::to_vec(&value).unwrap());
+            value
+        };
+        let first = record(&fixture).unwrap();
+        let second = record_second();
+        assert_ne!(first["candidate_id"], second["candidate_id"]);
+        let path = fixture.config.events_path();
+        let events = EventLog::read_existing(&path).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "wiki_page_candidate_created")
+                .count(),
+            2
+        );
+        let history = fs::read(&path).unwrap();
+        assert_no_body(&history);
+        assert_eq!(record(&fixture).unwrap(), first);
+        assert_eq!(record_second(), second);
+        assert_eq!(fs::read(&path).unwrap(), history);
+    }
+}

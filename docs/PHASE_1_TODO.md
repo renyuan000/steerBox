@@ -241,8 +241,8 @@ Memory 最小实现：
 - [x] 从可信存储快照复核项目接受证据（`21ff9b1`），保留候选原生命周期。
 - [x] 将接受记录接入检索激活，验证跨存储一致性和失效处理（`91456b9`，可信宿主按 ID 检索项目版本 1；三库快照、撤销、时效和工具版本回归见 `tests/memory_store.rs` 与库单测。不是自动采用或跨库原子事务）。
 - [x] 明确 Phase 1 不启用 vector index、graph index、global auto-promotion 或 cross-project implicit visibility（[Contracts §十三](PHASE_1_CONTRACTS.md) 与 [Memory Scope Contracts](MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md) 均明确列为非目标）
-- [ ] 定义 `EvidencePack`、`WikiPage`、`WikiRevision` 的 Phase 1 子集
-- [ ] 实现通过验证结果生成项目范围 `WikiPageCandidate`
+- [x] 定义 `EvidencePack`、`WikiPage`、`WikiRevision` 的 Phase 1 子集（scope/lifecycle/version、逐 claim citation、来源哈希绑定、Redactor、opaque Debug、UTC 时效和未知字段边界见 `src/wiki.rs`、`src/wiki/evidence.rs`、`tests/wiki_contracts.rs`；这是结构一致性，不认证来源真实性或授权）
+- [x] 实现通过验证结果生成项目范围 `WikiPageCandidate`（`record_source_wiki_candidate` 仅复用已完成 source byte-readback 历史；检查当前字节、批准链、撤销和事件锁，追加可幂等回放的候选事件；测试明确声明功能测试未运行。候选不自动发布）
 - [ ] 实现 wiki-first 查询、source citation、expiry 和 revalidation 事件
 - [ ] 实现低风险项目页自动发布，高风险/global/cross-project 只生成 candidate
 

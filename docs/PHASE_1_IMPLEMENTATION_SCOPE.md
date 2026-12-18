@@ -48,7 +48,7 @@ routed 路径的 EventLog 或 ProgressSink 故障会将仍 Running 的 Attempt/T
 `MemoryCandidate` / `MemoryCatalog` 已提供 project/goal/task 隔离、来源/provenance/confidence/lifecycle 校验、schema v1 校验、本地摘要脱敏及确定性候选查询（`tests/memory.rs`）。候选不等于 accepted/active `MemoryRecord`。
 独立的项目记忆路径要求宿主显式验证、审核、策略和一次性审批，激活后通过
 `ReadOnlyLoopController::retrieve_project_memory` 按 ID 查询当前适用版本的元数据。
-该路径不授权模型使用正文，不自动生成 global memory 或跨项目权限，Wiki/EvidencePack 链尚未完成。
+该路径不授权模型使用正文，不自动生成 global memory 或跨项目权限。Wiki/EvidencePack 目前只有 schema 子集及基于受控 source byte-readback 的项目 candidate 生成切片；没有 wiki-first 查询、通用 RAG 来源认证、PolicyGate、expiry/revalidation 运行时闭环或低风险自动发布，不能视为完整 Wiki 链。
 
 `MemoryCandidate::validate_source_events` 另提供显式来源身份校验：调用方传入已获授权的事件集合，检查每个引用唯一存在且 project/goal/task 与候选 scope 相符。不读取日志或 payload，不证明事件真实持久化、payload 真实性或来源可信度；`MemoryCatalog::insert` 不自动执行此校验，校验通过也不 promotion 或授予权限。
 

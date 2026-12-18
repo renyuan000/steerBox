@@ -1127,7 +1127,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 | 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；仍不包含真实模型驱动的通用编辑、通用文件写入、Bash 或多步 coding loop |
 | 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary 和可测试的完整行命令轮询已有；真实 OS stdin、常驻 Agent 入口、live 控制及 E2E 未交付 |
 | 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧，但尚未接入 controller 恢复、目标/计划修订或跨进程 resume |
-| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、MemoryCandidate/Catalog、JSONL store 和 scoped retrieval 三阶段审计已有；PolicyGate、promotion、WorkingMemory 与 Wiki/EvidencePack 完整链未交付 |
+| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、MemoryCandidate/Catalog、JSONL store、scoped retrieval、Wiki schema 子集和受控 source-readback candidate 已交付局部切片；PolicyGate/promotion 完整接线、wiki-first retrieval、expiry/revalidation、低风险发布及 WorkingMemory 持续闭环仍未交付 |
 
 包 1–4 必须共同通过，才能称为“首个受限可用、连接真实模型的开发 Agent”；该版本只承诺经过验收的工具和任务范围，不承诺任意代码任务。包 5–6 和正式规范中的其余适用验收一并通过后，才可称完整 Phase 1。受限版本仍必须遵守现有 Contracts，不得以分包为理由取消授权、预算、证据或副作用边界。
 
@@ -1245,12 +1245,13 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - [tool_registry.rs](../src/tool_registry.rs) 已保留 `recipe_ref`；controller 的失败事件内嵌 LessonCandidate，其 source_event_ids 精确引用实际持久化失败事件，已有回归。
 - [MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md](MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md)、[RAG_WIKI_KNOWLEDGE_COMPILATION.md](RAG_WIKI_KNOWLEDGE_COMPILATION.md) 已规定 scope、来源、生命周期、promotion 和派生知识边界；设计存在不等于运行时已实现。
 - `MemoryCandidate`/`MemoryCatalog` 的来源、confidence/lifecycle 和 scope 查询、`MemoryStore` JSONL 及锁内 `read_catalog()` 已有测试。controller 显式检索要求当前 project 与指定 goal/task 匹配，并记录 requested/filtered/used；used 仅表示返回 metadata，事件不复制摘要/source payload，Paused/terminal 或审计错误不返回结果，不自动注入 prompt、promotion 或授权。
+- Wiki schema 子集和 source byte-readback -> 项目 `WikiPageCandidate` 的事件接线已通过本轮离线定向测试：证据包绑定完整指纹，来源被撤销、workspace 漂移、审计锁不可用、候选事件被篡改及候选早于 loop completion 均拒绝；独立运行的 `@loop:` 事件引用可回放。候选只证明批准的变更字节已回读，未运行目标功能测试，也不代表来源认证、PolicyGate、wiki-first 检索、低风险自动发布或完整 memory/wiki 闭环。
 
 剩余：
 
 - 实现 baseline recipes 及 `ToolUseErrorEvent → LessonCandidate → verified local recipe` 的候选链；tool call 能关联 recipe ID，提升有验证、版本和回滚引用，不自动修改全局 policy。
 - 在当前运行步骤视图与项目候选查询基础上补齐工作内容、PolicyGate、发布与检索激活的完整闭环；检索不应自动改变信任或访问权限。
-- 实现项目范围 EvidencePack／WikiPageCandidate／WikiRevision、验证回链、expiry／revalidation 与低风险项目页发布；高风险、global、cross-project 只产生候选，不自动提升。仅创建候选 schema 不等于完整 wiki 验收。
+- 补齐 wiki-first 查询与有效期/as-of 门禁、来源改变后的 revalidation/stale/revoked 事件、可信 Risk/PolicyGate 发布授权、父修订冲突检查，以及低风险项目页发布与默认查询的事件闭环。高风险、global、cross-project 只产生候选，不自动提升。
 
 可复现验收入口：`cargo test --test memory --test memory_store --test loop_controller --test tool_policy` 覆盖候选 metadata、catalog 加载、scoped retrieval 审计和失败来源/registry 边界。完整验收仍需从失败生成并验证 local recipe，从验证形成项目 memory/wiki 候选并反查 EvidencePack，验收 PolicyGate、expiry/revalidation 和 promotion 事件；当前不能称为 memory/wiki 完整通过。
 
@@ -1271,6 +1272,8 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 本轮 snapshot 全量回归由 master 实际完成：使用 `/tmp/steerbox-phase1-target`、jobs=2，`cargo test --locked --offline` 退出 0，日志 `/tmp/steerbox-phase1-snapshot-full-20261014.log` 汇总为 563 passed、0 failed、0 ignored；53 段 test-result 包含 0 项 doctest 段，不等于 53 个测试 targets。`cargo clippy --locked --offline --lib --bins --tests -- -D warnings`、lib/bin build、`cargo fmt --all -- --check` 和 `git diff --check` 均由 master 确认退出 0。此为本切片回归证据，不覆盖 controller snapshot 接线、实际 live provider、跨进程恢复或完整 Phase 1；后续源码变化必须重新验收。
 
 2026-10-15 provider foreground runner 切片由 master 重新验收：`CARGO_TARGET_DIR=/tmp/steerbox-phase1-provider-review CARGO_BUILD_JOBS=2 cargo test --locked --offline --test provider_foreground_runner --test loop_controller` 通过（6 + 37）；同一 target 下 `cargo test --locked --offline --tests --quiet` 全量离线回归退出 0，`cargo clippy --locked --offline --lib --bins --tests -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check` 均退出 0。该证据覆盖 bounded library runner、resolved controller wiring、错误审计脱敏和本地/fake 回归；不覆盖真实 credential resolver、live provider、真实模型驱动编辑或完整 Phase 1。
+
+2026-12-18 Wiki schema 与 source-readback candidate 切片由 master 实际复验：定向 `cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 1 --lib --test wiki_contracts --test source_patch_apply_cli -q` 通过（314 + 16 + 76）；全量 `cargo test --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 1 --tests --quiet --no-fail-fast` 全部测试通过。全目标 `cargo clippy --locked --offline --target-dir /tmp/steerbox-phase1-20261218 -j 2 --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 通过。首次并行/并发核验有锁相关单测暂时失败，串行定向复验后通过；最终全量测试串行运行通过。候选从完成的 source byte-readback 和当前工作区字节生成，校验撤销、事件 ID 别名、时间顺序、幂等回放、来源摘要和独立运行 scoped ID；追加/同步确认不确定时返回独立错误，要求重试前核对事件日志。此验证不代表功能测试运行、通用来源认证、PolicyGate/expiry/revalidation、wiki retrieval、自动发布、live provider 或完整 Phase 1。
 
 2026-10-16 bounded Markdown protocol coverage：`CARGO_TARGET_DIR=/tmp/steerbox-phase1-target cargo test --locked --offline --test provider_markdown_runner` 通过（11 项），新增 Anthropic injected transport 的 provider-specific wire 与受限 Markdown 写入验证；同一轮全量 `cargo test --locked --offline --tests --quiet` 重跑通过，首次全量运行中出现的 `approval_contract::once_approval_expires_before_consumption` 时序失败随后单测重跑和全量重跑均通过，未归因于本改动。该证据仍不覆盖 live Anthropic、真实 credential 或真实模型驱动编辑。
 

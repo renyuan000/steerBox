@@ -50,6 +50,7 @@ pub mod tool_executor;
 pub mod tool_registry;
 pub mod transcript_store;
 pub mod user_command_inbox;
+pub mod wiki;
 pub mod workspace_edit;
 mod workspace_read;
 pub mod workspace_snapshot;

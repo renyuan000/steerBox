@@ -110,8 +110,10 @@ pub(crate) fn verified_publication(
         proposal_source: publication_source(auth, &events).ok()?,
         authorized: (*auth).clone(),
         verified: (*verified).clone(),
+        completion_sequence: end.sequence_no?,
         raw_lines: approval_lines.len(),
         approvals,
+        events,
     })
 }
 
@@ -119,8 +121,10 @@ pub(crate) struct VerifiedPublicationHistory {
     pub(crate) proposal_source: Option<crate::recovery_input::proposal::VerifiedProposalSource>,
     pub(crate) authorized: EventEnvelope,
     pub(crate) verified: EventEnvelope,
+    pub(crate) completion_sequence: u64,
     pub(crate) raw_lines: usize,
     pub(crate) approvals: BTreeMap<String, ApprovalRecord>,
+    pub(crate) events: Vec<EventEnvelope>,
 }
 
 fn publication_identity_matches(
