@@ -372,6 +372,11 @@ impl EventLog {
         Ok(events)
     }
 
+    /// A sealed prefix can still have lost an entire acknowledged suffix.
+    pub(crate) fn covers_acknowledged_history(&self, last: u64) -> bool {
+        !self.uncertain_append && last >= self.next_sequence.saturating_sub(1)
+    }
+
     fn open_history(&self) -> io::Result<Option<File>> {
         let Some(parent) = AuditParent::open(&self.path, false)? else {
             return Ok(None);

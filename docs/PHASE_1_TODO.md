@@ -233,7 +233,7 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 Memory 最小实现：
 
 - [x] 定义 `MemoryRecord`、`MemoryCandidate`、`MemoryPromotion` 的 Phase 1 子集（`MemoryRecord`/`MemoryPromotion` v1 序列化类型及局部 fail-closed 校验见 `src/memory_record.rs`、`tests/memory_record_contracts.rs`；来源事件解析、实际 promotion 实体化、检索激活和 lifecycle 投影仍未完成）
-- [ ] 定义 `WorkingMemory` 与 project-scoped candidate 的可见性边界
+- [x] 定义 `WorkingMemory` 与 project-scoped candidate 的可见性边界（当前运行仅投影步骤事件序号，项目候选独立按范围查询，不互转；见 `tests/working_memory.rs` 与 `MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md`。不代表完整内容记忆、PolicyGate 或跨进程恢复验收）
 - [x] 实现 candidate 的 provenance、confidence、lifecycle state 和 source event refs（MemoryCandidate 最小领域子集）
 - [x] 实现按 project / goal / task 的确定性 metadata retrieval（`MemoryCatalog` 稳定过滤/排序；controller 显式接口约束当前运行 scope，在安全边界后返回 metadata，记录 requested/filtered/used；used 仅表示 returned_metadata_only，不是模型使用、prompt 注入或授权，PolicyGate 接线仍待完成）
 - [x] 为 candidate 提供本地 JSONL metadata persistence（`MemoryStore` 在锁内校验并拒绝重复 ID，`read_catalog()` 复用 catalog insert，保留 lifecycle，错误按物理行报告；整份加载，不做 source-event 自动解析、promotion 或授权）

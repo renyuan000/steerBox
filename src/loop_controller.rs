@@ -63,6 +63,8 @@ use thiserror::Error;
 
 pub mod empty_sum;
 pub mod source_patch;
+mod working_memory;
+pub use working_memory::{WorkingMemory, WorkingStep};
 
 const MAX_MODEL_TOOL_CONTEXT_BYTES: usize = 64 * 1024;
 
@@ -78,6 +80,8 @@ pub enum LoopControllerError {
     MemoryStore(#[from] MemoryStoreError),
     #[error("memory query scope does not match current loop")]
     MemoryQueryScopeMismatch,
+    #[error("current working memory history is unavailable or inconsistent")]
+    WorkingMemoryUnavailable,
     #[error("memory candidate scope does not match current loop")]
     MemoryCandidateScopeMismatch,
     #[error("memory candidate is invalid: {field}: {reason}")]

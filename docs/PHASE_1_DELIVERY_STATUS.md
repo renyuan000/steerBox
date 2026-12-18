@@ -1,5 +1,12 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-18 运行内工作记忆可见性（P3）
+
+宿主可按当前运行查询最近 32 步的来源序号，项目候选仍单独查询。先复现合法 JSONL
+丢失一条已确认尾记录未被拒绝，随后补入句柄水位检查。另覆盖同一步跨 Attempt 错配、
+运行标识冲突、暂停、重复启动及截断。工作记忆 6 项、候选领域 26 项、候选存储 20 项、
+控制器 65 项通过。只关闭可见性定义，长期记忆、PolicyGate 和跨进程恢复未整体验收。
+
 ## 2026-12-18 私有 transcript 引用核验（P3 T1）
 
 在 11 月 9 日写入基础上新增显式同步签发和只读核验，详见 `PRIVATE_TRANSCRIPT_STORE.md`。
@@ -1232,7 +1239,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 剩余：
 
 - 实现 baseline recipes 及 `ToolUseErrorEvent → LessonCandidate → verified local recipe` 的候选链；tool call 能关联 recipe ID，提升有验证、版本和回滚引用，不自动修改全局 policy。
-- 在已有 project MemoryCandidate、持久化与 scoped retrieval 上补齐 run WorkingMemory、PolicyGate、写入/promotion decision 审计和显式 promotion；检索不应自动改变信任或访问权限。
+- 在当前运行步骤视图与项目候选查询基础上补齐工作内容、PolicyGate、发布与检索激活的完整闭环；检索不应自动改变信任或访问权限。
 - 实现项目范围 EvidencePack／WikiPageCandidate／WikiRevision、验证回链、expiry／revalidation 与低风险项目页发布；高风险、global、cross-project 只产生候选，不自动提升。仅创建候选 schema 不等于完整 wiki 验收。
 
 可复现验收入口：`cargo test --test memory --test memory_store --test loop_controller --test tool_policy` 覆盖候选 metadata、catalog 加载、scoped retrieval 审计和失败来源/registry 边界。完整验收仍需从失败生成并验证 local recipe，从验证形成项目 memory/wiki 候选并反查 EvidencePack，验收 PolicyGate、expiry/revalidation 和 promotion 事件；当前不能称为 memory/wiki 完整通过。
