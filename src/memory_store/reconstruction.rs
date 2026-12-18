@@ -1,6 +1,5 @@
 use super::*;
 use crate::approval_contract::ApprovalRecord;
-use crate::audit_store::AuditParent;
 use std::path::Path;
 
 use MemoryPromotionError::InvalidEvidence;
@@ -22,17 +21,21 @@ impl MemoryStore {
         log: &EventLog,
         approval_path: &Path,
     ) -> Result<AcceptedProjectMemory, MemoryPromotionError> {
-        let events = history::<EventEnvelope>(log.path())?;
-        let mut previous = 0;
-        for event in &events {
-            let sequence = event.sequence_no.ok_or(InvalidEvidence)?;
-            if sequence <= previous {
-                return Err(InvalidEvidence);
-            }
-            previous = sequence;
-        }
-        let publication = unique_event(&events, &format!("{memory_id}:memory_promoted"))?;
-        let intent = unique_event(&events, &format!("{memory_id}:memory_promotion_requested"))?;
+        let snapshot = self.memory_snapshot(log, approval_path)?;
+        let accepted = snapshot.reconstruct(memory_id, goal)?;
+        snapshot.recheck()?;
+        Ok(accepted)
+    }
+
+    pub(super) fn reconstruct_snapshot(
+        memory_id: &str,
+        goal: &GoalContract,
+        events: &[EventEnvelope],
+        candidates: &[MemoryCandidate],
+        approvals: &[ApprovalRecord],
+    ) -> Result<AcceptedProjectMemory, MemoryPromotionError> {
+        let publication = unique_event(events, &format!("{memory_id}:memory_promoted"))?;
+        let intent = unique_event(events, &format!("{memory_id}:memory_promotion_requested"))?;
         let field = |key: &str| publication.payload[key].as_str().ok_or(InvalidEvidence);
         let promotion = ProjectMemoryPromotion {
             promotion_id: memory_id,
@@ -40,8 +43,8 @@ impl MemoryStore {
             review_id: field("review_event_id")?,
             approval_request_id: field("approval_request_id")?,
         };
-        let review = unique_event(&events, promotion.review_id)?;
-        let policy = unique_event(&events, field("policy_event_id")?)?;
+        let review = unique_event(events, promotion.review_id)?;
+        let policy = unique_event(events, field("policy_event_id")?)?;
         let request = PolicyRequest {
             project_id: goal.project_id.clone(),
             goal_id: goal.goal_id.clone(),
@@ -87,8 +90,8 @@ impl MemoryStore {
             }
         }
 
-        let mut candidates = history::<MemoryCandidate>(&self.path)?
-            .into_iter()
+        let mut candidates = candidates
+            .iter()
             .filter(|item| item.candidate_id == promotion.candidate_id);
         let candidate = candidates
             .next()
@@ -97,7 +100,7 @@ impl MemoryStore {
             return Err(InvalidEvidence);
         }
         let (fingerprint, sequence, capability) =
-            Self::review_binding(&candidate, &promotion, goal, &request, &events)?;
+            Self::review_binding(candidate, &promotion, goal, &request, events)?;
         if Some(sequence) != review.sequence_no || review.redaction_class != "summary" {
             return Err(InvalidEvidence);
         }
@@ -113,16 +116,10 @@ impl MemoryStore {
         check_event(publication, expected_publication)?;
         check_policy(policy, goal, &request)?;
         check_approval(
-            approval_path,
-            &promotion,
-            &request,
-            capability,
-            review,
-            intent,
-            policy,
+            approvals, &promotion, &request, capability, review, intent, policy,
         )?;
         Ok(AcceptedProjectMemory {
-            candidate,
+            candidate: candidate.clone(),
             publication: publication.clone(),
         })
     }
@@ -140,7 +137,7 @@ fn unique_event<'a>(
     Ok(event)
 }
 
-fn check_event(
+pub(super) fn check_event(
     actual: &EventEnvelope,
     mut expected: EventEnvelope,
 ) -> Result<(), MemoryPromotionError> {
@@ -154,7 +151,7 @@ fn check_event(
     Ok(())
 }
 
-fn timestamp(event: &EventEnvelope) -> Result<DateTime<Utc>, MemoryPromotionError> {
+pub(super) fn timestamp(event: &EventEnvelope) -> Result<DateTime<Utc>, MemoryPromotionError> {
     if event.recorded_at != event.occurred_at {
         return Err(InvalidEvidence);
     }
@@ -189,7 +186,7 @@ fn check_policy(
 }
 
 fn check_approval(
-    path: &Path,
+    records: &[ApprovalRecord],
     promotion: &ProjectMemoryPromotion<'_>,
     request: &PolicyRequest,
     capability: String,
@@ -197,7 +194,6 @@ fn check_approval(
     intent: &EventEnvelope,
     policy: &EventEnvelope,
 ) -> Result<(), MemoryPromotionError> {
-    let records = history::<ApprovalRecord>(path)?;
     let chain: Vec<_> = records
         .iter()
         .filter(|r| r.request.request_id == promotion.approval_request_id)
@@ -236,27 +232,4 @@ fn check_approval(
         return Err(InvalidEvidence);
     }
     Ok(())
-}
-
-// Reject incomplete trailing records even when their JSON value happens to parse.
-fn history<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, MemoryPromotionError> {
-    let file = AuditParent::open(path, false)
-        .map_err(io_error)?
-        .ok_or(InvalidEvidence)?
-        .open_read()
-        .map_err(io_error)?
-        .ok_or(InvalidEvidence)?;
-    let mut reader = BufReader::new(file);
-    let mut records = Vec::new();
-    let mut line = String::new();
-    while reader.read_line(&mut line).map_err(io_error)? != 0 {
-        if !line.ends_with('\n') {
-            return Err(InvalidEvidence);
-        }
-        if !line.trim().is_empty() {
-            records.push(from_str(&line).map_err(|_| InvalidEvidence)?);
-        }
-        line.clear();
-    }
-    Ok(records)
 }

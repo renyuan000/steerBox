@@ -354,7 +354,30 @@ impl MemoryCandidate {
         .map_err(|_| MemoryReviewError::InvalidEvidence)?;
         event.project_id = Some(project_id.to_owned());
         event.producer = REVIEW_PRODUCER.into();
+        if let Some(digest) = self.validation_evidence_digest(events)? {
+            event.payload["validation_evidence_digest"] = digest.into();
+        }
         Ok(event)
+    }
+
+    // Preserve the original review and approval wire format for unversioned history.
+    // A validation-aware review binds the exact sources, not just their identifiers.
+    pub(crate) fn validation_evidence_digest(
+        &self,
+        events: &[EventEnvelope],
+    ) -> Result<Option<String>, MemoryReviewError> {
+        let sources: Vec<_> = events
+            .iter()
+            .filter(|e| self.source_event_refs.contains(&e.event_id))
+            .collect();
+        if !sources
+            .iter()
+            .any(|e| e.payload.get("memory_validation").is_some())
+        {
+            return Ok(None);
+        }
+        let bytes = serde_json::to_vec(&sources).map_err(|_| MemoryReviewError::InvalidEvidence)?;
+        Ok(Some(format!("sha256:{:x}", Sha256::digest(bytes))))
     }
 
     fn visible_to(&self, query: &MemoryQuery) -> bool {

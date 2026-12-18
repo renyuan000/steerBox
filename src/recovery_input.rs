@@ -30,6 +30,37 @@ const RECORD_CAP: usize = 2 * 1024 * 1024;
 const EVENT_CAP: usize = 16 * 1024 * 1024;
 const AUDIT_CAP: usize = 4 * 1024 * 1024;
 
+// Reserve one maximum-size, sealed event per pending write. The caller
+// holds the project writer while checking and consuming this allowance.
+pub(crate) fn memory_events_fit(bytes: u64, count: u64, pending: u32) -> bool {
+    count.saturating_add(u64::from(pending)) <= u64::from(reconcile::RECORD_LIMIT)
+        && bytes.saturating_add(u64::from(pending) * reconcile::LINE_CAP as u64) < EVENT_CAP as u64
+}
+
+#[test]
+fn memory_event_reserve_includes_final_audit_rows() {
+    assert!(memory_events_fit(0, 9_996, 4));
+    assert!(!memory_events_fit(0, 9_997, 4));
+    assert!(!memory_events_fit(12 * 1024 * 1024, 30, 4));
+}
+
+pub(crate) fn read_memory_events(
+    file: &mut std::fs::File,
+) -> Result<Vec<crate::domain::EventEnvelope>, RecoveryInputError> {
+    let bytes = io::read_pinned(file, EVENT_CAP)?;
+    reconcile::decode_events(&reconcile::lines(&bytes)?)
+}
+
+pub(crate) fn read_memory_records<T: serde::de::DeserializeOwned + Serialize>(
+    file: &mut std::fs::File,
+) -> Result<Vec<T>, RecoveryInputError> {
+    let bytes = io::read_pinned(file, EVENT_CAP)?;
+    reconcile::lines(&bytes)?
+        .into_iter()
+        .map(validation::decode)
+        .collect()
+}
+
 pub(crate) fn audit_append_fits(bytes: u64, lines: usize, encoded: usize) -> bool {
     lines < reconcile::RECORD_LIMIT as usize
         && encoded <= reconcile::LINE_CAP

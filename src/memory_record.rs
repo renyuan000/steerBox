@@ -113,7 +113,7 @@ pub struct MemoryRecordProvenance {
     pub validation_event_id: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvironmentFingerprintKind {
     ToolVersion,

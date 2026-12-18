@@ -62,8 +62,10 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 pub mod empty_sum;
+mod project_memory;
 pub mod source_patch;
 mod working_memory;
+pub use project_memory::ProjectMemoryHit;
 pub use working_memory::{WorkingMemory, WorkingStep};
 
 const MAX_MODEL_TOOL_CONTEXT_BYTES: usize = 64 * 1024;
@@ -82,6 +84,8 @@ pub enum LoopControllerError {
     MemoryQueryScopeMismatch,
     #[error("current working memory history is unavailable or inconsistent")]
     WorkingMemoryUnavailable,
+    #[error("project memory evidence is unavailable or inconsistent")]
+    ProjectMemoryUnavailable,
     #[error("memory candidate scope does not match current loop")]
     MemoryCandidateScopeMismatch,
     #[error("memory candidate is invalid: {field}: {reason}")]

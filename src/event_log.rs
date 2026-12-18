@@ -65,6 +65,22 @@ impl EventLog {
         if let Some(writer) = &self.writer {
             return Ok(writer.clone());
         }
+        let writer = self.lock_writer()?;
+        // Another run may have completed since this log was opened.
+        let fresh = Self::open(&self.path)?;
+        if fresh.next_sequence < self.next_sequence {
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+        }
+        self.next_sequence = fresh.next_sequence;
+        self.owners = fresh.owners;
+        self.writer = Some(writer.clone());
+        Ok(writer)
+    }
+
+    pub(crate) fn lock_writer(&self) -> Result<RunWriter, EventLogError> {
+        if let Some(writer) = &self.writer {
+            return Ok(writer.clone());
+        }
         let file = self
             .open_history()?
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
@@ -72,18 +88,58 @@ impl EventLog {
             std::fs::TryLockError::WouldBlock => EventLogError::WriterBusy,
             std::fs::TryLockError::Error(error) => EventLogError::Io(error),
         })?;
-        // Another run may have completed since this log was opened.
-        let fresh = Self::open(&self.path)?;
-        if fresh.next_sequence < self.next_sequence {
+        Ok(RunWriter {
+            _file: std::sync::Arc::new(file),
+        })
+    }
+
+    /// Recheck sealed history even if the enclosing run already holds its writer.
+    pub(crate) fn try_scoped_writer(&mut self) -> Result<RunWriter, EventLogError> {
+        let writer = self.lock_writer()?;
+        self.refresh_memory_writer(&writer)?;
+        Ok(writer)
+    }
+
+    pub(crate) fn refresh_memory_writer(
+        &mut self,
+        writer: &RunWriter,
+    ) -> Result<(), EventLogError> {
+        let mut file = self
+            .open_history()?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let events = crate::recovery_input::read_memory_events(&mut file)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        if !self.covers_acknowledged_history(events.len() as u64)
+            || crate::recovery_inspector::metadata_changed(
+                &writer._file.metadata()?,
+                &file.metadata()?,
+            )
+        {
             return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
-        let writer = RunWriter {
-            _file: std::sync::Arc::new(file),
-        };
-        self.next_sequence = fresh.next_sequence;
-        self.owners = fresh.owners;
-        self.writer = Some(writer.clone());
-        Ok(writer)
+        self.next_sequence = events.len() as u64 + 1;
+        self.owners = events
+            .into_iter()
+            .map(|e| (e.event_id, e.loop_run_id))
+            .collect();
+        Ok(())
+    }
+
+    pub(crate) fn matches_snapshot(&self, count: usize) -> bool {
+        self.covers_acknowledged_history(count as u64) && self.next_sequence == count as u64 + 1
+    }
+
+    pub(crate) fn ensure_memory_capacity(&self, pending: u32) -> Result<(), EventLogError> {
+        let file = self
+            .open_history()?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let bytes = file.metadata()?.len();
+        if self.uncertain_append
+            || !crate::recovery_input::memory_events_fit(bytes, self.next_sequence - 1, pending)
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+        }
+        Ok(())
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EventLogError> {

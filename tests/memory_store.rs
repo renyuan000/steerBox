@@ -4,11 +4,15 @@ use chrono::{Duration, Utc};
 use steerbox::approval_contract::{
     ApprovalDecision, ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStore,
 };
-use steerbox::domain::{EventEnvelope, GoalContract};
+use steerbox::domain::{EventEnvelope, GoalContract, LoopBudget};
 use steerbox::event_log::EventLog;
+use steerbox::loop_controller::{LoopControllerError, ProjectMemoryHit, ReadOnlyLoopController};
 use steerbox::memory::{
     MemoryCandidate, MemoryCandidateState, MemoryConfidence, MemoryProvenance, MemoryQuery,
     MemoryScope,
+};
+use steerbox::memory_record::{
+    EnvironmentFingerprintKind, MemoryApplicability, MemoryEnvironmentFingerprint,
 };
 use steerbox::memory_store::{
     MemoryPromotionError, MemoryStore, MemoryStoreError, ProjectMemoryPromotion,
@@ -19,6 +23,20 @@ use steerbox::tool_registry::ToolRegistry;
 
 fn test_directory() -> tempfile::TempDir {
     tempfile::tempdir().expect("memory store test directory creates")
+}
+
+fn applicability(project: &str, version: &str) -> MemoryApplicability {
+    MemoryApplicability {
+        project_id: project.into(),
+        repository_ref: None,
+        revision_ref: None,
+        environment_independent: false,
+        environment_fingerprints: vec![MemoryEnvironmentFingerprint {
+            kind: EnvironmentFingerprintKind::ToolVersion,
+            subject_ref: "opaque:compiler".into(),
+            fingerprint: version.into(),
+        }],
+    }
 }
 
 struct PromotionFixture {
@@ -33,23 +51,40 @@ struct PromotionFixture {
 
 impl PromotionFixture {
     fn new() -> Self {
+        Self::new_with_validation(false)
+    }
+
+    fn new_with_validation(validated: bool) -> Self {
         let dir = test_directory();
         let store = MemoryStore::open(dir.path().join("memory.jsonl"));
         let mut log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
         let approvals = ApprovalStore::open(dir.path().join("approvals.jsonl"));
         let item = candidate("one", "private fixture claim");
         store.append(&item).unwrap();
-        let mut source = EventEnvelope::new(
-            "verification",
-            "event:one",
-            "verification_completed",
-            "source",
-            "source",
-            serde_json::json!({"status":"passed"}),
-        )
-        .unwrap();
-        source.project_id = Some(item.project_id.clone());
-        log.append(source).unwrap();
+        if validated {
+            let now = Utc::now();
+            store
+                .record_project_validation(
+                    &mut log,
+                    &item,
+                    &applicability(&item.project_id, "v1"),
+                    now + Duration::hours(1),
+                    Some(now + Duration::hours(2)),
+                )
+                .unwrap();
+        } else {
+            let mut source = EventEnvelope::new(
+                "verification",
+                "event:one",
+                "verification_completed",
+                "source",
+                "source",
+                serde_json::json!({"status":"passed"}),
+            )
+            .unwrap();
+            source.project_id = Some(item.project_id.clone());
+            log.append(source).unwrap();
+        }
         item.record_passing_review(&item.project_id, "review", &mut log)
             .unwrap();
         let mut goal = GoalContract::new(
@@ -120,6 +155,74 @@ impl PromotionFixture {
         )
     }
 
+    fn promoted() -> Self {
+        let mut f = Self::new_with_validation(true);
+        f.approve(ApprovalScope::Once);
+        f.promote().unwrap();
+        f
+    }
+
+    fn activate(&mut self) -> Result<u64, MemoryPromotionError> {
+        self.store.activate_project_memory(
+            "promotion",
+            &self.goal,
+            &mut self.log,
+            &self.dir.path().join("approvals.jsonl"),
+        )
+    }
+
+    fn retrieve(
+        &self,
+        query: &str,
+        version: &str,
+        forbidden: bool,
+    ) -> Result<Option<ProjectMemoryHit>, LoopControllerError> {
+        let mut current = GoalContract::new(
+            "query-goal",
+            &self.goal.project_id,
+            "inspect project memory",
+            vec![],
+            vec![],
+            vec![],
+        );
+        let tool = "retrieve_project_memory";
+        current.allowed_tools.push(tool.into());
+        if forbidden {
+            current.forbidden_tools.push(tool.into());
+        }
+        let mut controller = ReadOnlyLoopController::start(
+            EventLog::open(self.log.path()).unwrap(),
+            current,
+            format!("{query}-loop"),
+            format!("{query}-task"),
+            LoopBudget::new(2, 1, 0, 1, 0, 1, 1, 1),
+        )
+        .unwrap();
+        let retrieval_id = format!("{query}-1");
+        let result = controller.retrieve_project_memory(
+            &self.store,
+            &self.goal,
+            &self.dir.path().join("approvals.jsonl"),
+            "promotion",
+            &applicability(&self.goal.project_id, version),
+            retrieval_id.as_str(),
+        );
+        let events = EventLog::read_existing(self.log.path()).unwrap();
+        if matches!(&result, Ok(Some(_))) {
+            assert!(events.iter().any(|e| {
+                e.event_type == "memory_retrieval_used" && e.payload["retrieval_id"] == retrieval_id
+            }));
+        }
+        assert!(!events.iter().any(|e| e.event_type == "memory_adopted"));
+        assert!(!serde_json::to_string(&events)
+            .unwrap()
+            .contains("private fixture claim"));
+        if let Err(error) = &result {
+            assert!(!format!("{error:?} {error}").contains("private fixture claim"));
+        }
+        result
+    }
+
     fn assert_unpublished(&self, status: ApprovalStatus) {
         assert_eq!(self.approvals.latest("approval").unwrap().status, status);
         assert!(!self
@@ -129,6 +232,200 @@ impl PromotionFixture {
             .iter()
             .any(|e| e.event_type == "memory_promoted"));
     }
+}
+
+#[test]
+fn validation_cannot_be_reused_after_dropping_an_origin_before_review() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    let candidate = f.store.read_all().unwrap().pop().unwrap();
+    let mut original = candidate.clone();
+    original.source_event_refs.insert(0, "failure".into());
+    let mut log = EventLog::open(f.dir.path().join("independent.jsonl")).unwrap();
+    let mut failure = EventEnvelope::new(
+        "tool_call",
+        "failure",
+        "tool_call_failed",
+        "tool",
+        "run",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    failure.project_id = Some(f.goal.project_id.clone());
+    log.append(failure).unwrap();
+    f.store
+        .record_project_validation(
+            &mut log,
+            &original,
+            &applicability(&f.goal.project_id, "v1"),
+            Utc::now() + Duration::hours(1),
+            None,
+        )
+        .unwrap();
+    candidate
+        .record_passing_review(&f.goal.project_id, "review", &mut log)
+        .unwrap();
+    f.log = log;
+    let now = Utc::now();
+    assert!(matches!(
+        f.store.prepare_project_promotion(
+            &f.promotion,
+            &f.goal,
+            &f.request,
+            &f.log,
+            now,
+            now + Duration::minutes(1),
+        ),
+        Err(MemoryPromotionError::InvalidEvidence)
+    ));
+}
+
+#[test]
+fn invalid_validation_environment_or_deadlines_leave_no_record() {
+    let dir = test_directory();
+    let store = MemoryStore::open(dir.path().join("memory.jsonl"));
+    let mut log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
+    let item = candidate("one", "private fixture claim");
+    let env = applicability(&item.project_id, "v1");
+    let mut duplicate = env.clone();
+    duplicate
+        .environment_fingerprints
+        .push(env.environment_fingerprints[0].clone());
+    let now = Utc::now();
+    let later = now + Duration::hours(1);
+    for (scope, deadline, expiry) in [
+        (&duplicate, later, None),
+        (&env, now, None),
+        (&env, later, Some(now)),
+    ] {
+        assert!(store
+            .record_project_validation(&mut log, &item, scope, deadline, expiry)
+            .is_err());
+    }
+    assert!(log.read_all().unwrap().is_empty());
+}
+
+#[test]
+fn activated_project_memory_is_retrievable_but_not_adopted() {
+    let mut f = PromotionFixture::promoted();
+    let sequence = f.activate().unwrap();
+    let events = f.log.read_all().unwrap();
+    assert_eq!(events.last().unwrap().sequence_no, Some(sequence));
+    let record = f.retrieve("query", "v1", false).unwrap().unwrap();
+    assert!(!format!("{record:?}").contains("private fixture claim"));
+    assert_eq!(record.memory_id, "promotion");
+    assert_eq!(record.object_version, 1);
+    assert_eq!(record.validation_event_id, "event:one");
+    assert_eq!(events.last().unwrap().payload["lifecycle_state"], "active");
+    assert_eq!(
+        events[0].payload["memory_validation"]["fresh_until"],
+        record.fresh_until
+    );
+    assert_eq!(
+        events[0].payload["memory_validation"]["content_digest"],
+        record.content_digest
+    );
+}
+
+#[test]
+fn activation_never_reuses_a_sequence_from_another_run() {
+    let mut f = PromotionFixture::promoted();
+    let mut other = EventLog::open(f.log.path()).unwrap();
+    let next = other
+        .append(
+            EventEnvelope::new(
+                "loop_run",
+                "other:started",
+                "loop_started",
+                "other",
+                "other",
+                serde_json::json!({}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let activated = f.activate().unwrap();
+    assert_eq!(activated, next + 1);
+    assert!(f.retrieve("fresh", "v1", false).unwrap().is_some());
+}
+
+#[test]
+fn activation_is_once_only_and_requires_source_validation() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    assert!(f.activate().is_err());
+
+    let mut legacy = PromotionFixture::new();
+    legacy.approve(ApprovalScope::Once);
+    legacy.promote().unwrap();
+    assert!(legacy.activate().is_err());
+}
+
+#[test]
+fn inactive_and_changed_tool_version_are_misses_not_policy_errors() {
+    let f = PromotionFixture::promoted();
+    assert!(f.retrieve("query", "v1", false).unwrap().is_none());
+
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    assert!(f.retrieve("query", "v2", false).unwrap().is_none());
+}
+
+#[test]
+fn current_goal_can_forbid_retrieval_of_an_active_record() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    assert!(f.retrieve("query", "v1", true).is_err());
+}
+
+#[test]
+fn retrieval_rechecks_source_time_and_consumed_approval() {
+    for name in ["events.jsonl", "approvals.jsonl"] {
+        let mut f = PromotionFixture::promoted();
+        f.activate().unwrap();
+        let path = f.dir.path().join(name);
+        let original = fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<_> = original.lines().map(str::to_owned).collect();
+        if name == "events.jsonl" {
+            let mut source: EventEnvelope = serde_json::from_str(&lines[0]).unwrap();
+            assert_eq!(source.event_id, "event:one");
+            let time = source.occurred_at.parse::<chrono::DateTime<Utc>>().unwrap();
+            source.occurred_at = (time - Duration::minutes(1)).to_rfc3339();
+            source.recorded_at.clone_from(&source.occurred_at);
+            lines[0] = serde_json::to_string(&source).unwrap();
+        } else {
+            let last = lines.last_mut().unwrap();
+            let mut row: serde_json::Value = serde_json::from_str(last).unwrap();
+            assert_eq!(row["status"], "consumed");
+            row["status"] = "approved".into();
+            *last = row.to_string();
+        }
+        fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
+        assert!(f.retrieve("query", "v1", false).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn revoked_memory_disappears_on_the_next_controller() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    assert!(f.retrieve("query", "v1", false).unwrap().is_some());
+
+    // The first controller has dropped; reopen at its latest sequence before appending.
+    let mut revoke = EventEnvelope::new(
+        "memory_record",
+        "revoke",
+        "memory_revoked",
+        "promotion",
+        "revoke",
+        serde_json::json!({"memory_id": "promotion", "object_version": 1}),
+    )
+    .unwrap();
+    revoke.project_id = Some(f.goal.project_id.clone());
+    EventLog::open(f.log.path())
+        .unwrap()
+        .append(revoke)
+        .unwrap();
+    assert!(f.retrieve("after-revoke", "v1", false).unwrap().is_none());
 }
 
 #[test]
@@ -739,4 +1036,166 @@ fn memory_store_propagates_later_invalid_candidate_line_after_valid_records() {
         .read_all()
         .expect_err("later invalid candidate must fail");
     assert!(matches!(error, MemoryStoreError::InvalidJson { line: 2 }));
+}
+
+fn revoke_verification(f: &PromotionFixture, project: &str) {
+    let mut event = EventEnvelope::new(
+        "verification",
+        "revoke-verification",
+        "verification_revoked",
+        "source",
+        "revoke",
+        serde_json::json!({"source_event_id": "event:one"}),
+    )
+    .unwrap();
+    event.project_id = Some(project.into());
+    EventLog::open(f.log.path()).unwrap().append(event).unwrap();
+}
+
+#[test]
+fn revoked_verification_blocks_publication_without_spending_once() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    let path = f.dir.path().join("approvals.jsonl");
+    let approved = fs::read(&path).unwrap();
+    revoke_verification(&f, &f.goal.project_id);
+    f.log = EventLog::open(f.log.path()).unwrap();
+    assert!(f.promote().is_err());
+    f.assert_unpublished(ApprovalStatus::Approved);
+    assert_eq!(fs::read(path).unwrap(), approved);
+}
+
+#[test]
+fn revoked_verification_hides_active_memory_but_preserves_history() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    assert!(f.retrieve("before", "v1", false).unwrap().is_some());
+    let history = || {
+        f.store
+            .reconstruct_project_memory(
+                "promotion",
+                &f.goal,
+                &EventLog::open(f.log.path()).unwrap(),
+                &f.dir.path().join("approvals.jsonl"),
+            )
+            .unwrap()
+    };
+    let original = history();
+    revoke_verification(&f, &f.goal.project_id);
+    assert!(f.retrieve("after", "v1", false).unwrap().is_none());
+    let reconstructed = history();
+    assert_eq!(reconstructed.publication, original.publication);
+    assert_eq!(reconstructed.candidate, original.candidate);
+}
+
+#[test]
+fn foreign_verification_revocation_does_not_hide_the_same_source_id() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    revoke_verification(&f, "other-project");
+    f.log = EventLog::open(f.log.path()).unwrap();
+    f.promote().unwrap();
+    f.activate().unwrap();
+    assert!(f.retrieve("query", "v1", false).unwrap().is_some());
+}
+
+#[test]
+fn activation_writes_nothing_while_another_run_holds_the_log() {
+    let mut f = PromotionFixture::promoted();
+    {
+        let mut other = EventLog::open(f.log.path()).unwrap();
+        let _writer = other.try_run_writer().unwrap();
+        let before = fs::read(f.log.path()).unwrap();
+        assert!(f.activate().is_err());
+        assert_eq!(fs::read(f.log.path()).unwrap(), before);
+    }
+    f.activate().unwrap();
+}
+
+#[test]
+fn retrieval_rejects_regressed_or_unsealed_log_without_rewriting_it() {
+    use std::io::Write;
+
+    for truncate in [true, false] {
+        let mut f = PromotionFixture::promoted();
+        f.activate().unwrap();
+        let path = f.log.path().to_path_buf();
+        let prefix = fs::read(&path).unwrap();
+        let mut log = EventLog::open(&path).unwrap();
+        let _writer = log.try_run_writer().unwrap();
+        let mut goal = GoalContract::new(
+            "query-goal",
+            &f.goal.project_id,
+            "retrieve memory",
+            vec![],
+            vec![],
+            vec![],
+        );
+        goal.allowed_tools.push("retrieve_project_memory".into());
+        let mut controller = ReadOnlyLoopController::start(
+            log,
+            goal,
+            "query-loop",
+            "query-task",
+            LoopBudget::new(2, 1, 0, 1, 0, 1, 1, 1),
+        )
+        .unwrap();
+        let events = EventLog::read_existing(&path).unwrap();
+        let start = events.last().unwrap();
+        assert_eq!(start.event_type, "loop_started");
+        if truncate {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(prefix.len() as u64)
+                .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), prefix);
+        } else {
+            let mut tail = EventEnvelope::new(
+                "verification",
+                "event:tail",
+                "verification_completed",
+                "tail",
+                "tail",
+                serde_json::json!({"status":"passed"}),
+            )
+            .unwrap();
+            tail.project_id = Some(f.goal.project_id.clone());
+            tail.sequence_no = Some(start.sequence_no.unwrap() + 1);
+            let mut file = fs::File::options().append(true).open(&path).unwrap();
+            file.write_all(&serde_json::to_vec(&tail).unwrap()).unwrap();
+        }
+        let corrupt = fs::read(&path).unwrap();
+        let result = controller.retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &f.dir.path().join("approvals.jsonl"),
+            "promotion",
+            &applicability(&f.goal.project_id, "v1"),
+            "query-1",
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+    }
+}
+
+#[test]
+fn publication_rejects_candidate_file_without_final_newline_and_keeps_approval() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    let approvals = fs::read(f.dir.path().join("approvals.jsonl")).unwrap();
+    let path = f.dir.path().join("memory.jsonl");
+    let mut candidate = fs::read(&path).unwrap();
+    assert_eq!(candidate.last(), Some(&b'\n'));
+    candidate.pop();
+    fs::write(&path, &candidate).unwrap();
+
+    assert!(f.promote().is_err());
+    f.assert_unpublished(ApprovalStatus::Approved);
+    assert_eq!(
+        fs::read(f.dir.path().join("approvals.jsonl")).unwrap(),
+        approvals
+    );
+    assert_eq!(fs::read(path).unwrap(), candidate);
 }

@@ -13,9 +13,20 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use crate::tool_registry::PROJECT_MEMORY_PROMOTION_TOOL;
+mod activation;
 mod reconstruction;
+mod snapshot;
+mod validation;
 pub use reconstruction::AcceptedProjectMemory;
 const PROMOTION_APPROVAL_SUMMARY: &str = "Accept one reviewed project memory candidate";
+
+pub(crate) fn valid_memory_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 160
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'.' | b'_' | b'-'))
+}
 
 /// IDs supplied by the trusted host for one explicit promotion.
 pub struct ProjectMemoryPromotion<'a> {
@@ -162,9 +173,13 @@ impl MemoryStore {
         approvals: &ApprovalStore,
     ) -> Result<u64, MemoryPromotionError> {
         let _lock = self.acquire_lock()?;
-        *log = EventLog::open_for_append(log.path()).map_err(|_| MemoryPromotionError::Audit)?;
+        let writer = log.lock_writer().map_err(|_| MemoryPromotionError::Audit)?;
         let (fingerprint, review_sequence, capability) =
             self.promotion_binding(promotion, goal, request, log)?;
+        log.refresh_memory_writer(&writer)
+            .map_err(|_| MemoryPromotionError::Audit)?;
+        log.ensure_memory_capacity(3)
+            .map_err(|_| MemoryPromotionError::Audit)?;
         let registry = ToolRegistry::project_memory_promotion()
             .map_err(|_| MemoryPromotionError::PolicyDenied)?;
         let gate = PolicyGate::new();
@@ -210,6 +225,12 @@ impl MemoryStore {
             return Err(MemoryPromotionError::ApprovalRequired);
         }
 
+        let snapshot = self.memory_snapshot(log, approvals.path())?;
+        if !log.matches_snapshot(snapshot.events.len())
+            || !snapshot.matches_candidate(promotion.candidate_id, &fingerprint)
+        {
+            return Err(MemoryPromotionError::InvalidEvidence);
+        }
         let (intent, event) = Self::promotion_events(
             promotion,
             goal,
@@ -219,6 +240,7 @@ impl MemoryStore {
             &capability,
         )?;
         // Keep a pending request retryable. Persist the policy gate before spending the grant.
+        snapshot.recheck()?;
         gate.record_decision(log, request, &policy)
             .map_err(|_| MemoryPromotionError::Audit)?;
         log.append(intent)
@@ -362,7 +384,27 @@ impl MemoryStore {
         {
             return Err(MemoryPromotionError::Replay);
         }
-        Self::review_binding(&candidate, promotion, goal, request, &events)
+        let binding = Self::review_binding(&candidate, promotion, goal, request, &events)?;
+        if activation::source_revoked(&candidate, &events)? {
+            return Err(MemoryPromotionError::InvalidEvidence);
+        }
+        if events.iter().any(|e| {
+            e.event_id == promotion.review_id
+                && e.payload.get("validation_evidence_digest").is_some()
+        }) {
+            if !valid_memory_id(promotion.promotion_id) {
+                return Err(MemoryPromotionError::InvalidScope);
+            }
+            let (_, publication) = Self::promotion_events(
+                promotion, goal, request, &binding.0, binding.1, &binding.2,
+            )?;
+            let accepted = AcceptedProjectMemory {
+                candidate,
+                publication,
+            };
+            activation::validate_publication(&accepted, &events)?;
+        }
+        Ok(binding)
     }
 
     fn review_binding(
@@ -375,16 +417,26 @@ impl MemoryStore {
         let review_sequence =
             candidate.validate_review_snapshot(&goal.project_id, promotion.review_id, events)?;
         let fingerprint = candidate.fingerprint().map_err(MemoryReviewError::from)?;
-        let binding = serde_json::to_vec(&json!({
+        let mut basis = json!({
             "request": request,
             "promotion_id": promotion.promotion_id,
             "approval_request_id": promotion.approval_request_id,
             "candidate_fingerprint": fingerprint,
             "review_id": promotion.review_id,
             "review_sequence": review_sequence,
-        }))
-        .map_err(|_| MemoryPromotionError::InvalidScope)?;
-        let capability = format!("project-memory-promotion-v1:{:x}", Sha256::digest(binding));
+        });
+        let version = if let Some(digest) = candidate.validation_evidence_digest(events)? {
+            basis["validation_evidence_digest"] = digest.into();
+            basis["object_version"] = 1.into();
+            2
+        } else {
+            1
+        };
+        let binding = serde_json::to_vec(&basis).map_err(|_| MemoryPromotionError::InvalidScope)?;
+        let capability = format!(
+            "project-memory-promotion-v{version}:{:x}",
+            Sha256::digest(binding)
+        );
         Ok((fingerprint, review_sequence, capability))
     }
 
