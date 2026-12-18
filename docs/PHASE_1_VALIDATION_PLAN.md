@@ -1,5 +1,17 @@
 # Phase 1 Validation Plan
 
+## 2026-12-18 ApprovalStore A1 路径和进程复验
+
+```sh
+cargo test --offline --locked -j 2 --target-dir /tmp/steerbox-phase1-20261218 --test approval_store_paths --test approval_store_process
+```
+
+路径 6 项、进程 4 项通过（各含一个子进程测试入口）。验证父目录链接及回退、
+数据硬链接、数据和锁的符号链接与 FIFO 拒绝，以及锁忙、竞争消费、重载。
+FIFO 父进程检查退出状态和子进程完成标记，10 秒超时即判失败。
+只读 inspect 不依赖锁，锁文件异常时仍可读取合法历史；持锁操作必须拒绝。
+真实降权权限未测。11 月记录保留当时的审批和验证边界。
+
 ## 2026-12-18 安装版 Markdown 追加回环补充
 
 执行 `bash scripts/verify_local_install.sh`，工作树模式隔离安装并运行本机合成回环服务，

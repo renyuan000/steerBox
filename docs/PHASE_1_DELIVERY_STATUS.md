@@ -1,5 +1,14 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-18 ApprovalStore A1 特殊路径扩展
+
+在原 A1 限定实现上，公开入口的合成路径矩阵现覆盖 data/lock symlink、父目录
+symlink、`..`、hardlink data 与 FIFO data/lock。`approval_store_paths` 6/6、
+`approval_store_process` 4/4 通过；详情及 sidecar 行为见
+[验证计划](PHASE_1_VALIDATION_PLAN.md) 和 [ApprovalStore I/O 合同](APPROVAL_STORE_IO.md)。
+真实降权权限专项仍未验收，State/workspace 替换端及其余 runtime I/O 也未因此关闭；
+A1 仍为部分验收，不解除 live 写 CLI 门禁。
+
 ## 2026-12-18 安装版 Markdown 追加回环验收增量
 
 工作树模式的 `bash scripts/verify_local_install.sh` 退出码为 0，输出

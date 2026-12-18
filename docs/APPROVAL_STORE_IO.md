@@ -11,6 +11,14 @@
 扩展特殊路径矩阵、FIFO 和真实降权权限验证被审批层拒绝，未实施、未验收；
 共享 helper 的既有测试不能替代审批公开入口专项。本片不据此放开 live 写入或宣称完整 A1。
 
+2026-12-18，公开 `ApprovalStore` 入口新增合成路径矩阵：data/lock symlink、父目录
+symlink、父路径 `..`、hardlink data 及 FIFO data/lock 均验证 fail-closed；拒绝结果
+不泄露合成路径标记，相关目标内容与身份保持不变。FIFO 操作在隔离子进程中有 10 秒
+截止时间，实际专项 `approval_store_paths` 6/6、`approval_store_process` 4/4 通过。
+hardlink/FIFO data 拒绝前可能创建普通 `.lock` sidecar，此行为由测试明确核对。
+这不包含真实降权权限测试、State/workspace 替换端、任意 UID 对抗或完整 runtime I/O
+验收；因此 A1 仍为部分验收，不解除 live 写 CLI 门禁。
+
 ## 单次操作的边界
 
 `submit`、`resolve`、`consume`、`latest` 和 `read_all` 先取得实例 Mutex，

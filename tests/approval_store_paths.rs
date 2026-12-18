@@ -1,17 +1,26 @@
 #![cfg(unix)]
 
 use chrono::{Duration, Utc};
+use std::ffi::CString;
 use std::fs;
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration as StdDuration, Instant};
 use steerbox::approval_contract::{
-    ApprovalError, ApprovalRecord, ApprovalRequest, ApprovalStatus, ApprovalStore,
+    ApprovalDecision, ApprovalError, ApprovalRecord, ApprovalRequest, ApprovalStatus, ApprovalStore,
 };
 
-fn pending_history() -> Vec<u8> {
+const PATH_SENTINEL: &str = "synthetic-private-approval-path-sentinel";
+const PROBE_OPERATION: &str = "STEERBOX_APPROVAL_PATH_TEST_OPERATION";
+const PROBE_PATH: &str = "STEERBOX_APPROVAL_PATH_TEST_PATH";
+
+fn request(id: &str) -> ApprovalRequest {
     let now = Utc::now();
-    let request = ApprovalRequest::at(
-        "approval-1",
+    ApprovalRequest::at(
+        id,
         "project-1",
         "session-1",
         "task-1",
@@ -22,9 +31,12 @@ fn pending_history() -> Vec<u8> {
         now,
         now + Duration::minutes(15),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn pending_history() -> Vec<u8> {
     let record = ApprovalRecord {
-        request,
+        request: request("approval-1"),
         status: ApprovalStatus::Pending,
         scope: None,
         resolved_at: None,
@@ -51,6 +63,62 @@ fn identity(path: &Path) -> (u64, u64, u32, u32, u32, u64) {
     )
 }
 
+fn assert_io<T: std::fmt::Debug>(result: Result<T, ApprovalError>) {
+    let error = result.expect_err("unsafe approval path must be rejected");
+    assert!(matches!(&error, ApprovalError::Io(_)), "got {error:?}");
+    assert!(!error.to_string().contains(PATH_SENTINEL));
+    assert!(!format!("{error:?}").contains(PATH_SENTINEL));
+}
+
+fn reject_locked_operations(store: &ApprovalStore) {
+    assert_io(store.read_all());
+    assert!(store.latest("approval-1").is_none());
+    assert_io(store.submit(request("approval-2")));
+    assert_io(store.resolve("approval-1", ApprovalDecision::Reject));
+    assert_io(store.consume(&request("approval-1")));
+    assert_io(store.expire_due("project-1"));
+}
+
+fn reject_data_path(path: &Path) {
+    assert_io(ApprovalStore::inspect(path));
+    reject_locked_operations(&ApprovalStore::open(path));
+}
+
+fn rejection_probe(path: &Path, operation: &str) -> Output {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "approval_path_rejection_probe", "--nocapture"])
+        .env_clear()
+        .env(PROBE_OPERATION, operation)
+        .env(PROBE_PATH, path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if started.elapsed() >= StdDuration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("unsafe approval path operation blocked instead of rejecting");
+        }
+        thread::sleep(StdDuration::from_millis(10));
+    }
+}
+
+fn assert_probe_rejected(output: Output) {
+    assert!(
+        output.status.success(),
+        "approval path rejection probe failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("approval_path_rejected=passed"));
+}
+
 #[test]
 fn data_symlink_is_rejected_without_following_valid_pending_history() {
     let root = tempfile::tempdir().unwrap();
@@ -65,7 +133,7 @@ fn data_symlink_is_rejected_without_following_valid_pending_history() {
     let link_before = identity(&data);
     let lock_before = identity(&lock);
 
-    let result = ApprovalStore::open(&data).read_all();
+    reject_data_path(&data);
 
     assert_eq!(fs::read(&target).unwrap(), history);
     assert_eq!(identity(&target), target_before);
@@ -73,10 +141,6 @@ fn data_symlink_is_rejected_without_following_valid_pending_history() {
     assert_eq!(fs::read_link(&data).unwrap(), target);
     assert_eq!(identity(&lock), lock_before);
     assert_eq!(fs::read(&lock).unwrap(), b"lock marker\n");
-    assert!(
-        matches!(result, Err(ApprovalError::Io(_))),
-        "data symlink must fail at the I/O boundary, got {result:?}"
-    );
 }
 
 #[test]
@@ -93,7 +157,8 @@ fn real_lock_symlink_is_rejected_without_locking_its_target() {
     let target_before = identity(&target);
     let link_before = identity(&lock);
 
-    let result = ApprovalStore::open(&data).read_all();
+    assert_eq!(ApprovalStore::inspect(&data).unwrap().len(), 1);
+    reject_locked_operations(&ApprovalStore::open(&data));
 
     assert_eq!(fs::read(&data).unwrap(), history);
     assert_eq!(identity(&data), data_before);
@@ -101,8 +166,106 @@ fn real_lock_symlink_is_rejected_without_locking_its_target() {
     assert_eq!(identity(&target), target_before);
     assert_eq!(identity(&lock), link_before);
     assert_eq!(fs::read_link(&lock).unwrap(), target);
-    assert!(
-        matches!(result, Err(ApprovalError::Io(_))),
-        "real basename.lock symlink must fail at the I/O boundary, got {result:?}"
-    );
+}
+
+#[test]
+fn symlinked_parent_and_parent_traversal_are_rejected_without_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let target_dir = root.path().join("target");
+    fs::create_dir(&target_dir).unwrap();
+    let history = pending_history();
+    let target = target_dir.join("approvals.jsonl");
+    write_private(&target, &history);
+    let target_before = identity(&target);
+    let parent_link = root.path().join(PATH_SENTINEL);
+    symlink(&target_dir, &parent_link).unwrap();
+    let linked_path = parent_link.join("approvals.jsonl");
+
+    reject_data_path(&linked_path);
+    reject_data_path(&parent_link.join("missing/approvals.jsonl"));
+    assert_eq!(fs::read(&target).unwrap(), history);
+    assert_eq!(identity(&target), target_before);
+    assert_eq!(fs::read_link(&parent_link).unwrap(), target_dir);
+    assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 1);
+
+    let child_dir = root.path().join("child");
+    fs::create_dir(&child_dir).unwrap();
+    reject_data_path(&child_dir.join("../target/approvals.jsonl"));
+    assert_eq!(fs::read(&target).unwrap(), history);
+    assert_eq!(identity(&target), target_before);
+    assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn hard_linked_approval_history_is_rejected_without_changing_either_name() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().join("original.jsonl");
+    let linked = root.path().join(PATH_SENTINEL);
+    let history = pending_history();
+    write_private(&original, &history);
+    fs::hard_link(&original, &linked).unwrap();
+    let original_before = identity(&original);
+    let linked_before = identity(&linked);
+
+    reject_data_path(&linked);
+    assert_eq!(fs::read(&original).unwrap(), history);
+    assert_eq!(fs::read(&linked).unwrap(), history);
+    assert_eq!(identity(&original), original_before);
+    assert_eq!(identity(&linked), linked_before);
+    assert_eq!(fs::metadata(&original).unwrap().nlink(), 2);
+    let lock = root.path().join(format!("{PATH_SENTINEL}.lock"));
+    assert!(fs::symlink_metadata(lock).unwrap().file_type().is_file());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn fifo_data_and_lock_paths_are_rejected_within_a_process_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data.jsonl");
+    let data_name = CString::new(data.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(data_name.as_ptr(), 0o600) }, 0);
+    let data_before = identity(&data);
+
+    assert_probe_rejected(rejection_probe(&data, "data"));
+    assert!(fs::symlink_metadata(&data).unwrap().file_type().is_fifo());
+    assert_eq!(identity(&data), data_before);
+    let data_lock = root.path().join("data.jsonl.lock");
+    assert!(fs::symlink_metadata(data_lock)
+        .unwrap()
+        .file_type()
+        .is_file());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+
+    let lock_root = tempfile::tempdir_in(root.path()).unwrap();
+    let lock_data = lock_root.path().join("approvals.jsonl");
+    let history = pending_history();
+    write_private(&lock_data, &history);
+    let lock = lock_root.path().join("approvals.jsonl.lock");
+    let lock_name = CString::new(lock.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(lock_name.as_ptr(), 0o600) }, 0);
+    let lock_before = identity(&lock);
+
+    assert_probe_rejected(rejection_probe(&lock_data, "lock"));
+    assert_eq!(fs::read(&lock_data).unwrap(), history);
+    assert_eq!(identity(&lock), lock_before);
+    assert!(fs::symlink_metadata(&lock).unwrap().file_type().is_fifo());
+    assert_eq!(fs::read_dir(lock_root.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn approval_path_rejection_probe() {
+    let Some(operation) = std::env::var_os(PROBE_OPERATION) else {
+        return;
+    };
+    let path = std::env::var_os(PROBE_PATH).expect("probe path is required");
+    match operation.to_str().unwrap() {
+        "data" => reject_data_path(Path::new(&path)),
+        "lock" => {
+            assert_eq!(ApprovalStore::inspect(Path::new(&path)).unwrap().len(), 1);
+            reject_locked_operations(&ApprovalStore::open(Path::new(&path)));
+        }
+        _ => panic!("unsupported approval path probe operation"),
+    }
+    println!("approval_path_rejected=passed");
 }
