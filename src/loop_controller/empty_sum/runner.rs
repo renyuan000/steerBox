@@ -71,11 +71,18 @@ fn save_compile_failure(
     evidence["status"] = json!("uncertain");
     evidence["delivery_status"] = json!("incomplete");
     match failure {
-        compiler::CompileFailure::StageFailed { stage, exit_code } => {
+        compiler::CompileFailure::StageFailed {
+            stage,
+            exit_code,
+            candidate_diagnostics,
+        } => {
             evidence["incomplete_reason"] = json!("compile_stage_failed");
             evidence["failure"] = json!({
                 "stage":stage, "category":"nonzero_exit", "exit_code":exit_code,
             });
+            if let Some(projection) = candidate_diagnostics {
+                evidence["failure"]["candidate_diagnostics"] = projection;
+            }
         }
         compiler::CompileFailure::Uncertain => {
             evidence["incomplete_reason"] = json!("build_uncertain");
@@ -209,9 +216,12 @@ fn build_for_mode(
     // after releasing the project locks, including across process restarts.
     same_directory(dir.parent()?, &store)?;
     same_directory(&dir, &stage)?;
-    let result = match artifact_policy {
-        ArtifactPolicy::Calibrated => compiler::compile(&dir, &version),
-        ArtifactPolicy::LocalBuildReceipt => compiler::compile_candidate(&dir, &version),
+    let result = match (mode, artifact_policy) {
+        (Mode::Baseline, _) => compiler::compile_baseline(&dir, &version),
+        (Mode::Published, ArtifactPolicy::Calibrated) => compiler::compile(&dir, &version),
+        (Mode::Published, ArtifactPolicy::LocalBuildReceipt) => {
+            compiler::compile_candidate(&dir, &version)
+        }
     };
     same_directory(dir.parent()?, &store)?;
     same_directory(&dir, &stage)?;

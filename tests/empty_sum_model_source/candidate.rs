@@ -6,6 +6,8 @@ mod baseline;
 const CORRECT: &str = "pub fn sum(values: &[i32]) -> i64 {\n    values.iter().fold(0_i64, |total, &value| total + i64::from(value))\n}\n";
 const WRONG: &str = "pub fn sum(values: &[i32]) -> i64 {\n    let (first, rest) = values.split_first().unwrap();\n    rest.iter().fold(i64::from(*first), |total, &value| total + i64::from(value))\n}\n";
 const SYNTAX_ERROR: &str = "pub fn sum(values: &[i32]) -> i64 {\n    let total = ;\n    total\n}\n";
+const TYPE_ERROR: &str =
+    "pub fn sum(_: &[i32]) -> i64 {\n    let total: i64 = \"not an integer\";\n    total\n}\n";
 const OTHER: &str = "candidate-other";
 
 fn success(output: Output) -> Value {
@@ -432,7 +434,12 @@ fn unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay() {
     assert_eq!(consumed(fixture, "test"), 1);
 }
 
-fn assert_compile_failure(candidate: &Candidate, stage: &str, output: Output) -> Value {
+fn assert_compile_failure(
+    candidate: &Candidate,
+    stage: &str,
+    output: Output,
+    projection: Option<Value>,
+) -> Value {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -440,7 +447,14 @@ fn assert_compile_failure(candidate: &Candidate, stage: &str, output: Output) ->
         stderr.lines().next(),
         Some("steerbox: fixed build unavailable; inspect approval and build records before retry")
     );
-    for marker in ["pub fn sum", "let total = ;", "error[E", "/src-check/"] {
+    for marker in [
+        "pub fn sum",
+        "let total = ;",
+        "not an integer",
+        "mismatched types",
+        "error[E",
+        "/src-check/",
+    ] {
         assert!(!stderr.contains(marker));
     }
     let mut expected = read_receipt(&candidate.dir, "started.json");
@@ -448,6 +462,9 @@ fn assert_compile_failure(candidate: &Candidate, stage: &str, output: Output) ->
     expected["delivery_status"] = json!("incomplete");
     expected["incomplete_reason"] = json!("compile_stage_failed");
     expected["failure"] = json!({"stage":stage, "category":"nonzero_exit", "exit_code":1});
+    if let Some(projection) = projection {
+        expected["failure"]["candidate_diagnostics"] = projection;
+    }
     let receipt = read_receipt(&candidate.dir, "uncertain.json");
     assert_eq!(receipt["delivery_status"], "incomplete");
     assert_eq!(receipt, expected);
@@ -492,6 +509,76 @@ fn assert_compile_failure(candidate: &Candidate, stage: &str, output: Output) ->
     receipt
 }
 
+fn with_projection_digest(mut projection: Value) -> Value {
+    projection.as_object_mut().unwrap().remove("sha256");
+    let hash = digest(serde_json::to_vec(&projection).unwrap());
+    projection["sha256"] = json!(hash);
+    projection
+}
+
+#[test]
+fn fixed_type_error_projects_and_revalidates_candidate_diagnostics() {
+    let candidate = Candidate::new(TYPE_ERROR);
+    let fixture = &candidate.fixture;
+    let output = fixture
+        .verification_command("build-empty-sum", VERIFY, &candidate.hash)
+        .output()
+        .unwrap();
+    let expected = with_projection_digest(json!({
+        "schema": "steerbox-rustc-candidate-diagnostic:1",
+        "source_sha256": digest(TYPE_ERROR),
+        "stage": "checks",
+        "exit_code": 1,
+        "diagnostics": [{"code": "E0308", "line": 2, "column": 22}],
+    }));
+    let receipt = assert_compile_failure(&candidate, "checks", output, Some(expected));
+    let path = candidate.dir.join("uncertain.json");
+    let original = fs::read(&path).unwrap();
+    let projection = &receipt["failure"]["candidate_diagnostics"];
+    let mut stale = projection.clone();
+    stale["diagnostics"][0]["code"] = json!("E0425");
+
+    // Rehash invalid projections to test validation independently of digest drift.
+    let mut wrong_source = projection.clone();
+    wrong_source["source_sha256"] = json!(digest(SOURCE));
+    let mut wrong_stage = projection.clone();
+    wrong_stage["stage"] = json!("probe");
+    let mut unsupported = projection.clone();
+    unsupported["diagnostics"][0]["code"] = json!("E9999");
+    let mut wrong_line = projection.clone();
+    wrong_line["diagnostics"][0]["line"] = json!(TYPE_ERROR.lines().count() + 1);
+    let mut wrong_column = projection.clone();
+    wrong_column["diagnostics"][0]["column"] = json!(TYPE_ERROR.len() + 1);
+    let mut end_of_line = projection.clone();
+    end_of_line["diagnostics"][0]["column"] =
+        json!(TYPE_ERROR.lines().nth(1).unwrap().chars().count() + 1);
+    let mut extra = projection.clone();
+    extra["repairable"] = json!(true);
+    for invalid in [
+        stale,
+        with_projection_digest(wrong_source),
+        with_projection_digest(wrong_stage),
+        with_projection_digest(unsupported),
+        with_projection_digest(wrong_line),
+        with_projection_digest(wrong_column),
+        with_projection_digest(end_of_line),
+        with_projection_digest(extra),
+    ] {
+        let mut changed = receipt.clone();
+        changed["failure"]["candidate_diagnostics"] = invalid;
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        fixture.verification_refused("inspect-empty-sum", VERIFY, &candidate.hash);
+        fs::write(&path, &original).unwrap();
+        candidate.assert_inspection("uncertain.json", Some("compile_stage_failed"));
+    }
+    assert!(!candidate.dir.join("built.json").exists());
+    assert!(!candidate.dir.join("probe/program").exists());
+    fixture.verification_refused("preflight-empty-sum-test", VERIFY, &candidate.hash);
+    candidate.refuse_build_replays();
+    assert_eq!(consumed(fixture, "build"), 1);
+    assert_eq!(consumed(fixture, "test"), 0);
+}
+
 #[test]
 fn syntax_error_consumes_build_once_without_probe_artifact_or_test_approval() {
     let candidate = Candidate::new(SYNTAX_ERROR);
@@ -500,7 +587,7 @@ fn syntax_error_consumes_build_once_without_probe_artifact_or_test_approval() {
         .verification_command("build-empty-sum", VERIFY, &candidate.hash)
         .output()
         .unwrap();
-    let uncertain = assert_compile_failure(&candidate, "checks", output);
+    let uncertain = assert_compile_failure(&candidate, "checks", output, None);
     assert_eq!(uncertain["status"], "uncertain");
     assert_eq!(uncertain["build_intent"], candidate.intent);
     assert_eq!(uncertain["tests_run"], false);
@@ -532,7 +619,7 @@ fn failed_probe_compile_keeps_checks_and_consumes_build_once_without_test_approv
         .verification_command("build-empty-sum", VERIFY, &candidate.hash)
         .output()
         .unwrap();
-    let uncertain = assert_compile_failure(&candidate, "probe", output);
+    let uncertain = assert_compile_failure(&candidate, "probe", output, None);
     assert_eq!(uncertain["status"], "uncertain");
     assert_eq!(uncertain["build_intent"], candidate.intent);
     assert_eq!(uncertain["build_intent_sha256"], candidate.hash);

@@ -16,6 +16,27 @@ Goal-only 状态前缀恢复、含非空 Loop/Step 的旧 State JSON（无 `goal
 本验证只覆盖本地 Markdown 入口；不证明所有 provider/CLI 入口统一 Goal 生命周期、
 Goal 修订/恢复，或跨存储事务。全局 current-state update 与进程崩溃恢复仍待验收。
 
+## 2026-12-18 P13 候选编译诊断边界增量
+
+候选 rustc 失败时仅在完整受限 JSON 流匹配固定 schema、allowlist 错误码及源码 span 后，
+投影错误码和行列；span 字节范围与已验证候选源码绑定。只读 inspection 用发布核验
+返回的源码字节重建投影。普通 SHA-256 只是自摘要，不能认证诊断来自 rustc，也不授权修复。
+15 项 compiler 单元测试、目标 CLI 用例
+`fixed_type_error_projects_and_revalidates_candidate_diagnostics`、全目标严格 Clippy、
+fmt 与 diff 检查通过；使用含 128 KiB 填充内容的候选源码进行真实编译及诊断投影测试。
+
+整组 `empty_sum_model_source_cli` 曾为 20 passed、0 failed、1 ignored；
+显式 `-- --test-threads=1` 复验为 19 passed、1 failed、1 ignored，
+`model_fixed_and_comment_run_isolated_build_and_test_once` 在 `inspect` 退出 1。
+补充嵌套高亮字符范围检查后，第二次单线程复验同为 19 通过、1 失败、1 ignored，
+这次 `candidate::syntax_error_consumes_build_once_without_probe_artifact_or_test_approval`
+报告 `fixed verification evidence unavailable`。2026-12-21 两项各自精确复跑均为 1/1，
+再跑整组单线程为 20 通过、1 ignored；未运行额外安装校准，不能据此关闭稳定性问题。
+该失败和此前 `test_decide`、`test_preflight` 失败根因待查。ignored 双版本安装校准另一次尝试因未设置
+`STEERBOX_TEST_INSTALLED_BIN` 在前置断言退出，校准用例主体未执行。
+该增量不授权反馈模型调用或源码修改，不完成持久 TaskRun/Attempt/预算绑定，也不关闭
+P13 正式闭环或 P1-P4 联合验收。
+
 ## 2026-12-18 ApprovalStore A1 路径和进程复验
 
 ```sh

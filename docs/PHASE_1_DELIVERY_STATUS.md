@@ -1,5 +1,18 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-18 P13 编译诊断投影增量
+
+固定工具链对已发布候选的失败构建会排空 stderr，最多保留 1 MiB 于进程内解析；仅对完整、受限且
+符合 allowlist 的 rustc JSON 输出投影错误码与源码坐标。原始诊断正文不写入回执或 CLI；未知、混合、
+截断及超限输出无投影。投影及其普通 SHA-256 仅为可编辑的 advisory metadata，不认证 rustc 来源，
+也不授权模型调用、源码发布或反馈修复。独立 P13 审核要求未来消费诊断前由可信持久记录绑定来源。
+
+`empty_sum_model_source_cli` 两次单线程复验各 19 通过、1 失败、1 ignored。
+2026-12-21 两个失败用例各自精确复跑通过，整组单线程 20 通过、1 ignored。
+`inspect` 及此前 `test_decide` / `test_preflight` 间歇失败原因未查明，稳定性未验收。
+另一次双版本安装校准尝试因缺少 `STEERBOX_TEST_INSTALLED_BIN` 未进入用例主体。该切片不连接模型反馈、
+不持久化 TaskRun/Attempt 或共享预算，不关闭 P13、P1-P4 联合验收。
+
 ## 2026-12-18 V1 Goal 创建证据链
 
 本地 `dev markdown` 入口现先追加完整 `goal_created` EventLog，再创建 loop；

@@ -54,22 +54,27 @@ fn inspect_for(
     if publication_key == key || !super::super::valid_key(key) {
         return None;
     }
-    with_intent(config, publication_key, workspace, |build, ledger, _| {
-        let build = build.for_mode(mode)?;
-        if build.sha256 != expected {
-            return None;
-        }
-        let result = inspect_run(&build, &ledger, key)?;
-        Some(json!({
-            "schema":"empty-sum-v1:inspection:1",
-            "build_intent_sha256":build.sha256,
-            "publication_task_run_id":build.metadata["task_run_id"],
-            "proposal_task_run_id":build.metadata["proposal_source"]["task_run_id"],
-            "receipt_sha256":result.receipt_sha256,
-            "status":if result.reason.is_some() {"incomplete"} else {"functional_tests_passed"},
-            "incomplete_reason":result.reason,
-        }))
-    })
+    with_intent(
+        config,
+        publication_key,
+        workspace,
+        |build, ledger, sources| {
+            let build = build.for_mode(mode)?;
+            if build.sha256 != expected {
+                return None;
+            }
+            let result = inspect_run(&build, &ledger, key, sources.get(super::super::TARGET)?)?;
+            Some(json!({
+                "schema":"empty-sum-v1:inspection:1",
+                "build_intent_sha256":build.sha256,
+                "publication_task_run_id":build.metadata["task_run_id"],
+                "proposal_task_run_id":build.metadata["proposal_source"]["task_run_id"],
+                "receipt_sha256":result.receipt_sha256,
+                "status":if result.reason.is_some() {"incomplete"} else {"functional_tests_passed"},
+                "incomplete_reason":result.reason,
+            }))
+        },
+    )
 }
 
 /// Compare a post-publication counterfactual with the published candidate
@@ -93,13 +98,14 @@ pub fn inspect_pair(
         config,
         publication_key,
         workspace,
-        |candidate, ledger, _| {
+        |candidate, ledger, sources| {
             if candidate.sha256 != candidate_digest {
                 return None;
             }
             let baseline = candidate.clone().for_mode(Mode::Baseline)?;
-            let before = inspect_run(&baseline, &ledger, baseline_key)?.tested?;
-            let after = inspect_run(&candidate, &ledger, candidate_key)?.tested?;
+            let published = sources.get(super::super::TARGET)?;
+            let before = inspect_run(&baseline, &ledger, baseline_key, published)?.tested?;
+            let after = inspect_run(&candidate, &ledger, candidate_key, published)?.tested?;
             product_pair(before, after)
         },
     )
@@ -109,6 +115,7 @@ fn inspect_run(
     build: &BuildIntent,
     ledger: &PinnedApprovalLedger<'_>,
     key: &str,
+    published: &str,
 ) -> Option<Inspection> {
     let dir = build_directory(build, ledger)?;
     let root = private_dir(&dir)?;
@@ -116,7 +123,7 @@ fn inspect_run(
         let verified = verified_build(build, ledger, key, dir.clone())?;
         test_result(build, ledger, key, &verified)?
     } else {
-        build_failure(build, ledger, key, &dir)?
+        build_failure(build, ledger, key, &dir, published)?
     };
     finalization_complete(&dir)?;
     same_directory(&dir, &root)?;
@@ -165,6 +172,7 @@ fn build_failure(
     ledger: &PinnedApprovalLedger<'_>,
     key: &str,
     dir: &Path,
+    published: &str,
 ) -> Option<Inspection> {
     absent(&dir.join("built.json"))?;
     absent(&dir.join("test"))?;
@@ -195,6 +203,20 @@ fn build_failure(
                 return None;
             }
             expected["failure"] = json!({"stage":stage,"category":"nonzero_exit","exit_code":code});
+            if let Some(projected) = receipt["failure"].get("candidate_diagnostics") {
+                if code != 1
+                    || build.artifact_policy != ArtifactPolicy::LocalBuildReceipt
+                    || build.mode != Mode::Published
+                    || digest(published.as_bytes()) != build.source_sha256()?
+                {
+                    return None;
+                }
+                expected["failure"]["candidate_diagnostics"] = compiler::projection(
+                    stage,
+                    published,
+                    projected.get("diagnostics")?.as_array()?,
+                )?;
+            }
             "compile_stage_failed"
         }
         "build_uncertain" => "build_uncertain",
