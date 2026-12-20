@@ -1,5 +1,25 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 安装回查与失败保真
+
+`b41c867`、`1e8a2fc`、`c55db76` 分别交付 P13 嵌套 span 高亮边界、Markdown 失败验证的复合收尾错误、
+和安装版 Goal/State/Trace/RunSummary 一致性回查。证据：`cargo test --offline --locked -j 2
+--target-dir /tmp/steerbox-phase1-20261218 --lib loop_controller::empty_sum::compiler::tests`
+15/15；`... --test runtime_cli -- --test-threads=1` 29/29；
+`... --test empty_sum_model_source_cli -- --test-threads=1` 20 passed、0 failed、1 ignored；
+`cargo clippy --offline --locked --all-targets --all-features -j 2 --target-dir
+/tmp/steerbox-phase1-20261218 -- -D warnings`、fmt 与 diff 检查通过。普通
+`bash scripts/verify_local_install.sh` 输出 `local_install=passed`。基于提交
+`c55db7663f3db9f1721ef5f3c8c2a31eb62b0e83` 的 `bash scripts/verify_local_install.sh --committed`
+同样退出 0、输出 `local_install=passed`。安装版回查覆盖草案修正 6 次、在途取消 3 次、
+写后验证失败 3 次、追加成功 3 次和追加后缺链接 3 次，均使用合成回环服务。
+本地 CLI 另注入 State 和 RunSummary 目标路径为目录，验证缺链接与收尾错误共同可见、
+无成功终态、无重复变更事件及副作用记录。Trace 写入失败与日志追加失败未单独注入验证。
+
+整组 P13 两次此前失败各在单独复跑及其后的整组复验中通过，不能据此推断不稳定性根因已解决。
+普通安装不执行收费模型，也不运行 ignored 双版本校准。上述是离线安装/合成任务证据，
+不满足 P1-P4 所要求的当前真实中转受控任务验收。
+
 ## 2026-12-18 V1 GoalContract 运行时持久化
 
 本地 `dev markdown` 入口以 `goal_created` 先于 `loop_started` 记录完整 Goal，
