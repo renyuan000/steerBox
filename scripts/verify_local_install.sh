@@ -567,6 +567,72 @@ jq -e '
     and .final_status == "completed" and .verification_status == "passed"
     and .file_changes == ["README.md"]
 ' "$dev_runtime/.steerbox/runs/loop-dev/summary.json" >/dev/null || fail 'unexpected dev markdown summary'
+jq -e --slurpfile events "$dev_runtime/.steerbox/events.jsonl" \
+    --slurpfile state "$dev_runtime/.steerbox/state.json" \
+    --slurpfile traces "$dev_runtime/.steerbox/traces.jsonl" \
+    --arg project "$dev_project" '
+    . as $summary
+    | [$events[] | select(.loop_run_id == "loop-dev")] as $run_events
+    | [$run_events[] | select(.event_type == "goal_created")] as $goal_events
+    | [$run_events[] | select(.event_type == "verification_completed")] as $verification_events
+    | [$traces[] | select(.loop_run_id == "loop-dev" or .trace_id == "goal-dev:created")] as $run_traces
+    | ($summary | keys | sort) == [
+        "checkpoint_ids", "event_count", "event_ids", "file_changes", "final_status",
+        "generated_at", "goal_id", "loop_run_id", "project_id", "schema_version",
+        "side_effect_ids", "step_ids", "task_run_id", "trace_ids",
+        "verification_event_ids", "verification_status"
+      ]
+      and $summary.schema_version == 1
+      and $summary.project_id == $project
+      and $summary.goal_id == "goal-dev" and $summary.loop_run_id == "loop-dev"
+      and $summary.task_run_id == "task-dev" and $summary.step_ids == ["step-dev"]
+      and $summary.final_status == "completed" and $summary.verification_status == "passed"
+      and $summary.file_changes == ["README.md"]
+      and $summary.checkpoint_ids == ["step-dev:checkpoint:before-write"]
+      and $summary.side_effect_ids == ["step-dev:side-effect"]
+      and $summary.event_count == 9 and ($run_events | length) == 9
+      and ($run_events | map(.event_type)) == [
+        "goal_created", "loop_started", "step_started", "policy_decision",
+        "checkpoint_created", "file_change_recorded", "verification_completed",
+        "step_completed", "loop_completed"
+      ]
+      and ($run_events | map(.sequence_no) == [1,2,3,4,5,6,7,8,9])
+      and ($run_events | map(.event_id)) == $summary.event_ids
+      and ($goal_events | length) == 1
+      and $goal_events[0].project_id == $summary.project_id
+      and $goal_events[0].goal_id == $summary.goal_id
+      and $goal_events[0].sequence_no < ($run_events[] | select(.event_type == "loop_started") | .sequence_no)
+      and $goal_events[0].payload.goal.goal_id == $summary.goal_id
+      and $goal_events[0].payload.goal.project_id == $summary.project_id
+      and $goal_events[0].payload.goal.objective == "update a Markdown document and verify links"
+      and $goal_events[0].payload.goal.scope == ["."]
+      and $goal_events[0].payload.goal.out_of_scope == [".steerbox"]
+      and $goal_events[0].payload.goal.success_criteria == ["markdown_link_check"]
+      and $goal_events[0].payload.goal.verification_plan == ["markdown_link_check"]
+      and $goal_events[0].payload.goal.allowed_tools == ["write_file"]
+      and $goal_events[0].payload.goal.human_steering_mode == "human_steerable_loop"
+      and $state[0].goals["goal-dev"] == $goal_events[0].payload.goal
+      and $state[0].loops["loop-dev"].loop_run_id == "loop-dev"
+      and $state[0].loops["loop-dev"].goal_id == "goal-dev"
+      and $state[0].loops["loop-dev"].task_run_id == "task-dev"
+      and $state[0].loops["loop-dev"].status == "completed"
+      and $state[0].loops["loop-dev"].last_sequence_no == $run_events[-1].sequence_no
+      and ($verification_events | length) == 1
+      and ($verification_events | map(.event_id)) == $summary.verification_event_ids
+      and $summary.verification_event_ids == ["README.md:verification_completed"]
+      and $verification_events[0].payload.check_type == "markdown_links"
+      and $verification_events[0].payload.status == "passed"
+      and $run_events[-1].event_type == "loop_completed"
+      and $run_events[-1].payload.verification_sequence == $verification_events[0].sequence_no
+      and ($run_traces | length) == 2
+      and ($run_traces | map(.trace_id)) == $summary.trace_ids
+      and any($run_traces[]; .trace_id == "goal-dev:created" and .kind == "goal"
+        and .goal_id == "goal-dev" and .loop_run_id == "loop-dev" and .step_id == null
+        and .summary == "Goal created: update a Markdown document and verify links")
+      and any($run_traces[]; .trace_id == "step-dev:verification" and .kind == "verification"
+        and .goal_id == "goal-dev" and .loop_run_id == "loop-dev" and .step_id == "step-dev"
+        and .summary == "markdown links passed")
+' "$dev_runtime/.steerbox/runs/loop-dev/summary.json" >/dev/null || fail 'unexpected dev markdown audit records'
 printf 'dev_markdown_dry_run=rejected runtime=unchanged dev_markdown=completed verification=passed\n'
 
 apply_source() {
