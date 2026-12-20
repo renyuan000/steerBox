@@ -1606,6 +1606,125 @@ fn dev_markdown_cli_completes_and_writes_run_summary_when_verification_passes() 
 }
 
 #[test]
+fn dev_markdown_missing_links_reports_verification_and_state_projection_failures() {
+    check_missing_links_close_failure("state projection", RuntimeConfig::state_path);
+}
+
+#[test]
+fn dev_markdown_missing_links_reports_verification_and_run_summary_failures() {
+    check_missing_links_close_failure("run summary", |config| config.run_summary_path("loop"));
+}
+
+fn check_missing_links_close_failure(stage: &str, fault: fn(&RuntimeConfig) -> PathBuf) {
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("markdown-missing-links-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = dir.path().file_name().unwrap().to_str().unwrap();
+    let config = RuntimeConfig::default_for_project(project).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let target = dir.path().join("README.md");
+    fs::write(&target, "See [guide](guide.md).\n").unwrap();
+    fs::write(dir.path().join("guide.md"), "guide\n").unwrap();
+    let blocked = fault(&config);
+    fs::create_dir_all(&blocked).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .args(["dev", "markdown"])
+        .arg(config.config_path())
+        .args([
+            project,
+            "goal",
+            "loop",
+            "task",
+            "step",
+            "README.md",
+            "See [guide](guide.md).\n",
+            "See [guide](guide.md) and [notes](notes.md).\n",
+            "approved",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected =
+        format!("steerbox: markdown verification failed (missing_links); {stage} also failed");
+    assert_eq!(stderr.lines().next(), Some(expected.as_str()));
+    assert!(!stderr.contains("notes.md"));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "See [guide](guide.md) and [notes](notes.md).\n"
+    );
+
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    for kind in [
+        "checkpoint_created",
+        "file_change_recorded",
+        "verification_completed",
+        "step_failed",
+        "loop_failed",
+    ] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == kind)
+                .count(),
+            1,
+            "event {kind} should be written once"
+        );
+    }
+    assert!(!events.iter().any(|event| {
+        matches!(
+            event.event_type.as_str(),
+            "step_completed" | "loop_completed"
+        )
+    }));
+    let verification = events
+        .iter()
+        .find(|event| event.event_type == "verification_completed")
+        .unwrap();
+    assert_eq!(verification.payload["status"], "failed");
+    assert_eq!(verification.payload["reason"], "missing_links");
+    assert_eq!(
+        verification.payload["missing_links"],
+        serde_json::json!(["notes.md"])
+    );
+    assert!(blocked.is_dir());
+    let traces = TraceStore::open(config.traces_path()).read_all().unwrap();
+    if blocked == config.state_path() {
+        assert_eq!(traces.len(), 1);
+        assert!(!config.run_summary_path("loop").exists());
+    } else {
+        let state = StateStore::load(config.state_path()).unwrap();
+        assert_eq!(
+            state.loop_run("loop").unwrap().status,
+            steerbox::domain::LoopStatus::Failed
+        );
+        assert_eq!(traces.len(), 2);
+        assert_eq!(traces[1].summary, "markdown links failed");
+    }
+    assert_eq!(
+        CheckpointStore::open(config.checkpoints_path())
+            .read_all()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        SideEffectLedger::open(config.side_effects_path())
+            .read_all()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn board_list_cli_rebuilds_read_only_projection_from_events() {
     let project_ref = project_ref();
     let config = RuntimeConfig::default_for_project(project_ref.clone()).expect("config builds");

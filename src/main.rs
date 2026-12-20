@@ -1230,6 +1230,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             drop(history);
             drop(current);
             let goal_trace_id = format!("{goal_id}:created");
+            // A negative verdict is still a completed verification. Keep it through
+            // every fallible audit write, including projection after a partial log.
+            let mut verification_failure = None;
             let result = (|| -> Result<_, Box<dyn Error>> {
                 let mut plan = PlanExecutionState::new(PlanRevision::initial(
                     format!("{loop_run_id}:markdown"),
@@ -1458,21 +1461,23 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 let verification =
                     verify_written_markdown(&config.data_root, &relative_path, &replacement);
                 let verification_passed = verification.as_ref().is_ok_and(|result| result.passed);
-                let (verification_status, verification_reason, missing_links) = match &verification
-                {
-                    Ok(result) if result.passed => {
-                        ("passed", None, result.missing_links.as_slice())
+                let (verification_status, missing_links) = match verification {
+                    Ok(result) if result.passed => ("passed", result.missing_links),
+                    Ok(result) => {
+                        verification_failure =
+                            Some(("missing_links", "markdown verification failed".into()));
+                        ("failed", result.missing_links)
                     }
-                    Ok(result) => (
-                        "failed",
-                        Some("missing_links"),
-                        result.missing_links.as_slice(),
-                    ),
-                    Err(WorkspaceEditError::VerificationContentMismatch) => {
-                        ("error", Some("content_changed"), &[][..])
+                    Err(error) => {
+                        let reason = match error {
+                            WorkspaceEditError::VerificationContentMismatch => "content_changed",
+                            _ => "verification_unavailable",
+                        };
+                        verification_failure = Some((reason, error.into()));
+                        ("error", Vec::new())
                     }
-                    Err(_) => ("error", Some("verification_unavailable"), &[][..]),
                 };
+                let verification_reason = verification_failure.as_ref().map(|(reason, _)| *reason);
                 let verification_sequence = append_runtime_event(
                     &mut log,
                     "verification",
@@ -1524,36 +1529,46 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     edit.changed,
                     checkpoint_id,
                     side_effect_id,
-                    verification,
                     verification_status,
                     final_status,
                 ))
             })();
+            let audit_failed = result.is_err();
             let (
-                (
-                    changed,
-                    checkpoint_id,
-                    side_effect_id,
-                    verification,
-                    verification_status,
-                    final_status,
-                ),
+                (changed, checkpoint_id, side_effect_id, verification_status, final_status),
                 events,
-            ) = finish_local_loop_with_projection(&config, result)?;
+            ) = finish_local_loop_with_projection(&config, result).map_err(|error| {
+                let stage = if error.is::<LocalExecutionAndProjectionFailed>() {
+                    "event recording and state projection"
+                } else if audit_failed {
+                    "event recording"
+                } else {
+                    "state projection"
+                };
+                markdown_close_error(verification_failure.take(), stage, error)
+            })?;
             let run_events: Vec<_> = events
                 .iter()
                 .filter(|event| event.loop_run_id.as_deref() == Some(loop_run_id.as_str()))
                 .collect();
             let trace_id = format!("{step_id}:verification");
-            TraceStore::open(config.traces_path()).append(&TraceRecord {
-                trace_id: trace_id.clone(),
-                goal_id: Some(goal_id.clone()),
-                loop_run_id: Some(loop_run_id.clone()),
-                step_id: Some(step_id.clone()),
-                kind: "verification".into(),
-                summary: format!("markdown links {verification_status}"),
-                occurred_at: chrono::Utc::now().to_rfc3339(),
-            })?;
+            TraceStore::open(config.traces_path())
+                .append(&TraceRecord {
+                    trace_id: trace_id.clone(),
+                    goal_id: Some(goal_id.clone()),
+                    loop_run_id: Some(loop_run_id.clone()),
+                    step_id: Some(step_id.clone()),
+                    kind: "verification".into(),
+                    summary: format!("markdown links {verification_status}"),
+                    occurred_at: chrono::Utc::now().to_rfc3339(),
+                })
+                .map_err(|error| {
+                    markdown_close_error(
+                        verification_failure.take(),
+                        "verification trace",
+                        error.into(),
+                    )
+                })?;
             RunSummary {
                 schema_version: 1,
                 project_id: project_id.clone(),
@@ -1583,11 +1598,13 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 event_count: run_events.len(),
                 generated_at: chrono::Utc::now().to_rfc3339(),
             }
-            .write_json(config.run_summary_path(&loop_run_id))?;
+            .write_json(config.run_summary_path(&loop_run_id))
+            .map_err(|error| {
+                markdown_close_error(verification_failure.take(), "run summary", error.into())
+            })?;
             println!("edited={relative_path} verification={verification_status}");
-            let verification = verification?;
-            if !verification.passed {
-                return Err("markdown verification failed".into());
+            if let Some((_, primary)) = verification_failure {
+                return Err(primary);
             }
         }
         _ => {
@@ -1595,6 +1612,38 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+#[derive(thiserror::Error)]
+#[error("markdown verification failed ({reason}); {stage} also failed")]
+struct MarkdownCloseFailed {
+    reason: &'static str,
+    stage: &'static str,
+    #[source]
+    primary: Box<dyn Error>,
+    _diagnostic: Box<dyn Error>,
+}
+
+impl std::fmt::Debug for MarkdownCloseFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
+fn markdown_close_error(
+    failure: Option<(&'static str, Box<dyn Error>)>,
+    stage: &'static str,
+    diagnostic: Box<dyn Error>,
+) -> Box<dyn Error> {
+    let Some((reason, primary)) = failure else {
+        return diagnostic;
+    };
+    Box::new(MarkdownCloseFailed {
+        reason,
+        stage,
+        primary,
+        _diagnostic: diagnostic,
+    })
 }
 
 #[derive(thiserror::Error)]
