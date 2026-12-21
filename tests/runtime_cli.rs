@@ -465,6 +465,8 @@ fn top_level_help_is_explicit_and_does_not_consume_extra_arguments() {
 
 #[test]
 fn readonly_cli_reopens_event_state_and_trace_artifacts() {
+    use steerbox::domain::{AttemptStatus, LoopStatus, LoopStepStatus, TaskRunStatus};
+
     let project_ref = project_ref();
     let config = RuntimeConfig::default_for_project(project_ref.clone()).expect("config builds");
     let _ = fs::remove_dir_all(&config.data_root);
@@ -508,16 +510,46 @@ fn readonly_cli_reopens_event_state_and_trace_artifacts() {
         .expect("event log opens")
         .read_all()
         .expect("events read");
-    assert!(events
+    let kinds: Vec<_> = events
         .iter()
-        .any(|event| event.event_type == "loop_completed"));
-    let state = StateStore::load(config.state_path()).expect("state reopens");
+        .map(|event| event.event_type.as_str())
+        .collect();
     assert_eq!(
-        state
-            .loop_run("loop-cli")
-            .expect("loop state exists")
-            .status,
-        steerbox::domain::LoopStatus::Completed
+        kinds,
+        [
+            "task_run_started",
+            "attempt_started",
+            "loop_started",
+            "task_run_step_consumed",
+            "step_started",
+            "step_completed",
+            "loop_completed",
+            "attempt_finished",
+            "task_run_succeeded",
+            "checkpoint_created",
+        ]
+    );
+    let state = StateStore::load(config.state_path()).expect("state reopens");
+    assert_eq!(state, StateStore::rebuild(&events).expect("events replay"));
+    let run = state.task_run("task-cli").expect("task run exists");
+    assert_eq!(run.task_run_id, "task-cli");
+    assert_eq!(run.task_id, run.task_run_id);
+    assert_eq!(run.status, TaskRunStatus::Succeeded);
+    assert_eq!(run.object_version, 5);
+    assert_eq!(run.budget.attempts_used, 1);
+    assert_eq!(run.budget.steps_used, 1);
+    assert_eq!(run.verification_status, "not_run");
+    assert_eq!(run.attempts.len(), 1);
+    let attempt = &run.attempts[0];
+    assert_eq!(attempt.attempt_no, 1);
+    assert_eq!(attempt.status, AttemptStatus::Succeeded);
+    assert_eq!(attempt.verification_status, "not_run");
+    let loop_state = state.loop_run("loop-cli").expect("loop state exists");
+    assert_eq!(loop_state.task_run_id, run.task_run_id);
+    assert_eq!(loop_state.status, LoopStatus::Completed);
+    assert_eq!(
+        state.step("loop-cli", "step-cli").unwrap().status,
+        LoopStepStatus::Completed
     );
     let traces = TraceStore::open(config.traces_path())
         .read_all()
@@ -586,8 +618,10 @@ fn readonly_cli_reopens_event_state_and_trace_artifacts() {
     assert_eq!(page_json["loop_run_id"], "loop-cli");
     assert_eq!(page_json["offset"], 1);
     assert_eq!(page_json["limit"], 2);
-    assert_eq!(page_json["total"], 5);
+    assert_eq!(page_json["total"], 10);
     assert_eq!(page_json["has_more"], true);
+    assert_eq!(page_json["events"][0]["event_type"], "attempt_started");
+    assert_eq!(page_json["events"][1]["event_type"], "loop_started");
     assert_eq!(
         page_json["events"].as_array().expect("page events").len(),
         2
@@ -600,7 +634,7 @@ fn readonly_cli_reopens_event_state_and_trace_artifacts() {
         .all(|event| event.get("payload").is_none()));
 
     // These offsets address one detached snapshot, not a live cursor or streaming read.
-    for (offset, limit, expected_len) in [("0", "0", 0), ("99", "2", 0), ("4", "2", 1)] {
+    for (offset, limit, expected_len) in [("0", "0", 0), ("99", "2", 0), ("9", "2", 1)] {
         let output = Command::new(binary)
             .args([
                 "execution",
@@ -615,8 +649,12 @@ fn readonly_cli_reopens_event_state_and_trace_artifacts() {
         assert!(output.status.success());
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("page JSON");
         assert_eq!(json["has_more"], false);
-        assert_eq!(json["total"], 5);
+        assert_eq!(json["total"], 10);
         assert_eq!(json["events"].as_array().unwrap().len(), expected_len);
+        if offset == "9" {
+            assert_eq!(json["offset"], 9);
+            assert_eq!(json["events"][0]["event_type"], "checkpoint_created");
+        }
         assert!(json["events"]
             .as_array()
             .unwrap()
@@ -667,11 +705,144 @@ fn readonly_cli_reopens_event_state_and_trace_artifacts() {
     let _ = fs::remove_dir_all(PathBuf::from("/temp/steerbox").join(project_ref));
 }
 
+#[test]
+fn readonly_checkpoint_ids_are_unique_across_step_and_loop_names() {
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("readonly-checkpoint-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let config =
+        RuntimeConfig::default_for_project(dir.path().file_name().unwrap().to_str().unwrap())
+            .unwrap();
+    config.write_json(config.config_path()).unwrap();
+    for (id, step) in [
+        ("first", "first:checkpoint"),
+        ("second", "third:checkpoint"),
+        ("third", "step"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .args(["loop", "readonly"])
+            .arg(config.config_path())
+            .args(["project", "goal", id, id, step, "inspect", "observed"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let rows = EventLog::read_existing(config.events_path()).unwrap();
+    let mut ids = std::collections::HashSet::new();
+    assert!(rows.iter().all(|row| ids.insert(&row.event_id)));
+    let checkpoints = CheckpointStore::open(config.checkpoints_path())
+        .read_all()
+        .unwrap();
+    assert_eq!(checkpoints.len(), 3);
+    for checkpoint in checkpoints {
+        let row = rows
+            .iter()
+            .find(|row| row.event_id == checkpoint.checkpoint_id)
+            .unwrap();
+        assert_eq!(row.event_type, "checkpoint_created");
+        assert_eq!(row.loop_run_id.as_ref(), Some(&checkpoint.loop_run_id));
+        assert_eq!(row.task_run_id, row.loop_run_id);
+        assert_eq!(row.task_id, row.task_run_id);
+        assert_eq!(
+            row.attempt_id,
+            Some(format!("{}:attempt:1", checkpoint.loop_run_id))
+        );
+    }
+}
+
+#[test]
+fn readonly_cli_rejects_reused_loop_or_task_run_without_appending() {
+    use steerbox::domain::EventEnvelope;
+
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let isolated = || {
+        let dir = tempfile::Builder::new()
+            .prefix("readonly-conflict-")
+            .tempdir_in("/temp/steerbox")
+            .unwrap();
+        let project = dir.path().file_name().unwrap().to_str().unwrap();
+        let config = RuntimeConfig::default_for_project(project).unwrap();
+        config.write_json(config.config_path()).unwrap();
+        (dir, config)
+    };
+    let run = |config: &RuntimeConfig, loop_id: &str, task_id: &str| {
+        Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .args(["loop", "readonly"])
+            .arg(config.config_path())
+            .args([
+                "project", "goal", loop_id, task_id, "step", "inspect", "observed",
+            ])
+            .output()
+            .unwrap()
+    };
+    let check_conflicts = |config: &RuntimeConfig, history: &str| {
+        let before = fs::read(config.events_path()).unwrap();
+        let state = fs::read(config.state_path()).ok();
+        for (loop_id, task_id) in [("loop", "fresh-task"), ("fresh-loop", "task")] {
+            let output = run(config, loop_id, task_id);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{history}: {loop_id}, {task_id}"
+            );
+            assert_eq!(
+                fs::read(config.events_path()).unwrap(),
+                before,
+                "{history}: {loop_id}, {task_id}"
+            );
+            assert_eq!(fs::read(config.state_path()).ok(), state, "{history}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("identity already exists"));
+        }
+    };
+
+    let (_dir, config) = isolated();
+    let first = run(&config, "loop", "task");
+    assert!(first.status.success(), "{first:?}");
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let mut start = events[0].clone();
+    assert_eq!(start.event_type, "task_run_started");
+    assert_eq!(start.loop_run_id.as_deref(), Some("loop"));
+    assert_eq!(start.task_run_id.as_deref(), Some("task"));
+    // A rejected invocation is not an implicit state repair operation.
+    fs::write(config.state_path(), b"preserve for diagnosis").unwrap();
+    check_conflicts(&config, "completed");
+
+    // A crash can leave only the initial reservation, before loop_started or state persistence.
+    start.sequence_no = None;
+    let mut legacy = EventEnvelope::new(
+        "loop_run",
+        "legacy-start",
+        "loop_started",
+        "loop",
+        "loop",
+        serde_json::json!({"task_run_id": "task"}),
+    )
+    .unwrap();
+    legacy.project_id = Some("project".into());
+    legacy.goal_id = Some("goal".into());
+    legacy.loop_run_id = Some("loop".into());
+    for event in [start, legacy] {
+        let (_dir, config) = isolated();
+        let mut log = EventLog::open(config.events_path()).unwrap();
+        log.append(event).unwrap();
+        let rows = log.read_all().unwrap();
+        drop(log);
+        assert_eq!(rows.len(), 1);
+        StateStore::rebuild(&rows).expect("single start is valid history");
+        check_conflicts(&config, &rows[0].event_type);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn local_loop_progress_failure_projects_the_recorded_terminal_state() {
     use std::process::Stdio;
-    use steerbox::domain::LoopStatus;
+    use steerbox::domain::{AttemptStatus, LoopStatus, TaskRunStatus};
 
     fs::create_dir_all("/temp/steerbox").unwrap();
     for mode in ["readonly", "fixture"] {
@@ -715,8 +886,21 @@ fn local_loop_progress_failure_projects_the_recorded_terminal_state() {
                 .unwrap()
                 .read_all()
                 .unwrap();
-            assert_eq!(events.last().unwrap().event_type, "loop_failed");
             let expected = StateStore::rebuild(&events).unwrap();
+            if mode == "readonly" {
+                let kinds: Vec<_> = events
+                    .iter()
+                    .map(|event| event.event_type.as_str())
+                    .collect();
+                assert!(kinds.ends_with(&["loop_failed", "attempt_finished", "task_run_failed"]));
+                let run = expected.task_run("task").expect("failed task run");
+                assert_eq!(run.status, TaskRunStatus::Failed);
+                assert_eq!(run.attempts.len(), 1);
+                assert_eq!(run.attempts[0].status, AttemptStatus::Failed);
+                assert_eq!(run.budget.steps_used, 0);
+            } else {
+                assert_eq!(events.last().unwrap().event_type, "loop_failed");
+            }
             assert_eq!(
                 expected.loop_run("loop").unwrap().status,
                 LoopStatus::Failed

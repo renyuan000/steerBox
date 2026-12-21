@@ -132,6 +132,11 @@ cargo run -- execution reflection /temp/steerbox/demo-project/config.json goal-1
 cargo run -- execution page /temp/steerbox/demo-project/config.json loop-1 0 10
 ```
 
+再次执行 `loop readonly` 时请使用新的 Loop ID 和 TaskRun ID，步骤 ID 不要与 Loop ID 相同。
+即使上次只写入了第一条启动事件，原 ID 也不能当作新任务复用。上例成功后可从
+`execution page` 查看 10 条事件，含一次尝试、一步预算扣账和检查点。只读观察的
+`verification_status=not_run` 表示没有执行验证；历史可重建不代表可以自动续跑。
+
 当前 fixture loop 只使用本地结构化决策，不调用真实模型、不执行工具、不修改文件；它会记录 `model_call_started`、`model_call_completed`，以及 `complete_loop` 或 `request_human` 对应事件。运行数据固定写入 `/temp/steerbox/<project_ref>/.steerbox/`，不写入仓库工作区。
 
 `continue_observation` 和 `request_human` 都不表示 loop 已完成；后者已有人工介入事件，但当前 loop 状态仍为 Running，不应误报 Paused。路由入口目前是库 API，不是上述 fixture CLI 自动使用的入口。审计 schema 拒绝未知认证字段并校验标识/成本，不等于对任意字符串内容做凭据检测。

@@ -19,7 +19,7 @@ use steerbox::execution_query::{
 use steerbox::http_transport::{
     CredentialError, CredentialResolver, EnvironmentCredentialResolver, ResolvedCredential,
 };
-use steerbox::loop_controller::ReadOnlyLoopController;
+use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
 use steerbox::model_adapter::{LocalFixtureModelAdapter, ModelDecision};
 use steerbox::model_call_store::ModelCallStore;
 use steerbox::policy_gate::{PolicyDecision, PolicyGate, PolicyRequest};
@@ -681,21 +681,26 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 Vec::new(),
                 vec!["manual_review".into()],
             );
-            let budget = LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1);
-            let result = (|| -> Result<_, Box<dyn Error>> {
-                let mut controller = ReadOnlyLoopController::start_with_progress_sink(
-                    log,
-                    goal,
-                    loop_run_id,
-                    task_run_id,
-                    budget,
-                    StreamReporter::new(std::io::stdout()),
-                )?;
-                let step = controller.run_observation(step_id, observation)?;
-                let run = controller.complete()?;
-                Ok((step, run))
-            })();
-            let ((step, run), _) = finish_local_loop_with_projection(&config, result)?;
+            let result = ReadOnlyLoopController::run_recorded_observation(
+                log,
+                goal,
+                loop_run_id,
+                task_run_id,
+                step_id,
+                observation,
+                StreamReporter::new(std::io::stdout()),
+            );
+            // An identity rejection precedes any append. Do not turn it into
+            // an implicit repair of a potentially inconsistent state file.
+            if let Err(
+                error @ (LoopControllerError::RunIdentityConflict
+                | LoopControllerError::InvalidObservationIdentity),
+            ) = result
+            {
+                return Err(error.into());
+            }
+            let ((step, run, task), _) =
+                finish_local_loop_with_projection(&config, result.map_err(Into::into))?;
             let traces = TraceStore::open(config.traces_path());
             traces.append(&TraceRecord {
                 trace_id: format!("{}:step:{}", run.loop_run_id, step.step_id),
@@ -721,7 +726,11 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     .clone()
                     .unwrap_or_else(|| run.started_at.clone()),
             })?;
-            let checkpoint_id = format!("{}:checkpoint:completed", run.loop_run_id);
+            let mut checkpoint_log = EventLog::open(config.events_path())?;
+            let checkpoint_id = checkpoint_log.invocation_id(
+                &run.loop_run_id,
+                &format!("{}:checkpoint:completed", run.loop_run_id),
+            )?;
             CheckpointStore::open(config.checkpoints_path()).append(&CheckpointMetadata {
                 checkpoint_id: checkpoint_id.clone(),
                 goal_id: run.goal_id.clone(),
@@ -736,7 +745,6 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     .clone()
                     .unwrap_or_else(|| run.started_at.clone()),
             })?;
-            let mut checkpoint_log = EventLog::open(config.events_path())?;
             let mut checkpoint_event = EventEnvelope::new(
                 "checkpoint",
                 checkpoint_id,
@@ -752,6 +760,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             checkpoint_event.project_id = Some(event_project_id);
             checkpoint_event.goal_id = Some(run.goal_id.clone());
             checkpoint_event.loop_run_id = Some(run.loop_run_id.clone());
+            checkpoint_event.task_id = Some(task.task_id);
+            checkpoint_event.task_run_id = Some(task.task_run_id);
+            checkpoint_event.attempt_id = task.current_attempt_id;
             checkpoint_log.append(checkpoint_event)?;
             println!(
                 "loop={} status={:?} step={} step_status={:?}",

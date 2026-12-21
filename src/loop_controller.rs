@@ -62,6 +62,7 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 pub mod empty_sum;
+mod observation;
 mod project_memory;
 pub mod source_patch;
 mod working_memory;
@@ -123,6 +124,16 @@ pub enum LoopControllerError {
     },
     #[error("task run lineage failed: {0}")]
     TaskRun(#[from] AttemptLineageError),
+    #[error("readonly run requires nonempty identities and distinct loop and step IDs")]
+    InvalidObservationIdentity,
+    #[error("loop or task run identity already exists")]
+    RunIdentityConflict,
+    #[error("observation failed: {}; close={}", .original_error.stop_audit_summary(), .close_error.stop_audit_summary())]
+    ObservationAndCloseFailed {
+        original_error: Box<LoopControllerError>,
+        #[source]
+        close_error: Box<LoopControllerError>,
+    },
     #[error("loop is already terminal")]
     Terminal,
     #[error("loop is paused")]
@@ -243,6 +254,7 @@ impl LoopControllerError {
                 "attempt budget exhausted"
             }
             Self::EventLog(_) => "loop event log failed",
+            Self::ProgressReport(_) => "progress reporting failed",
             Self::EventEnvelope(_) => "loop event rejected",
             Self::StopConditionAuditFailed { .. } => "loop stop audit failed",
             _ => "loop controller error",
@@ -285,6 +297,7 @@ pub struct ReadOnlyLoopController {
     goal: GoalContract,
     loop_run: LoopRun,
     task_run: TaskRun,
+    record_observation_lifecycle: bool,
     budget: LoopBudget,
     event_log: EventLog,
     next_step_no: u32,
@@ -551,6 +564,7 @@ impl ReadOnlyLoopController {
             goal,
             loop_run,
             task_run,
+            record_observation_lifecycle: false,
             budget,
             event_log,
             next_step_no: 1,
@@ -586,10 +600,14 @@ impl ReadOnlyLoopController {
         budget: LoopBudget,
         sink: S,
     ) -> Result<Self, LoopControllerError> {
-        let mut controller = Self::start(event_log, goal, loop_run_id, task_run_id, budget)?;
-        controller.progress_sink = Some(ProgressSinkHolder {
-            sink: Box::new(sink),
-        });
+        Self::start(event_log, goal, loop_run_id, task_run_id, budget)?.begin_reporting(sink)
+    }
+
+    fn begin_reporting(
+        self,
+        sink: impl ProgressSink + 'static,
+    ) -> Result<Self, LoopControllerError> {
+        let mut controller = self.with_progress_sink(sink);
         if let Err(progress_error) = controller.report_progress(
             ProgressSubject::Loop,
             controller.loop_run.loop_run_id.clone(),
@@ -1499,6 +1517,9 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::BudgetExhausted(kind));
         }
         self.sync_task_run_budget();
+        if self.record_observation_lifecycle {
+            self.record_step_charge()?;
+        }
         let mut step = LoopStep::new(
             step_id,
             self.loop_run.loop_run_id.clone(),
@@ -1549,32 +1570,49 @@ impl ReadOnlyLoopController {
             )
         })();
         if let Err(error) = result {
-            // Seal state before further I/O so an unwritable audit cannot leave
-            // this run executable. Completed steps keep their audited outcome.
-            self.close_failed_state("observation_step_failed")?;
-            if !step.is_terminal() {
-                step.fail("observation step failed");
-                if start_audited {
-                    append_step_event(
-                        &mut self.event_log,
-                        &self.goal,
-                        &self.loop_run,
-                        &step,
-                        "step_failed",
-                        &format!("{}:failed", step.step_id),
-                        json!({"summary": step.summary}),
-                        self.task_run.current_attempt_id.clone(),
-                    )?;
+            if let Err(close_error) = self.close_failed_observation(&mut step, start_audited) {
+                if self.record_observation_lifecycle {
+                    return Err(LoopControllerError::ObservationAndCloseFailed {
+                        original_error: Box::new(error),
+                        close_error: Box::new(close_error),
+                    });
                 }
+                return Err(close_error);
             }
-            self.append_model_event(
-                "loop_failed",
-                &format!("{}:failed", self.loop_run.loop_run_id),
-                json!({"status": "failed", "summary": "observation step failed"}),
-            )?;
             return Err(error);
         }
         Ok(step)
+    }
+
+    fn close_failed_observation(
+        &mut self,
+        step: &mut LoopStep,
+        start_audited: bool,
+    ) -> Result<(), LoopControllerError> {
+        // Seal state before further I/O so an unwritable audit cannot leave
+        // this run executable. Completed steps keep their audited outcome.
+        self.close_failed_state("observation_step_failed")?;
+        if !step.is_terminal() {
+            step.fail("observation step failed");
+            if start_audited {
+                append_step_event(
+                    &mut self.event_log,
+                    &self.goal,
+                    &self.loop_run,
+                    step,
+                    "step_failed",
+                    &format!("{}:failed", step.step_id),
+                    json!({"summary": step.summary}),
+                    self.task_run.current_attempt_id.clone(),
+                )?;
+            }
+        }
+        self.append_model_event(
+            "loop_failed",
+            &format!("{}:failed", self.loop_run.loop_run_id),
+            json!({"status": "failed", "summary": "observation step failed"}),
+        )?;
+        Ok(())
     }
 
     fn record_attempt_verification(&mut self, status: &'static str) {
@@ -1644,6 +1682,9 @@ impl ReadOnlyLoopController {
             json!({"status": "completed"}),
             self.task_run.current_attempt_id.clone(),
         )?;
+        if self.record_observation_lifecycle {
+            self.record_observation_result(None)?;
+        }
         self.report_progress(
             ProgressSubject::Loop,
             self.loop_run.loop_run_id.clone(),
@@ -4449,7 +4490,11 @@ impl ReadOnlyLoopController {
         let finished_at = chrono::Utc::now().to_rfc3339();
         self.task_run.status = TaskRunStatus::Failed;
         self.task_run.finished_at = Some(finished_at.clone());
-        self.sync_task_run_budget();
+        if self.record_observation_lifecycle {
+            self.task_run.object_version += 1;
+        } else {
+            self.sync_task_run_budget();
+        }
         self.loop_run.status = LoopStatus::Failed;
         self.loop_run.finished_at = Some(finished_at);
         self.loop_run.object_version += 1;
@@ -5681,6 +5726,11 @@ impl ReadOnlyLoopController {
             })
             .flatten();
         let sequence = self.event_log.append(event)?;
+        if self.record_observation_lifecycle && event_type == "loop_failed" {
+            // Use the actual persisted ID, including any cross-loop qualification.
+            self.record_observation_result(Some(stored_id.clone()))?;
+            return Ok((stored_id, sequence));
+        }
         if matches!(
             event_type,
             "model_route_decided"
@@ -6165,9 +6215,11 @@ impl ReadOnlyLoopController {
         )?;
         self.task_run.status = task_status;
         self.task_run.finished_at = Some(chrono::Utc::now().to_rfc3339());
-        self.task_run.heartbeat_at = self.task_run.finished_at.clone();
         self.task_run.object_version += 1;
-        self.sync_task_run_budget();
+        // Only a recorded charge advances the observation heartbeat and budget.
+        if !self.record_observation_lifecycle {
+            self.sync_task_run_budget();
+        }
         Ok(())
     }
 

@@ -131,6 +131,118 @@ fn replay_after_reopen_matches_direct_rebuild_and_persisted_state() {
 }
 
 #[test]
+fn steps_consume_one_unit_and_refresh_heartbeat_until_the_limit() {
+    let mut rows = history();
+    rows.truncate(2);
+    rows[0].payload["budget"]["max_steps"] = json!(5);
+    for row in &mut rows {
+        row.loop_run_id = Some("loop".into());
+    }
+    let initial = StateStore::rebuild(&rows).unwrap();
+    let mut expected = initial.task_run("run").unwrap().clone();
+    assert_eq!(expected.budget.steps_used, 3);
+    for (seq, kind, used) in [
+        (3, "task_run_step_consumed", 4),
+        (4, "task_run_step_consumed", 5),
+        (5, "task_run_heartbeat", 5),
+    ] {
+        let mut row = event(seq, kind, Some("a"), json!({}));
+        row.loop_run_id = Some("loop".into());
+        row.occurred_at = format!("2026-01-01T00:00:{seq:02}Z");
+        expected.heartbeat_at = Some(row.occurred_at.clone());
+        expected.budget.steps_used = used;
+        expected.object_version += 1;
+        rows.push(row);
+        let state = StateStore::rebuild(&rows).unwrap();
+        assert_eq!(state.task_run("run"), Some(&expected));
+    }
+    let mut extra = event(6, "task_run_step_consumed", Some("a"), json!({}));
+    extra.loop_run_id = Some("loop".into());
+    rows.push(extra);
+    assert!(StateStore::rebuild(&rows).is_err());
+}
+
+#[test]
+fn steps_require_task_run_current_running_attempt_and_empty_object() {
+    let step = "task_run_step_consumed";
+    let mut rows = history();
+    rows[2].event_type = step.into();
+    let state = StateStore::rebuild(&rows[..3]).unwrap();
+    assert_eq!(state.task_run("run").unwrap().budget.steps_used, 4);
+
+    reject_at(2, |e| {
+        e.event_type = step.into();
+        e.aggregate_type = "task".into();
+    });
+    for payload in [
+        json!({"steps_used": 4}),
+        json!({"count": 1}),
+        json!([]),
+        Value::Null,
+    ] {
+        reject_at(2, |e| *e = event(3, step, Some("a"), payload));
+    }
+    reject_at(1, |e| *e = event(2, step, Some("a"), json!({})));
+    reject_at(2, |e| *e = event(3, step, None, json!({})));
+    reject_at(4, |e| *e = event(5, step, Some("a"), json!({})));
+    reject_at(5, |e| *e = event(6, step, Some("a"), json!({})));
+    rows.push(event(8, step, Some("b"), json!({})));
+    assert!(StateStore::rebuild(&rows).is_err());
+}
+
+#[test]
+fn explicit_loop_bindings_must_agree_even_when_legacy_events_omit_them() {
+    let mut legacy = history();
+    legacy[1].loop_run_id = Some("late".into());
+    StateStore::rebuild(&legacy).unwrap();
+    legacy[4].loop_run_id = Some("other".into());
+    assert!(StateStore::rebuild(&legacy).is_err());
+    let mut rows = history();
+    rows.insert(3, event(4, "task_run_step_consumed", Some("a"), json!({})));
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.sequence_no = Some(index as u64 + 1);
+        row.event_id = format!("loop-event-{index}");
+        row.loop_run_id = Some("loop".into());
+    }
+    let state = StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run("run").unwrap();
+    assert_eq!(run.status, TaskRunStatus::Succeeded);
+    assert_eq!(run.budget.steps_used, 4);
+    for index in 1..rows.len() {
+        let mut prefix = rows[..=index].to_vec();
+        prefix[index].loop_run_id = Some("other".into());
+        assert!(StateStore::rebuild(&prefix).is_err());
+        prefix[index].loop_run_id = None;
+        StateStore::rebuild(&prefix).unwrap();
+    }
+}
+
+#[test]
+fn whole_lifecycle_must_match_the_actual_loop_in_both_directions() {
+    let mut rows = history();
+    for row in &mut rows {
+        row.loop_run_id = Some("bound".into());
+    }
+    StateStore::rebuild(&rows).unwrap();
+    for (id, task, valid) in [
+        ("bound", "run", true),
+        ("other", "run", false),
+        ("bound", "other", false),
+    ] {
+        let mut start =
+            EventEnvelope::new("loop_run", "start", "loop_started", id, id, json!({})).unwrap();
+        start.goal_id = Some("goal".into());
+        start.loop_run_id = Some(id.into());
+        start.task_run_id = Some(task.into());
+        let mut events = rows.clone();
+        events.push(start);
+        assert_eq!(StateStore::rebuild(&events).is_ok(), valid);
+        events.rotate_right(1);
+        assert_eq!(StateStore::rebuild(&events).is_ok(), valid);
+    }
+}
+
+#[test]
 fn heartbeat_and_terminal_events_do_not_create_another_attempt() {
     let mut events = history();
     events.truncate(4);

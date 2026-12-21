@@ -1,5 +1,25 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 本地单步观察生产与恢复对账
+
+默认仓库构建目录，以下 16 个测试目标共 682 通过、零失败、零忽略。
+全目标严格 Clippy、格式和 diff 检查通过。与下方历史专项有交集，不累加。
+
+```bash
+cargo test --locked --offline -j 2 --lib \
+  --test task_run_state --test state_store --test state_store_io --test task_attempt_lineage \
+  --test board_projection --test recovery_input --test recovery_rebuild_cli \
+  --test recovery_inspect_cli --test recovery_report_cli --test loop_step_projection \
+  --test runtime_cli --test loop_controller --test local_run_identity \
+  --test execution_query --test readonly_provider_loop
+```
+
+真实 CLI 子进程核对 10 条事件顺序和末页、重开 State 与重放一致、检查点同名冲突、
+重复身份不写日志也不修复 State、初始进度失败时零步收尾。控制器测试核对检查点前
+9 个历史前缀、成功与失败的私有输入对账、进度及收尾审计双故障。
+降权测试在默认 target 曾因内层 CLI 启动报权限错误；现以临时副本执行，不跳过
+UID/GID、拒写及目录快照断言。以上不是实际断电、自动续跑或收费中转验收。
+
 ## 2026-12-21 生命周期事件重放
 
 以下 11 组离线专项共 180 通过，无失败、无忽略。目标目录位于降权测试进程可遍历的

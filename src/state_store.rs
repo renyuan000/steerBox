@@ -131,6 +131,7 @@ impl StateStore {
             lineage.apply(&mut state.task_runs, event)?;
             state.apply(event)?;
         }
+        lineage.check_loops(&state.loops)?;
         Ok(state)
     }
 

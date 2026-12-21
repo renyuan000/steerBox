@@ -34,6 +34,7 @@ struct AttemptFinished {
 #[derive(Default)]
 pub(super) struct Replay<'a> {
     origins: BTreeMap<&'a str, &'a EventEnvelope>,
+    loop_bindings: BTreeMap<&'a str, &'a EventEnvelope>,
     seen: BTreeSet<&'a str>,
     last_sequence: Option<u64>,
 }
@@ -42,13 +43,38 @@ pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
     // Legacy BoardProjection events close a task's attempt without lineage data.
     match event.event_type.as_str() {
         "attempt_finished" => event.aggregate_type != "task",
-        "task_run_started" | "task_run_heartbeat" | "attempt_started" | "task_run_succeeded"
-        | "task_run_failed" | "task_run_waiting" => true,
+        "task_run_started"
+        | "task_run_heartbeat"
+        | "task_run_step_consumed"
+        | "attempt_started"
+        | "task_run_succeeded"
+        | "task_run_failed"
+        | "task_run_waiting" => true,
         _ => false,
     }
 }
 
 impl<'a> Replay<'a> {
+    pub(super) fn check_loops(
+        &self,
+        loops: &BTreeMap<String, super::LoopState>,
+    ) -> Result<(), StateStoreError> {
+        // An interrupted prefix may contain the task start but no Loop yet.
+        for (task, event) in &self.loop_bindings {
+            let id = event.loop_run_id.as_deref().expect("explicit binding");
+            if let Some(actual) = loops.get(id) {
+                check_identity(event, "task_run_id", &actual.task_run_id, task)?;
+            }
+        }
+        for actual in loops.values() {
+            if let Some(event) = self.loop_bindings.get(actual.task_run_id.as_str()) {
+                let id = event.loop_run_id.as_deref().expect("explicit binding");
+                check_identity(event, "loop_run_id", &actual.loop_run_id, id)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn apply(
         &mut self,
         runs: &mut BTreeMap<String, TaskRun>,
@@ -79,6 +105,13 @@ impl<'a> Replay<'a> {
         let task = required_id(event, "task_id", event.task_id.as_deref())?;
         let id = required_id(event, "task_run_id", event.task_run_id.as_deref())?;
         check_identity(event, "aggregate_id", id, &event.aggregate_id)?;
+        // Older v1 events may omit the loop; explicit bindings must agree.
+        if let Some(binding) = event.loop_run_id.as_deref() {
+            let first = self.loop_bindings.entry(id).or_insert(event);
+            if first.loop_run_id.as_deref() != Some(binding) {
+                return Err(invalid("conflicting loop binding"));
+            }
+        }
         if kind == "task_run_started" {
             if event.attempt_id.is_some() || runs.contains_key(id) {
                 return Err(invalid("duplicate run start or unexpected attempt"));
@@ -166,7 +199,14 @@ impl<'a> Replay<'a> {
             return Err(invalid("expected empty lifecycle payload"));
         }
         let current = run.attempts.last().ok_or_else(|| invalid("no attempt"))?;
-        if kind == "task_run_heartbeat" && current.status == AttemptStatus::Running {
+        if matches!(kind, "task_run_heartbeat" | "task_run_step_consumed")
+            && current.status == AttemptStatus::Running
+        {
+            if kind == "task_run_step_consumed" {
+                run.budget
+                    .consume_step()
+                    .map_err(|_| invalid("step budget exhausted"))?;
+            }
             run.heartbeat_at = Some(event.occurred_at.clone());
         } else {
             run.status = match (kind, current.status) {

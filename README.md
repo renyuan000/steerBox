@@ -490,6 +490,11 @@ cargo run -- loop readonly /temp/steerbox/demo-project/config.json demo-project 
 cargo run -- loop fixture /temp/steerbox/demo-project/config.json demo-project goal-1 loop-2 task-run-2 local-fixture complete_loop 'repository inspected' 'fixture complete'
 ```
 
+Use fresh loop and task-run IDs for each `loop readonly` invocation, even after an interrupted start.
+Use a step ID distinct from the loop ID. The example records one attempt and one charged step.
+Its `not_run` verification status means the observation did not verify the task. Replaying the
+history does not authorize resuming it.
+
 Runtime data is written below `/temp/steerbox/<project_ref>/.steerbox/`. The current CLI initializes and validates configuration, appends and reads events, runs fixed observation or secret-free fixture-model loops, and provides constrained read-only tools. The Markdown development slice records checkpoint/side-effect/verification/trace references and writes `runs/<loop_run_id>/summary.json`. `UserCommandInbox` persists auditable commands; the controller applies `pause`/`resume`/`cancel` at safe boundaries. The library includes rule-based routing, an opt-in resolved-provider bridge with separate success/failure call audits, routed fixture/model-adapter fallback with child Attempts and shared budgets, and scoped memory-candidate retrieval with metadata-only audit events. Cross-protocol observation fallback has offline coverage. Non-environment credential stores, full live-provider and live fallback acceptance, a model-driven editing loop, generic file writes/Bash, a background control plane, takeover and complete recovery remain unfinished.
 
 The explicit `ForegroundProviderRun::prepare_upgrade()` library entry also requires profile `automatic_upgrade=true` and a trusted caller-supplied quality evaluator. It permits at most two calls and one adjacent effect upgrade, sharing task-local count and reported-token budgets. The existing one-shot path, CLI, Markdown and Anthropic do not automatically upgrade. See [the foreground upgrade contract](./docs/FOREGROUND_EFFECT_UPGRADE_CONTRACT.md); this is not live-provider acceptance or complete task recovery.

@@ -133,6 +133,7 @@ task_ready
 task_queued
 task_run_started
 task_run_heartbeat
+task_run_step_consumed
 attempt_started
 loop_started
 step_started
@@ -346,18 +347,26 @@ Attempt 结束后不能重新变成运行中。需要继续执行时创建新 At
 
 **生命周期投影 v1**：聚合为 `task_run`，信封必须有 `task_id`、`task_run_id`，
 `aggregate_id = task_run_id`。同一 run 的 Portfolio、Project、Goal 绑定保持一致。
+旧 v1 记录可以省略 `loop_run_id`；同一 run 显式提供的 Loop ID 必须相同，
+且与已出现的 Loop 的 TaskRun 绑定双向一致。仅有任务启动事件的中断前缀仍可重建。
 使用 UTC `occurred_at` 还原时间，按日志顺序重放；每条生命周期事件将 run 版本推进一次，
-创建为 1。以下是 StateStore 接受的事件，不表示控制器已统一发出它们。
+创建为 1。以下是 StateStore 接受的事件，不表示所有控制器已统一发出它们。
 
 | 事件 | 信封 Attempt | payload 和约束 |
 |---|---|---|
 | `task_run_started` | 无 | `budget` 是完整 LoopBudget，`attempts_used=0`，可选 `worker_id`、`workspace_ref` |
 | `attempt_started` | 新 ID | `reason`、可选 `parent_attempt_id`、`route_decision_id`、`resolved_prompt_pack_id`；非初始尝试的父项必须已结束，不允许并行尝试，消耗一次总尝试预算 |
 | `task_run_heartbeat` | 当前运行中 | 空对象；仅更新心跳和版本，不证明当前存活 |
+| `task_run_step_consumed` | 当前运行中 | 空对象；从现有预算扣一步并更新心跳，拒绝超限或外部指定计数；只记录扣账，不证明步骤完成 |
 | `attempt_finished` | 当前运行中 | 终态 `status`、非空 `verification_status`、`artifact_refs`、`evidence_refs`；不替代旧 `task` 聚合的同名看板回执 |
 | `task_run_succeeded`、`task_run_failed`、`task_run_waiting` | 当前已结束 | 空对象；分别要求 `succeeded`、`failed`、`waiting_human`，复制该次验证状态和证据；等待不写终结时间 |
 
-此投影不从 Loop 事件猜测缺失的 Attempt。除尝试次数外的预算计数只保留启动值，不能作剩余额度依据。
+本地 `loop readonly` 在 writer 锁内拒绝重复 Loop 或 TaskRun，初始 Task ID 沿用 TaskRun ID。
+先写 run 和 attempt 启动，再写 Loop 启动；扣步在步骤开始前落盘。Loop 终态在 Attempt 和
+TaskRun 终态之前，后两者未落盘时不得根据 Loop 补造。终态复制本次尝试的验证结果和证据，
+不刷新预算心跳。只有本地单步入口启用此生产序列，模型和工具预算仍未统一接线。
+此投影不从 Loop 事件猜测缺失的 Attempt 或扣账。除显式尝试和步数消费外的预算只保留启动值，
+不能作剩余额度依据。
 同一 run 有生命周期事实时，私有恢复输入必须与投影完整一致且 Project、Goal 绑定相符；
 记录不全时不推测一致。旧日志无此事实时保留原诊断边界，两种情况均不授予续跑权限。
 

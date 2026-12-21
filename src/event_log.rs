@@ -39,8 +39,9 @@ pub struct RunWriter {
 }
 
 impl EventLog {
-    // A fresh tool invocation can legitimately reuse a step in the same loop.
-    pub(crate) fn invocation_id(&self, run: &str, local: &str) -> Result<String, EventLogError> {
+    /// Allocate an ID for a distinct invocation or checkpoint under the run
+    /// writer. A step in this or a previous loop can own the local name.
+    pub fn invocation_id(&self, run: &str, local: &str) -> Result<String, EventLogError> {
         match self.controller_id(run, local) {
             Err(EventLogError::DuplicateId) => {
                 self.controller_id(run, &format!("invocation:{}:{local}", self.next_sequence))
@@ -382,6 +383,9 @@ impl EventLog {
                 })?;
             found |= event.loop_run_id.as_deref() == Some(loop_run_id)
                 || event.task_run_id.as_deref() == Some(task_run_id)
+                // Legacy loop starts can carry only a payload task binding.
+                || (event.event_type == "loop_started"
+                    && event.payload["task_run_id"].as_str() == Some(task_run_id))
                 || (event.aggregate_type == "loop_run" && event.aggregate_id == loop_run_id)
                 || (event.aggregate_type == "task_run" && event.aggregate_id == task_run_id);
         }
