@@ -101,6 +101,9 @@ steerbox loop provider-markdown "$config" docs-demo goal-notes \
 
 ## 配置、凭据与运行前检查
 
+- Loop ID 不可使用 `step-1`。启用写后反馈、写前草稿修正或用 `--check-draft-model`
+  预检备用模型时，也不可使用 `step-2`。普通单步仍允许 `step-2`。
+  这些是本次运行的步骤名称冲突检查，不读取历史账本。
 - Markdown 预检和执行都要求所选 profile 配置 `auth_ref`，包括 OpenAI-compatible
   Chat。缺少引用会在准备请求时被拒绝。预检只检查本地绑定。执行默认拒绝解析凭据，
   显式传入 `--credential-source env` 才会在 HTTPS transport 边界解析 `env:NAME`。

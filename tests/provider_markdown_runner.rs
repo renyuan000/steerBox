@@ -693,6 +693,49 @@ mod markdown_source {
         (config, request, run)
     }
 
+    #[test]
+    fn draft_correction_rejects_step_two_as_loop_id_only_when_selected() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let (mut config, mut request, run) = inputs(root);
+        config.reported_token_limit = Some(100);
+        let mut alternate = config.model_profiles[0].clone();
+        alternate.model_id = "alternate-model".into();
+        config.model_profiles.push(alternate);
+
+        for loop_id in ["step-3", "step-2"] {
+            request.loop_run_id = loop_id.into();
+            let prepare = || {
+                ForegroundProviderRun::prepare_markdown_with_source(
+                    &config,
+                    request.clone(),
+                    run.clone(),
+                    &digest,
+                )
+                .unwrap()
+            };
+            let same = prepare().with_draft_correction_once(&config);
+            let switched = prepare().with_draft_correction_model(&config, "alternate-model");
+            let mut preview = run.clone();
+            preview.approved = false;
+            let check = ForegroundProviderRun::prepare_markdown(&config, request.clone(), preview)
+                .unwrap()
+                .check_draft_model(&config, "alternate-model");
+
+            if loop_id == "step-2" {
+                assert!(matches!(same, Err(ProviderRunError::InvalidRequest)));
+                assert!(matches!(switched, Err(ProviderRunError::InvalidRequest)));
+                assert!(matches!(check, Err(ProviderRunError::InvalidRequest)));
+            } else {
+                same.unwrap();
+                switched.unwrap();
+                check.unwrap();
+            }
+        }
+    }
+
     fn exercise(scenario: Scenario) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();

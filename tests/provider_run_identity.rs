@@ -240,7 +240,7 @@ impl Fixture {
                 approved: true,
                 human_steering_mode: HumanSteeringMode::HumanSteerableLoop,
             };
-            let prepared = ForegroundProviderRun::prepare_markdown(&config, request, run).unwrap();
+            let prepared = ForegroundProviderRun::prepare_markdown(&config, request, run)?;
             if provider == "anthropic" {
                 prepared.run_with_anthropic_transport(transport, events, calls, sink)
             } else {
@@ -411,6 +411,55 @@ fn only_recover_once_rejects_step_two_as_loop_id_before_start_or_send() {
         fixture.run(provider, false, "step-2", "task-1").unwrap();
         assert_eq!(fixture.sends.get(), 1);
     }
+}
+
+#[test]
+fn markdown_rejects_step_one_before_start_but_allows_unused_step_two() {
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let before = fixture.snapshot();
+        let result = fixture.run(provider, true, "step-1", "task-1");
+        assert!(
+            matches!(result, Err(ProviderRunError::InvalidRequest)),
+            "{result:?}"
+        );
+        assert_eq!(fixture.sends.get(), 0);
+        assert_eq!(fixture.snapshot(), before);
+        fixture.run(provider, true, "step-2", "task-1").unwrap();
+        assert_eq!(fixture.sends.get(), 1);
+    }
+}
+
+#[test]
+fn markdown_feedback_rejects_step_two_before_first_send_or_edit() {
+    let fixture = Fixture::new();
+    let before = fixture.snapshot();
+    let root = fixture.directory.path();
+    let (config, request) = fixture.inputs("openai-compatible", "step-2", "task-1");
+    let run = BoundedMarkdownRunConfig {
+        workspace: root.into(),
+        allowed_paths: vec!["README.md".into()],
+        checkpoint_path: root.join("checkpoints.jsonl"),
+        trace_path: root.join("traces.jsonl"),
+        side_effect_path: root.join("effects.jsonl"),
+        approved: true,
+        human_steering_mode: HumanSteeringMode::HumanSteerableLoop,
+    };
+    let prepared = ForegroundProviderRun::prepare_markdown(&config, request, run).unwrap();
+    let result = prepared.with_feedback_once(&config).and_then(|runner| {
+        runner.run_with_transport(
+            fixture.transport(true),
+            EventLog::open(root.join("events.jsonl")).unwrap(),
+            ModelCallStore::open(root.join("calls.jsonl")).unwrap(),
+            StreamReporter::new(Vec::new()),
+        )
+    });
+    assert_eq!(fixture.sends.get(), 0, "{result:?}");
+    assert_eq!(fixture.snapshot(), before);
+    assert!(
+        matches!(result, Err(ProviderRunError::InvalidRequest)),
+        "{result:?}"
+    );
 }
 
 #[test]

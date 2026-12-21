@@ -1,5 +1,19 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 Markdown 步骤重名
+
+```bash
+cargo test --offline --locked -j 2 --quiet --no-fail-fast --bin steerbox \
+  --test provider_run_identity --test provider_markdown_runner --test provider_markdown_cli \
+  --test provider_inflight_cancel --test provider_interruption --test responses_protocol \
+  -- --test-threads=1
+```
+
+7 个目标 250 项通过，零失败、零忽略。修复前 `step-1` 和启用反馈的 `step-2`
+均复现 `DuplicateId`，后者已发送一次合成请求。修复后断言两者在发送前拒绝，
+工作区和业务日志不变。单步允许 `step-2`；同模型纠稿、备用模型纠稿和路由检查
+以 `step-3` 为允许对照。CLI 另核对备用模型预检和执行拒绝后目录清单及字节不变。
+
 ## 2026-12-21 受限只读循环的任务历史
 
 ```bash

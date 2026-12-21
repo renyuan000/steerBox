@@ -588,6 +588,15 @@ fn markdown_preflight_checks_draft_model_without_writing() {
         format!("{} draft_model=checked\n", SUCCESS.trim_end())
     );
 
+    let mut single = fixture.args();
+    single[5] = "step-2".into();
+    fixture.pass(single);
+    for id in ["step-1", "step-2"] {
+        let mut conflict = args.clone();
+        conflict[5] = id.into();
+        fixture.reject(conflict, SCOPE);
+    }
+
     for model in ["fixture-model", "unknown-model"] {
         let mut invalid = fixture.args();
         invalid.extend(["--check-draft-model".into(), model.into()]);
@@ -644,6 +653,11 @@ fn draft_correction_model_rejects_invalid_requests_before_opening_stores() {
     fixture.reject(args.clone(), INVALID);
 
     args.extend(["--authorize-draft-correction".into(), "once".into()]);
+    for id in ["step-1", "step-2"] {
+        let mut conflict = args.clone();
+        conflict[5] = id.into();
+        fixture.reject(conflict, SCOPE);
+    }
     let mut duplicate = args.clone();
     duplicate.extend(["--draft-correction-model".into(), "alternate-model".into()]);
     fixture.reject(duplicate, INVALID);

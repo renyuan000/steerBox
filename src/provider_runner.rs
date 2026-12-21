@@ -290,6 +290,9 @@ impl ForegroundProviderRun {
         run: BoundedMarkdownRunConfig,
         input: MarkdownInput<'_>,
     ) -> Result<BoundedMarkdownProviderRun, ProviderRunError> {
+        if request.loop_run_id == "step-1" {
+            return Err(ProviderRunError::InvalidRequest);
+        }
         let workspace_identity = markdown_paths::validate_scope(&run)?;
         if [&run.checkpoint_path, &run.trace_path, &run.side_effect_path]
             .iter()
@@ -1248,7 +1251,11 @@ impl BoundedMarkdownProviderRun {
         mut self,
         config: &RuntimeConfig,
     ) -> Result<Self, ProviderRunError> {
-        if !self.run.approved || self.feedback.is_some() || self.correction.is_some() {
+        if !self.run.approved
+            || self.inner.request.loop_run_id == "step-2"
+            || self.feedback.is_some()
+            || self.correction.is_some()
+        {
             return Err(ProviderRunError::InvalidRequest);
         }
         let digest = self
@@ -1307,7 +1314,8 @@ impl BoundedMarkdownProviderRun {
         config: &RuntimeConfig,
         model_id: &str,
     ) -> Result<(), ProviderRunError> {
-        if self.inner.request.model_id == model_id
+        if self.inner.request.loop_run_id == "step-2"
+            || self.inner.request.model_id == model_id
             || self.inner.reported_token_limit.is_none()
             || self.inner.reported_token_limit != config.reported_token_limit
             || self.run.allowed_paths.len() != 1
@@ -1398,6 +1406,7 @@ impl BoundedMarkdownProviderRun {
     /// Separately authorize one tool-free report on a successful local verification.
     pub fn with_feedback_once(mut self, config: &RuntimeConfig) -> Result<Self, ProviderRunError> {
         if !self.run.approved
+            || self.inner.request.loop_run_id == "step-2"
             || self.feedback.is_some()
             || self.correction.is_some()
             || matches!(self.binding, MarkdownBinding::LocalAppend(_))
