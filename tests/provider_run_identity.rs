@@ -13,6 +13,8 @@ use steerbox::provider_runner::{
     BoundedMarkdownRunConfig, ForegroundProviderRun, ProviderRunError, ProviderRunOutcome,
     ProviderRunRequest,
 };
+#[cfg(unix)]
+use steerbox::provider_runner::{BoundedReadOnlyProviderRunOutcome, BoundedReadOnlyRunConfig};
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::stream_reporter::StreamReporter;
 
@@ -181,6 +183,37 @@ impl Fixture {
             ModelCallStore::open(root.join("calls.jsonl")).unwrap(),
             StreamReporter::new(Vec::new()),
         )
+    }
+
+    #[cfg(unix)]
+    fn run_readonly(
+        &self,
+        provider: &str,
+        loop_id: &str,
+        max_iterations: u32,
+    ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
+        let (config, request) = self.inputs(provider, loop_id, "task-1");
+        let workspace = tempfile::tempdir().unwrap();
+        let readme = workspace.path().join("README.md");
+        fs::write(&readme, "synthetic Markdown\n").unwrap();
+        let run = BoundedReadOnlyRunConfig {
+            workspace: workspace.path().to_owned(),
+            allowed_paths: vec!["README.md".into()],
+            max_iterations,
+        };
+        let prepared = ForegroundProviderRun::prepare_readonly(&config, request, run)?;
+        let root = self.directory.path();
+        let events = EventLog::open(root.join("events.jsonl")).unwrap();
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let transport = self.transport(false);
+        let sink = StreamReporter::new(Vec::new());
+        let result = if provider == "anthropic" {
+            prepared.run_with_anthropic_transport(transport, events, calls, sink)
+        } else {
+            prepared.run_with_transport(transport, events, calls, sink)
+        };
+        assert_eq!(fs::read(readme).unwrap(), b"synthetic Markdown\n");
+        result
     }
 
     fn run_with_events(
@@ -441,6 +474,72 @@ fn fallback_rejects_only_selected_step_ids_as_loop_ids_before_start_or_send() {
                 let fixture = Fixture::new();
                 fixture.run(provider, false, loop_id, "task-1").unwrap();
                 assert_eq!(fixture.sends.get(), 1);
+            }
+        }
+    }
+}
+
+// The transport completes on the first call. Later selected IDs must still
+// be checked before that call, even when the loop never reaches those steps.
+#[cfg(unix)]
+const READONLY_STEPS: &[(u32, &str, bool)] = &[
+    (1, "step-1", true),
+    (1, "step-1:loop:2", false),
+    (2, "step-1:loop:2", true),
+    (16, "step-1:loop:2", true),
+    (15, "step-1:loop:16", false),
+    (16, "step-1:loop:16", true),
+    (16, "step-1:loop:17", false),
+    (16, "step-2", false),
+];
+
+#[cfg(unix)]
+#[test]
+fn readonly_rejects_another_tasks_selected_call_ids_before_start_or_send() {
+    for provider in ["openai-compatible", "anthropic"] {
+        for failure in [false, true] {
+            for &(limit, step, selected) in READONLY_STEPS {
+                let fixture = Fixture::new();
+                let call_id = format!("call-loop-1-{step}");
+                seed_audit(&fixture, failure, &call_id, "different-task");
+                let before = fixture.snapshot();
+                let result = fixture.run_readonly(provider, "loop-1", limit);
+                let case = format!("{provider}, failure={failure}, limit={limit}, {call_id}");
+                if selected {
+                    assert!(
+                        matches!(result, Err(ProviderRunError::DuplicateRunIdentity)),
+                        "{case}: {result:?}"
+                    );
+                    assert_eq!(fixture.sends.get(), 0, "{case}");
+                    assert_eq!(fixture.snapshot(), before, "{case}");
+                } else {
+                    assert!(result.is_ok(), "{case}: {result:?}");
+                    assert_eq!(fixture.sends.get(), 1, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_rejects_only_selected_step_ids_as_loop_ids_before_start_or_send() {
+    for provider in ["openai-compatible", "anthropic"] {
+        for &(limit, loop_id, selected) in READONLY_STEPS {
+            let fixture = Fixture::new();
+            let before = fixture.snapshot();
+            let result = fixture.run_readonly(provider, loop_id, limit);
+            let case = format!("{provider}, limit={limit}, loop_id={loop_id}");
+            if selected {
+                assert!(
+                    matches!(result, Err(ProviderRunError::InvalidRequest)),
+                    "{case}: {result:?}"
+                );
+                assert_eq!(fixture.sends.get(), 0, "{case}");
+                assert_eq!(fixture.snapshot(), before, "{case}");
+            } else {
+                assert!(result.is_ok(), "{case}: {result:?}");
+                assert_eq!(fixture.sends.get(), 1, "{case}");
             }
         }
     }

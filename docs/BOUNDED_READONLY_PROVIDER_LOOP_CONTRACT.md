@@ -105,6 +105,12 @@ unless terminal auditing itself fails. Existing completed/paused/terminal state
 is not overwritten. Duplicate run-history rejection remains before send and
 credential resolution. Initial constructor progress failure remains separate.
 
+For a bound of N, preparation rejects a loop ID equal to `step-1` or any
+`step-1:loop:k` with 2 <= k <= N. It does not query history. Execution checks
+all N candidate call IDs against both model ledgers before sending, including
+records owned by another task, and repeats the check under the event writer
+lock. This does not reserve IDs beyond N or authorize additional calls.
+
 ## Evidence and delivery
 
 Use synthetic two-protocol responses and real temporary Git workspaces. Cover

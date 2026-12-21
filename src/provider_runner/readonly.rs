@@ -25,6 +25,7 @@ pub struct BoundedReadOnlyRunConfig {
 pub struct BoundedReadOnlyProviderRun {
     inner: ForegroundProviderRun,
     run: BoundedReadOnlyRunConfig,
+    steps: Vec<String>,
     workspace_identity: WorkspaceIdentity,
     source_hashes: Option<Vec<String>>,
     proposal_versions: Option<BTreeMap<String, String>>,
@@ -144,6 +145,17 @@ impl ReadOnlyRuntimePathCheck {
     }
 }
 
+// Called after validate_run bounds the iteration count to 1..=16.
+fn readonly_steps(loop_id: &str, limit: u32) -> Result<Vec<String>, ProviderRunError> {
+    let steps: Vec<_> = (1..=limit)
+        .map(|number| crate::loop_controller::resolved_loop_step_id("step-1", number))
+        .collect();
+    if steps.iter().any(|step| step == loop_id) {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    Ok(steps)
+}
+
 impl ForegroundProviderRun {
     pub fn prepare_readonly(
         config: &RuntimeConfig,
@@ -151,6 +163,7 @@ impl ForegroundProviderRun {
         run: BoundedReadOnlyRunConfig,
     ) -> Result<BoundedReadOnlyProviderRun, ProviderRunError> {
         let workspace_identity = validate_run(&run, None)?;
+        let steps = readonly_steps(&request.loop_run_id, run.max_iterations)?;
         let inner = Self::prepare_internal(
             config,
             request,
@@ -161,6 +174,7 @@ impl ForegroundProviderRun {
         Ok(BoundedReadOnlyProviderRun {
             inner,
             run,
+            steps,
             workspace_identity,
             source_hashes: None,
             proposal_versions: None,
@@ -226,6 +240,7 @@ impl ForegroundProviderRun {
             None
         };
         let workspace_identity = validate_run(&run, Some(&sha256))?;
+        let steps = readonly_steps(&request.loop_run_id, run.max_iterations)?;
         let inspection = if let Some(versions) = &proposal_versions {
             source_patch::read_version_set(&run.workspace, versions, &run.allowed_paths[0])
                 .map_err(|_| ProviderRunError::InvalidRequest)?;
@@ -237,6 +252,7 @@ impl ForegroundProviderRun {
         Ok(BoundedReadOnlyProviderRun {
             inner,
             run,
+            steps,
             workspace_identity,
             source_hashes: Some(sha256),
             proposal_versions,
@@ -354,7 +370,7 @@ impl BoundedReadOnlyProviderRun {
 
     fn preflight(&self, events: &EventLog, calls: &ModelCallStore) -> Result<(), ProviderRunError> {
         self.validate_runtime_paths(events.path(), &calls.storage_paths()[0], None)?;
-        reject_reused_run_identity(events, calls, &self.inner.request)
+        reject_reused_observation_identity(events, calls, &self.inner.request, &self.steps)
     }
 
     fn execute<A: ResolvedModelAdapter, S: ProgressSink + 'static>(
@@ -456,7 +472,7 @@ impl BoundedReadOnlyProviderRun {
                     model_id: request.model_id.clone(),
                     goal_id: request.goal_id.clone(),
                     loop_run_id: request.loop_run_id.clone(),
-                    step_id: "step-1".into(),
+                    step_id: self.steps[0].clone(),
                     objective: request.objective.clone(),
                     observation: request.observation.clone(),
                 },

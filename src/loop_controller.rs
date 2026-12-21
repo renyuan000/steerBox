@@ -2556,11 +2556,7 @@ impl ReadOnlyLoopController {
         let mut last_prompt_pack_id = current_pack.metadata().prompt_pack_id.clone();
 
         for iteration in 0..max_iterations {
-            let step_id = if iteration == 0 {
-                base_step_id.clone()
-            } else {
-                format!("{base_step_id}:loop:{}", iteration + 1)
-            };
+            let step_id = current_request.step_id.clone();
             last_step_id = step_id.clone();
             last_prompt_pack_id = current_pack.metadata().prompt_pack_id.clone();
             let outcome = match self.run_resolved_model_step_internal(
@@ -2658,7 +2654,7 @@ impl ReadOnlyLoopController {
                         model_id: next_pack.model_id().into(),
                         goal_id: self.goal.goal_id.clone(),
                         loop_run_id: self.loop_run.loop_run_id.clone(),
-                        step_id: format!("{base_step_id}:loop:{}", iteration + 2),
+                        step_id: resolved_loop_step_id(&base_step_id, iteration + 2),
                         objective: next_pack.objective().into(),
                         observation: next_pack.observation().into(),
                     };
@@ -6759,6 +6755,14 @@ fn validate_resolved_candidate(
         }
     }
     Ok(())
+}
+
+pub(crate) fn resolved_loop_step_id(base: &str, number: u32) -> String {
+    if number == 1 {
+        base.to_owned()
+    } else {
+        format!("{base}:loop:{number}")
+    }
 }
 
 fn validate_resolved_request_binding(

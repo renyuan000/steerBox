@@ -201,6 +201,32 @@ fn preflight_accepts_both_protocols_without_running_tools_or_opening_stores() {
 }
 
 #[test]
+fn preflight_rejects_only_loop_ids_matching_selected_steps_without_opening_history() {
+    for provider in ["openai", "anthropic"] {
+        let fixture = Fixture::new(provider, true);
+        for (iterations, loop_id, allowed) in [
+            ("2", "step-1", false),
+            ("2", "step-1:loop:2", false),
+            ("1", "step-1:loop:2", true),
+            ("2", "step-1:loop:3", true),
+        ] {
+            let mut args = fixture.args();
+            args[5] = loop_id.into();
+            args[13] = iterations.into();
+            let output = fixture.check_unchanged(args, allowed);
+            if !allowed {
+                assert_eq!(output.status.code(), Some(1));
+                assert!(output.stdout.is_empty());
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stderr).lines().next(),
+                    Some("steerbox: foreground provider request or profile is invalid")
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn preflight_explicit_env_does_not_resolve_credentials_or_connect() {
     for provider in ["openai", "anthropic"] {
         let mut fixture = Fixture::new(provider, true);

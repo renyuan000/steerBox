@@ -1940,7 +1940,7 @@ fn reject_reused_observation_identity(
     events: &EventLog,
     model_calls: &ModelCallStore,
     request: &ProviderRunRequest,
-    steps: &[&str],
+    steps: &[impl AsRef<str>],
 ) -> Result<(), ProviderRunError> {
     // Preliminary checks are repeated under the writer lock before startup.
     let event_match = events
@@ -1948,7 +1948,7 @@ fn reject_reused_observation_identity(
         .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
     let ids = steps
         .iter()
-        .map(|step| format!("call-{}-{step}", request.loop_run_id))
+        .map(|step| format!("call-{}-{}", request.loop_run_id, step.as_ref()))
         .collect::<Vec<_>>();
     let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
     let call_match = model_calls
