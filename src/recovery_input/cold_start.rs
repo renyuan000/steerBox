@@ -313,6 +313,30 @@ pub fn inspect(
         .zip(tools.as_deref())
         .map(|(history, rows)| actions::tool_event_gap(history, rows));
     actions["tool_event_gap"] = json!(tool_gap);
+    // A recovery notice can survive even when the following ledger append
+    // did not. Neither a terminal loop nor an empty ledger resolves it.
+    let alerts = events.as_deref().map(|history| {
+        history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.event_type.as_str(),
+                    "workspace_recovery_required"
+                        | "side_effect_uncertain"
+                        | "workspace_snapshot_restore_approval_consume_uncertain"
+                )
+            })
+            .map(|event| {
+                json!({
+                    "kind": event.event_type, "sequence_no": event.sequence_no,
+                    "loop_ref": event.loop_run_id.as_deref().map(reference),
+                    "task_run_ref": event.task_run_id.as_deref().map(reference),
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    sources.review |= alerts.as_ref().is_none_or(|rows| !rows.is_empty());
+    actions["recovery_alerts"] = json!(alerts);
     let review = sources.review || model_review || action_review || tool_gap != Some(false);
     let report = json!({
         "schema_version": 1, "mode": "diagnostic_only", "review_required": review,

@@ -16,6 +16,12 @@
 | `models` | 按 TaskRun 对照调用起止事件及成功、失败日志；缺少记录或终态必须核查。任一模型日志不可读、事件完整时，`status=unavailable` 下的 `started_calls` 仅为启动事件条数，不推算已送达次数、缺失记录或用量。`actual_cost=unknown` 不表示免费。 |
 | `actions` | 分开显示工具和副作用行数、未决引用。核对工具事件和账本所属的项目、目标、任务和循环；另查 Markdown、源码编辑的同一循环、目标、工具和步骤的写入证据，不能据此确认磁盘现状。 |
 
+`actions.recovery_alerts` 按事件顺序保留 `workspace_recovery_required`、
+`side_effect_uncertain` 和 `workspace_snapshot_restore_approval_consume_uncertain` 的类别、
+序号及脱敏循环和任务运行引用。事件无法读取或解码时为 `null`，未观察到以上事件时为 `[]`。
+只要有记录就要求复核，即使循环已完成或副作用账本缺失。它表示历史风险，不推断风险仍在，
+也不把后续完成事件当作人工确认。
+
 配置和状态各小于 2 MiB，事件小于 16 MiB，各辅助 JSONL 小于 4 MiB，监测快照最多 8 MiB。
 每份 JSONL 最多 10000 条，每条含换行最多 1 MiB。来源丢失、损坏、超限分开报告。
 损坏来源不提取部分结果；独立来源仍检查。空数组不能单独作为没有操作的证明，须同时看来源状态。

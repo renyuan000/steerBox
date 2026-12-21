@@ -228,6 +228,29 @@ fn completed_loop_with_matching_state_needs_no_optional_stores() {
     let report = project.report(&[], 0);
     assert_eq!(report["sources"]["state"], "matches");
     assert_loop(&report, "completed", 2);
+    assert_eq!(report["actions"]["recovery_alerts"], json!([]));
+}
+
+#[test]
+fn completed_loop_cannot_hide_an_uncertain_action_without_a_journal() {
+    for kind in [
+        "workspace_recovery_required",
+        "side_effect_uncertain",
+        "workspace_snapshot_restore_approval_consume_uncertain",
+    ] {
+        let project = Project::new();
+        project.history(&["loop_started", kind, "loop_completed"], true);
+        let report = project.report(&[], 2);
+        assert_eq!(report["sources"]["state"], "matches");
+        assert_loop(&report, "completed", 3);
+        assert_eq!(
+            report["actions"]["recovery_alerts"],
+            json!([{
+                "kind": kind, "sequence_no": 2, "loop_ref": reference(LOOP_ID),
+                "task_run_ref": reference(TASK_ID)
+            }])
+        );
+    }
 }
 
 #[test]
@@ -673,6 +696,7 @@ fn missing_events_require_review_without_initializing_stores() {
     let project = Project::new();
     let report = project.report(&[], 2);
     assert_eq!(report["sources"]["events"], "missing");
+    assert_eq!(report["actions"].get("recovery_alerts"), Some(&Value::Null));
     assert!(report["loops"].as_array().unwrap().is_empty());
     assert_eq!(report["models"]["status"], "unavailable");
     assert_eq!(report["models"]["by_task"], json!([]));
