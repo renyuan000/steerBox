@@ -1,5 +1,32 @@
 # Phase 1 Validation Plan
 
+## 发布前原版复现
+
+2026-12-21 专项复验：
+
+```bash
+cargo test --locked --offline -j 2 --lib --bin steerbox empty_sum -- --test-threads=1
+cargo test --locked --offline -j 2 --quiet --no-fail-fast --test empty_sum_reproduce_cli \
+  --test source_patch_apply_cli --test approval_contract --test recovery_input -- --test-threads=1
+```
+
+库和 CLI 单测 47 + 3 通过。集成测试分别 9、76、26、40 通过，1 项显式授权用例忽略。
+覆盖发布后恢复字节、跨工作区、锁忙、审批历史缺损、硬链接与符号链接，以及
+测试回执内容写完但写入、文件同步或目录同步报错时的待确认保护。
+
+仅在单独批准后执行下列 Linux 原版端到端测试，本次未执行。安装版复验须显式设置
+`STEERBOX_TEST_INSTALLED_BIN` 为可信安装程序的绝对路径，否则只验证当前构建。
+
+```bash
+cargo test --locked --offline -j 2 --test empty_sum_reproduce_cli \
+  execution::original_empty_sum_failure_is_reproduced_once_without_publication \
+  -- --exact --ignored --test-threads=1
+```
+
+预期：两笔审批分别消费一次，检查器退出 101，空输入探针退出 42，其余四项正常，
+测试命令退出 1 且有完整回执。回查退出 0、`defect_reproduced=true`、`status=incomplete`；
+重放、探针或意图错配均拒绝。未取得前述证据不得以非零退出、发布后对照或合成记录替代。
+
 ## 2026-12-21 Markdown 写前纠稿与写后跨运行修正
 
 按下节相同的 26 目标命令复验。写前纠稿阶段（`341f1cd`）1,061 项通过；

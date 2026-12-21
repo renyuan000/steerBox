@@ -231,6 +231,39 @@ steerbox dev verify-source "$config" fix-002 "$workspace" \
 文件改动后又恢复到相同字节也可能通过，不能据此判断最后写入者、模型贡献或期间是否发生过修改。
 缺少结构化回读结果的旧记录无法复验。事件日志或审批锁正被占用时，命令会拒绝本次检查。
 
+### 发布前复现固定样例
+
+`empty-sum-v1` 有三种模式：无选项验证已发布候选，`--baseline` 在发布后用内置原版作对照，
+`--reproduce` 在发布前复现工作区原版。选项只能紧跟子命令，不能混用或重复。
+**同一项目、同一工作区的 `src/totals.rs` 一旦有发布授权记录，即禁止复现**，即使尚未写入、
+换键或恢复原文也不例外。请在授权前完成只读查询；`inspect-empty-sum-pair` 不接受复现结果。
+
+在已校准的 Linux 主机上，使用已初始化的项目和独占的绝对路径工作区，保留原版
+`src/totals.rs`、`src/lib.rs` 和 `checks.rs`。用独立复现键 `<reproduction-key>` 代替发布键，
+另选不同的验证键。构建和测试须分别预检、申请并经人工一次性批准；逐步执行，拒绝时用 `reject` 并停止。
+
+```bash
+repro=(--reproduce "$config" sum-original "$workspace")  # sum-original 为复现键
+verify_key=repro-check-001  # 不与后续候选共用验证键
+steerbox dev preflight-empty-sum "${repro[@]}"
+# 核对上一步输出，取完整 build_intent_sha256
+steerbox dev request-empty-sum-build "${repro[@]}" "$verify_key" "$build_intent_sha256"
+steerbox dev decide-empty-sum-build "${repro[@]}" "$verify_key" "$build_intent_sha256" approve-once
+steerbox dev build-empty-sum "${repro[@]}" "$verify_key" "$build_intent_sha256"
+steerbox dev preflight-empty-sum-test "${repro[@]}" "$verify_key" "$build_intent_sha256"
+# 核对上一步输出，取完整 test_intent_sha256
+steerbox dev request-empty-sum-test "${repro[@]}" "$verify_key" "$test_intent_sha256"
+steerbox dev decide-empty-sum-test "${repro[@]}" "$verify_key" "$test_intent_sha256" approve-once
+steerbox dev test-empty-sum "${repro[@]}" "$verify_key" "$test_intent_sha256"
+# 测试非零退出后单独查询，改用构建摘要
+steerbox dev inspect-empty-sum "${repro[@]}" "$verify_key" "$build_intent_sha256"
+```
+
+原版预期为 `tested/failed`，内部测试退出 101，CLI 退出 1。仅凭非零退出不能认定复现。
+只读查询退出 0 且返回 `defect_reproduced=true`、`test_exit=101` 才确认固定缺陷；
+`status=incomplete` 表示未完成交付。证据不全时保留现场，不自动重跑。复现不证明模型依据失败修复，
+也不证明修前、修后属于同一 TaskRun。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

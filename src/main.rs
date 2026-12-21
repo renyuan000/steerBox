@@ -80,19 +80,46 @@ fn source_versions(
     Ok(versions)
 }
 
-fn dev_baseline_args(
+#[derive(Debug, PartialEq, Eq)]
+enum EmptySumMode {
+    Published,
+    Baseline,
+    Reproduce,
+}
+
+impl EmptySumMode {
+    fn from_flag(value: &str) -> Option<Self> {
+        match value {
+            "--baseline" => Some(Self::Baseline),
+            "--reproduce" => Some(Self::Reproduce),
+            _ => None,
+        }
+    }
+}
+
+fn empty_sum_args(
     args: impl Iterator<Item = String>,
     invalid: &'static str,
-) -> Result<(bool, std::vec::IntoIter<String>), &'static str> {
-    let mut values: Vec<_> = args.collect();
-    let baseline = values.first().is_some_and(|value| value == "--baseline");
-    if baseline {
-        values.remove(0);
+) -> Result<(EmptySumMode, std::vec::IntoIter<String>), &'static str> {
+    let mut mode = EmptySumMode::Published;
+    let mut values = Vec::new();
+    for (index, value) in args.enumerate() {
+        match EmptySumMode::from_flag(&value) {
+            Some(flag) if index == 0 => mode = flag,
+            Some(_) => return Err(invalid),
+            None => values.push(value),
+        }
     }
-    if values.iter().any(|value| value == "--baseline") {
-        return Err(invalid);
+    Ok((mode, values.into_iter()))
+}
+
+#[cfg(target_os = "linux")]
+fn empty_sum_pair_args(args: impl Iterator<Item = String>) -> Option<[String; 6]> {
+    let values: Vec<_> = args.collect();
+    if values.iter().any(|v| EmptySumMode::from_flag(v).is_some()) {
+        return None;
     }
-    Ok((baseline, values.into_iter()))
+    values.try_into().ok()
 }
 
 fn proposal_source_selector<I: Iterator<Item = String>>(
@@ -879,22 +906,15 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         #[cfg(target_os = "linux")]
         (Some("dev"), Some("inspect-empty-sum-pair")) => {
             const INVALID: &str = "fixed repair pair evidence unavailable";
-            let values: Vec<_> = args.collect();
-            if values.len() != 6 || values.iter().any(|value| value == "--baseline") {
-                return Err(INVALID.into());
-            }
             let [config, publication, workspace, baseline_key, candidate_key, candidate_digest] =
-                values.as_slice()
-            else {
-                return Err(INVALID.into());
-            };
+                empty_sum_pair_args(args).ok_or(INVALID)?;
             let result = steerbox::loop_controller::empty_sum::inspect_pair(
                 config.as_ref(),
-                publication,
+                &publication,
                 workspace.as_ref(),
-                baseline_key,
-                candidate_key,
-                candidate_digest,
+                &baseline_key,
+                &candidate_key,
+                &candidate_digest,
             )
             .ok_or(INVALID)?;
             println!("{result}");
@@ -910,12 +930,12 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             ),
         ) => {
             use steerbox::approval_contract::{ApprovalDecision, ApprovalScope};
-            use steerbox::loop_controller::empty_sum::{test_stage, TestAction};
+            use steerbox::loop_controller::empty_sum::{self, TestAction};
             const INVALID: &str =
                 "fixed test unavailable; inspect approval and test records before retry";
-            let (baseline, mut args) = dev_baseline_args(args, INVALID)?;
+            let (source, mut args) = empty_sum_args(args, INVALID)?;
             let config = args.next().ok_or(INVALID)?;
-            let publication = args.next().ok_or(INVALID)?;
+            let key = args.next().ok_or(INVALID)?;
             let workspace = args.next().ok_or(INVALID)?;
             let verification = args.next().ok_or(INVALID)?;
             let digest = args.next().ok_or(INVALID)?;
@@ -934,14 +954,14 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(INVALID.into());
             }
-            let operation = if baseline {
-                steerbox::loop_controller::empty_sum::baseline_test_stage
-            } else {
-                test_stage
+            let operation = match source {
+                EmptySumMode::Published => empty_sum::test_stage,
+                EmptySumMode::Baseline => empty_sum::baseline_test_stage,
+                EmptySumMode::Reproduce => empty_sum::reproduce_test_stage,
             };
             let result = operation(
                 config.as_ref(),
-                &publication,
+                &key,
                 workspace.as_ref(),
                 &verification,
                 &digest,
@@ -962,27 +982,26 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             } else {
                 "fixed build unavailable; inspect approval and build records before retry"
             };
-            let (baseline, mut args) = dev_baseline_args(args, invalid)?;
+            let (source, mut args) = empty_sum_args(args, invalid)?;
             let config = args.next().ok_or(invalid)?;
-            let publication = args.next().ok_or(invalid)?;
+            let key = args.next().ok_or(invalid)?;
             let workspace = args.next().ok_or(invalid)?;
             let verification = args.next().ok_or(invalid)?;
             let digest = args.next().ok_or(invalid)?;
             if args.next().is_some() {
                 return Err(invalid.into());
             }
-            let operation = if baseline && inspecting {
-                empty_sum::baseline_inspect
-            } else if baseline {
-                empty_sum::baseline_build
-            } else if inspecting {
-                empty_sum::inspect
-            } else {
-                empty_sum::build
+            let operation = match (source, inspecting) {
+                (EmptySumMode::Published, false) => empty_sum::build,
+                (EmptySumMode::Published, true) => empty_sum::inspect,
+                (EmptySumMode::Baseline, false) => empty_sum::baseline_build,
+                (EmptySumMode::Baseline, true) => empty_sum::baseline_inspect,
+                (EmptySumMode::Reproduce, false) => empty_sum::reproduce_build,
+                (EmptySumMode::Reproduce, true) => empty_sum::reproduce_inspect,
             };
             let result = operation(
                 config.as_ref(),
-                &publication,
+                &key,
                 workspace.as_ref(),
                 &verification,
                 &digest,
@@ -992,11 +1011,12 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         }
         (Some("dev"), Some(mode @ ("request-empty-sum-build" | "decide-empty-sum-build"))) => {
             use steerbox::approval_contract::{ApprovalDecision, ApprovalScope};
+            use steerbox::loop_controller::empty_sum;
 
             const INVALID: &str = "fixed build approval refused; check approval status";
-            let (baseline, mut args) = dev_baseline_args(args, INVALID)?;
+            let (source, mut args) = empty_sum_args(args, INVALID)?;
             let config = args.next().ok_or(INVALID)?;
-            let publication = args.next().ok_or(INVALID)?;
+            let key = args.next().ok_or(INVALID)?;
             let workspace = args.next().ok_or(INVALID)?;
             let verification = args.next().ok_or(INVALID)?;
             let digest = args.next().ok_or(INVALID)?;
@@ -1011,14 +1031,14 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err(INVALID.into());
             }
-            let operation = if baseline {
-                steerbox::loop_controller::empty_sum::baseline_build_approval
-            } else {
-                steerbox::loop_controller::empty_sum::build_approval
+            let operation = match source {
+                EmptySumMode::Published => empty_sum::build_approval,
+                EmptySumMode::Baseline => empty_sum::baseline_build_approval,
+                EmptySumMode::Reproduce => empty_sum::reproduce_build_approval,
             };
             let result = operation(
                 config.as_ref(),
-                &publication,
+                &key,
                 workspace.as_ref(),
                 &verification,
                 &digest,
@@ -1028,18 +1048,19 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{result}");
         }
         (Some("dev"), Some("preflight-empty-sum")) => {
+            use steerbox::loop_controller::empty_sum;
             const INVALID: &str = "fixed source verification preflight refused";
-            let (baseline, mut args) = dev_baseline_args(args, INVALID)?;
+            let (source, mut args) = empty_sum_args(args, INVALID)?;
             let config = args.next().ok_or(INVALID)?;
             let key = args.next().ok_or(INVALID)?;
             let workspace = args.next().ok_or(INVALID)?;
             if args.next().is_some() {
                 return Err(INVALID.into());
             }
-            let operation = if baseline {
-                steerbox::loop_controller::empty_sum::baseline_preflight
-            } else {
-                steerbox::loop_controller::empty_sum::preflight
+            let operation = match source {
+                EmptySumMode::Published => empty_sum::preflight,
+                EmptySumMode::Baseline => empty_sum::baseline_preflight,
+                EmptySumMode::Reproduce => empty_sum::reproduce_preflight,
             };
             let result = operation(config.as_ref(), &key, workspace.as_ref()).ok_or(INVALID)?;
             println!("{result}");
@@ -1844,20 +1865,23 @@ fn print_usage() {
     eprintln!("  steerbox dev preview-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < patch.json");
     eprintln!("  steerbox dev apply-source <config.json> <run-key> <absolute-workspace> <relative-path> <before_sha256> --approve-once <after_sha256> < patch.json");
     eprintln!("  steerbox dev verify-source <config.json> <run-key> <absolute-workspace> [--source <relative-path> <before_sha256>]...");
-    eprintln!(
-        "  steerbox dev preflight-empty-sum [--baseline] <config.json> <publication-key> <absolute-workspace>"
-    );
-    eprintln!("  steerbox dev request-empty-sum-build [--baseline] <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256>");
-    eprintln!("  steerbox dev decide-empty-sum-build [--baseline] <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256> <approve-once|reject>");
+    let empty_sum_args =
+        "[--baseline|--reproduce] <config.json> <publication-key|reproduction-key> <absolute-workspace>";
+    eprintln!("  steerbox dev preflight-empty-sum {empty_sum_args}");
+    eprintln!("    Use an independent <reproduction-key> with --reproduce; use <publication-key> with --baseline or no flag. The flag must come first.");
+    eprintln!("  steerbox dev request-empty-sum-build {empty_sum_args} <verification-key> <build_intent_sha256>");
+    eprintln!("  steerbox dev decide-empty-sum-build {empty_sum_args} <verification-key> <build_intent_sha256> <approve-once|reject>");
     #[cfg(target_os = "linux")]
-    eprintln!("  steerbox dev build-empty-sum [--baseline] <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256>");
+    eprintln!(
+        "  steerbox dev build-empty-sum {empty_sum_args} <verification-key> <build_intent_sha256>"
+    );
     #[cfg(target_os = "linux")]
     {
-        eprintln!("  steerbox dev preflight-empty-sum-test [--baseline] <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256>");
-        eprintln!("  steerbox dev request-empty-sum-test [--baseline] <config.json> <publication-key> <absolute-workspace> <verification-key> <test_intent_sha256>");
-        eprintln!("  steerbox dev decide-empty-sum-test [--baseline] <config.json> <publication-key> <absolute-workspace> <verification-key> <test_intent_sha256> <approve-once|reject>");
-        eprintln!("  steerbox dev test-empty-sum [--baseline] <config.json> <publication-key> <absolute-workspace> <verification-key> <test_intent_sha256>");
-        eprintln!("  steerbox dev inspect-empty-sum [--baseline] <config.json> <publication-key> <absolute-workspace> <verification-key> <build_intent_sha256>");
+        eprintln!("  steerbox dev preflight-empty-sum-test {empty_sum_args} <verification-key> <build_intent_sha256>");
+        eprintln!("  steerbox dev request-empty-sum-test {empty_sum_args} <verification-key> <test_intent_sha256>");
+        eprintln!("  steerbox dev decide-empty-sum-test {empty_sum_args} <verification-key> <test_intent_sha256> <approve-once|reject>");
+        eprintln!("  steerbox dev test-empty-sum {empty_sum_args} <verification-key> <test_intent_sha256>");
+        eprintln!("  steerbox dev inspect-empty-sum {empty_sum_args} <verification-key> <build_intent_sha256>");
         eprintln!("  steerbox dev inspect-empty-sum-pair <config.json> <publication-key> <absolute-workspace> <baseline-key> <candidate-key> <candidate-build-intent-sha256> (read-only)");
     }
     eprintln!("  steerbox dev markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <path> <expected> <replacement> <auto|ask|approved>");
@@ -1947,6 +1971,54 @@ impl CredentialResolver for CliCredentialResolver {
         match self {
             Self::Unconfigured => UnconfiguredCredentialResolver.resolve(auth_ref),
             Self::Environment => EnvironmentCredentialResolver.resolve(auth_ref),
+        }
+    }
+}
+
+#[cfg(test)]
+mod empty_sum_cli_tests {
+    use super::{empty_sum_args, EmptySumMode};
+
+    #[test]
+    fn leading_mode_preserves_key_and_remaining_arguments() {
+        for (flag, expected, key) in [
+            (None, EmptySumMode::Published, "publication"),
+            (Some("--baseline"), EmptySumMode::Baseline, "publication"),
+            (Some("--reproduce"), EmptySumMode::Reproduce, "task"),
+        ] {
+            let tail = ["config", key, "/workspace", "verify", "digest", "reject"];
+            let args = flag.into_iter().chain(tail).map(String::from);
+            let (mode, rest) = empty_sum_args(args, "invalid").unwrap();
+            assert_eq!(mode, expected);
+            assert_eq!(rest.as_slice(), tail);
+        }
+    }
+
+    #[test]
+    fn rejects_mixed_repeated_and_misplaced_modes() {
+        for flag in ["--baseline", "--reproduce"] {
+            for first in ["--baseline", "--reproduce", "config"] {
+                let args = [first, flag, "key", "/workspace"]
+                    .into_iter()
+                    .map(String::from);
+                assert_eq!(empty_sum_args(args, "invalid").unwrap_err(), "invalid");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pair_rejects_both_modes() {
+        let pair = ["config", "pub", "/workspace", "before", "after", "digest"];
+        let parse =
+            |args: [&str; 6]| super::empty_sum_pair_args(args.into_iter().map(String::from));
+        assert_eq!(parse(pair).unwrap(), pair);
+        for flag in ["--baseline", "--reproduce"] {
+            for index in 0..pair.len() {
+                let mut args = pair;
+                args[index] = flag;
+                assert!(parse(args).is_none());
+            }
         }
     }
 }

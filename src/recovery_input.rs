@@ -51,6 +51,20 @@ pub(crate) fn read_memory_events(
     reconcile::decode_events(&reconcile::lines(&bytes)?)
 }
 
+pub(crate) fn read_pinned_approvals(
+    file: &mut std::fs::File,
+) -> Result<
+    (
+        usize,
+        std::collections::BTreeMap<String, crate::approval_contract::ApprovalRecord>,
+    ),
+    RecoveryInputError,
+> {
+    let bytes = io::read_pinned(file, AUDIT_CAP)?;
+    let lines = reconcile::lines(&bytes)?;
+    Ok((lines.len(), reconcile::decode_approvals(&lines)?))
+}
+
 pub(crate) fn read_memory_records<T: serde::de::DeserializeOwned + Serialize>(
     file: &mut std::fs::File,
 ) -> Result<Vec<T>, RecoveryInputError> {

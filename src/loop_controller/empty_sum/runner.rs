@@ -1,7 +1,7 @@
-//! One exclusive build directory per published intent. A partial directory is
+//! One exclusive build directory per intent. A partial directory is
 //! reconciliation evidence, never permission to resume or start another build.
 use super::{
-    build_request, compiler, digest, with_intent, ArtifactPolicy, Mode, ORIGINAL_BYTES, TARGET,
+    build_request, compiler, digest, with_mode_intent, ArtifactPolicy, Mode, ORIGINAL_BYTES, TARGET,
 };
 use crate::approval_contract::{
     consume_fixed_build, live_fixed_build, ApprovalStatus, FIXED_BUILD_TOOL,
@@ -43,21 +43,50 @@ fn finalize_build_with_io(
     dir: &Path,
     stage: &fs::Metadata,
     evidence: &Value,
+    save_record: impl FnMut(&Path, &str, &Value) -> Option<()>,
+    sync_removed: impl FnOnce(&AuditParent) -> std::io::Result<()>,
+) -> Option<()> {
+    finalize_receipt_with_io(
+        dir,
+        stage,
+        "built.json",
+        evidence,
+        save_record,
+        sync_removed,
+    )
+}
+
+pub(super) fn finalize_test(dir: &Path, stage: &fs::Metadata, evidence: &Value) -> Option<()> {
+    finalize_receipt_with_io(
+        dir,
+        stage,
+        "tested.json",
+        evidence,
+        save,
+        AuditParent::sync_directory,
+    )
+}
+
+fn finalize_receipt_with_io(
+    dir: &Path,
+    stage: &fs::Metadata,
+    name: &str,
+    evidence: &Value,
     mut save_record: impl FnMut(&Path, &str, &Value) -> Option<()>,
     sync_removed: impl FnOnce(&AuditParent) -> std::io::Result<()>,
 ) -> Option<()> {
     same_directory(dir, stage)?;
     let pending = AuditParent::open(&dir.join(FINALIZATION_PENDING), false).ok()??;
     same_directory(dir, &pending.directory_metadata().ok()?)?;
-    // A complete built.json left by an unconfirmed save must remain fenced.
+    // A complete receipt left by an unconfirmed save must remain fenced.
     let mut marker = evidence.clone();
     marker["status"] = json!("finalization_pending");
     save_record(dir, FINALIZATION_PENDING, &marker)?;
     same_directory(dir, stage)?;
-    save_record(dir, "built.json", evidence)?;
+    save_record(dir, name, evidence)?;
     same_directory(dir, stage)?;
     pending.remove_file().ok()?;
-    // If this sync fails, built.json is already durable. Live absence is safe;
+    // If this sync fails, the receipt is already durable. Live absence is safe;
     // a crash that restores the pending entry makes test verification reject.
     sync_removed(&pending).ok()?;
     same_directory(dir, stage)
@@ -125,6 +154,16 @@ pub fn baseline_build(
     )
 }
 
+pub fn reproduce_build(
+    config: &Path,
+    task: &str,
+    workspace: &Path,
+    key: &str,
+    expected: &str,
+) -> Option<Value> {
+    build_for_mode(config, task, workspace, key, expected, Mode::Reproduce)
+}
+
 fn build_for_mode(
     config: &Path,
     publication_key: &str,
@@ -136,12 +175,13 @@ fn build_for_mode(
     if publication_key == verification_key {
         return None;
     }
-    let (dir, mut evidence, version, artifact_policy, store, stage) = with_intent(
+    let (dir, mut evidence, version, artifact_policy, store, stage) = with_mode_intent(
         config,
         publication_key,
         workspace,
+        mode,
+        None,
         |intent, ledger, sources| {
-            let intent = intent.for_mode(mode)?;
             let request = build_request(&intent, verification_key, expected)?;
             live_fixed_build(ledger.records, &request).ok()?;
             // Also catch an orphaned consumption if the build directory was lost.
@@ -217,7 +257,7 @@ fn build_for_mode(
     same_directory(dir.parent()?, &store)?;
     same_directory(&dir, &stage)?;
     let result = match (mode, artifact_policy) {
-        (Mode::Baseline, _) => compiler::compile_baseline(&dir, &version),
+        (Mode::Baseline | Mode::Reproduce, _) => compiler::compile_baseline(&dir, &version),
         (Mode::Published, ArtifactPolicy::Calibrated) => compiler::compile(&dir, &version),
         (Mode::Published, ArtifactPolicy::LocalBuildReceipt) => {
             compiler::compile_candidate(&dir, &version)
@@ -377,6 +417,40 @@ mod tests {
             assert!(!dir.join("built.json").exists());
         } else {
             assert_eq!(calls, [FINALIZATION_PENDING, "built.json"]);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_test_receipt_is_not_reproduction_evidence() {
+        for failure in [
+            SaveFailure::Write,
+            SaveFailure::FileSync,
+            SaveFailure::DirectorySync,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().canonicalize().unwrap().join("test");
+            create_private(&dir).unwrap();
+            let stage = fs::symlink_metadata(&dir).unwrap();
+            let receipt = json!({"status":"tested","test_exit":101});
+            let result = finalize_receipt_with_io(
+                &dir,
+                &stage,
+                "tested.json",
+                &receipt,
+                |dir, name, record| match name {
+                    "tested.json" => interrupted_save(dir, name, record, failure),
+                    FINALIZATION_PENDING => save(dir, name, record),
+                    _ => panic!("unexpected receipt"),
+                },
+                |_| panic!("unconfirmed test must retain the marker"),
+            );
+            assert_eq!(result, None);
+            assert_eq!(
+                fs::read(dir.join("tested.json")).unwrap(),
+                serde_json::to_vec(&receipt).unwrap()
+            );
+            assert_eq!(finalization_complete(&dir), None);
+            assert!(finalize_test(&dir, &stage, &receipt).is_none());
         }
     }
 

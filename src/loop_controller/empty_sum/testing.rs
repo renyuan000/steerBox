@@ -1,8 +1,8 @@
 //! Verify the completed build and authorize exactly one isolated test suite.
 use super::runner::{create_private, finalization_complete, same_directory, save};
 use super::{
-    build_request, compiler, digest, test_executor, with_intent, ArtifactPolicy, BuildIntent, Mode,
-    PinnedApprovalLedger, COMMENT, FIXED,
+    build_request, compiler, digest, test_executor, with_intent, with_mode_intent, ArtifactPolicy,
+    BuildIntent, Mode, PinnedApprovalLedger, COMMENT, FIXED,
 };
 use crate::approval_contract::{
     consume_fixed_test, live_fixed_test, record_fixed_test, ApprovalDecision, ApprovalRequest,
@@ -17,7 +17,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 mod inspection;
-pub use inspection::{baseline_inspect, inspect, inspect_pair};
+pub use inspection::{baseline_inspect, inspect, inspect_pair, reproduce_inspect};
 
 pub enum TestAction {
     Preflight,
@@ -195,7 +195,7 @@ fn verified_build(
             return None;
         }
     }
-    // The re-derived publication, never a receipt field, selects this policy.
+    // The re-derived build intent, never a receipt field, selects this policy.
     let [checks, probe] = match build.artifact_policy {
         ArtifactPolicy::Calibrated => calibrated(version)?,
         ArtifactPolicy::LocalBuildReceipt => [
@@ -234,6 +234,10 @@ fn verified_build(
     if build.mode == Mode::Baseline {
         intent["schema"] = json!("empty-sum-v1:baseline-test:1");
         intent["publication_task_run_id"] = build.metadata["task_run_id"].clone();
+        intent["source_sha256"] = json!(version);
+    } else if build.mode == Mode::Reproduce {
+        intent["schema"] = json!("empty-sum-v1:reproduce-test:1");
+        intent["reproduction_key"] = build.metadata["reproduction_key"].clone();
         intent["source_sha256"] = json!(version);
     }
     let sha256 = digest(&serde_json::to_vec(&intent).ok()?);
@@ -337,6 +341,10 @@ fn test_request(build: &BuildIntent, key: &str, expected: &str) -> Option<Approv
             "empty-sum-baseline-test-v1",
             "Run the original empty-sum baseline tests and numerical probe in isolation",
         ),
+        Mode::Reproduce => (
+            "empty-sum-reproduce-test-v1",
+            "Test the unmodified empty-sum workspace and numerical probe in isolation",
+        ),
     };
     ApprovalRequest::at(
         format!("{session}:test:approval"),
@@ -391,6 +399,25 @@ pub fn baseline_test_stage(
     )
 }
 
+pub fn reproduce_test_stage(
+    config: &Path,
+    task: &str,
+    workspace: &Path,
+    key: &str,
+    expected: &str,
+    action: TestAction,
+) -> Option<Value> {
+    test_for(
+        config,
+        task,
+        workspace,
+        key,
+        expected,
+        action,
+        Mode::Reproduce,
+    )
+}
+
 fn test_for(
     config: &Path,
     publication_key: &str,
@@ -403,51 +430,57 @@ fn test_for(
     if key == publication_key {
         return None;
     }
-    let outcome = with_intent(config, publication_key, workspace, |build, ledger, _| {
-        let build = build.for_mode(mode)?;
-        let verified = verify(&build, &ledger, key)?;
-        if matches!(action, TestAction::Preflight) {
-            return (expected == build.sha256).then(|| {
-                Outcome::Report(json!({
-                    "status":"ready_for_test_approval","tests_run":false,
-                    "test_intent":verified.intent,"test_intent_sha256":verified.sha256,
-                }))
-            });
-        }
-        if expected != verified.sha256 {
-            return None;
-        }
-        let request = test_request(&build, key, expected)?;
-        let decision = match action {
-            TestAction::Request => None,
-            TestAction::Decide(decision) => Some(decision),
-            TestAction::Run => {
-                return Some(Outcome::Execute(Box::new(prepare(
-                    verified, ledger, &request,
-                )?)))
+    let outcome = with_mode_intent(
+        config,
+        publication_key,
+        workspace,
+        mode,
+        None,
+        |build, ledger, _| {
+            let verified = verify(&build, &ledger, key)?;
+            if matches!(action, TestAction::Preflight) {
+                return (expected == build.sha256).then(|| {
+                    Outcome::Report(json!({
+                        "status":"ready_for_test_approval","tests_run":false,
+                        "test_intent":verified.intent,"test_intent_sha256":verified.sha256,
+                    }))
+                });
             }
-            TestAction::Preflight => return None,
-        };
-        let record = record_fixed_test(
-            ledger.parent,
-            ledger.metadata,
-            ledger.raw_lines,
-            ledger.records,
-            request,
-            decision,
-        )
-        .ok()?;
-        Some(Outcome::Report(json!({
-            "status": record.status, "scope":record.scope, "test_intent_sha256":expected,
-            "approval_request_id":record.request.request_id, "expires_at":record.request.expires_at,
-            "tests_run":false,
-        })))
-    })?;
+            if expected != verified.sha256 {
+                return None;
+            }
+            let request = test_request(&build, key, expected)?;
+            let decision = match action {
+                TestAction::Request => None,
+                TestAction::Decide(decision) => Some(decision),
+                TestAction::Run => {
+                    return Some(Outcome::Execute(Box::new(prepare(
+                        verified, ledger, &request,
+                    )?)))
+                }
+                TestAction::Preflight => return None,
+            };
+            let record = record_fixed_test(
+                ledger.parent,
+                ledger.metadata,
+                ledger.raw_lines,
+                ledger.records,
+                request,
+                decision,
+            )
+            .ok()?;
+            Some(Outcome::Report(json!({
+                "status": record.status, "scope":record.scope, "test_intent_sha256":expected,
+                "approval_request_id":record.request.request_id, "expires_at":record.request.expires_at,
+                "tests_run":false,
+            })))
+        },
+    )?;
     match outcome {
         Outcome::Report(report) => Some(report),
         Outcome::Execute(exec) => match mode {
             Mode::Published => finish(*exec),
-            Mode::Baseline => finish_for(*exec, Mode::Baseline),
+            Mode::Baseline | Mode::Reproduce => finish_for(*exec, mode),
         },
     }
 }
@@ -456,6 +489,7 @@ fn incomplete_reason(mode: Mode, passed: bool) -> Option<&'static str> {
     match (mode, passed) {
         (_, false) => Some("functional_test_failed"),
         (Mode::Baseline, true) => Some("baseline_expected_failure_not_observed"),
+        (Mode::Reproduce, true) => Some("original_expected_failure_not_observed"),
         (Mode::Published, true) => None,
     }
 }
@@ -499,9 +533,10 @@ fn finish_for(exec: Execution, mode: Mode) -> Option<Value> {
     }
     evidence["test_exit"] = result["test_exit"].clone();
     evidence["result"] = result;
-    save(&dir, "tested.json", &evidence)?;
+    super::runner::finalize_test(&dir, &stage, &evidence)?;
     // Preserve the observed verdict even when the baseline did not reproduce the defect.
-    if mode == Mode::Baseline && (evidence["verdict"] != "failed" || evidence["test_exit"] != 101) {
+    if mode != Mode::Published && (evidence["verdict"] != "failed" || evidence["test_exit"] != 101)
+    {
         return None;
     }
     Some(evidence)

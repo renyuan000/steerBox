@@ -98,7 +98,7 @@ fn workspace_identity(_: &Path) -> Result<String, ApplyError> {
     Err(ApplyError::Invalid)
 }
 
-fn identity(config: &RuntimeConfig, workspace: &Path) -> Result<String, ApplyError> {
+pub(super) fn identity(config: &RuntimeConfig, workspace: &Path) -> Result<String, ApplyError> {
     let runtime = &config.data_root;
     if workspace.starts_with(runtime)
         || runtime.starts_with(workspace)
@@ -366,6 +366,112 @@ pub(super) struct PinnedApprovalLedger<'a> {
     pub(super) metadata: &'a std::fs::Metadata,
     pub(super) raw_lines: usize,
     pub(super) records: &'a BTreeMap<String, crate::approval_contract::ApprovalRecord>,
+}
+
+/// Keep the event lock through the caller's input checks. Restoring the
+/// original bytes or choosing a different run key cannot undo a publication.
+pub(super) fn original_history(
+    config: &RuntimeConfig,
+    root: &str,
+    target: &str,
+) -> Option<(std::fs::File, std::fs::Metadata, Vec<EventEnvelope>)> {
+    let mut file = crate::audit_store::AuditParent::open(&config.events_path(), false)
+        .ok()??
+        .open_read()
+        .ok()??;
+    file.try_lock().ok()?;
+    let metadata = file.metadata().ok()?;
+    let events = crate::recovery_input::read_memory_events(&mut file).ok()?;
+    for event in &events {
+        match event.event_type.as_str() {
+            "source_patch_authorized" | "source_patch_started" | "source_bytes_verified" => {}
+            "file_change_recorded" if event.payload["tool_id"] == TOOL => {}
+            _ => continue,
+        }
+        let workspace = event.payload["workspace_root_hash"].as_str()?;
+        let path = event.payload["path"].as_str()?;
+        let digest = workspace.strip_prefix("sha256:")?;
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || path.is_empty()
+            || (workspace == root && path == target)
+        {
+            return None;
+        }
+    }
+    Some((file, metadata, events))
+}
+
+/// A reproduction has no publication yet. Only a new operator request may
+/// initialize the approval files; decisions and inspection must find both.
+pub(super) fn with_original_inputs<T, I>(
+    config: &RuntimeConfig,
+    workspace: &Path,
+    root: &str,
+    target: &str,
+    request: bool,
+    check_inputs: impl FnOnce() -> Option<I>,
+    finish: impl FnOnce(PinnedApprovalLedger<'_>, I) -> Option<T>,
+) -> Option<T> {
+    use crate::audit_store::AuditParent;
+    use crate::recovery_input::read_pinned_approvals;
+    let path = config.events_path();
+    let open = |p: &Path| AuditParent::open(p, false).ok()??.open_read().ok()?;
+    let (_lock, event_metadata, events) = original_history(config, root, target)?;
+    let inputs = check_inputs()?;
+    let approvals = config.approvals_path();
+    let parent = AuditParent::open(&approvals, false).ok()??;
+    let mut lock_path = approvals.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = Path::new(&lock_path);
+    let sidecar = parent.sibling(lock_path.file_name()?).ok()?;
+    let (lock, initialize) = match sidecar.open_read().ok()? {
+        Some(lock) => (lock, false),
+        None if request && parent.open_read().ok()?.is_none() => {
+            (sidecar.open_create_new().ok()?, true)
+        }
+        None => return None,
+    };
+    lock.try_lock().ok()?;
+    let lock_meta = lock.metadata().ok()?;
+    let mut data = match parent.open_read().ok()? {
+        Some(data) => data,
+        None if initialize => {
+            parent.open_create_new().ok()?.sync_data().ok()?;
+            parent.sync_directory().ok()?;
+            parent.open_read().ok()??
+        }
+        None => return None,
+    };
+    let metadata = data.metadata().ok()?;
+    let (raw_lines, records) = read_pinned_approvals(&mut data).ok()?;
+    for (p, pinned) in [
+        (&path as &Path, &event_metadata),
+        (&approvals, &metadata),
+        (lock_path, &lock_meta),
+    ] {
+        if crate::recovery_inspector::metadata_changed(pinned, &open(p)?.metadata().ok()?) {
+            return None;
+        }
+    }
+    if identity(config, workspace).ok()? != root {
+        return None;
+    }
+    finish(
+        PinnedApprovalLedger {
+            event_path: &path,
+            event_metadata: &event_metadata,
+            events: &events,
+            runtime: &config.data_root,
+            parent: &parent,
+            metadata: &metadata,
+            raw_lines,
+            records: &records,
+        },
+        inputs,
+    )
 }
 
 /// Bind history to the observed bytes, then finish under the same store locks.

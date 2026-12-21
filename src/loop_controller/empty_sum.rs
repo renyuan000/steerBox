@@ -17,13 +17,14 @@ mod test_executor;
 mod testing;
 use chrono::Utc;
 #[cfg(target_os = "linux")]
-pub use runner::{baseline_build, build};
+pub use runner::{baseline_build, build, reproduce_build};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 #[cfg(target_os = "linux")]
 pub use testing::{
-    baseline_inspect, baseline_test_stage, inspect, inspect_pair, test_stage, TestAction,
+    baseline_inspect, baseline_test_stage, inspect, inspect_pair, reproduce_inspect,
+    reproduce_test_stage, test_stage, TestAction,
 };
 
 const TARGET: &str = "src/totals.rs";
@@ -59,6 +60,7 @@ impl ArtifactPolicy {
 enum Mode {
     Published,
     Baseline,
+    Reproduce,
 }
 
 #[derive(Clone)]
@@ -74,7 +76,7 @@ impl BuildIntent {
     // A post-publication counterfactual, not a new publication or evidence
     // that the model observed a failure before proposing its change.
     fn for_mode(mut self, mode: Mode) -> Option<Self> {
-        if self.mode != Mode::Published {
+        if self.mode != Mode::Published || mode == Mode::Reproduce {
             return None;
         }
         if mode == Mode::Baseline {
@@ -98,7 +100,7 @@ impl BuildIntent {
     fn source_sha256(&self) -> Option<&str> {
         match self.mode {
             Mode::Published => self.metadata["after_sha256"].as_str(),
-            Mode::Baseline => Some(ORIGINAL),
+            Mode::Baseline | Mode::Reproduce => Some(ORIGINAL),
         }
     }
 }
@@ -107,16 +109,87 @@ fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
+fn fixed_inputs() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("src/lib.rs".to_owned(), INTERFACE.to_owned()),
+        ("checks.rs".to_owned(), CHECKS.to_owned()),
+    ])
+}
+
+fn reproduction(
+    path: &Path,
+    key: &str,
+    workspace: &Path,
+) -> Option<(crate::runtime_config::RuntimeConfig, String, BuildIntent)> {
+    use crate::workspace_read::{
+        read_single_link_regular_bounded, MAX_WORKSPACE_VERIFICATION_BYTES,
+    };
+    if !valid_key(key) || digest(ORIGINAL_BYTES) != ORIGINAL {
+        return None;
+    }
+    let bytes = read_single_link_regular_bounded(path, MAX_WORKSPACE_VERIFICATION_BYTES).ok()?;
+    let config =
+        crate::runtime_config::RuntimeConfig::from_json_str(std::str::from_utf8(&bytes).ok()?)
+            .ok()?;
+    let root = super::source_patch::identity(&config, workspace).ok()?;
+    let metadata = json!({
+        "schema": "empty-sum-v1:reproduce:1",
+        "project_id": config.project_ref, "reproduction_key": key, "workspace_root_hash": root,
+        "path": TARGET, "source_sha256": ORIGINAL, "fixed_inputs": fixed_inputs(), "recipe": recipe(),
+    });
+    let intent = BuildIntent {
+        sha256: digest(&serde_json::to_vec(&metadata).ok()?),
+        metadata,
+        project_id: config.project_ref.clone(),
+        artifact_policy: ArtifactPolicy::LocalBuildReceipt,
+        mode: Mode::Reproduce,
+    };
+    Some((config, root, intent))
+}
+
+fn with_mode_intent<T>(
+    config: &Path,
+    key: &str,
+    workspace: &Path,
+    mode: Mode,
+    new_request: Option<&str>,
+    finish: impl FnOnce(BuildIntent, PinnedApprovalLedger<'_>, BTreeMap<String, String>) -> Option<T>,
+) -> Option<T> {
+    if mode == Mode::Reproduce {
+        let (config, root, intent) = reproduction(config, key, workspace)?;
+        if new_request.is_some_and(|expected| expected != intent.sha256) {
+            return None;
+        }
+        return super::source_patch::with_original_inputs(
+            &config,
+            workspace,
+            &root,
+            TARGET,
+            new_request.is_some(),
+            || {
+                read_verified_published_files(
+                    workspace,
+                    TARGET,
+                    ORIGINAL,
+                    Some(&fixed_inputs()),
+                    &root,
+                )
+            },
+            |ledger, inputs| finish(intent, ledger, inputs),
+        );
+    }
+    with_intent(config, key, workspace, |intent, ledger, inputs| {
+        finish(intent.for_mode(mode)?, ledger, inputs)
+    })
+}
+
 fn with_intent<T>(
     config: &Path,
     key: &str,
     workspace: &Path,
     finish: impl FnOnce(BuildIntent, PinnedApprovalLedger<'_>, BTreeMap<String, String>) -> Option<T>,
 ) -> Option<T> {
-    let inputs = BTreeMap::from([
-        ("src/lib.rs".to_owned(), INTERFACE.to_owned()),
-        ("checks.rs".to_owned(), CHECKS.to_owned()),
-    ]);
+    let inputs = fixed_inputs();
     // Proposals cover src/ only. The fixed checks.rs remains a local build input.
     let manifest = BTreeMap::from([
         ("src/lib.rs".to_owned(), INTERFACE.to_owned()),
@@ -154,14 +227,10 @@ fn with_intent<T>(
     None
 }
 
-fn build_intent(
-    parent: VerifiedSourcePublication,
-    inputs: &BTreeMap<String, String>,
-) -> Option<BuildIntent> {
-    let artifact_policy = ArtifactPolicy::for_publication(&parent)?;
+fn recipe() -> Value {
     // Bind the exact offline recipe (including build limits and expected tools)
     // and its independent drivers. No script or workspace program is invoked.
-    let recipe = json!({
+    json!({
         "calibration": digest(include_bytes!("../../scripts/verify_empty_sum.sh")),
         "probe": digest(include_bytes!("../../scripts/empty_sum_probe.rs")),
         "oracle": digest(include_bytes!("../../scripts/check_empty_sum_oracle.sh")),
@@ -169,7 +238,14 @@ fn build_intent(
         "publication": digest(include_bytes!("../../scripts/check_empty_sum_publication.sh")),
         "compiler": digest(include_bytes!("empty_sum/compiler.rs")),
         "runner": digest(include_bytes!("empty_sum/runner.rs")),
-    });
+    })
+}
+
+fn build_intent(
+    parent: VerifiedSourcePublication,
+    inputs: &BTreeMap<String, String>,
+) -> Option<BuildIntent> {
+    let artifact_policy = ArtifactPolicy::for_publication(&parent)?;
     let mut metadata = json!({
         "schema": "empty-sum-v1:build:2",
         "project_id": parent.project_id,
@@ -180,7 +256,7 @@ fn build_intent(
         "verification_sequence": parent.verification_sequence,
         "workspace_root_hash": parent.workspace_root_hash,
         "path": TARGET, "before_sha256": ORIGINAL, "after_sha256": parent.after_sha256,
-        "fixed_inputs": inputs, "recipe": recipe,
+        "fixed_inputs": inputs, "recipe": recipe(),
     });
     if let Some(source) = parent.proposal_source {
         metadata["schema"] = json!("empty-sum-v1:build:3");
@@ -209,6 +285,25 @@ pub fn preflight(config: &Path, key: &str, workspace: &Path) -> Option<Value> {
 
 pub fn baseline_preflight(config: &Path, key: &str, workspace: &Path) -> Option<Value> {
     preflight_for(config, key, workspace, Mode::Baseline)
+}
+
+/// Inspect the actual original workspace, without requiring or inventing a publication.
+pub fn reproduce_preflight(config: &Path, key: &str, workspace: &Path) -> Option<Value> {
+    let (config, root, intent) = reproduction(config, key, workspace)?;
+    let (_lock, metadata, _) = super::source_patch::original_history(&config, &root, TARGET)?;
+    read_verified_published_files(workspace, TARGET, ORIGINAL, Some(&fixed_inputs()), &root)?;
+    let current = crate::audit_store::AuditParent::open(&config.events_path(), false)
+        .ok()??
+        .open_read()
+        .ok()??;
+    if crate::recovery_inspector::metadata_changed(&metadata, &current.metadata().ok()?) {
+        return None;
+    }
+    Some(json!({
+        "status": "ready_for_approval", "build_authorized": false, "tests_authorized": false,
+        "build_run": false, "tests_run": false, "isolation": "not_checked",
+        "build_intent_sha256": intent.sha256, "build_intent": intent.metadata,
+    }))
 }
 
 fn preflight_for(config: &Path, key: &str, workspace: &Path, mode: Mode) -> Option<Value> {
@@ -243,6 +338,10 @@ fn build_request(
         Mode::Baseline => (
             "empty-sum-baseline-build-v1",
             "Compile the original empty-sum baseline in isolation",
+        ),
+        Mode::Reproduce => (
+            "empty-sum-reproduce-build-v1",
+            "Compile the unmodified empty-sum workspace in isolation",
         ),
     };
     ApprovalRequest::at(
@@ -299,6 +398,25 @@ pub fn baseline_build_approval(
     )
 }
 
+pub fn reproduce_build_approval(
+    config: &Path,
+    task: &str,
+    workspace: &Path,
+    key: &str,
+    expected: &str,
+    decision: Option<ApprovalDecision>,
+) -> Option<Value> {
+    build_approval_for(
+        config,
+        task,
+        workspace,
+        key,
+        expected,
+        decision,
+        Mode::Reproduce,
+    )
+}
+
 fn build_approval_for(
     config: &Path,
     publication_key: &str,
@@ -311,26 +429,32 @@ fn build_approval_for(
     if !valid_key(verification_key) || verification_key == publication_key {
         return None;
     }
-    with_intent(config, publication_key, workspace, |intent, ledger, _| {
-        let intent = intent.for_mode(mode)?;
-        let request = build_request(&intent, verification_key, expected)?;
-        let record = record_fixed_build(
-            ledger.parent,
-            ledger.metadata,
-            ledger.raw_lines,
-            ledger.records,
-            request,
-            decision,
-        )
-        .ok()?;
-        Some(json!({
-            "status": record.status, "scope": record.scope,
-            "approval_request_id": record.request.request_id,
-            "expires_at": record.request.expires_at,
-            "build_intent_sha256": expected,
-            "build_run": false, "tests_authorized": false, "tests_run": false,
-        }))
-    })
+    with_mode_intent(
+        config,
+        publication_key,
+        workspace,
+        mode,
+        decision.is_none().then_some(expected),
+        |intent, ledger, _| {
+            let request = build_request(&intent, verification_key, expected)?;
+            let record = record_fixed_build(
+                ledger.parent,
+                ledger.metadata,
+                ledger.raw_lines,
+                ledger.records,
+                request,
+                decision,
+            )
+            .ok()?;
+            Some(json!({
+                "status": record.status, "scope": record.scope,
+                "approval_request_id": record.request.request_id,
+                "expires_at": record.request.expires_at,
+                "build_intent_sha256": expected,
+                "build_run": false, "tests_authorized": false, "tests_run": false,
+            }))
+        },
+    )
 }
 
 #[cfg(all(test, unix))]

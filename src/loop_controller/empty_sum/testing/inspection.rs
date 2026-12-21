@@ -5,6 +5,7 @@ use super::*;
 struct Inspection {
     receipt_sha256: String,
     reason: Option<&'static str>,
+    test_exit: Option<i32>,
     tested: Option<ProductRun>,
 }
 
@@ -43,6 +44,16 @@ pub fn baseline_inspect(
     )
 }
 
+pub fn reproduce_inspect(
+    config: &Path,
+    task: &str,
+    workspace: &Path,
+    key: &str,
+    expected: &str,
+) -> Option<Value> {
+    inspect_for(config, task, workspace, key, expected, Mode::Reproduce)
+}
+
 fn inspect_for(
     config: &Path,
     publication_key: &str,
@@ -54,16 +65,30 @@ fn inspect_for(
     if publication_key == key || !super::super::valid_key(key) {
         return None;
     }
-    with_intent(
+    with_mode_intent(
         config,
         publication_key,
         workspace,
+        mode,
+        None,
         |build, ledger, sources| {
-            let build = build.for_mode(mode)?;
             if build.sha256 != expected {
                 return None;
             }
             let result = inspect_run(&build, &ledger, key, sources.get(super::super::TARGET)?)?;
+            if mode == Mode::Reproduce {
+                let reproduced = result.test_exit == Some(101)
+                    && result.reason == Some("functional_test_failed");
+                return Some(json!({
+                    "schema":"empty-sum-v1:reproduction-inspection:1",
+                    "reproduction_key":build.metadata["reproduction_key"],
+                    "build_intent_sha256":build.sha256,
+                    "receipt_sha256":result.receipt_sha256,
+                    "status":"incomplete", "incomplete_reason":result.reason,
+                    "defect_reproduced":reproduced,
+                    "test_exit":result.test_exit,
+                }));
+            }
             Some(json!({
                 "schema":"empty-sum-v1:inspection:1",
                 "build_intent_sha256":build.sha256,
@@ -228,6 +253,7 @@ fn build_failure(
     (receipt == expected).then_some(Inspection {
         receipt_sha256,
         reason: Some(reason),
+        test_exit: None,
         tested: None,
     })
 }
@@ -240,6 +266,7 @@ fn test_result(
 ) -> Option<Inspection> {
     let dir = verified.dir.join("test");
     let root = private_dir(&dir)?;
+    finalization_complete(&dir)?;
     let request = test_request(build, key, &verified.sha256)?;
     if ledger.records.get(&request.request_id)?.request.created_at < verified.completed_at {
         return None;
@@ -299,12 +326,13 @@ fn test_result(
         expected["delivery_status"] = json!("incomplete");
         expected["incomplete_reason"] = json!(reason);
     }
+    finalization_complete(&dir)?;
     same_directory(&dir, &root)?;
     same_directory(&verified.dir, &verified.root)?;
     if receipt != expected {
         return None;
     }
-    let tested = if uncertain {
+    let tested = if uncertain || build.mode == Mode::Reproduce {
         None
     } else {
         Some(product_run(build, verified, &receipt, &receipt_sha256)?)
@@ -312,6 +340,11 @@ fn test_result(
     Some(Inspection {
         receipt_sha256,
         reason,
+        test_exit: if uncertain {
+            None
+        } else {
+            Some(receipt["test_exit"].as_i64()?.try_into().ok()?)
+        },
         tested,
     })
 }
