@@ -1725,6 +1725,7 @@ mod capacity_tests {
                 submit(config, "resume", CommandKind::Resume);
                 controller.progress_sink = Some(ProgressSinkHolder {
                     sink: Box::new(SubmitDuringDrain(config.clone())),
+                    action_started: false,
                 });
                 boundary(p, config, controller, stage).unwrap();
                 let inbox = UserCommandInbox::open(config.commands_path());

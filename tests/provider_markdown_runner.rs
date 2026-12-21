@@ -876,6 +876,321 @@ mod markdown_source {
 
     const RECORDED_LIMIT: Option<u64> = Some(100);
 
+    mod action_progress {
+        use super::*;
+        use std::rc::Rc;
+        use ProgressStatus::{Cancelled, Completed, Failed, Paused, Started};
+        use ProgressSubject::{Action, Tool};
+
+        struct Capture {
+            root: std::path::PathBuf,
+            updates: Rc<RefCell<Vec<(ProgressSubject, ProgressStatus)>>>,
+            interrupt: Option<CommandOnProgress>,
+        }
+
+        impl ProgressSink for Capture {
+            fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+                if event.subject == Action {
+                    assert_eq!(event.subject_id, "action-1");
+                    assert_eq!(event.summary, None);
+                    // Inspect the durable prefix at delivery, not the final history.
+                    let events = EventLog::read_existing(self.root.join("events.jsonl")).unwrap();
+                    let seen = |kind: &str| events.iter().any(|e| e.event_type == kind);
+                    assert!(seen("model_action_started"));
+                    assert_eq!(seen("model_action_verified"), event.status == Completed);
+                    if event.status == Started {
+                        assert!(!seen("task_run_tool_call_consumed"));
+                        assert!(tool_call_records(&self.root).is_empty());
+                    }
+                }
+                if matches!(event.subject, Action | Tool) {
+                    self.updates
+                        .borrow_mut()
+                        .push((event.subject, event.status));
+                }
+                if let Some(interrupt) = &mut self.interrupt {
+                    interrupt.report(event)?;
+                }
+                Ok(())
+            }
+        }
+
+        fn check(end: Option<ProgressStatus>, tools: u32) {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let updates = Rc::new(RefCell::new(Vec::new()));
+            let interrupt = match end {
+                Some(Cancelled) => Some(CommandKind::Cancel),
+                Some(Paused) => Some(CommandKind::Pause),
+                _ => None,
+            }
+            .map(|kind| CommandOnProgress {
+                inbox: UserCommandInbox::open(root.join("commands.jsonl")),
+                kind,
+                when: if tools == 0 {
+                    |e| e.subject == Action && e.status == Started
+                } else {
+                    |e| {
+                        e.subject == Tool
+                            && e.subject_id == "step-1:workspace_write"
+                            && e.status == Completed
+                    }
+                },
+            });
+            let replacement = if end == Some(Failed) {
+                "[missing](missing.md)\n"
+            } else {
+                "private replacement\n"
+            };
+            let (result, calls) = run_with_progress(
+                root,
+                replacement,
+                end.is_some(),
+                "README.md",
+                "complete_loop",
+                RECORDED_LIMIT,
+                Capture {
+                    root: root.to_owned(),
+                    updates: updates.clone(),
+                    interrupt,
+                },
+            );
+            let records = calls.read_all().unwrap();
+            assert_eq!(records.len(), 1);
+            assert!(calls.read_failures().unwrap().is_empty());
+            let events = EventLog::read_existing(root.join("events.jsonl")).unwrap();
+            let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+            assert_eq!(count("model_action_started"), usize::from(end.is_some()));
+            assert_eq!(
+                count("model_action_verified"),
+                usize::from(end == Some(Completed))
+            );
+            assert_eq!(count("task_run_tool_call_consumed"), tools as usize);
+            assert_eq!(records[0].tool_call_count, tools);
+            assert_eq!(tool_call_records(root).len(), 2 * tools as usize);
+            assert_eq!(
+                fs::read_to_string(root.join("README.md")).unwrap(),
+                if tools == 0 { "before\n" } else { replacement }
+            );
+
+            let mut expected = Vec::new();
+            if let Some(status) = end {
+                expected.push((Action, Started));
+                for _ in 0..tools {
+                    expected.extend([(Tool, Started), (Tool, Completed)]);
+                }
+                expected.push((Action, status));
+            }
+            match end {
+                Some(Completed | Failed) => {
+                    let broken = end == Some(Failed);
+                    if broken {
+                        assert!(matches!(
+                            result,
+                            Err(ProviderRunError::Controller(
+                                LoopControllerError::WorkspaceToolExecution(_)
+                            ))
+                        ));
+                    } else {
+                        assert_eq!(result.unwrap().loop_status, LoopStatus::Completed);
+                    }
+                    replay_markdown(root, &records, RECORDED_LIMIT, broken);
+                }
+                Some(Cancelled | Paused) | None => {
+                    let state = StateStore::rebuild(&events).unwrap();
+                    let task = state.task_run("task").unwrap();
+                    let (status, task_status, attempt_status) = match end {
+                        Some(Cancelled) => {
+                            assert!(matches!(result, Err(ProviderRunError::Cancelled)));
+                            (
+                                LoopStatus::Cancelled,
+                                TaskRunStatus::Cancelled,
+                                AttemptStatus::Cancelled,
+                            )
+                        }
+                        Some(Paused) => {
+                            assert!(matches!(
+                                result,
+                                Err(ProviderRunError::Controller(LoopControllerError::Paused))
+                            ));
+                            (
+                                LoopStatus::Paused,
+                                TaskRunStatus::Running,
+                                AttemptStatus::Running,
+                            )
+                        }
+                        None => {
+                            assert!(matches!(
+                                result,
+                                Err(ProviderRunError::Controller(
+                                    LoopControllerError::PolicyDenied { .. }
+                                ))
+                            ));
+                            (
+                                LoopStatus::Failed,
+                                TaskRunStatus::Failed,
+                                AttemptStatus::Failed,
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(state.loop_run("loop").unwrap().status, status);
+                    assert_eq!(task.status, task_status);
+                    assert_eq!(task.attempts.len(), 1);
+                    assert_eq!(task.attempts[0].status, attempt_status);
+                    assert_eq!(count("user_command_applied"), usize::from(end.is_some()));
+                    assert_eq!(count("tool_call_requested"), 0);
+                    assert_eq!(task.budget.steps_used, 1);
+                    assert_eq!(task.budget.model_calls_used, 1);
+                    assert_eq!(task.budget.tool_calls_used, tools);
+                    assert_eq!(task.budget.consecutive_verification_failures, 0);
+                    assert_eq!(records[0].verification_status, "not_run");
+                    let tokens = task.reported_token_budget().unwrap();
+                    assert_eq!(tokens.records().len(), 1);
+                    assert_eq!(
+                        tokens.records()[0].model_call_id(),
+                        records[0].model_call_id
+                    );
+                    assert_eq!(tokens.known_total_tokens(), 2);
+                    assert_eq!(tokens.blocked(), None);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(*updates.borrow(), expected);
+        }
+
+        #[test]
+        fn completed_only_after_verification() {
+            check(Some(Completed), 2);
+        }
+
+        #[test]
+        fn broken_link_fails_after_both_tools_complete() {
+            check(Some(Failed), 2);
+        }
+
+        #[test]
+        fn policy_denial_never_starts_an_action() {
+            check(None, 0);
+        }
+
+        #[test]
+        fn cancellation_on_action_start_prevents_the_first_tool() {
+            check(Some(Cancelled), 0);
+        }
+
+        #[test]
+        fn pause_on_action_start_prevents_the_first_tool() {
+            check(Some(Paused), 0);
+        }
+
+        #[test]
+        fn cancelled_after_write_before_verification() {
+            check(Some(Cancelled), 1);
+        }
+
+        #[test]
+        fn paused_after_write_before_verification() {
+            check(Some(Paused), 1);
+        }
+
+        #[test]
+        fn completed_flush_failure_preserves_passed_verification() {
+            struct FailFlush;
+            impl std::io::Write for FailFlush {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    Ok(bytes.len())
+                }
+
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Err(std::io::Error::other("private action flush failure"))
+                }
+            }
+
+            struct FailCompleted(Capture);
+            impl ProgressSink for FailCompleted {
+                fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+                    self.0.report(event.clone())?;
+                    if event.subject == Action && event.status == Completed {
+                        return StreamReporter::new(FailFlush).report(event);
+                    }
+                    Ok(())
+                }
+            }
+
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let updates = Rc::new(RefCell::new(Vec::new()));
+            let (result, calls) = run_with_progress(
+                root,
+                "after\n",
+                true,
+                "README.md",
+                "complete_loop",
+                RECORDED_LIMIT,
+                FailCompleted(Capture {
+                    root: root.to_owned(),
+                    updates: updates.clone(),
+                    interrupt: None,
+                }),
+            );
+            assert!(matches!(
+                result,
+                Err(ProviderRunError::Controller(LoopControllerError::ProgressReport(message)))
+                    if message == "private action flush failure"
+            ));
+            assert_eq!(
+                *updates.borrow(),
+                [
+                    (Action, Started),
+                    (Tool, Started),
+                    (Tool, Completed),
+                    (Tool, Started),
+                    (Tool, Completed),
+                    (Action, Completed),
+                ]
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("README.md")).unwrap(),
+                "after\n"
+            );
+            let records = calls.read_all().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].verification_status, "passed");
+            assert_eq!(records[0].tool_call_count, 2);
+            assert!(calls.read_failures().unwrap().is_empty());
+            let events = EventLog::read_existing(root.join("events.jsonl")).unwrap();
+            let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+            assert_eq!(count("model_action_verified"), 1);
+            assert_eq!(count("model_action_failed"), 0);
+            assert_eq!(count("task_run_verification_failure_consumed"), 0);
+            assert_eq!(count("task_run_model_settled"), 1);
+            assert_eq!(count("task_run_audit_blocked"), 1);
+            assert_eq!(count("loop_completed"), 0);
+            assert!(!serde_json::to_string(&events)
+                .unwrap()
+                .contains("private action flush failure"));
+            let state = StateStore::rebuild(&events).unwrap();
+            assert_eq!(state.loop_run("loop").unwrap().status, LoopStatus::Failed);
+            let task = state.task_run("task").unwrap();
+            assert_eq!(task.status, TaskRunStatus::Failed);
+            assert_eq!(task.verification_status, "passed");
+            assert_eq!(task.attempts.len(), 1);
+            assert_eq!(task.attempts[0].status, AttemptStatus::Failed);
+            assert_eq!(task.attempts[0].verification_status, "passed");
+            assert_eq!(task.budget.model_calls_used, 1);
+            assert_eq!(task.budget.tool_calls_used, 2);
+            assert_eq!(task.budget.consecutive_verification_failures, 0);
+            let tokens = task.reported_token_budget().unwrap();
+            assert_eq!(tokens.records().len(), 1);
+            assert_eq!(tokens.known_total_tokens(), 2);
+            assert_eq!(
+                tokens.blocked(),
+                Some(ReportedTokenBudgetError::AuditFailure)
+            );
+        }
+    }
+
     fn run_draft_switch(
         root: &Path,
         sink: impl ProgressSink + 'static,

@@ -10,8 +10,17 @@ cargo test --locked --offline -j 2 --test cli_stdout_contract --test cli_output_
   --test provider_foreground_runner --test readonly_provider_loop --test ui_responsiveness_test
 ```
 
-已验证五类主体七种状态的逐事件刷新、结构化流身份与显示脱敏隔离。生产动作仍通过工具和步骤报告，
-尚不据此关闭独立 Action 进度、全链路脱敏或宽屏真实预算投影验收。
+已验证五类主体七种状态的逐事件刷新、结构化流身份与显示脱敏隔离。
+2026-12-21 新增独立 Action 进度；离线复验：
+
+```bash
+cargo test --locked --offline -j 2 --test progress_lifecycle --test model_call_controller_audit --test provider_markdown_runner
+```
+
+上述三个目标在扩展矩阵中分别通过 9、125、50 项。只读和受控 Markdown 动作在开始事件落盘后、
+工具调用前报告；首个工具前暂停或取消计 0 次，工具完成后验证前暂停计 1 次。
+检查成功、断链、策略拒绝、暂停、取消、写入后中断和刷新故障；完成通知失败不把已通过的验证改为失败。
+进度输出脱敏不代表所有持久化和网络边界均已通过凭据验收。
 
 ## 离线质量矩阵
 
@@ -1438,7 +1447,7 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 | V12 Baseline Tool Recipes | 部分验证 | registry/recipe 边界已有；只读工具以 `tool_call_requested`、bounded workspace-edit 以 `model_action_started` 的 EventLog sequence 派生运行内 `tool_call_id`，同一请求生命周期复用同一 ID，mutation 与 verification identity 分离，同一 step 重复调用产生不同 ID；identity 字段非法或超长时在 policy/checkpoint/request 事件前 fail-closed；`tool_call_failed` 已记录该 ID、failure category 和最小 LessonCandidate；CLI 已通过 `tool-call page` 验证 metadata-only 分页、脱敏字段边界和 1024 limit 上限；Markdown link-check recipe 已注册并接入受控执行（`tests/tool_policy.rs`、`tests/tool_executor.rs`）；摘要绑定源码搜索新增单文件固定字符串执行路径及有界结果，provider 接入仅限独立源码提案入口并由 `tests/readonly_provider_loop.rs` 覆盖合成动作；不代表普通 provider allowlist、递归搜索或真实模型验收。shell 引用指南及示例回读见 V12，失败工具候选已覆盖只读生成，尚未验证晋升流程 |
 | V13 Model Routing | 已验证本地路由、冻结请求、non-stream adapter 与库审计接线切片 | `tests/model_registry.rs`、`tests/model_router.rs`、`tests/model_role_fixtures.rs`、`tests/loop_model_routing.rs`、`tests/model_call_controller_audit.rs`、`tests/model_call_store.rs`、`tests/model_contracts.rs`、`tests/resolved_prompt.rs`、provider/Anthropic 与 localhost HTTP transport 测试；覆盖 binding/approval fail-closed、wire body hash、成功 resolved 调用的 usage/finish_reason 与成功 store、resolved adapter-error 的独立 `ModelCallFailureRecord`/failure JSONL、未知 response facts 为 None、原始 provider error 不落 failure 日志及失败审计错误；routed fixture fallback 有新 Attempt/真实事件/总预算和失败终态。不覆盖所有失败入口、live provider、resolved-provider fallback 或跨进程恢复；fixture 数值不是实测能力/成本/性能，脱敏不是通用 DLP |
 | V13.1 Resolved failure evidence | 已验证安全投影切片 | 两协议 fake transport 验证决策失败的精确 wire hash、逐字段 usage（含完整/缺失/部分/零）与受控 finish reason；OpenAI actionless 和 Markdown 后置门禁保留证据、零工具/原文不变；transport/wire 失败无证据；恶意正文/identity/未知 finish reason 不入错误或持久日志；失败审计写入错误 fail-closed、旧幂等/冲突和 one-shot 限制不变。独立 focused 101项、全量62套/733项、严格 clippy、lib/bin build、fmt/diff 通过。不含 live provider、token/成本预算或自动升级 |
-| V18 StreamReporter | 已验证 CLI 接入切片 | `tests/stream_reporter.rs`、`tests/runtime_cli.rs`；支持 lifecycle/progress/disable/writer error/redaction，readonly/fixture 生命周期输出与事件和状态一致；ContinueObservation/RequestHuman 不伪报 loop completed；尚未接入 LoopController 内部工具/模型 streaming |
+| V18 StreamReporter | 已验证 CLI 生命周期与动作进度 | 见[进度布局验收](#cli-进度布局验收)；逐事件刷新，禁用、输出故障、显示脱敏及 Action 与 Tool 时序已覆盖；ContinueObservation/RequestHuman 不伪报 loop completed；不代表网络实时流式传输 |
 | V26 紧凑交互与路由边界 | 设计已冻结，代码验证待做 | `docs/AGENT_REFERENCE_ARCHITECTURE_REVIEW_2026_10_20.md`、`docs/SECURITY_MODEL_DISCUSSION.md`；待验证短状态/详情分离、窄宽终端格式、endpoint/auth_ref 不进模型输入、低风险路由不重复询问及性能档位有限升级 |
 | V27 主动自适应路由 | 已验证 opt-in 单次升档、已报告token库门禁及配置/runner接线切片，完整运行链未完成 | `tests/config_provider_binding.rs`、`tests/model_call_controller_audit.rs`：默认关闭、显式同边界 factory、wire low→medium、相邻单次升档、新 Attempt/Route/PromptPack/Call、父证据和次数预算继承、两轮宿主质量验收、RequestHuman 不完成、安全/解析/动作错误不重调、预算与审计故障后不再发送、事件查询。`tests/reported_token_budget.rs`及`tests/reported_token_controller_boundary.rs`验证Option用量、checked累计/冲突/未知阻断、重复ID、store/progress修复后跨入口阻断、内存TaskRun恢复及实际child累计。`tests/reported_token_runner_config.rs`及两份provider runner测试验证缺省/null/0、类型拒绝不回显、prepare冻结、四路径零发送、两HTTP零resolver和正额度私有快照。`tests/provider_foreground_upgrade.rs`验证独立`prepare_upgrade()`纯观察入口、双重opt-in、可信宿主evaluator、实际两调wire/身份链、配置快照、同一transport及共享次数/token账本、失败和审计门禁；一次升档上限不是多次cooldown。CLI自动升档、统一采集、预留式硬上限、金额约束、跨进程恢复及live验收仍待完成 |
 | V19 Execution History Query | 已验证最小只读切片 | `tests/execution_query.rs`、`tests/runtime_cli.rs`；EventLog 事实源、StateStore 当前状态投影、metadata-only `execution list/show/page` 和 detached snapshot 分页；覆盖非法参数、空页、越界和未知 loop；底层仍依赖 `read_all()`，live worker/control plane 未实现 |

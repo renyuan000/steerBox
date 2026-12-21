@@ -264,6 +264,7 @@ impl LoopControllerError {
 
 struct ProgressSinkHolder {
     sink: Box<dyn ProgressSink>,
+    action_started: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1387,6 +1388,7 @@ impl ReadOnlyLoopController {
     pub fn with_progress_sink<S: ProgressSink + 'static>(mut self, sink: S) -> Self {
         self.progress_sink = Some(ProgressSinkHolder {
             sink: Box::new(sink),
+            action_started: false,
         });
         self
     }
@@ -3051,7 +3053,8 @@ impl ReadOnlyLoopController {
         ) {
             self.block_reported_token_budget_for_audit();
         }
-        result
+        // Early audit failures and interrupted receipts bypass normal step reporting.
+        self.finish_action_progress(result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3798,7 +3801,7 @@ impl ReadOnlyLoopController {
                     &format!("{step_id}:action_failed"),
                     json!({
                         "action_id": resolved.response.action.as_ref().map(|action| &action.action_id),
-                        "error": redact_audit_text(&error.to_string()),
+                        "error": action_audit_summary(&error),
                         "verification_status": record.verification_status,
                     }),
                 )?;
@@ -3817,7 +3820,7 @@ impl ReadOnlyLoopController {
                         }),
                     )?;
                 }
-                json!({"summary": redact_audit_text(&error.to_string())})
+                json!({"summary": action_audit_summary(&error)})
             };
             let step_failure_id = if draft_rejected {
                 format!("{step_id}:action_failed")
@@ -3834,6 +3837,7 @@ impl ReadOnlyLoopController {
                 failure_payload,
                 self.task_run.current_attempt_id.clone(),
             )?;
+            let error = self.finish_failed_action(error);
             for (subject, id, summary) in [
                 (
                     ProgressSubject::Model,
@@ -3849,15 +3853,10 @@ impl ReadOnlyLoopController {
                 if let Err(close_error) =
                     self.report_progress(subject, id, ProgressStatus::Failed, Some(summary), None)
                 {
-                    if self.observation.is_some()
-                        && (missing_links_failure_sequence.is_some() || draft_rejected)
-                    {
-                        return Err(LoopControllerError::ObservationAndCloseFailed {
-                            original_error: Box::new(error),
-                            close_error: Box::new(close_error),
-                        });
-                    }
-                    return Err(close_error);
+                    return Err(LoopControllerError::ObservationAndCloseFailed {
+                        original_error: Box::new(error),
+                        close_error: Box::new(close_error),
+                    });
                 }
             }
             return Err(error);
@@ -3883,6 +3882,7 @@ impl ReadOnlyLoopController {
             &format!("{step_id}:model_completed"),
             completed,
         )?;
+        self.finish_action_progress(Ok(()))?;
         // Pure observation also carries advisory review responses; those have
         // their own handoff policy and must not generate a second notification.
         if tool_run && decision == ModelDecision::RequestHuman {
@@ -4143,23 +4143,24 @@ impl ReadOnlyLoopController {
         )?;
         let mut verification_passed = false;
         if let (Some(context), Some(action)) = (action_context, response.action.as_ref()) {
-            if let Err(error) = self.execute_model_action(
+            let execution = self.execute_model_action_with_audit(
                 context.registry,
                 context.gate,
                 context.executor,
                 context.workspace,
                 action,
                 step_id.clone(),
-            ) {
+            );
+            if let Err(ModelActionFailure { error, .. }) = execution {
+                let verification_failed =
+                    matches!(error, LoopControllerError::ReadOnlyVerificationFailed);
+                let error = self.finish_failed_action(error);
                 self.append_quality_assessment(
                     &step_id,
                     route_decision_id,
                     QualityAssessment::from_observation(QualityObservation {
                         structured_output_valid: Some(true),
-                        verification_failed: matches!(
-                            error,
-                            LoopControllerError::ReadOnlyVerificationFailed
-                        ),
+                        verification_failed,
                         tool_result_failed: true,
                         ..QualityObservation::default()
                     }),
@@ -4171,7 +4172,7 @@ impl ReadOnlyLoopController {
                     json!({
                         "action_id": action.action_id,
                         "tool_id": action.tool_id,
-                        "error": redact_audit_text(&error.to_string()),
+                        "error": action_audit_summary(&error),
                     }),
                 )?;
                 append_step_event(
@@ -4181,15 +4182,45 @@ impl ReadOnlyLoopController {
                     &step,
                     "step_failed",
                     &format!("{step_id}:step_action_failed"),
-                    json!({"summary": redact_audit_text(&error.to_string())}),
+                    json!({"summary": action_audit_summary(&error)}),
                     self.task_run.current_attempt_id.clone(),
                 )?;
-                self.report_progress(
+                if let Err(close_error) = self.report_progress(
                     ProgressSubject::Step,
                     step.step_id.clone(),
                     ProgressStatus::Failed,
                     Some("action execution failed"),
                     None,
+                ) {
+                    return Err(LoopControllerError::ObservationAndCloseFailed {
+                        original_error: Box::new(error),
+                        close_error: Box::new(close_error),
+                    });
+                }
+                return Err(error);
+            }
+            // A display failure after verification must not invent an action failure.
+            if let Err(error) = self.finish_action_progress(Ok(())) {
+                self.append_quality_assessment(
+                    &step_id,
+                    route_decision_id,
+                    QualityAssessment::from_observation(QualityObservation {
+                        accepted: true,
+                        verification_passed: true,
+                        structured_output_valid: Some(true),
+                        ..QualityObservation::default()
+                    }),
+                    "tool_or_verification_result",
+                )?;
+                append_step_event(
+                    &mut self.event_log,
+                    &self.goal,
+                    &self.loop_run,
+                    &step,
+                    "step_failed",
+                    &format!("{step_id}:step_progress_failed"),
+                    json!({"summary": "action completion progress failed"}),
+                    self.task_run.current_attempt_id.clone(),
                 )?;
                 return Err(error);
             }
@@ -4835,8 +4866,10 @@ impl ReadOnlyLoopController {
         action: &ModelActionEnvelope,
         step_id: impl Into<String>,
     ) -> Result<ModelActionExecution, LoopControllerError> {
-        self.execute_model_action_with_audit(registry, gate, executor, workspace, action, step_id)
-            .map_err(|failure| failure.error)
+        let result = self
+            .execute_model_action_with_audit(registry, gate, executor, workspace, action, step_id)
+            .map_err(|failure| failure.error);
+        self.finish_action_progress(result)
     }
 
     /// Execute the registered Markdown workspace-edit recipe after policy allows
@@ -4858,7 +4891,7 @@ impl ReadOnlyLoopController {
     ) -> Result<ToolCallOutput, LoopControllerError> {
         // Preserve the legacy explicit-action API's budgeting contract. The
         // resolved provider entry point enforces its shared tool-call budget.
-        self.execute_workspace_edit_action_recorded(
+        let result = self.execute_workspace_edit_action_recorded(
             registry,
             gate,
             workspace_executor,
@@ -4870,7 +4903,8 @@ impl ReadOnlyLoopController {
             false,
             false,
             &mut WorkspaceActionProgress::default(),
-        )
+        );
+        self.finish_action_progress(result)
     }
 
     fn check_workspace_alignment(
@@ -5181,6 +5215,8 @@ impl ReadOnlyLoopController {
             &format!("{step_id}:action_started"),
             start_payload,
         )?;
+        self.start_action_progress()?;
+        self.prepare_action()?;
         let tool_call_id = tool_call_identity(
             &self.loop_run.loop_run_id,
             mutation_started_sequence,
@@ -5586,6 +5622,12 @@ impl ReadOnlyLoopController {
                 verification_started: false,
             });
         }
+        self.start_action_progress()
+            .map_err(|error| ModelActionFailure {
+                error,
+                attempted_tool_calls: 0,
+                verification_started: false,
+            })?;
         let action_output = match self.execute_read_only_tool(
             registry,
             gate,
@@ -5599,11 +5641,16 @@ impl ReadOnlyLoopController {
         ) {
             Ok(output) => output,
             Err(error) => {
+                // A command drained by prepare_step_action stops before registration.
+                let interrupted = matches!(
+                    error,
+                    LoopControllerError::Paused | LoopControllerError::Terminal
+                );
                 return Err(ModelActionFailure {
                     error,
-                    attempted_tool_calls: 1,
+                    attempted_tool_calls: u32::from(!interrupted),
                     verification_started: false,
-                })
+                });
             }
         };
 
@@ -5641,11 +5688,15 @@ impl ReadOnlyLoopController {
         ) {
             Ok(output) => output,
             Err(error) => {
+                let interrupted = matches!(
+                    error,
+                    LoopControllerError::Paused | LoopControllerError::Terminal
+                );
                 return Err(ModelActionFailure {
                     error,
-                    attempted_tool_calls: 2,
+                    attempted_tool_calls: 1 + u32::from(!interrupted),
                     verification_started: progress.verification_started,
-                })
+                });
             }
         };
         let verifier_recipe = registry
@@ -6311,6 +6362,66 @@ impl ReadOnlyLoopController {
         self.plan_execution
             .as_ref()
             .ok_or(LoopControllerError::PlanExecutionNotStarted)
+    }
+
+    fn start_action_progress(&mut self) -> Result<(), LoopControllerError> {
+        if self.progress_sink.is_none() {
+            return Ok(());
+        }
+        self.report_progress(
+            ProgressSubject::Action,
+            "action-1".into(),
+            ProgressStatus::Started,
+            None,
+            None,
+        )?;
+        if let Some(holder) = &mut self.progress_sink {
+            holder.action_started = true;
+        }
+        Ok(())
+    }
+
+    fn finish_failed_action(&mut self, original_error: LoopControllerError) -> LoopControllerError {
+        let status = match self.status() {
+            LoopStatus::Cancelled => ProgressStatus::Cancelled,
+            LoopStatus::Paused => ProgressStatus::Paused,
+            _ => ProgressStatus::Failed,
+        };
+        match self.close_action_progress(status) {
+            Ok(()) => original_error,
+            Err(close_error) => LoopControllerError::ObservationAndCloseFailed {
+                original_error: Box::new(original_error),
+                close_error: Box::new(close_error),
+            },
+        }
+    }
+
+    fn finish_action_progress<T>(
+        &mut self,
+        result: Result<T, LoopControllerError>,
+    ) -> Result<T, LoopControllerError> {
+        let value = result.map_err(|error| self.finish_failed_action(error))?;
+        self.close_action_progress(ProgressStatus::Completed)?;
+        Ok(value)
+    }
+
+    fn close_action_progress(&mut self, status: ProgressStatus) -> Result<(), LoopControllerError> {
+        // The controller executes one action at a time. Clear before reporting so
+        // even a failed flush cannot cause the outer error path to emit it twice.
+        if !self
+            .progress_sink
+            .as_mut()
+            .is_some_and(|holder| std::mem::take(&mut holder.action_started))
+        {
+            return Ok(());
+        }
+        self.report_progress(
+            ProgressSubject::Action,
+            "action-1".into(),
+            status,
+            None,
+            None,
+        )
     }
 
     fn report_progress(
@@ -7196,6 +7307,14 @@ fn model_decision_progress_summary(decision: ModelDecision) -> &'static str {
         ModelDecision::ContinueObservation => "continue observation; loop remains running",
         ModelDecision::RequestHuman => "human intervention required; loop remains running",
     }
+}
+
+fn action_audit_summary(error: &LoopControllerError) -> String {
+    // A custom sink can return arbitrary text. Only the caller gets its diagnostic.
+    if matches!(error, LoopControllerError::ProgressReport(_)) {
+        return error.stop_audit_summary().into();
+    }
+    redact_audit_text(&error.to_string())
 }
 
 fn model_action_error_class(error: &LoopControllerError) -> String {

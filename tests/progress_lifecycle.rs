@@ -214,7 +214,42 @@ fn batch_and_incremental_streams_flush_only_counts_and_public_metadata() {
 
 #[test]
 fn controller_flushes_action_and_verifier_without_observation_response_or_file_body() {
-    use steerbox::domain::{GoalContract, LoopBudget};
+    check_readonly_actions(&[ActionCase::Success, ActionCase::BrokenLink]);
+}
+
+#[test]
+fn failed_action_progress_preserves_the_verification_error() {
+    check_readonly_actions(&[ActionCase::FailReport]);
+}
+
+#[test]
+fn action_start_report_failure_is_private_and_stops_before_tools() {
+    check_readonly_actions(&[ActionCase::StartReportError]);
+}
+
+#[test]
+fn completed_action_flush_error_does_not_invalidate_verification() {
+    check_readonly_actions(&[ActionCase::CompletionReportError]);
+}
+
+#[test]
+fn action_started_commands_stop_before_the_first_tool() {
+    check_readonly_actions(&[ActionCase::Cancel, ActionCase::Pause]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionCase {
+    Success,
+    BrokenLink,
+    FailReport,
+    StartReportError,
+    CompletionReportError,
+    Cancel,
+    Pause,
+}
+
+fn check_readonly_actions(cases: &[ActionCase]) {
+    use steerbox::domain::{GoalContract, LoopBudget, LoopStatus};
     use steerbox::event_log::EventLog;
     use steerbox::loop_controller::{
         LoopControllerError, ModelActionRuntime, ReadOnlyLoopController,
@@ -229,6 +264,66 @@ fn controller_flushes_action_and_verifier_without_observation_response_or_file_b
     use steerbox::policy_gate::PolicyGate;
     use steerbox::tool_executor::ReadOnlyToolExecutor;
     use steerbox::tool_registry::ToolRegistry;
+    use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
+
+    struct ActionSink {
+        reporter: StreamReporter<Probe>,
+        path: std::path::PathBuf,
+        inbox: UserCommandInbox,
+        case: ActionCase,
+        statuses: Rc<RefCell<Vec<ProgressStatus>>>,
+    }
+
+    impl ProgressSink for ActionSink {
+        fn report(&mut self, event: ProgressEvent) -> io::Result<()> {
+            if event.subject != ProgressSubject::Action {
+                return self.reporter.report(event);
+            }
+            assert_eq!(event.subject_id, "action-1");
+            assert_eq!(event.summary, None);
+            assert_eq!(event.progress, None);
+            self.statuses.borrow_mut().push(event.status);
+            let events = EventLog::read_existing(&self.path).unwrap();
+            let has = |kind: &str| events.iter().any(|e| e.event_type == kind);
+            assert!(has("model_action_started"));
+            if event.status == ProgressStatus::Started {
+                assert!(!has("tool_call_requested"));
+                if self.case == ActionCase::StartReportError {
+                    return Err(io::Error::other("private sink detail"));
+                }
+                let command = match self.case {
+                    ActionCase::Cancel => Some(CommandKind::Cancel),
+                    ActionCase::Pause => Some(CommandKind::Pause),
+                    _ => None,
+                };
+                if let Some(kind) = command {
+                    let command = UserCommand::new(
+                        "stop",
+                        "operator",
+                        "project",
+                        "goal",
+                        "task",
+                        "loop-private-alias",
+                        kind,
+                        "correlation",
+                        serde_json::json!({}),
+                    )
+                    .unwrap();
+                    self.inbox.submit(command).unwrap();
+                }
+            }
+            if event.status == ProgressStatus::Completed {
+                assert!(has("model_action_verified"));
+                if self.case == ActionCase::CompletionReportError {
+                    return Err(io::Error::other("synthetic completion error"));
+                }
+            }
+            if event.status == ProgressStatus::Failed && self.case == ActionCase::FailReport {
+                return Err(io::Error::other("synthetic action progress failure"));
+            }
+            self.reporter.report(event)
+        }
+    }
 
     struct Fixture(ModelActionEnvelope, Probe);
     impl ModelAdapter for Fixture {
@@ -254,7 +349,8 @@ fn controller_flushes_action_and_verifier_without_observation_response_or_file_b
         }
     }
 
-    for broken in [false, true] {
+    for &case in cases {
+        let broken = matches!(case, ActionCase::BrokenLink | ActionCase::FailReport);
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
@@ -266,6 +362,8 @@ fn controller_flushes_action_and_verifier_without_observation_response_or_file_b
         std::fs::write(workspace.join("README.md"), body).unwrap();
         let probe = Probe::default();
         let path = root.path().join("events.jsonl");
+        let inbox = UserCommandInbox::open(root.path().join("commands.jsonl"));
+        let statuses = Rc::new(RefCell::new(Vec::new()));
         let mut controller = ReadOnlyLoopController::start_with_progress_sink(
             EventLog::open(&path).unwrap(),
             GoalContract::new(
@@ -279,9 +377,16 @@ fn controller_flushes_action_and_verifier_without_observation_response_or_file_b
             "loop-private-alias",
             "task",
             LoopBudget::new(2, 0, 1, 1, 0, 4, 1, 1),
-            StreamReporter::new(probe.clone()),
+            ActionSink {
+                reporter: StreamReporter::new(probe.clone()),
+                path: path.clone(),
+                inbox: inbox.clone(),
+                case,
+                statuses: statuses.clone(),
+            },
         )
-        .unwrap();
+        .unwrap()
+        .with_command_inbox(inbox);
         probe.expect(&["loop [REDACTED] started - loop started"]);
         let adapter = Fixture(
             ModelActionEnvelope {
@@ -310,24 +415,105 @@ fn controller_flushes_action_and_verifier_without_observation_response_or_file_b
             "step-1",
             "private observation",
         );
+        let events = EventLog::read_existing(&path).unwrap();
+        let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+        assert_eq!(count("model_call_started"), 1);
+        assert_eq!(count("model_call_completed"), 1);
+        assert_eq!(count("model_action_started"), 1);
+        assert_eq!(controller.budget().steps_used, 1);
+        assert_eq!(controller.budget().model_calls_used, 1);
+        let terminal = match case {
+            ActionCase::StartReportError => {
+                assert_eq!(*statuses.borrow(), [ProgressStatus::Started]);
+                assert_eq!(count("tool_call_requested"), 0);
+                assert_eq!(count("step_failed"), 1);
+                assert_eq!(controller.budget().tool_calls_used, 0);
+                assert!(
+                    matches!(result, Err(LoopControllerError::ProgressReport(ref msg)) if msg == "private sink detail")
+                );
+                assert!(!serde_json::to_string(&events)
+                    .unwrap()
+                    .contains("private sink detail"));
+                continue;
+            }
+            ActionCase::Success | ActionCase::CompletionReportError => ProgressStatus::Completed,
+            ActionCase::BrokenLink | ActionCase::FailReport => ProgressStatus::Failed,
+            ActionCase::Cancel => ProgressStatus::Cancelled,
+            ActionCase::Pause => ProgressStatus::Paused,
+        };
+        assert_eq!(*statuses.borrow(), [ProgressStatus::Started, terminal]);
+        if matches!(case, ActionCase::Cancel | ActionCase::Pause) {
+            assert_eq!(count("user_command_applied"), 1);
+            assert_eq!(count("tool_call_requested"), 0);
+            assert_eq!(count("tool_call_completed"), 0);
+            assert_eq!(count("model_action_verified"), 0);
+            assert_eq!(controller.budget().tool_calls_used, 0);
+            if case == ActionCase::Cancel {
+                assert!(matches!(result, Err(LoopControllerError::Terminal)));
+                assert_eq!(controller.status(), LoopStatus::Cancelled);
+                assert_eq!(count("loop_cancelled"), 1);
+            } else {
+                assert!(matches!(result, Err(LoopControllerError::Paused)));
+                assert_eq!(controller.status(), LoopStatus::Paused);
+                assert_eq!(count("loop_paused"), 1);
+            }
+            continue;
+        }
+        assert_eq!(count("tool_call_requested"), 2);
+        assert_eq!(count("tool_call_completed"), 2);
+        assert_eq!(count("model_action_failed"), usize::from(broken));
+        assert_eq!(count("model_action_verified"), usize::from(!broken));
+        if case == ActionCase::CompletionReportError {
+            assert!(matches!(
+                result,
+                Err(LoopControllerError::ProgressReport(ref msg)) if msg == "synthetic completion error"
+            ));
+            assert_eq!(count("step_completed"), 0);
+            assert_eq!(count("step_failed"), 1);
+            assert!(events.iter().any(|e| {
+                e.event_type == "model_quality_assessed" && e.payload["status"] == "verified"
+            }));
+            continue;
+        }
+        if case == ActionCase::FailReport {
+            let Err(LoopControllerError::ObservationAndCloseFailed {
+                original_error,
+                close_error,
+            }) = result
+            else {
+                panic!("expected both verification and action progress failures: {result:?}");
+            };
+            assert!(matches!(
+                *original_error,
+                LoopControllerError::ReadOnlyVerificationFailed
+            ));
+            assert!(matches!(
+                *close_error,
+                LoopControllerError::ProgressReport(ref msg) if msg == "synthetic action progress failure"
+            ));
+            assert_eq!(count("step_failed"), 1);
+            assert_eq!(count("step_completed"), 0);
+            continue;
+        }
         // A completed verifier tool can still report a semantic failure.
         probe.expect(&[
             "model [REDACTED] completed - continue observation; loop remains running",
+            "action action-1 started",
             "tool step-1:read_file started - tool call started",
             "tool step-1:read_file completed - tool call completed",
             "tool step-1:verification:markdown_link_check started - tool call started",
             "tool step-1:verification:markdown_link_check completed - tool call completed",
+            if broken {
+                "action action-1 failed"
+            } else {
+                "action action-1 completed"
+            },
             if broken {
                 "step step-1 failed - action execution failed"
             } else {
                 "step step-1 completed - step completed"
             },
         ]);
-        let events = EventLog::open(&path).unwrap().read_all().unwrap();
-        let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
-        assert_eq!(count("model_action_started"), 1);
-        assert_eq!(count("model_action_failed"), usize::from(broken));
-        assert_eq!(count("model_action_verified"), usize::from(!broken));
         if broken {
             assert!(matches!(
                 result,

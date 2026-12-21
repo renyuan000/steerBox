@@ -4905,6 +4905,223 @@ fn completed_audit_input_hash_must_be_the_actual_resolved_wire_hash() {
     assert_ne!(hash, "sha256:fixture");
 }
 
+mod resolved_action_interruption {
+    use super::*;
+    use steerbox::domain::LoopStatus;
+    use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
+
+    struct Interrupt(UserCommandInbox, CommandKind);
+
+    impl ProgressSink for Interrupt {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            assert_ne!(event.subject, ProgressSubject::Tool);
+            if event.subject == ProgressSubject::Action && event.status == ProgressStatus::Started {
+                let command = UserCommand::new(
+                    "interrupt-action",
+                    "fixture-user",
+                    "project-model-audit",
+                    "goal-model-audit",
+                    "task-run-model-audit",
+                    "loop-model-audit",
+                    self.1,
+                    "fixture-correlation",
+                    json!({}),
+                )
+                .unwrap();
+                self.0.submit(command).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    fn check(kind: CommandKind) {
+        let directory = TestDirectory::new();
+        let workspace = tempfile::tempdir().unwrap();
+        fs::write(workspace.path().join("README.md"), "fixture").unwrap();
+        let (pack, route) = resolved_fixture();
+        let content = json!({
+            "decision": "continue_observation", "summary": "fixture action",
+            "action": {
+                "schema_version": 1, "action_id": "read", "tool_id": "read_file",
+                "parameters": {"path": "README.md"},
+                "path_scope": {"root": workspace.path(), "allowed_paths": ["README.md"]},
+                "verification": {
+                    "verifier_tool_id": "markdown_link_check", "parameters": {"path": "README.md"}
+                }
+            }
+        });
+        let transport = FakeTransport::with_decision_content(content.to_string());
+        let sends = transport.sends.clone();
+        let adapter = ProviderModelAdapter::new(
+            OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+            None,
+        );
+        let inbox = UserCommandInbox::open(directory.path.join("commands.jsonl"));
+        let mut controller = controller_with_budget(
+            &directory,
+            vec!["read_file".into(), "markdown_link_check".into()],
+            LoopBudget::new(2, 0, 1, 1, 0, 2, 1, 1),
+        )
+        .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap())
+        .with_command_inbox(inbox.clone())
+        .with_progress_sink(Interrupt(inbox, kind));
+        let registry = ToolRegistry::baseline().unwrap();
+        let gate = PolicyGate::new();
+        let runtime =
+            ModelActionRuntime::new(&registry, &gate, &ReadOnlyToolExecutor, workspace.path());
+        let error = controller
+            .run_resolved_model_step_with_action(
+                &adapter,
+                token_budget_request(&pack, "step-interrupted"),
+                &pack,
+                &route,
+                &runtime,
+                "step-interrupted",
+            )
+            .unwrap_err();
+        match kind {
+            CommandKind::Pause => {
+                assert!(matches!(error, LoopControllerError::Paused), "{error:?}");
+                assert_eq!(controller.status(), LoopStatus::Paused);
+            }
+            CommandKind::Cancel => {
+                assert!(matches!(error, LoopControllerError::Terminal), "{error:?}");
+                assert_eq!(controller.status(), LoopStatus::Cancelled);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert_eq!(controller.budget().tool_calls_used, 0);
+        let events = EventLog::read_existing(directory.events()).unwrap();
+        let count = |name: &str| events.iter().filter(|e| e.event_type == name).count();
+        assert_eq!(count("model_action_started"), 1);
+        assert_eq!(count("user_command_applied"), 1);
+        assert_eq!(count("model_action_verified"), 0);
+        assert!(!events
+            .iter()
+            .any(|e| e.event_type.starts_with("tool_call_")));
+        let store = ModelCallStore::open(directory.model_calls()).unwrap();
+        assert!(store.read_failures().unwrap().is_empty());
+        let records = store.read_all().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].verification_status, "not_run");
+        assert_eq!(records[0].tool_call_count, 0);
+    }
+
+    #[test]
+    fn pause_before_first_tool() {
+        check(CommandKind::Pause);
+    }
+
+    #[test]
+    fn cancel_before_first_tool() {
+        check(CommandKind::Cancel);
+    }
+
+    #[test]
+    fn pause_after_first_tool_before_verifier() {
+        struct PauseAfterRead(UserCommandInbox);
+
+        impl ProgressSink for PauseAfterRead {
+            fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+                if event.subject == ProgressSubject::Tool {
+                    assert_eq!(event.subject_id, "step-read:read_file");
+                    if event.status == ProgressStatus::Completed {
+                        let pause = UserCommand::new(
+                            "pause-after-read",
+                            "fixture-user",
+                            "project-model-audit",
+                            "goal-model-audit",
+                            "task-run-model-audit",
+                            "loop-model-audit",
+                            CommandKind::Pause,
+                            "fixture-correlation",
+                            json!({}),
+                        )
+                        .unwrap();
+                        self.0.submit(pause).unwrap();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let directory = TestDirectory::new();
+        let workspace = tempfile::tempdir().unwrap();
+        fs::write(workspace.path().join("README.md"), "fixture").unwrap();
+        let (pack, route) = resolved_fixture();
+        let content = json!({
+            "decision": "continue_observation", "summary": "fixture action",
+            "action": {
+                "schema_version": 1, "action_id": "read", "tool_id": "read_file",
+                "parameters": {"path": "README.md"},
+                "path_scope": {"root": workspace.path(), "allowed_paths": ["README.md"]},
+                "verification": {
+                    "verifier_tool_id": "markdown_link_check", "parameters": {"path": "README.md"}
+                }
+            }
+        });
+        let transport = FakeTransport::with_decision_content(content.to_string());
+        let sends = transport.sends.clone();
+        let adapter = ProviderModelAdapter::new(
+            OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+            None,
+        );
+        let inbox = UserCommandInbox::open(directory.path.join("commands.jsonl"));
+        let mut controller = controller_with_budget(
+            &directory,
+            vec!["read_file".into(), "markdown_link_check".into()],
+            LoopBudget::new(2, 0, 1, 1, 0, 2, 1, 1),
+        )
+        .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap())
+        .with_command_inbox(inbox.clone())
+        .with_progress_sink(PauseAfterRead(inbox));
+        let registry = ToolRegistry::baseline().unwrap();
+        let gate = PolicyGate::new();
+        let runtime =
+            ModelActionRuntime::new(&registry, &gate, &ReadOnlyToolExecutor, workspace.path());
+        let error = controller
+            .run_resolved_model_step_with_action(
+                &adapter,
+                token_budget_request(&pack, "step-read"),
+                &pack,
+                &route,
+                &runtime,
+                "step-read",
+            )
+            .unwrap_err();
+        assert!(matches!(error, LoopControllerError::Paused), "{error:?}");
+        assert_eq!(controller.status(), LoopStatus::Paused);
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        let events = EventLog::read_existing(directory.events()).unwrap();
+        let mut sequence = Vec::new();
+        for event in &events {
+            let kind = event.event_type.as_str();
+            assert_ne!(kind, "model_action_verified");
+            if kind.starts_with("tool_call_") {
+                assert_eq!(event.payload["tool_id"], "read_file");
+                sequence.push(kind);
+            } else if kind == "user_command_applied" {
+                sequence.push(kind);
+            }
+        }
+        assert_eq!(
+            sequence,
+            [
+                "tool_call_requested",
+                "tool_call_completed",
+                "user_command_applied"
+            ]
+        );
+        let store = ModelCallStore::open(directory.model_calls()).unwrap();
+        assert!(store.read_failures().unwrap().is_empty());
+        let records = store.read_all().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].verification_status, "not_run");
+        assert_eq!(records[0].tool_call_count, 1);
+    }
+}
+
 #[test]
 fn resolved_action_executes_verification_and_persists_final_audit_fields() {
     let directory = TestDirectory::new();
