@@ -369,7 +369,7 @@ Memory 最小实现：
 - [x] 检查修改文件数量
 - [x] 检查 diff 行数
 - [x] 检查核心文件触碰
-- [ ] 检查大规模重命名 / 删除
+- [x] 检查大规模重命名 / 删除（静态 `evaluate_with_changes`，须提供完整结构变更；普通摘要不能推断重命名或删除）
 - [x] 输出 allow / warn / require_checkpoint / require_human_approval / block
 
 验收：

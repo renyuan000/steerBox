@@ -1,5 +1,7 @@
 use crate::domain::GoalContract;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +19,14 @@ pub struct DiffRiskSummary {
     pub changed_lines: u32,
     pub deleted_lines: u32,
     pub stable_artifacts: Vec<String>,
+}
+
+/// Structural changes in a diff, not instructions to modify the workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChange {
+    Rename { from: String, to: String },
+    Delete { path: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,29 +53,81 @@ impl Default for DriftGuard {
 }
 
 impl DriftGuard {
+    /// Ordinary edits only. A summary cannot identify renames or whole-file
+    /// deletions; use `evaluate_with_changes` for a diff containing either.
     pub fn evaluate(&self, goal: &GoalContract, diff: &DiffRiskSummary) -> DriftReport {
-        let out_of_scope_files: Vec<_> = diff
-            .changed_files
-            .iter()
-            .filter(|path| !goal.is_within_scope(path))
-            .cloned()
-            .collect();
-        let stable_artifacts_touched: Vec<_> = diff
-            .changed_files
-            .iter()
-            .filter(|path| diff.stable_artifacts.iter().any(|stable| stable == *path))
-            .cloned()
-            .collect();
+        self.evaluate_with_changes(goal, diff, &[])
+    }
+
+    /// Callers must supply every rename (both endpoints) and whole-file deletion,
+    /// even if the same paths appear in changed_files. Repeated reports count
+    /// once. This API carries no deletion authorization, so any deletion blocks.
+    pub fn evaluate_with_changes(
+        &self,
+        goal: &GoalContract,
+        diff: &DiffRiskSummary,
+        changes: &[FileChange],
+    ) -> DriftReport {
+        let mut renames = BTreeSet::new();
+        let mut deletions = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut out_of_scope_files = Vec::new();
+        let mut stable_artifacts_touched = Vec::new();
+        let mut check = |path: &str| {
+            // Validate the raw spelling first: a valid alias must not mask a rejected path.
+            let in_scope = !path.contains('\0') && goal.is_within_scope(path);
+            let key = artifact(path);
+            if !seen.insert((key.to_path_buf(), in_scope)) {
+                return false;
+            }
+            if !in_scope {
+                out_of_scope_files.push(path.to_owned());
+            }
+            if diff.stable_artifacts.iter().any(|p| artifact(p) == key) {
+                stable_artifacts_touched.push(path.to_owned());
+            }
+            true
+        };
+        for change in changes {
+            match change {
+                FileChange::Rename { from, to } => {
+                    check(from);
+                    check(to);
+                    renames.insert((artifact(from), artifact(to)));
+                }
+                FileChange::Delete { path } => {
+                    check(path);
+                    deletions.insert(artifact(path));
+                }
+            }
+        }
+        // A rename counts once, not once per endpoint repeated in the summary.
+        let mut files = renames.len() + deletions.len();
+        for path in &diff.changed_files {
+            if check(path) {
+                files += 1;
+            }
+        }
         let (decision, reason) = if !out_of_scope_files.is_empty() {
             (DriftDecision::Block, "changed files exceed goal scope")
+        } else if deletions.len() > self.max_changed_files {
+            (
+                DriftDecision::Block,
+                "large-scale file deletion is not authorized",
+            )
+        } else if !deletions.is_empty() {
+            (DriftDecision::Block, "file deletion is not authorized")
         } else if !stable_artifacts_touched.is_empty() {
             (
                 DriftDecision::RequireHumanApproval,
                 "stable artifact was modified",
             )
-        } else if diff.changed_files.len() > self.max_changed_files
-            || diff.changed_lines > self.max_changed_lines
-        {
+        } else if renames.len() > self.max_changed_files {
+            (
+                DriftDecision::RequireHumanApproval,
+                "large-scale file rename requires review",
+            )
+        } else if files > self.max_changed_files || diff.changed_lines > self.max_changed_lines {
             (
                 DriftDecision::RequireCheckpoint,
                 "diff exceeds configured size threshold",
@@ -82,6 +144,11 @@ impl DriftGuard {
             reason: reason.into(),
         }
     }
+}
+
+fn artifact(path: &str) -> &Path {
+    let path = Path::new(path);
+    path.strip_prefix(".").unwrap_or(path)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
