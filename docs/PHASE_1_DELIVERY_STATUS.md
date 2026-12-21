@@ -1,5 +1,16 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-21 进度与知识查询
+
+只读和受控 Markdown 已接入动作生命周期，宽屏只读 CLI 显示耗时和步数预算。
+已验证首工具前暂停和取消、暂停通知失败时零调用，以及完成通知失败时保留验证结果并结束步骤。
+低风险只读、路由与单次升档未产生额外人工事件；拒绝的可查询审计引用仍待接通。
+
+项目 Wiki 新增[可信宿主查询](../src/wiki/query.rs)，要求宿主独立授权并提供已发布快照和当前来源。
+过期或低置信度仅返回引用，来源漂移、缺失或撤销不返回命中；查询记录复核或失效事件。
+`cargo test --locked --offline --test wiki_contracts` 的 21 项合成测试通过。
+尚无默认运行时查询、自动发布或向模型注入知识的授权。
+
 ## 2026-12-21 写入目标与漂移检查
 
 受控 Markdown 编辑在审批消费前检查目标范围和宿主计划绑定，阻断时记录人工介入要求，
@@ -1324,7 +1335,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 | 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；仍不包含真实模型驱动的通用编辑、通用文件写入、Bash 或多步 coding loop |
 | 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary 和可测试的完整行命令轮询已有；真实 OS stdin、常驻 Agent 入口、live 控制及 E2E 未交付 |
 | 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧，但尚未接入 controller 恢复、目标/计划修订或跨进程 resume |
-| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、MemoryCandidate/Catalog、JSONL store、scoped retrieval、Wiki schema 子集和受控 source-readback candidate 已交付局部切片；PolicyGate/promotion 完整接线、wiki-first retrieval、expiry/revalidation、低风险发布及 WorkingMemory 持续闭环仍未交付 |
+| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、MemoryCandidate/Catalog、JSONL store、scoped retrieval、Wiki schema、受控 source-readback candidate 和可信宿主查询已交付局部切片；PolicyGate/promotion 完整接线、默认 wiki-first retrieval、低风险发布及 WorkingMemory 持续闭环仍未交付 |
 
 包 1–4 必须共同通过，才能称为“首个受限可用、连接真实模型的开发 Agent”；该版本只承诺经过验收的工具和任务范围，不承诺任意代码任务。包 5–6 和正式规范中的其余适用验收一并通过后，才可称完整 Phase 1。受限版本仍必须遵守现有 Contracts，不得以分包为理由取消授权、预算、证据或副作用边界。
 

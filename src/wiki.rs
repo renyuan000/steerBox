@@ -1,4 +1,4 @@
-//! Project snapshots only. Validating citations neither authenticates the
+//! Project snapshots and trusted-host queries. Validating citations neither authenticates the
 //! supplied evidence nor authorizes publication, retrieval or model use.
 use crate::memory_record::{MemoryRecordConfidence, MemoryRecordScope};
 use crate::redaction::Redactor;
@@ -9,8 +9,10 @@ use std::collections::{BTreeMap, HashSet};
 
 mod candidate;
 mod evidence;
+mod query;
 pub use candidate::{record_source_wiki_candidate, WikiPageCandidate};
 pub use evidence::*;
+pub use query::*;
 
 const MAX_ITEMS: usize = 256;
 
@@ -18,7 +20,7 @@ const MAX_ITEMS: usize = 256;
 pub enum WikiError {
     #[error("invalid project wiki metadata or evidence")]
     Invalid,
-    #[error("wiki candidate audit write uncertain; reconcile the event log before retrying")]
+    #[error("wiki audit write uncertain; reconcile the event log before retrying")]
     AuditWriteUncertain,
 }
 

@@ -375,3 +375,235 @@ fn scoped_event_ids_are_preserved_only_in_citations() {
         assert!(packs[0].validate().is_err());
     }
 }
+
+mod query {
+    use super::*;
+    use steerbox::domain::EventEnvelope;
+    use steerbox::event_log::EventLog;
+    use steerbox::memory::MemoryQuery;
+    use steerbox::wiki::{query_project_wiki, WikiPublication, WikiReadHost, WikiSourceState};
+
+    const TOPIC: &str = "build-check";
+
+    struct Host {
+        scope: Option<MemoryQuery>,
+        pages: Vec<WikiPublication>,
+        now: &'static str,
+        sources: Vec<EvidenceSource>,
+        source_project: &'static str,
+        revoked: bool,
+    }
+
+    impl WikiReadHost for Host {
+        fn authorized_scope(&self, _: &str) -> Option<&MemoryQuery> {
+            self.scope.as_ref()
+        }
+
+        fn publications(&self) -> &[WikiPublication] {
+            self.scope.as_ref().expect("authorization before lookup");
+            &self.pages
+        }
+
+        fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
+            self.now.parse().unwrap()
+        }
+
+        fn source(&self, project: &str, reference: &str) -> WikiSourceState<'_> {
+            assert_eq!(project, "project-a");
+            if self.revoked && reference == "artifact:report" {
+                return WikiSourceState::Revoked;
+            }
+            match self.sources.iter().find(|s| s.source_ref == reference) {
+                Some(source) => WikiSourceState::Current {
+                    project_id: self.source_project,
+                    source,
+                },
+                None => WikiSourceState::Unavailable,
+            }
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, EventLog, Host) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
+        let (page, revision, packs) = published();
+        let host = Host {
+            scope: Some(MemoryQuery::new("project-a", Some("goal-1"), Some("task-1")).unwrap()),
+            sources: packs.iter().flat_map(|p| p.sources.clone()).collect(),
+            pages: vec![WikiPublication {
+                page,
+                revision,
+                packs,
+            }],
+            now: UPDATED,
+            source_project: "project-a",
+            revoked: false,
+        };
+        (dir, log, host)
+    }
+
+    #[test]
+    fn revalidated_claims_resolve_both_citations_then_expire_without_rewriting_history() {
+        let (_dir, mut log, mut host) = fixture();
+        let (page, revision, packs) = published();
+        let hit = query_project_wiki(&host, &mut log, TOPIC).unwrap().unwrap();
+        assert_eq!(hit.wiki_page_id, page.wiki_page_id);
+        assert_eq!(hit.revision_id, revision.revision_id);
+        assert_eq!(hit.object_version, page.object_version);
+        assert_eq!(hit.claims.unwrap(), revision.structured_claims);
+        assert_eq!(hit.citations.len(), 2);
+        for (claim, pack) in hit.claims.unwrap().iter().zip(&packs) {
+            let citation = &hit.citations[claim.source_refs[0].as_str()];
+            assert_eq!(citation.evidence_pack_id, pack.evidence_pack_id);
+            assert_eq!(citation.evidence_digest, pack.fingerprint().unwrap());
+            assert_eq!(citation.source, &pack.sources[0]);
+        }
+
+        host.now = "2026-12-19T10:00:00Z";
+        log = EventLog::open(log.path()).unwrap();
+        let nav = query_project_wiki(&host, &mut log, TOPIC).unwrap().unwrap();
+        assert!(nav.claims.is_none());
+        assert_eq!(nav.citations.len(), 2);
+        assert_eq!(host.pages[0].page, page);
+        assert_eq!(host.pages[0].revision, revision);
+        let events = EventLog::read_existing(log.path()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0].event_id, events[1].event_id);
+        assert_eq!(events[0].event_type, "wiki_page_revalidated");
+        assert_eq!(events[1].event_type, "wiki_page_staled");
+        assert_eq!(events[1].payload["reason"], "expired");
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event.sequence_no, Some(index as u64 + 1));
+            assert_eq!(event.project_id.as_deref(), Some("project-a"));
+            assert_eq!(event.aggregate_id, page.wiki_page_id);
+            assert_eq!(event.payload["revision_id"], revision.revision_id);
+            assert_eq!(
+                event.payload["source_refs"],
+                serde_json::json!(revision.source_refs)
+            );
+            assert_eq!(
+                event.payload["evidence_pack_ids"],
+                serde_json::json!(revision.evidence_pack_ids)
+            );
+            let raw = serde_json::to_string(event).unwrap();
+            assert!(!raw.contains(&page.title));
+            assert!(!raw.contains("Build passed"));
+        }
+    }
+
+    #[track_caller]
+    fn assert_miss(host: &Host, log: &mut EventLog) {
+        assert!(query_project_wiki(host, log, TOPIC).unwrap().is_none());
+    }
+
+    #[test]
+    fn query_requires_independent_authorization_scope_and_published_topic() {
+        let (_dir, mut log, mut host) = fixture();
+        assert!(query_project_wiki(&host, &mut log, "other")
+            .unwrap()
+            .is_none());
+        let scope = host.scope.take();
+        assert!(query_project_wiki(&host, &mut log, TOPIC).is_err());
+        for (project, goal, task) in [
+            ("project-b", "goal-1", "task-1"),
+            ("project-a", "goal-2", "task-1"),
+            ("project-a", "goal-1", "task-2"),
+        ] {
+            host.scope = Some(MemoryQuery::new(project, Some(goal), Some(task)).unwrap());
+            assert_miss(&host, &mut log);
+        }
+        host.scope = scope;
+        host.now = CREATED;
+        assert!(query_project_wiki(&host, &mut log, TOPIC).is_err());
+        host.now = UPDATED;
+        let (page, revision, packs) = published();
+        host.pages.push(WikiPublication {
+            page,
+            revision,
+            packs,
+        });
+        assert!(query_project_wiki(&host, &mut log, TOPIC).is_err());
+        host.pages.pop();
+        host.pages[0].page.lifecycle_state = WikiLifecycle::Stale;
+        assert_miss(&host, &mut log);
+        host.pages[0].page.lifecycle_state = WikiLifecycle::Draft;
+        host.pages[0].revision.publish_decision = WikiDecision::Pending;
+        assert_miss(&host, &mut log);
+        assert!(log.read_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn low_page_or_source_confidence_is_navigation_only() {
+        for low_page in [true, false] {
+            let (_dir, mut log, mut host) = fixture();
+            let entry = &mut host.pages[0];
+            if low_page {
+                entry.page.confidence = MemoryRecordConfidence::Low;
+            } else {
+                entry.packs[1].source_trust = MemoryRecordConfidence::Low;
+                entry
+                    .revision
+                    .evidence_digests
+                    .insert("pack-2".into(), entry.packs[1].fingerprint().unwrap());
+            }
+            let nav = query_project_wiki(&host, &mut log, TOPIC).unwrap().unwrap();
+            assert!(nav.claims.is_none());
+            assert_eq!(nav.citations.len(), 2);
+            let events = log.read_all().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_type, "wiki_page_staled");
+            assert_eq!(events[0].payload["reason"], "low_confidence");
+        }
+    }
+
+    #[test]
+    fn a_single_changed_missing_or_revoked_source_blocks_the_whole_hit() {
+        for change in 0..5 {
+            let (_dir, mut log, mut host) = fixture();
+            match change {
+                0 => host.sources[1].source_version = "v2".into(),
+                1 => host.sources[1].excerpt_hash = format!("sha256:{}", "cd".repeat(32)),
+                2 => host.source_project = "project-b",
+                3 => host.sources.truncate(1),
+                _ => host.revoked = true,
+            }
+            assert_miss(&host, &mut log);
+            let events = log.read_all().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_type, "wiki_page_staled");
+            let reason = match change {
+                3 => "source_unavailable",
+                4 => "source_revoked",
+                _ => "source_changed",
+            };
+            assert_eq!(events[0].payload["reason"], reason);
+        }
+    }
+
+    #[test]
+    fn writer_conflict_and_new_revocation_cannot_return_a_fresh_hit() {
+        let (_dir, mut log, host) = fixture();
+        let mut other = EventLog::open(log.path()).unwrap();
+        let writer = other.try_run_writer().unwrap();
+        assert!(query_project_wiki(&host, &mut log, TOPIC).is_err());
+        assert!(log.read_all().unwrap().is_empty());
+        let mut revoke = EventEnvelope::new(
+            "verification",
+            "revoke-1",
+            "verification_revoked",
+            "verification-1",
+            "revoke-1",
+            serde_json::json!({"source_event_id": "build"}),
+        )
+        .unwrap();
+        revoke.project_id = Some("project-a".into());
+        other.append(revoke).unwrap();
+        drop((writer, other));
+        assert_miss(&host, &mut log);
+        let events = log.read_all().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].sequence_no, Some(2));
+        assert_eq!(events[1].event_type, "wiki_page_staled");
+        assert_eq!(events[1].payload["reason"], "source_revoked");
+    }
+}
