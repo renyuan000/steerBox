@@ -83,6 +83,7 @@ pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
         | "task_run_heartbeat"
         | "task_run_step_consumed"
         | "task_run_tool_call_consumed"
+        | "task_run_verification_failure_consumed"
         | "task_run_model_step_consumed"
         | "task_run_model_settled"
         | "task_run_audit_blocked"
@@ -338,6 +339,12 @@ impl<'a> Replay<'a> {
                 run.heartbeat_at = Some(event.occurred_at.clone());
             }
             _ if !payload.is_empty() => return Err(invalid("expected empty lifecycle payload")),
+            ("task_run_verification_failure_consumed", AttemptStatus::Running) => {
+                run.budget
+                    .consume_verification_failure()
+                    .map_err(|_| invalid("verification failure budget exhausted"))?;
+                run.heartbeat_at = Some(event.occurred_at.clone());
+            }
             ("task_run_audit_blocked", AttemptStatus::Running) => {
                 run.reported_token_budget
                     .as_mut()

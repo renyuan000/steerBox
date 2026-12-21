@@ -194,7 +194,9 @@ verifier 完整读取至多 2 MiB 并严格拒绝无效 UTF-8，不验证 16 KiB
 限制及 hash 域见 `BOUNDED_MARKDOWN_RUNTIME_GATES.md`。
 
 运行结束后，CLI 在写 StateStore 派生投影前重新检查目的地和 runtime/workspace 隔离；
-投影由实际事件重建，不是持久 TaskRun/Attempt、预算或授权恢复。
+单步替换、追加和写后反馈可从事件重建 TaskRun、Attempt、模型与工具扣账及已启用的 Token 结算。
+首轮已验证但额度不足以发送反馈时，文件保留、任务失败，不再请求模型。暂停不清零已用额度。
+草稿纠正及跨运行修正仍走独立路径。重建记录不恢复授权，也不会自动续跑。
 若执行与投影都失败，仍返回 `EXECUTION_FAILED` 分类。取消、执行与收尾同时失败、
 执行与投影同时失败时，错误后附安全分类 `cause`、`close_failed` 和 `projection_failed`。
 原始执行错误与收尾错误可在 runner 的 `MarkdownRunAndCloseFailed` 中分别检查。
@@ -273,6 +275,10 @@ steerbox execution summary <config.json> <loop_run_id> <task_run_id>
 `success` 表示历史记录支持成功结论，`partial` 表示证据不足，`failed` 和 `cancelled`
 分别表示失败和取消。身份不匹配、无法确定运行类型或日志不可读时，命令可能以非零状态退出。
 查询不访问工作区，也不会重发模型请求。当前文件内容是否仍匹配需另行核对。
+有任务生命周期记录时，Loop 完成但 TaskRun 尚未成功收尾的历史不能认证产物；
+缺末尾收据或尝试身份、模型与工具扣账、已启用的逐笔用量不符时返回 `partial`。
+写后断链的修正还要求父任务与尝试均已失败收尾，
+且该次调用、工具、验证失败和 Token 结算与账本一致。无生命周期的旧日志仍按原证据判断。
 单次写入的成功证据要求按顺序记录一对检查点，写前的 `expected_after_hash` 必须与写后观察值一致。
 旧记录缺少预期哈希、两者冲突或检查点重复时，原本成功的运行只报告 `partial`。查询不会改写旧日志。
 

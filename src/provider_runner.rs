@@ -1594,20 +1594,36 @@ impl BoundedMarkdownProviderRun {
         );
         goal.allowed_tools = vec!["edit_markdown".into(), "markdown_link_check".into()];
         goal.human_steering_mode = run.human_steering_mode;
-        let mut controller = ReadOnlyLoopController::start_with_progress_sink(
-            events,
-            goal,
-            &request.loop_run_id,
-            &request.task_run_id,
-            if correction.is_some() {
-                LoopBudget::new(2, 2, 2, if switched { 2 } else { 1 }, 0, 2, 2, 2)
-            } else if feedback.is_some() {
-                LoopBudget::new(2, 2, 2, 1, 0, 2, 2, 1)
-            } else {
-                LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1)
-            },
-            sink,
-        )?
+        let budget = if correction.is_some() {
+            LoopBudget::new(2, 2, 2, if switched { 2 } else { 1 }, 0, 2, 2, 2)
+        } else if feedback.is_some() {
+            LoopBudget::new(2, 2, 2, 1, 0, 2, 2, 1)
+        } else {
+            LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1)
+        };
+        // Draft switches and post-write repairs have their own parent lineage
+        // and inherited usage. Never replay them as a fresh single attempt.
+        let recorded = correction.is_none() && inherited.is_none();
+        let mut controller = if recorded {
+            ReadOnlyLoopController::start_provider_observation(
+                events,
+                goal,
+                request.loop_run_id.clone(),
+                &inner.prompt,
+                inner.reported_token_limit,
+                budget,
+                sink,
+            )?
+        } else {
+            ReadOnlyLoopController::start_with_progress_sink(
+                events,
+                goal,
+                &request.loop_run_id,
+                &request.task_run_id,
+                budget,
+                sink,
+            )?
+        }
         .with_model_call_store(model_calls)
         .with_tool_call_store(tool_calls)
         .with_command_inbox(inbox)
@@ -1621,7 +1637,9 @@ impl BoundedMarkdownProviderRun {
         let authorization = if let Some((budget, parent_loop, parent_task)) = inherited {
             controller.inherit_repair_budget(budget, &parent_loop, &parent_task)
         } else {
-            configure_reported_token_budget(&mut controller, inner.reported_token_limit)?;
+            if !recorded {
+                configure_reported_token_budget(&mut controller, inner.reported_token_limit)?;
+            }
             Ok(())
         };
         let adapter = MarkdownBoundAdapter {
@@ -1747,21 +1765,47 @@ impl BoundedMarkdownProviderRun {
                 ProviderRunError::IncompleteMarkdownRun,
                 "bounded Markdown run ended without a completed decision",
             ),
-            Err(LoopControllerError::Terminal) if controller.status() == LoopStatus::Cancelled => {
-                return Err(ProviderRunError::Cancelled);
-            }
+            Err(LoopControllerError::Terminal) if controller.status() == LoopStatus::Cancelled => (
+                ProviderRunError::Cancelled,
+                "bounded Markdown run cancelled",
+            ),
             Err(error) => (
                 error.into(),
                 "bounded Markdown run failed; see model audit metadata",
             ),
         };
-        if controller.status() == LoopStatus::Running {
-            if let Err(close_error) = controller.fail(summary) {
-                return Err(ProviderRunError::MarkdownRunAndCloseFailed {
-                    original_error: Box::new(original_error),
-                    close_error: Box::new(close_error),
+        if controller.observation_interrupted() {
+            return Err(original_error);
+        }
+        let mut close = if controller.status() == LoopStatus::Running {
+            controller.fail(summary).map(|_| ())
+        } else {
+            Ok(())
+        };
+        // fail() itself drains commands. Account for a pause or cancellation
+        // that took precedence there, without discarding either earlier error.
+        if recorded
+            && !controller.observation_interrupted()
+            && matches!(
+                controller.status(),
+                LoopStatus::Paused | LoopStatus::Cancelled
+            )
+        {
+            if let Err(close_error) = controller.record_open_observation() {
+                close = Err(match close {
+                    Ok(()) => close_error,
+                    Err(original_error) => LoopControllerError::ObservationAndCloseFailed {
+                        original_error: Box::new(original_error),
+                        close_error: Box::new(close_error),
+                    },
                 });
             }
+        }
+        if let Err(close_error) = close {
+            return Err(ProviderRunError::MarkdownRunAndCloseFailed {
+                original_error: Box::new(original_error),
+                close_error: Box::new(close_error),
+            });
         }
         Err(original_error)
     }

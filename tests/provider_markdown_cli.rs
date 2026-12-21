@@ -856,8 +856,26 @@ fn markdown_append_zero_budget_fails_before_model_or_workspace_activity() {
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .map(|event| event["event_type"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(kinds, ["loop_started", "loop_failed"]);
+    assert_eq!(
+        kinds,
+        [
+            "task_run_started",
+            "attempt_started",
+            "loop_started",
+            "loop_failed",
+            "attempt_finished",
+            "task_run_failed"
+        ]
+    );
     assert!(fixture.config.state_path().is_file());
+    let state = steerbox::state_store::StateStore::load(fixture.config.state_path()).unwrap();
+    let task = state.task_run("task").unwrap();
+    assert_eq!(task.status, steerbox::domain::TaskRunStatus::Failed);
+    assert_eq!(task.budget.model_calls_used, 0);
+    assert_eq!(task.budget.tool_calls_used, 0);
+    let tokens = task.reported_token_budget().unwrap();
+    assert_eq!(tokens.limit(), 0);
+    assert!(tokens.records().is_empty());
     let runtime = fixture.config.data_root.join(".steerbox");
     for entry in fixture.inventory() {
         if entry.path.starts_with(&runtime) {

@@ -307,6 +307,86 @@ fn tool_steps_are_unique_per_run_even_across_tools_and_attempts() {
     assert_eq!(state.task_run("other").unwrap().budget.tool_calls_used, 1);
 }
 
+const VERIFICATION_FAILURE: &str = "task_run_verification_failure_consumed";
+
+#[test]
+fn interrupted_markdown_verification_failure_charges_only_the_failure_budget() {
+    let mut rows = model_history();
+    rows.truncate(3);
+    rows[0].payload["budget"]["max_consecutive_verification_failures"] = json!(1);
+    for (seq, step, tool) in [
+        (4, "step-1", "edit_markdown"),
+        (5, "step-1:verification", "markdown_link_check"),
+    ] {
+        rows.push(event(
+            seq,
+            TOOL_CALL,
+            Some("a"),
+            json!({"step_id":step,"tool_id":tool}),
+        ));
+    }
+    let before = StateStore::rebuild(&rows).unwrap();
+    let mut expected = before.task_run("run").unwrap().clone();
+    assert_eq!(expected.budget.consecutive_verification_failures, 0);
+    let mut charge = event(6, VERIFICATION_FAILURE, Some("a"), json!({}));
+    charge.occurred_at = "2026-01-01T00:00:06Z".into();
+    expected.budget.consecutive_verification_failures = 1;
+    expected.heartbeat_at = Some(charge.occurred_at.clone());
+    expected.object_version += 1;
+    rows.push(charge);
+    let interrupted = StateStore::rebuild(&rows).unwrap();
+    assert_eq!(interrupted.task_run("run"), Some(&expected));
+    reject_next(&rows, VERIFICATION_FAILURE, json!({}));
+
+    rows.push(event(
+        7,
+        "attempt_finished",
+        Some("a"),
+        history()[3].payload.clone(),
+    ));
+    rows.push(event(8, "task_run_failed", Some("a"), json!({})));
+    let state = StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run("run").unwrap();
+    assert_eq!(run.status, TaskRunStatus::Failed);
+    assert_eq!(run.budget, expected.budget);
+    assert_eq!(run.heartbeat_at, expected.heartbeat_at);
+    assert_eq!(run.object_version, expected.object_version + 2);
+}
+
+#[test]
+fn verification_failure_requires_empty_object_and_current_running_attempt() {
+    let mut rows = history();
+    for payload in [
+        json!({"count": 1}),
+        json!({"consecutive_verification_failures": 1}),
+        json!({"step_id": "step-1:verification"}),
+        json!([]),
+        Value::Null,
+    ] {
+        reject_next(&rows[..2], VERIFICATION_FAILURE, payload);
+    }
+    for (index, attempt) in [(1, Some("a")), (2, None), (4, Some("a")), (5, Some("a"))] {
+        reject_at(index, |e| {
+            *e = event(index as u64 + 1, VERIFICATION_FAILURE, attempt, json!({}));
+        });
+    }
+    rows.push(event(8, VERIFICATION_FAILURE, Some("b"), json!({})));
+    assert!(StateStore::rebuild(&rows).is_err());
+}
+
+#[test]
+fn verification_failure_rejects_reused_event_id_even_with_budget_remaining() {
+    let mut rows = history();
+    rows.truncate(5);
+    rows[2] = event(3, VERIFICATION_FAILURE, Some("a"), json!({}));
+    rows.push(event(6, VERIFICATION_FAILURE, Some("b"), json!({})));
+    let state = StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run("run").unwrap();
+    assert_eq!(run.budget.consecutive_verification_failures, 2);
+    rows[5].event_id = rows[2].event_id.clone();
+    assert!(StateStore::rebuild(&rows).is_err());
+}
+
 #[test]
 fn model_step_and_settlement_advance_once_and_only_the_step_refreshes_heartbeat() {
     let mut rows = model_history();

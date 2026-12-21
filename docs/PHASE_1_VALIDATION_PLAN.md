@@ -1,5 +1,33 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 Markdown 写入与反馈的任务历史
+
+```bash
+cargo test --locked --offline -j 2 --quiet --no-fail-fast --lib --bin steerbox \
+  --test provider_observation_cli --test provider_response_recovery --test provider_run_identity \
+  --test provider_foreground_runner --test provider_interruption --test provider_inflight_cancel \
+  --test provider_fallback_run --test provider_markdown_runner --test model_call_store \
+  --test model_call_store_paths --test task_run_state --test recovery_input \
+  --test model_call_controller_audit --test readonly_provider_loop --test provider_fallback_cli \
+  --test provider_readonly_cli --test readonly_preflight_cli --test source_proposal_runner \
+  --test source_proposal_cli --test source_proposal_preflight_cli --test source_proposal_set_cli \
+  --test provider_markdown_cli --test responses_protocol --test execution_query -- --test-threads=1
+cargo clippy --locked --offline -j 2 --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+git diff --check
+```
+
+26 个目标 1,054 项通过，零失败、零忽略；严格 Clippy、格式与差异检查通过。
+三种本地 HTTP 回环协议核对反馈两次调用、暂停、取消及首笔 5 Token 用尽后不再发送。
+进度回调在失败收尾前插入暂停、取消，修复前各漏一笔结算，修复后各结算一次。
+模型、写入、验证扣账及结算、尝试结束五处用落盘后序号溢出模拟中断，不重复副作用。
+另测断链扣账溢出及模型、步骤进度上报失败，均保留原始验证错误和后续故障。
+比对尝试身份、路由、提示包、逐笔用量与工具扣账；相同总量但输入输出错配也拒绝认证。
+启动计数不能替代验证失败扣账；扣账早于恢复指令或晚于动作失败回执均拒绝修正。
+另将成功历史分别截到 Loop 完成、末笔结算和尝试结束：修复前均错误认证产物，
+修复后均为 `partial`。失败父任务未闭合或账目错配时不发送修正请求、不占用修正名额。
+上述为合成故障和本地回环，不证明宿主断电耐久性、跨进程恢复授权或真实中转验收。
+
 ## 2026-12-21 Markdown 步骤重名
 
 ```bash

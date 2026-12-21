@@ -431,6 +431,97 @@ fn markdown_rejects_step_one_before_start_but_allows_unused_step_two() {
 }
 
 #[test]
+fn markdown_interrupted_charge_stops_before_the_next_side_effect() {
+    use steerbox::domain::TaskRunStatus;
+    use steerbox::event_log::EventLogError;
+    use steerbox::loop_controller::LoopControllerError;
+    use steerbox::state_store::StateStore;
+
+    let baseline = Fixture::new();
+    baseline.limit.set(Some(20));
+    baseline
+        .run("openai-compatible", true, "loop", "task")
+        .unwrap();
+    let ordinary = EventLog::read_existing(baseline.directory.path().join("events.jsonl")).unwrap();
+    for (kind, index, sends, changed, tools) in [
+        ("task_run_model_step_consumed", 0, 0, false, 0),
+        ("task_run_tool_call_consumed", 0, 1, false, 1),
+        ("task_run_tool_call_consumed", 1, 1, true, 2),
+        ("task_run_model_settled", 0, 1, true, 2),
+        ("attempt_finished", 0, 1, true, 2),
+    ] {
+        let offset = ordinary
+            .iter()
+            .filter(|e| e.event_type == kind)
+            .nth(index)
+            .unwrap_or_else(|| panic!("missing {kind} {index}"))
+            .sequence_no
+            .unwrap();
+        let fixture = Fixture::new();
+        fixture.limit.set(Some(20));
+        let root = fixture.directory.path();
+        let path = root.join("events.jsonl");
+        let reader = EventLog::open(&path).unwrap();
+        let mut prior =
+            EventEnvelope::new("fixture", "prior", "fixture", "prior", "prior", json!({})).unwrap();
+        prior.sequence_no = Some(u64::MAX - offset);
+        fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&prior).unwrap()),
+        )
+        .unwrap();
+        let result = fixture.run("openai-compatible", true, "loop", "task");
+        assert!(
+            matches!(
+                result,
+                Err(ProviderRunError::Controller(LoopControllerError::EventLog(
+                    EventLogError::SequenceOverflow
+                )))
+            ),
+            "{kind} {index}: {result:?}"
+        );
+        assert_eq!(fixture.sends.get(), sends);
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            if changed { "after\n" } else { "before\n" }
+        );
+        let history = reader.read_all().unwrap();
+        assert_eq!(history.last().unwrap().event_type, kind);
+        assert_eq!(history.last().unwrap().sequence_no, Some(u64::MAX));
+        let state = StateStore::rebuild(&history[1..]).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, TaskRunStatus::Running);
+        assert_eq!(task.budget.tool_calls_used, tools);
+        let calls = ModelCallStore::open(root.join("calls.jsonl"))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(calls.len(), sends);
+        if let Some(call) = calls.first() {
+            assert_eq!(call.tool_call_count, tools);
+        }
+        if kind == "task_run_tool_call_consumed" {
+            assert!(!history
+                .iter()
+                .any(|e| e.event_type == "tool_call_requested"));
+            assert_eq!(
+                history
+                    .iter()
+                    .any(|e| e.event_type == "file_change_recorded"),
+                changed
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("checkpoints.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
 fn markdown_feedback_rejects_step_two_before_first_send_or_edit() {
     let fixture = Fixture::new();
     let before = fixture.snapshot();

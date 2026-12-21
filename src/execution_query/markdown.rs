@@ -2,7 +2,9 @@ use crate::audit_store::{
     read_jsonl, CheckpointWithIntent, RecoveryCheckpoint, SideEffectAuditStatus, SideEffectLedger,
     SideEffectRecord, TraceStore,
 };
-use crate::domain::{EventEnvelope, LoopStatus, PlanExecutionStage, ToolCallRecord};
+use crate::domain::{
+    EventEnvelope, LoopStatus, PlanExecutionStage, TaskRun, TaskRunStatus, ToolCallRecord,
+};
 use crate::model_call_store::ModelCallStore;
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use crate::reported_token_budget::ReportedTokenBudget;
@@ -129,6 +131,65 @@ pub enum MarkdownSummaryError {
 
 const EDIT: &str = "edit_markdown";
 const VERIFY: &str = "markdown_link_check";
+
+// A replayable budget can start with nonzero counters. Check the actual
+// charges against the independent call journal, not just the final totals.
+fn recorded_write_matches(
+    task: &TaskRun,
+    events: &[EventEnvelope],
+    edit: &ModelCallRecord,
+    feedback: Option<&ModelCallRecord>,
+) -> bool {
+    let [attempt] = task.attempts.as_slice() else {
+        return false;
+    };
+    let count = 1 + u32::from(feedback.is_some());
+    let tools = events
+        .iter()
+        .filter(|e| e.event_type == "task_run_tool_call_consumed")
+        .map(|e| (e.payload["step_id"].as_str(), e.payload["tool_id"].as_str()));
+    let mut charges = events
+        .iter()
+        .filter(|e| e.event_type == "task_run_model_step_consumed");
+    let mut starts = events
+        .iter()
+        .filter(|e| e.event_type == "model_call_started");
+    let tokens = task.reported_token_budget();
+    for (i, call) in std::iter::once(edit).chain(feedback).enumerate() {
+        let (Some(charge), Some(start)) = (charges.next(), starts.next()) else {
+            return false;
+        };
+        if start.attempt_id.as_ref() != Some(&attempt.attempt_id)
+            || charge.sequence_no >= start.sequence_no
+            || charge.payload["model_call_id"] != call.model_call_id
+            || start.payload["model_call_id"] != call.model_call_id
+            || start.payload["reported_token_limit"].as_u64()
+                != tokens.map(ReportedTokenBudget::limit)
+            || tokens.is_some_and(|b| {
+                b.records().get(i).is_none_or(|usage| {
+                    usage.model_call_id() != call.model_call_id
+                        || usage.input_tokens() != call.input_tokens
+                        || usage.output_tokens() != call.output_tokens
+                })
+            })
+        {
+            return false;
+        }
+    }
+    starts.next().is_none()
+        && charges.next().is_none()
+        && task.task_id == edit.task_id
+        && task.verification_status == edit.verification_status
+        && attempt.route_decision_id.as_ref() == Some(&edit.route_decision_id)
+        && attempt.resolved_prompt_pack_id.as_ref() == Some(&edit.resolved_prompt_pack_id)
+        && task.budget.steps_used == count
+        && task.budget.model_calls_used == count
+        && task.budget.tool_calls_used == edit.tool_call_count
+        && tools.eq([
+            (Some("step-1"), Some(EDIT)),
+            (Some("step-1:verification"), Some(VERIFY)),
+        ])
+}
 
 fn cancellation_effect_uncertain(events: &[EventEnvelope], effects: &[SideEffectRecord]) -> bool {
     use SideEffectAuditStatus::{Planned, Started, Uncertain, Unknown};
@@ -429,16 +490,22 @@ fn markdown_history(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .ok_or(InconsistentHistory)?;
-    let events: Vec<_> = history
-        .iter()
-        .filter(|e| {
-            e.loop_run_id.as_deref() == Some(loop_run_id)
-                && e.task_run_id.as_deref() == Some(task_run_id)
-                && e.project_id.as_deref() == Some(project)
-                && e.goal_id.as_deref() == Some(goal)
-        })
-        .cloned()
-        .collect();
+    let in_scope = |e: &EventEnvelope| {
+        e.loop_run_id.as_deref() == Some(loop_run_id)
+            && e.task_run_id.as_deref() == Some(task_run_id)
+            && e.project_id.as_deref() == Some(project)
+            && e.goal_id.as_deref() == Some(goal)
+    };
+    let events: Vec<_> = history.iter().filter(|e| in_scope(e)).cloned().collect();
+    // Do not mistake lifecycle records dropped by the scope filter for a legacy run.
+    let lifecycle_mismatch = history.iter().any(|e| {
+        crate::state_store::is_lifecycle_event(e)
+            && (e.loop_run_id.as_deref() == Some(loop_run_id)
+                || e.task_run_id.as_deref() == Some(task_run_id)
+                || e.aggregate_id == task_run_id
+                || e.correlation_id == loop_run_id)
+            && !in_scope(e)
+    });
     let has = |kind: &str| events.iter().any(|e| e.event_type == kind);
     let feedback_route = format!("{loop_run_id}:route:step-2");
     let feedback_call_id = format!("call-{loop_run_id}-step-2");
@@ -1278,6 +1345,15 @@ fn markdown_history(
     {
         MarkdownResultStatus::Failed
     } else if execution.status == LoopStatus::Completed
+        && !lifecycle_mismatch
+        && state.task_run(task_run_id).is_none_or(|task| {
+            task.status == TaskRunStatus::Succeeded
+                && task.verification_status == "passed"
+                && task.budget.consecutive_verification_failures == 0
+                && bound_call.is_some_and(|(_, _, edit)| {
+                    recorded_write_matches(task, &events, edit, feedback_calls.first().copied())
+                })
+        })
         && verification_terminals == 0
         && complete_evidence
         && verified
@@ -1688,7 +1764,8 @@ fn markdown_history(
         })
     });
     let failed_budget = failed_call.and_then(|(started, call)| {
-        if has("markdown_repair_claimed")
+        if lifecycle_mismatch
+            || has("markdown_repair_claimed")
             || history.iter().any(|e| {
                 e.event_type == "markdown_repair_claimed"
                     && (e.payload["parent_loop_run_id"] == loop_run_id
@@ -1697,13 +1774,45 @@ fn markdown_history(
         {
             return None;
         }
-        let limit = started.payload["reported_token_limit"]
-            .as_u64()?
-            .min(config.reported_token_limit?);
-        let mut budget = ReportedTokenBudget::new(limit);
+        let original_limit = started.payload["reported_token_limit"].as_u64()?;
+        let mut budget = ReportedTokenBudget::new(original_limit.min(config.reported_token_limit?));
         budget
             .settle(&call.model_call_id, call.input_tokens, call.output_tokens)
             .ok()?;
+        if let Some(task) = state.task_run(task_run_id) {
+            // A failed attempt can replay with unsettled usage. Only a closed,
+            // reconciled single write may pass its remaining budget to a repair.
+            let (_, recovery) = event(
+                "workspace_recovery_required",
+                "step-1:workspace_recovery_required",
+            )?;
+            let (_, charged) = event(
+                "task_run_verification_failure_consumed",
+                &format!("{loop_run_id}:task_run_verification_failure_consumed"),
+            )?;
+            let (_, rejected) = event("model_action_failed", "step-1:action_failed")?;
+            let (_, ended) = event("step_failed", "step-1:step_action_failed")?;
+            let (closed, failed) = event("loop_failed", &format!("{loop_run_id}:failed"))?;
+            let (_, finished) = event(
+                "attempt_finished",
+                &format!("{loop_run_id}:attempt_finished"),
+            )?;
+            let ledger = task.reported_token_budget()?;
+            if verification_terminals != 1
+                || execution.status != LoopStatus::Failed
+                || !(recovery < charged && charged < rejected)
+                || !(ended < failed && failed < finished)
+                || closed.attempt_id != started.attempt_id
+                || closed.payload["status"] != "failed"
+                || task.status != TaskRunStatus::Failed
+                || task.evidence_refs.last() != Some(&closed.event_id)
+                || !recorded_write_matches(task, &events, call, None)
+                || task.budget.consecutive_verification_failures != 1
+                || ledger.blocked().is_some()
+            {
+                return None;
+            }
+        }
         Some(budget)
     });
     Ok(Some(MarkdownHistory {

@@ -133,6 +133,17 @@ impl ReadOnlyLoopController {
         step_id: &str,
         tool_id: &str,
     ) -> Result<(), LoopControllerError> {
+        self.record_budget_charge(
+            "task_run_tool_call_consumed",
+            json!({"step_id": step_id, "tool_id": tool_id}),
+        )
+    }
+
+    pub(super) fn record_budget_charge(
+        &mut self,
+        kind: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), LoopControllerError> {
         self.observation = Some(Recording::Interrupted);
         let task = &self.task_run;
         ObservationHistory::new(
@@ -142,11 +153,11 @@ impl ReadOnlyLoopController {
             task,
         )
         .append(
-            "task_run_tool_call_consumed",
+            kind,
             task.heartbeat_at
                 .as_deref()
                 .expect("just synchronized budget"),
-            json!({"step_id": step_id, "tool_id": tool_id}),
+            payload,
         )?;
         self.observation = Some(Recording::Active);
         Ok(())

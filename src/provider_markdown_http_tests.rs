@@ -1011,6 +1011,7 @@ fn assert_state(fixture: &Fixture, status: LoopStatus, completed: bool) {
         .unwrap()
         .read_all()
         .unwrap();
+    assert_eq!(state, StateStore::rebuild(&events).unwrap());
     assert_eq!(
         events
             .iter()
@@ -1156,6 +1157,7 @@ fn real_http_authorized_source_then_tool_free_feedback_on_same_wire_model() {
     const EDIT: &str = "synthetic-edit-943cb\n";
     for protocol in PROTOCOLS {
         let mut fixture = prepare_fixture(protocol);
+        fixture.config.reported_token_limit = Some(10);
         fs::write(fixture.workspace.join("README.md"), SOURCE).unwrap();
         let server = LocalServer::scripted(
             vec![
@@ -1230,6 +1232,16 @@ fn real_http_authorized_source_then_tool_free_feedback_on_same_wire_model() {
         assert_eq!(fixture.contents("README.md"), EDIT);
         assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
         assert_state(&fixture, LoopStatus::Completed, true);
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, steerbox::domain::TaskRunStatus::Succeeded);
+        assert_eq!(task.attempts.len(), 1);
+        assert_eq!(task.budget.model_calls_used, 2);
+        assert_eq!(task.budget.tool_calls_used, 2);
+        assert_eq!(task.verification_status, "passed");
+        let tokens = task.reported_token_budget().unwrap();
+        assert_eq!(tokens.records().len(), 2);
+        assert_eq!(tokens.known_total_tokens(), 10);
 
         let events = EventLog::open(fixture.config.events_path())
             .unwrap()
@@ -1275,6 +1287,229 @@ fn real_http_authorized_source_then_tool_free_feedback_on_same_wire_model() {
         assert_eq!(changed.content_hash_matches, Some(false));
         assert_eq!(changed.missing_local_links, None);
     }
+}
+
+fn completed_markdown_feedback_fixture() -> Fixture {
+    let protocol = OPENAI_COMPATIBLE_CHAT_PROTOCOL;
+    let mut fixture = prepare_fixture(protocol);
+    fixture.config.reported_token_limit = Some(10);
+    let server = LocalServer::scripted(
+        vec![
+            response(&fixture, protocol, "after\n", false),
+            wire_response(
+                protocol,
+                json!({"decision":"complete_loop","summary":"verified"}),
+                false,
+            ),
+        ],
+        false,
+    );
+    configure_http(&mut fixture, &server.endpoint);
+    let mut args = http_args(&fixture);
+    args.extend(["--authorize-feedback".into(), "once".into()]);
+    run_http_args(args, protocol).unwrap();
+    assert_eq!(server.finish().len(), 2);
+    fixture
+}
+
+#[test]
+fn real_http_markdown_feedback_requires_task_success_for_verified_artifact() {
+    use steerbox::domain::TaskRunStatus;
+    use steerbox::execution_query::{
+        provider_markdown_summary, verify_markdown_artifact, MarkdownArtifactStatus,
+        MarkdownResultStatus,
+    };
+
+    let fixture = completed_markdown_feedback_fixture();
+    let path = fixture.config.events_path();
+    let events = EventLog::read_existing(&path).unwrap();
+    let summary = || {
+        provider_markdown_summary(&fixture.config, "loop", "task")
+            .unwrap()
+            .unwrap()
+    };
+    let verify = || {
+        verify_markdown_artifact(
+            &fixture.config,
+            "loop",
+            "task",
+            &fixture.workspace,
+            "README.md",
+        )
+        .unwrap()
+    };
+    let complete = summary();
+    assert_eq!(complete.status, MarkdownResultStatus::Success);
+    assert_verified_artifact(serde_json::to_value(&complete).unwrap(), &events, 1);
+    let intact = verify();
+    assert_eq!(intact.history_status, MarkdownResultStatus::Success);
+    assert!(intact.verified);
+
+    let prefixes = [
+        ("loop_completed", 1),
+        ("task_run_model_settled", 2),
+        ("attempt_finished", 2),
+    ];
+    let actual = prefixes.map(|(last, settlements)| {
+        let end = events.iter().rposition(|e| e.event_type == last).unwrap();
+        let prefix = &events[..=end];
+        let state = StateStore::rebuild(prefix).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, TaskRunStatus::Running, "{last}");
+        assert_eq!(
+            task.reported_token_budget().unwrap().records().len(),
+            settlements,
+            "{last}"
+        );
+
+        let mut bytes = Vec::new();
+        for event in prefix {
+            serde_json::to_writer(&mut bytes, event).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(&path, bytes).unwrap();
+        let report = summary();
+        let artifact = verify();
+        assert_eq!(report.loop_status, LoopStatus::Completed, "{last}");
+        assert_eq!(
+            report.verification_sequence, complete.verification_sequence,
+            "{last}"
+        );
+        (
+            report.status,
+            report.verified_artifact.is_some(),
+            artifact.history_status,
+            artifact.verified,
+            artifact.artifact_status,
+        )
+    });
+    assert_eq!(
+        actual,
+        [(
+            MarkdownResultStatus::Partial,
+            false,
+            MarkdownResultStatus::Partial,
+            false,
+            MarkdownArtifactStatus::InsufficientEvidence,
+        ); 3],
+        "prefixes: {prefixes:?}"
+    );
+}
+
+#[test]
+fn real_http_markdown_feedback_rejects_unreconciled_success_history() {
+    use steerbox::domain::{EventEnvelope, TaskRunStatus};
+    use steerbox::execution_query::{
+        provider_markdown_summary, verify_markdown_artifact, MarkdownArtifactStatus,
+        MarkdownResultStatus,
+    };
+
+    let fixture = completed_markdown_feedback_fixture();
+    let path = fixture.config.events_path();
+    let original = EventLog::read_existing(&path).unwrap();
+    let summary = || {
+        provider_markdown_summary(&fixture.config, "loop", "task")
+            .unwrap()
+            .unwrap()
+    };
+    let complete = summary();
+    assert_eq!(complete.status, MarkdownResultStatus::Success);
+    assert!(complete.verified_artifact.is_some());
+
+    let mut mismatches = Vec::new();
+    let mut check = |case: &str, events: &[EventEnvelope]| {
+        // The task alone still looks successful. Only cross-checking the call history can reject it.
+        let state = StateStore::rebuild(events).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, TaskRunStatus::Succeeded, "{case}");
+        assert_eq!(task.verification_status, "passed", "{case}");
+        let mut bytes = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut bytes, event).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(&path, bytes).unwrap();
+        let report = summary();
+        let artifact = verify_markdown_artifact(
+            &fixture.config,
+            "loop",
+            "task",
+            &fixture.workspace,
+            "README.md",
+        )
+        .unwrap();
+        assert_eq!(report.loop_status, LoopStatus::Completed, "{case}");
+        if report.status != MarkdownResultStatus::Partial
+            || report.verified_artifact.is_some()
+            || artifact.history_status != MarkdownResultStatus::Partial
+            || artifact.verified
+            || artifact.artifact_status != MarkdownArtifactStatus::InsufficientEvidence
+        {
+            mismatches.push((
+                case.to_owned(),
+                report.status,
+                report.verified_artifact,
+                artifact,
+            ));
+        }
+    };
+
+    for (index, step) in ["step-1", "step-2"].into_iter().enumerate() {
+        let mut events = original.clone();
+        let usage = events
+            .iter_mut()
+            .filter(|e| e.event_type == "task_run_model_settled")
+            .nth(index)
+            .unwrap();
+        assert_eq!(usage.payload["model_call_id"], format!("call-loop-{step}"));
+        assert_eq!(usage.payload["input_tokens"], 3);
+        assert_eq!(usage.payload["output_tokens"], 2);
+        usage.payload["input_tokens"] = json!(2);
+        usage.payload["output_tokens"] = json!(3);
+        check(&format!("{step} usage split"), &events);
+    }
+
+    let mut foreign = original.clone();
+    for event in foreign
+        .iter_mut()
+        .filter(|e| e.aggregate_type == "task_run" && e.attempt_id.is_some())
+    {
+        event.attempt_id = Some("foreign-attempt".into());
+    }
+    check("foreign lifecycle attempt", &foreign);
+    for field in ["route_decision_id", "resolved_prompt_pack_id"] {
+        let mut events = original.clone();
+        let start = events
+            .iter_mut()
+            .find(|e| e.event_type == "attempt_started")
+            .unwrap();
+        start.payload[field] = json!("foreign");
+        check(field, &events);
+    }
+
+    // Preserve sequence numbers and a replayable lifecycle without the selected charges.
+    for (case, kinds) in [
+        (
+            "missing feedback charge",
+            &["task_run_model_step_consumed", "task_run_model_settled"][..],
+        ),
+        (
+            "missing verifier charge",
+            &["task_run_tool_call_consumed"][..],
+        ),
+    ] {
+        let mut events = original.clone();
+        for kind in kinds {
+            let row = events.iter_mut().rfind(|e| e.event_type == *kind).unwrap();
+            row.event_type = "task_run_heartbeat".into();
+            row.payload = json!({});
+        }
+        check(case, &events);
+    }
+    assert!(
+        mismatches.is_empty(),
+        "unreconciled histories: {mismatches:?}"
+    );
 }
 
 const BROKEN_DRAFT: &str = "[a](private-broken-a.md)\n[b](private-broken-b.md)\n";
@@ -2515,11 +2750,99 @@ fn real_http_markdown_three_protocols_edit_verify_project_and_reject_replay() {
 }
 
 #[test]
+fn feedback_exhausted_after_verified_write_keeps_one_settlement_and_fails_task() {
+    use steerbox::domain::{AttemptStatus, TaskRunStatus};
+
+    for protocol in PROTOCOLS {
+        let mut fixture = prepare_fixture(protocol);
+        fixture.config.reported_token_limit = Some(5);
+        let server = LocalServer::new(response(&fixture, protocol, "after\n", false), false);
+        configure_http(&mut fixture, &server.endpoint);
+        let mut args = http_args(&fixture);
+        args.extend(["--authorize-feedback".into(), "once".into()]);
+        assert_eq!(
+            run_http_args(args, protocol).unwrap_err().to_string(),
+            EXECUTION_FAILED
+        );
+        assert_request(&server.finish(), protocol);
+        assert_eq!(fixture.contents("README.md"), "after\n");
+        assert_state(&fixture, LoopStatus::Failed, false);
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, TaskRunStatus::Failed);
+        assert_eq!(task.attempts[0].status, AttemptStatus::Failed);
+        assert_eq!(task.verification_status, "passed");
+        assert_eq!(task.budget.model_calls_used, 1);
+        assert_eq!(task.budget.tool_calls_used, 2);
+        let tokens = task.reported_token_budget().unwrap();
+        assert_eq!(tokens.known_total_tokens(), 5);
+        assert_eq!(tokens.records().len(), 1);
+    }
+}
+
+#[test]
+fn pause_during_markdown_request_keeps_open_attempt_and_settled_usage() {
+    use steerbox::domain::{AttemptStatus, TaskRunStatus};
+    use steerbox::user_command_inbox::CommandStatus;
+
+    for protocol in PROTOCOLS {
+        let mut fixture = prepare_fixture(protocol);
+        fixture.config.reported_token_limit = Some(10);
+        let commands = fixture.config.commands_path();
+        let server = LocalServer::scripted_with_check(
+            vec![response(&fixture, protocol, "after\n", false)],
+            false,
+            move || {
+                let pause = UserCommand::new(
+                    "pause",
+                    "actor",
+                    "project",
+                    "goal",
+                    "task",
+                    "loop",
+                    CommandKind::Pause,
+                    "pause",
+                    json!({}),
+                )
+                .unwrap();
+                UserCommandInbox::open(commands.clone())
+                    .submit(pause)
+                    .unwrap();
+            },
+        );
+        configure_http(&mut fixture, &server.endpoint);
+        let before = snapshot(&fixture.workspace);
+        assert_eq!(
+            run_http(&fixture, protocol).unwrap_err().to_string(),
+            EXECUTION_FAILED
+        );
+        assert_request(&server.finish(), protocol);
+        assert_eq!(snapshot(&fixture.workspace), before);
+        let inbox = UserCommandInbox::open(fixture.config.commands_path());
+        assert_eq!(
+            inbox.latest("pause").unwrap().status,
+            CommandStatus::Applied
+        );
+        assert_state(&fixture, LoopStatus::Paused, false);
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, TaskRunStatus::Running);
+        assert_eq!(task.attempts[0].status, AttemptStatus::Running);
+        assert_eq!(task.budget.model_calls_used, 1);
+        assert_eq!(task.budget.tool_calls_used, 0);
+        let tokens = task.reported_token_budget().unwrap();
+        assert_eq!(tokens.known_total_tokens(), 5);
+        assert_eq!(tokens.records().len(), 1);
+    }
+}
+
+#[test]
 fn real_http_cancel_during_first_request_preserves_usage_and_prevents_edit() {
     use steerbox::user_command_inbox::CommandStatus;
 
     for protocol in PROTOCOLS {
         let mut fixture = prepare_fixture(protocol);
+        fixture.config.reported_token_limit = Some(10);
         let commands = fixture.config.commands_path();
         let server = LocalServer::scripted_with_check(
             vec![response(&fixture, protocol, "after\n", false)],
@@ -2570,6 +2893,19 @@ fn real_http_cancel_during_first_request_preserves_usage_and_prevents_edit() {
         assert_eq!(calls[0].tool_call_count, 0);
         assert_eq!(calls[0].verification_status, "not_run");
         assert_state(&fixture, LoopStatus::Cancelled, false);
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, steerbox::domain::TaskRunStatus::Cancelled);
+        assert_eq!(
+            task.attempts[0].status,
+            steerbox::domain::AttemptStatus::Cancelled
+        );
+        assert_eq!(task.budget.model_calls_used, 1);
+        assert_eq!(task.budget.tool_calls_used, 0);
+        assert_eq!(
+            task.reported_token_budget().unwrap().known_total_tokens(),
+            5
+        );
         if let Some(bin) = std::env::var_os("STEERBOX_TEST_INSTALLED_BIN") {
             installed_history(&fixture, &bin, &calls, LoopStatus::Cancelled);
             println!("installed_inflight_cancel=passed");
@@ -4255,6 +4591,181 @@ mod post_write_repair {
                 );
             }
         }
+    }
+
+    fn assert_parent_rejected(fixture: &Fixture, events: Vec<EventEnvelope>) {
+        let state = StateStore::rebuild(&events).unwrap();
+        assert_eq!(
+            state.loop_run(ORIGINAL.0).unwrap().status,
+            LoopStatus::Failed
+        );
+        write_test_events(fixture, events);
+        // The CLI always projects the journal, even on refusal. Start at that projection.
+        state.persist(fixture.config.state_path()).unwrap();
+        let before = snapshot(&fixture.config.data_root);
+        assert_eq!(
+            repair(fixture, ORIGINAL, CHILD, "fixed\n", 0)
+                .unwrap_err()
+                .to_string(),
+            EXECUTION_FAILED
+        );
+        let report = steerbox::execution_query::diagnose_failed_markdown(
+            &fixture.config,
+            ORIGINAL.0,
+            ORIGINAL.1,
+            &fixture.workspace,
+            "README.md",
+        )
+        .unwrap();
+        assert_eq!(
+            report.artifact_status,
+            steerbox::execution_query::MarkdownArtifactStatus::LinksFailed
+        );
+        assert_eq!(report.repair_slot_occupied, Some(false));
+        assert_eq!(report.remaining_reported_tokens, None);
+        assert!(snapshot(&fixture.config.data_root) == before);
+    }
+
+    #[test]
+    fn repair_rejects_unfinished_task_after_loop_failure() {
+        for last in ["loop_failed", "task_run_model_settled", "attempt_finished"] {
+            let fixture = failed_run();
+            let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+            let end = events.iter().position(|e| e.event_type == last).unwrap();
+            events.truncate(end + 1);
+            assert_parent_rejected(&fixture, events);
+        }
+    }
+
+    #[test]
+    fn repair_rejects_cancelled_or_foreign_parent_lifecycle() {
+        let fixture = failed_run();
+        let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+        let mut foreign = events.clone();
+        // Filtering the entire lifecycle out must not grant legacy repair eligibility.
+        for row in foreign
+            .iter_mut()
+            .filter(|e| e.aggregate_type == "task_run")
+        {
+            row.project_id = Some("other-project".into());
+        }
+        assert_parent_rejected(&fixture, foreign);
+
+        let finish = events
+            .iter_mut()
+            .find(|e| e.event_type == "attempt_finished")
+            .unwrap();
+        finish.payload["status"] = json!("cancelled");
+        let terminal = events.last_mut().unwrap();
+        assert_eq!(terminal.event_type, "task_run_failed");
+        terminal.event_type = "task_run_cancelled".into();
+        terminal.event_id = "loop:task_run_cancelled".into();
+        assert_parent_rejected(&fixture, events);
+    }
+
+    #[test]
+    fn repair_rejects_verification_charge_masked_by_initial_count() {
+        let fixture = failed_run();
+        let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+        let start = events
+            .iter_mut()
+            .find(|e| e.event_type == "task_run_started")
+            .unwrap();
+        start.payload["budget"]["consecutive_verification_failures"] = json!(1);
+        let charge = events
+            .iter_mut()
+            .find(|e| e.event_type == "task_run_verification_failure_consumed")
+            .unwrap();
+        charge.event_type = "task_run_heartbeat".into();
+        let state = StateStore::rebuild(&events).unwrap();
+        let task = state.task_run(ORIGINAL.1).unwrap();
+        assert_eq!(task.budget.consecutive_verification_failures, 1);
+        assert_parent_rejected(&fixture, events);
+    }
+
+    fn assert_misordered_charge_rejected(boundary: &str) {
+        let fixture = failed_run();
+        let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+        let charge = events
+            .iter()
+            .position(|e| e.event_type == "task_run_verification_failure_consumed")
+            .unwrap();
+        let other = events
+            .iter()
+            .position(|e| e.local_event_id() == boundary)
+            .unwrap();
+        events.swap(charge, other);
+        for i in [charge, other] {
+            events[i].sequence_no = Some(i as u64 + 1);
+        }
+        assert_parent_rejected(&fixture, events);
+    }
+
+    #[test]
+    fn repair_rejects_verification_charge_before_recovery() {
+        assert_misordered_charge_rejected("step-1:workspace_recovery_required");
+    }
+
+    #[test]
+    fn repair_rejects_verification_charge_after_action_failure() {
+        assert_misordered_charge_rejected("step-1:action_failed");
+    }
+
+    #[test]
+    fn repair_rejects_unreconciled_parent_accounting() {
+        let fixture = failed_run();
+        let original = EventLog::read_existing(fixture.config.events_path()).unwrap();
+        for kind in [
+            "task_run_started",
+            "attempt_started",
+            "task_run_tool_call_consumed",
+            "task_run_verification_failure_consumed",
+            "task_run_model_settled",
+            "attempt_finished",
+        ] {
+            let mut events = original.clone();
+            let row = events.iter_mut().find(|e| e.event_type == kind).unwrap();
+            match kind {
+                "task_run_started" => row.payload["reported_token_limit"] = json!(11),
+                "attempt_started" => row.payload["resolved_prompt_pack_id"] = json!("foreign"),
+                "task_run_tool_call_consumed" => row.payload["tool_id"] = json!("foreign"),
+                "task_run_verification_failure_consumed" => {
+                    row.event_type = "task_run_heartbeat".into();
+                }
+                "task_run_model_settled" => {
+                    // The same total is insufficient: the recorded split was 3 + 2.
+                    row.payload["input_tokens"] = json!(2);
+                    row.payload["output_tokens"] = json!(3);
+                }
+                "attempt_finished" => row.payload["verification_status"] = json!("passed"),
+                _ => unreachable!(),
+            }
+            assert_parent_rejected(&fixture, events);
+        }
+    }
+
+    #[test]
+    fn repair_rejects_missing_settlement_or_blocked_ledger_on_closed_task() {
+        let fixture = failed_run();
+        let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+        let index = events
+            .iter()
+            .position(|e| e.event_type == "task_run_model_settled")
+            .unwrap();
+        let mut unsettled = events.clone();
+        unsettled[index].event_type = "task_run_heartbeat".into();
+        unsettled[index].payload = json!({});
+        assert_parent_rejected(&fixture, unsettled);
+
+        let mut blocked = events[index].clone();
+        blocked.event_id = "loop:task_run_audit_blocked".into();
+        blocked.event_type = "task_run_audit_blocked".into();
+        blocked.payload = json!({});
+        events.insert(index + 1, blocked);
+        for event in &mut events[index + 1..] {
+            *event.sequence_no.as_mut().unwrap() += 1;
+        }
+        assert_parent_rejected(&fixture, events);
     }
 
     #[test]

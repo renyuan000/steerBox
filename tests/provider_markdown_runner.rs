@@ -7,16 +7,20 @@ use std::{
     time::Duration,
 };
 use steerbox::anthropic_adapter::{AnthropicHeaders, AnthropicTransport, AnthropicTransportError};
-use steerbox::domain::{HumanSteeringMode, LoopStatus};
+use steerbox::domain::{
+    AttemptReason, AttemptStatus, HumanSteeringMode, LoopStatus, TaskRunStatus,
+};
 use steerbox::event_log::EventLog;
 use steerbox::loop_controller::LoopControllerError;
 use steerbox::model_call_store::ModelCallStore;
+use steerbox::model_contracts::ModelCallRecord;
 use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
 use steerbox::provider_runner::{
     BoundedMarkdownRunConfig, ForegroundProviderRun, ProviderRunError, ProviderRunRequest,
 };
 use steerbox::reported_token_budget::ReportedTokenBudgetError;
 use steerbox::runtime_config::{ConfigError, RuntimeConfig};
+use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::{
     ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject, StreamReporter,
 };
@@ -196,6 +200,11 @@ fn markdown_outcomes_snapshot_frozen_known_usage_or_disabled_budget_for_both_pro
             assert_eq!(fs::read(root.join("README.md")).unwrap(), b"after\n");
             let records = calls.read_all().unwrap();
             assert_eq!(records.len(), 1);
+            let state = replay_markdown(root, &records, limit, false);
+            assert_eq!(
+                state.task_run("task").unwrap().reported_token_budget(),
+                outcome.reported_token_budget()
+            );
             if let Some(limit) = limit {
                 let budget = outcome.reported_token_budget().unwrap();
                 let (input, output) = if provider == "anthropic" {
@@ -522,6 +531,7 @@ fn run_with_decision(
         approved,
         action_path,
         decision,
+        None,
         StreamReporter::new(Vec::new()),
     )
 }
@@ -532,6 +542,7 @@ fn run_with_progress(
     approved: bool,
     action_path: &str,
     decision: &str,
+    limit: Option<u64>,
     progress: impl ProgressSink + 'static,
 ) -> (
     Result<steerbox::provider_runner::ProviderRunOutcome, ProviderRunError>,
@@ -540,6 +551,7 @@ fn run_with_progress(
     fs::write(root.join("README.md"), "before\n").unwrap();
     let config = RuntimeConfig::from_json_str(&json!({
         "schema_version":1,"project_ref":"markdown-fixture","data_root":"/temp/steerbox/markdown-fixture",
+        "reported_token_limit":limit,
         "model_profiles":[{"model_id":"test-model","provider":"openai-compatible",
             "endpoint":"https://fixture.example.test/v1","auth_ref":"secret-ref:markdown-fixture","capabilities":["text"]}]
     }).to_string()).unwrap();
@@ -600,6 +612,10 @@ fn run_with_progress(
 
 mod markdown_source {
     use super::*;
+    use steerbox::domain::EventEnvelope;
+    use steerbox::model_adapter::ModelAdapterError;
+    use steerbox::provider_runner::ProviderRunOutcome;
+    use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
 
     const SOURCE: &str = "# summary-echo-731\r\naction-echo-492\r\n";
     const CHANGED: &str = "concurrent edit\r\n";
@@ -608,6 +624,8 @@ mod markdown_source {
     #[derive(Clone, Copy, PartialEq)]
     enum Scenario {
         Success,
+        BrokenLink,
+        Feedback,
         WrongDigest,
         BeforeSend,
         DuringSend,
@@ -635,6 +653,19 @@ mod markdown_source {
             assert_eq!(user["role"], "user");
             let prompt: serde_json::Value =
                 serde_json::from_str(user["content"].as_str().unwrap()).unwrap();
+            if self.scenario == Scenario::Feedback && self.sends.get() == 2 {
+                let report: serde_json::Value =
+                    serde_json::from_str(prompt["observation"].as_str().unwrap()).unwrap();
+                assert_eq!(report["verification_status"], "passed");
+                assert_eq!(report["write_status"], "written");
+                let reply = json!({"decision":"complete_loop","summary":"verified"});
+                let envelope = json!({
+                    "id":"fixture-feedback","model":"test-model",
+                    "choices":[{"message":{"content":reply.to_string()},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":4,"completion_tokens":5}
+                });
+                return Ok(TransportResponse::body(200, envelope.to_string()));
+            }
             assert_eq!(
                 prompt["context_package"]["markdown_source"],
                 json!({"path":"README.md","content":SOURCE})
@@ -648,10 +679,15 @@ mod markdown_source {
             } else {
                 SOURCE
             };
+            let replacement = if self.scenario == Scenario::BrokenLink {
+                "[missing](missing.md)\n"
+            } else {
+                REPLACEMENT
+            };
             let reply = json!({
                 "decision":"complete_loop","summary":"summary-echo-731",
                 "action":{"schema_version":1,"action_id":"action-echo-492","tool_id":"edit_markdown",
-                    "parameters":{"path":"README.md","expected":expected,"replacement":REPLACEMENT},
+                    "parameters":{"path":"README.md","expected":expected,"replacement":replacement},
                     "path_scope":{"root":self.root,"allowed_paths":["README.md"]},
                     "verification":{"verifier_tool_id":"markdown_link_check","parameters":{"path":"README.md"}}}
             });
@@ -805,6 +841,293 @@ mod markdown_source {
                     assert!(!audit.contains(marker), "source echo in {path:?}");
                 }
             }
+        }
+    }
+
+    struct CommandOnProgress {
+        inbox: UserCommandInbox,
+        kind: CommandKind,
+        when: fn(&ProgressEvent) -> bool,
+    }
+
+    impl ProgressSink for CommandOnProgress {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if (self.when)(&event) {
+                let command = UserCommand::new(
+                    "interrupt",
+                    "operator",
+                    "project",
+                    "goal",
+                    "task",
+                    "loop",
+                    self.kind,
+                    "correlation",
+                    json!({}),
+                )
+                .unwrap();
+                self.inbox.submit(command).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    const RECORDED_LIMIT: Option<u64> = Some(100);
+
+    fn run_recorded_source(
+        root: &Path,
+        scenario: Scenario,
+        progress: impl ProgressSink + 'static,
+    ) -> (
+        Result<ProviderRunOutcome, ProviderRunError>,
+        ModelCallStore,
+        usize,
+    ) {
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let (mut config, request, run) = inputs(root);
+        config.reported_token_limit = RECORDED_LIMIT;
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let mut prepared =
+            ForegroundProviderRun::prepare_markdown_with_source(&config, request, run, &digest)
+                .unwrap();
+        if scenario == Scenario::Feedback {
+            prepared = prepared.with_feedback_once(&config).unwrap();
+        }
+        let transport = SourceTransport {
+            root,
+            scenario,
+            sends: Cell::new(0),
+        };
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let result = prepared.run_with_transport(
+            &transport,
+            EventLog::open(root.join("events.jsonl")).unwrap(),
+            calls.clone(),
+            progress,
+        );
+        (result, calls, transport.sends.get())
+    }
+
+    fn run_interrupted(
+        root: &Path,
+        scenario: Scenario,
+        kind: CommandKind,
+        when: fn(&ProgressEvent) -> bool,
+    ) -> (ProviderRunError, ModelCallStore, Vec<EventEnvelope>) {
+        let inbox = UserCommandInbox::open(root.join("commands.jsonl"));
+        let progress = CommandOnProgress {
+            inbox: inbox.clone(),
+            kind,
+            when,
+        };
+        let (result, calls, sends) = run_recorded_source(root, scenario, progress);
+        let error = result.unwrap_err();
+        assert_eq!(sends, 1);
+        assert_eq!(
+            inbox.latest("interrupt").unwrap().status,
+            CommandStatus::Applied
+        );
+        let events = EventLog::open(root.join("events.jsonl"))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        for kind in [
+            "task_run_model_step_consumed",
+            "model_call_started",
+            "user_command_applied",
+            "task_run_model_settled",
+        ] {
+            assert_eq!(
+                events.iter().filter(|e| e.event_type == kind).count(),
+                1,
+                "{kind}"
+            );
+        }
+        (error, calls, events)
+    }
+
+    #[test]
+    fn pause_preempts_markdown_failure_close() {
+        assert_failure_close(CommandKind::Pause);
+    }
+
+    #[test]
+    fn cancel_preempts_markdown_failure_close() {
+        assert_failure_close(CommandKind::Cancel);
+    }
+
+    fn assert_failure_close(kind: CommandKind) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let (error, calls, events) = run_interrupted(root, Scenario::PartialExpected, kind, |e| {
+            e.subject == ProgressSubject::Model && e.status == ProgressStatus::Failed
+        });
+        let ProviderRunError::MarkdownRunAndCloseFailed {
+            original_error,
+            close_error,
+        } = error
+        else {
+            panic!("expected both the model and close errors: {error:?}");
+        };
+        assert!(matches!(
+            *original_error,
+            ProviderRunError::Controller(LoopControllerError::ModelAdapter(
+                ModelAdapterError::ProviderTextUnmappable
+            ))
+        ));
+        assert!(matches!(
+            (kind, *close_error),
+            (CommandKind::Pause, LoopControllerError::Paused)
+                | (CommandKind::Cancel, LoopControllerError::Terminal)
+        ));
+        assert_eq!(fs::read(root.join("README.md")).unwrap(), SOURCE.as_bytes());
+        assert!(tool_call_records(root).is_empty());
+        assert!(calls.read_all().unwrap().is_empty());
+        let failures = calls.read_failures().unwrap();
+        assert_eq!(failures.len(), 1);
+        let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+        assert_eq!(count("model_call_failed"), 1);
+        assert_eq!(count("loop_failed") + count("task_run_failed"), 0);
+        let state = StateStore::rebuild(&events).unwrap();
+        let task = state.task_run("task").unwrap();
+        let [attempt] = task.attempts.as_slice() else {
+            panic!("unexpected attempt count");
+        };
+        let cancelled = kind == CommandKind::Cancel;
+        let status = state.loop_run("loop").unwrap().status;
+        let expected = if cancelled {
+            LoopStatus::Cancelled
+        } else {
+            LoopStatus::Paused
+        };
+        assert_eq!(status, expected);
+        assert_eq!(task.budget.steps_used, 1);
+        assert_eq!(task.budget.model_calls_used, 1);
+        assert_eq!(task.budget.tool_calls_used, 0);
+        let tokens = task.reported_token_budget().unwrap();
+        let [usage] = tokens.records() else {
+            panic!("expected one failed model settlement");
+        };
+        assert_eq!(tokens.blocked(), None);
+        assert_eq!(tokens.known_total_tokens(), 3);
+        assert_eq!(usage.model_call_id(), failures[0].model_call_id);
+        assert_eq!(usage.input_tokens(), failures[0].input_tokens);
+        assert_eq!(usage.output_tokens(), failures[0].output_tokens);
+        for event in events.iter().filter(|e| {
+            matches!(
+                e.event_type.as_str(),
+                "model_call_started" | "model_call_failed"
+            )
+        }) {
+            assert!(attempt.evidence_refs.contains(&event.event_id));
+        }
+        assert_eq!(count("attempt_finished"), usize::from(cancelled));
+        assert_eq!(count("task_run_cancelled"), usize::from(cancelled));
+        if cancelled {
+            assert_eq!(task.status, TaskRunStatus::Cancelled);
+            assert_eq!(attempt.status, AttemptStatus::Cancelled);
+            assert_eq!(task.evidence_refs, attempt.evidence_refs);
+        } else {
+            assert_eq!(task.status, TaskRunStatus::Running);
+            assert_eq!(attempt.status, AttemptStatus::Running);
+        }
+    }
+
+    #[test]
+    fn cancel_before_markdown_feedback_preserves_passed_verification() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let (error, calls, events) =
+            run_interrupted(root, Scenario::Feedback, CommandKind::Cancel, |e| {
+                e.subject == ProgressSubject::Step
+                    && e.subject_id == "step-2"
+                    && e.status == ProgressStatus::Started
+            });
+        assert!(matches!(error, ProviderRunError::Cancelled));
+        assert_eq!(
+            fs::read(root.join("README.md")).unwrap(),
+            REPLACEMENT.as_bytes()
+        );
+        assert!(calls.read_failures().unwrap().is_empty());
+        let records = calls.read_all().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].verification_status, "passed");
+        let state = StateStore::rebuild(&events).unwrap();
+        assert_eq!(
+            state.loop_run("loop").unwrap().status,
+            LoopStatus::Cancelled
+        );
+        let task = state.task_run("task").unwrap();
+        let [attempt] = task.attempts.as_slice() else {
+            panic!("expected only the verified write attempt");
+        };
+        assert_eq!(task.status, TaskRunStatus::Cancelled);
+        assert_eq!(attempt.status, AttemptStatus::Cancelled);
+        assert_eq!(task.verification_status, "passed");
+        assert_eq!(attempt.verification_status, "passed");
+        assert_eq!(task.budget.steps_used, 1);
+        assert_eq!(task.budget.model_calls_used, 1);
+        assert_eq!(task.budget.tool_calls_used, 2);
+        let tokens = task.reported_token_budget().unwrap();
+        assert_eq!(tokens.records().len(), 1);
+        assert_eq!(
+            tokens.records()[0].model_call_id(),
+            records[0].model_call_id
+        );
+        assert_eq!(tokens.known_total_tokens(), 3);
+        assert_eq!(tokens.blocked(), None);
+        assert_eq!(task.evidence_refs, attempt.evidence_refs);
+        for kind in [
+            "model_action_verified",
+            "model_call_completed",
+            "markdown_feedback_ready",
+        ] {
+            let event = events.iter().find(|e| e.event_type == kind).unwrap();
+            assert!(attempt.evidence_refs.contains(&event.event_id), "{kind}");
+        }
+    }
+
+    #[test]
+    fn broken_link_settles_the_written_edit_before_failing_the_task() {
+        exercise_recorded_write(Scenario::BrokenLink);
+    }
+
+    #[test]
+    fn feedback_replays_both_model_calls_in_the_verified_write_attempt() {
+        exercise_recorded_write(Scenario::Feedback);
+    }
+
+    fn exercise_recorded_write(scenario: Scenario) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let target = root.join("README.md");
+        let feedback = scenario == Scenario::Feedback;
+        let (result, calls, sends) =
+            run_recorded_source(root, scenario, StreamReporter::new(Vec::new()));
+        let records = calls.read_all().unwrap();
+        assert_eq!(sends, if feedback { 2 } else { 1 });
+        assert_eq!(records.len(), sends);
+        assert!(calls.read_failures().unwrap().is_empty());
+        let state = replay_markdown(root, &records, RECORDED_LIMIT, !feedback);
+        let tokens = state
+            .task_run("task")
+            .unwrap()
+            .reported_token_budget()
+            .unwrap();
+        if feedback {
+            let outcome = result.unwrap();
+            assert_eq!(outcome.loop_status, LoopStatus::Completed);
+            assert_eq!(outcome.reported_token_budget(), Some(tokens));
+            assert_eq!(tokens.known_total_tokens(), 12);
+            assert_eq!(fs::read(&target).unwrap(), REPLACEMENT.as_bytes());
+        } else {
+            assert!(matches!(
+                result,
+                Err(ProviderRunError::Controller(
+                    LoopControllerError::WorkspaceToolExecution(_)
+                ))
+            ));
+            assert_eq!(tokens.known_total_tokens(), 3);
+            assert_eq!(fs::read(&target).unwrap(), b"[missing](missing.md)\n");
         }
     }
 
@@ -1214,6 +1537,211 @@ mod markdown_append {
     }
 }
 
+fn replay_markdown(
+    root: &Path,
+    calls: &[ModelCallRecord],
+    limit: Option<u64>,
+    broken: bool,
+) -> StateStore {
+    let events = EventLog::open(root.join("events.jsonl"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for event in &events {
+        assert!(ids.insert(&event.event_id), "duplicate {}", event.event_id);
+    }
+    let indices = |kind: &str| {
+        events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| (e.event_type == kind).then_some(i))
+            .collect::<Vec<_>>()
+    };
+    let one = |kind: &str| {
+        let found = indices(kind);
+        assert_eq!(found.len(), 1, "expected one {kind}");
+        found[0]
+    };
+    assert_eq!(one("task_run_started"), 0);
+    assert_eq!(events[0].attempt_id, None);
+    assert_eq!(one("attempt_started"), 1);
+    assert_eq!(one("loop_started"), 2);
+    let state = StateStore::rebuild(&events).unwrap();
+    assert_eq!(state.task_runs().count(), 1);
+    let task = state.task_run("task").unwrap();
+    let [attempt] = task.attempts.as_slice() else {
+        panic!("expected one Markdown attempt");
+    };
+    assert_eq!(attempt.reason, AttemptReason::Initial);
+    assert_eq!(attempt.parent_attempt_id, None);
+    assert_eq!(task.current_attempt_id.as_ref(), Some(&attempt.attempt_id));
+    assert_eq!(task.budget.attempts_used, 1);
+    assert_eq!(task.budget.steps_used as usize, calls.len());
+    assert_eq!(task.budget.model_calls_used as usize, calls.len());
+    assert_eq!(task.budget.tool_calls_used, 2);
+    assert_eq!(
+        task.budget.consecutive_verification_failures,
+        u32::from(broken)
+    );
+    assert_eq!(task.evidence_refs, attempt.evidence_refs);
+    assert_eq!(
+        attempt.route_decision_id.as_ref(),
+        Some(&calls[0].route_decision_id)
+    );
+    assert_eq!(
+        attempt.resolved_prompt_pack_id.as_ref(),
+        Some(&calls[0].resolved_prompt_pack_id)
+    );
+    let evidence = |i: usize| {
+        let event = &events[i];
+        assert_eq!(event.attempt_id.as_ref(), Some(&attempt.attempt_id));
+        assert!(
+            attempt.evidence_refs.contains(&event.event_id),
+            "missing {}",
+            event.event_id
+        );
+    };
+
+    let tools = indices("task_run_tool_call_consumed");
+    assert_eq!(tools.len(), 2);
+    let write = one("model_action_started");
+    let change = one("file_change_recorded");
+    let request = one("tool_call_requested");
+    let verified = one("tool_call_completed");
+    assert_eq!(events[write].payload["tool_id"], "edit_markdown");
+    assert_eq!(
+        events[tools[0]].payload,
+        json!({"step_id":"step-1","tool_id":"edit_markdown"})
+    );
+    assert_eq!(
+        events[tools[1]].payload,
+        json!({"step_id":"step-1:verification","tool_id":"markdown_link_check"})
+    );
+    for field in ["step_id", "tool_id"] {
+        assert_eq!(
+            events[request].payload[field],
+            events[tools[1]].payload[field]
+        );
+    }
+    // The write intent precedes dispatch; only the verifier has a tool request.
+    assert!(write < tools[0] && tools[0] < change);
+    assert!(change < tools[1] && tools[1] < request && request < verified);
+    evidence(change);
+    assert_eq!(calls[0].tool_call_count, 2);
+    let failures = indices("task_run_verification_failure_consumed");
+    assert_eq!(failures.len(), usize::from(broken));
+    let finish = one("attempt_finished");
+    let loop_run = state.loop_run("loop").unwrap();
+    let verification = if broken {
+        assert_eq!(loop_run.status, LoopStatus::Failed);
+        assert_eq!(task.status, TaskRunStatus::Failed);
+        assert_eq!(attempt.status, AttemptStatus::Failed);
+        assert_eq!(one("task_run_failed"), finish + 1);
+        let recovery = one("workspace_recovery_required");
+        let failed = one("loop_failed");
+        let rejection = events
+            .iter()
+            .find(|e| {
+                e.event_type == "model_action_failed"
+                    && e.payload["verification_failure"] == "missing_local_links"
+            })
+            .unwrap();
+        let terminal = one("model_call_verification_failed");
+        assert_eq!(
+            events[terminal].payload["verification_failure_sequence"],
+            rejection.sequence_no.unwrap()
+        );
+        assert_eq!(events[failures[0]].payload, json!({}));
+        assert!(verified < recovery && recovery < failures[0] && failures[0] < terminal);
+        assert!(terminal < failed && failed < finish);
+        evidence(recovery);
+        evidence(failed);
+        "failed"
+    } else {
+        assert_eq!(loop_run.status, LoopStatus::Completed);
+        assert_eq!(task.status, TaskRunStatus::Succeeded);
+        assert_eq!(attempt.status, AttemptStatus::Succeeded);
+        assert_eq!(one("task_run_succeeded"), finish + 1);
+        assert!(one("loop_completed") < finish);
+        evidence(one("model_action_verified"));
+        "passed"
+    };
+    assert_eq!(calls[0].verification_status, verification);
+    assert_eq!(task.verification_status, verification);
+    assert_eq!(attempt.verification_status, verification);
+
+    let charges = indices("task_run_model_step_consumed");
+    let steps = indices("step_started");
+    let starts = indices("model_call_started");
+    let ends = indices(if broken {
+        "model_call_verification_failed"
+    } else {
+        "model_call_completed"
+    });
+    for rows in [&charges, &steps, &starts, &ends] {
+        assert_eq!(rows.len(), calls.len());
+    }
+    assert!(starts[0] < write && verified < ends[0]);
+    let settlements = indices("task_run_model_settled");
+    assert_eq!(settlements.len(), limit.map_or(0, |_| calls.len()));
+    let budget = task.reported_token_budget();
+    assert_eq!(budget.map(|b| b.limit()), limit);
+    if let Some(tokens) = budget {
+        assert_eq!(tokens.records().len(), calls.len());
+        assert_eq!(tokens.blocked(), None);
+    }
+    for (i, call) in calls.iter().enumerate() {
+        assert!(charges[i] < steps[i] && steps[i] < starts[i] && starts[i] < ends[i]);
+        assert!(ends[i] < finish);
+        assert_eq!(
+            events[charges[i]].payload["model_call_id"],
+            call.model_call_id
+        );
+        for index in [starts[i], ends[i]] {
+            evidence(index);
+            let payload = &events[index].payload;
+            assert_eq!(payload["model_call_id"], call.model_call_id);
+            assert_eq!(payload["route_decision_id"], call.route_decision_id);
+            assert_eq!(
+                payload["resolved_prompt_pack_id"],
+                call.resolved_prompt_pack_id
+            );
+        }
+        if let Some(tokens) = budget {
+            let usage = &tokens.records()[i];
+            assert_eq!(usage.model_call_id(), call.model_call_id);
+            assert_eq!(usage.input_tokens(), call.input_tokens);
+            assert_eq!(usage.output_tokens(), call.output_tokens);
+            assert_eq!(events[settlements[i]].payload, json!(usage));
+            assert!(ends[i] < settlements[i] && settlements[i] < finish);
+        }
+    }
+    if calls.len() == 2 {
+        let ready = one("markdown_feedback_ready");
+        evidence(ready);
+        assert!(ends[0] < ready && ready < charges[1]);
+        assert_eq!(calls[1].tool_call_count, 0);
+        assert_ne!(calls[0].model_call_id, calls[1].model_call_id);
+        let prefix = StateStore::rebuild(&events[..charges[1]]).unwrap();
+        let first = prefix.task_run("task").unwrap();
+        assert_eq!(first.status, TaskRunStatus::Running);
+        assert_eq!(first.current_attempt_id, task.current_attempt_id);
+        assert_eq!(first.budget.model_calls_used, 1);
+        assert_eq!(first.budget.tool_calls_used, 2);
+        assert!(first.attempts[0]
+            .evidence_refs
+            .contains(&events[ends[0]].event_id));
+        if let Some(tokens) = budget {
+            assert_eq!(
+                first.reported_token_budget().unwrap().records(),
+                &tokens.records()[..1]
+            );
+        }
+    }
+    state
+}
+
 fn tool_call_records(root: &Path) -> Vec<steerbox::domain::ToolCallRecord> {
     ToolCallRecordStore::open(root.join("tool-calls.jsonl"))
         .unwrap()
@@ -1314,10 +1842,44 @@ fn anthropic_markdown_provider_runs_through_protocol_specific_adapter() {
 
 #[test]
 fn markdown_verification_and_close_failure_preserve_both_errors_without_retry() {
-    struct FailLoopClose;
-    impl ProgressSink for FailLoopClose {
+    assert_markdown_close_failure(ProgressSubject::Loop, None);
+}
+
+#[test]
+fn markdown_verification_and_close_failure_blocks_token_audit_after_one_settlement() {
+    assert_markdown_close_failure(ProgressSubject::Loop, Some(100));
+}
+
+#[test]
+fn markdown_verification_model_progress_failure_preserves_both_errors() {
+    assert_markdown_close_failure(ProgressSubject::Model, Some(100));
+}
+
+#[test]
+fn markdown_verification_step_progress_failure_preserves_both_errors() {
+    assert_markdown_close_failure(ProgressSubject::Step, Some(100));
+}
+
+fn verification_close_error(error: ProviderRunError) -> LoopControllerError {
+    let ProviderRunError::Controller(LoopControllerError::ObservationAndCloseFailed {
+        original_error,
+        close_error,
+    }) = error
+    else {
+        panic!("expected verification and close errors, got {error:?}");
+    };
+    assert!(matches!(
+        *original_error,
+        LoopControllerError::WorkspaceToolExecution(_)
+    ));
+    *close_error
+}
+
+fn assert_markdown_close_failure(subject: ProgressSubject, limit: Option<u64>) {
+    struct FailProgress(ProgressSubject);
+    impl ProgressSink for FailProgress {
         fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
-            if event.subject == ProgressSubject::Loop && event.status == ProgressStatus::Failed {
+            if event.subject == self.0 && event.status == ProgressStatus::Failed {
                 return Err(std::io::Error::other("synthetic private close detail"));
             }
             Ok(())
@@ -1333,26 +1895,32 @@ fn markdown_verification_and_close_failure_preserve_both_errors_without_retry() 
         true,
         "README.md",
         "complete_loop",
-        FailLoopClose,
+        limit,
+        FailProgress(subject),
     );
     let error = result.unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "bounded Markdown run failed and terminal close failed"
-    );
-    let ProviderRunError::MarkdownRunAndCloseFailed {
-        original_error,
-        close_error,
-    } = error
-    else {
-        panic!("expected both the verification and close errors");
+    let close_error = if subject == ProgressSubject::Loop {
+        assert_eq!(
+            error.to_string(),
+            "bounded Markdown run failed and terminal close failed"
+        );
+        let ProviderRunError::MarkdownRunAndCloseFailed {
+            original_error,
+            close_error,
+        } = error
+        else {
+            panic!("expected both the verification and close errors");
+        };
+        assert!(matches!(
+            *original_error,
+            ProviderRunError::Controller(LoopControllerError::WorkspaceToolExecution(_))
+        ));
+        *close_error
+    } else {
+        verification_close_error(error)
     };
     assert!(matches!(
-        *original_error,
-        ProviderRunError::Controller(LoopControllerError::WorkspaceToolExecution(_))
-    ));
-    assert!(matches!(
-        *close_error,
+        close_error,
         LoopControllerError::ProgressReport(message) if message == "synthetic private close detail"
     ));
     assert_eq!(
@@ -1365,6 +1933,105 @@ fn markdown_verification_and_close_failure_preserve_both_errors_without_retry() 
     let events = fs::read_to_string(root.join("events.jsonl")).unwrap();
     assert_eq!(events.matches("\"event_type\":\"loop_failed\"").count(), 1);
     assert!(!events.contains("\"event_type\":\"loop_completed\""));
+    assert!(calls.read_failures().unwrap().is_empty());
+    assert_eq!(records[0].input_tokens, Some(0));
+    assert_eq!(records[0].output_tokens, Some(2));
+    let events = EventLog::open(root.join("events.jsonl"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let state = StateStore::rebuild(&events).unwrap();
+    let task = state.task_run("task").unwrap();
+    let [attempt] = task.attempts.as_slice() else {
+        panic!("expected one failed attempt");
+    };
+    assert_eq!(task.status, TaskRunStatus::Failed);
+    assert_eq!(attempt.status, AttemptStatus::Failed);
+    assert_eq!(task.budget.model_calls_used, 1);
+    assert_eq!(task.budget.consecutive_verification_failures, 1);
+    let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+    let enabled = usize::from(limit.is_some());
+    assert_eq!(count("task_run_model_settled"), enabled);
+    assert_eq!(count("task_run_audit_blocked"), enabled);
+    let budget = task.reported_token_budget();
+    assert_eq!(budget.map(|tokens| tokens.limit()), limit);
+    if let Some(tokens) = budget {
+        let [usage] = tokens.records() else {
+            panic!("expected one settlement despite the failed progress report");
+        };
+        assert_eq!(usage.model_call_id(), records[0].model_call_id);
+        assert_eq!(usage.input_tokens(), records[0].input_tokens);
+        assert_eq!(usage.output_tokens(), records[0].output_tokens);
+        assert_eq!(tokens.known_total_tokens(), 2);
+        assert_eq!(
+            tokens.blocked(),
+            Some(ReportedTokenBudgetError::AuditFailure)
+        );
+    }
+}
+
+#[test]
+fn markdown_verification_charge_overflow_preserves_both_errors_and_stops_appending() {
+    use steerbox::domain::EventEnvelope;
+    use steerbox::event_log::EventLogError;
+
+    let broken = |root: &Path| {
+        run_with_progress(
+            root,
+            "[missing](missing.md)\n",
+            true,
+            "README.md",
+            "complete_loop",
+            Some(100),
+            StreamReporter::new(Vec::new()),
+        )
+    };
+    let baseline = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        broken(baseline.path()).0,
+        Err(ProviderRunError::Controller(
+            LoopControllerError::WorkspaceToolExecution(_)
+        ))
+    ));
+    let history = EventLog::read_existing(baseline.path().join("events.jsonl")).unwrap();
+    let charge = "task_run_verification_failure_consumed";
+    let offset = history
+        .iter()
+        .find(|e| e.event_type == charge)
+        .unwrap()
+        .sequence_no
+        .unwrap();
+
+    // Sequence MAX is durable before append reports overflow. Open the reader first.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let reader = EventLog::open(&path).unwrap();
+    let mut prior =
+        EventEnvelope::new("fixture", "prior", "fixture", "prior", "prior", json!({})).unwrap();
+    prior.sequence_no = Some(u64::MAX - offset);
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&prior).unwrap()),
+    )
+    .unwrap();
+    let (result, calls) = broken(directory.path());
+    assert!(matches!(
+        verification_close_error(result.unwrap_err()),
+        LoopControllerError::EventLog(EventLogError::SequenceOverflow)
+    ));
+    assert_eq!(calls.read_all().unwrap().len(), 1);
+    let events = reader.read_all().unwrap();
+    assert_eq!(events.last().unwrap().sequence_no, Some(u64::MAX));
+    assert_eq!(events.last().unwrap().event_type, charge);
+    assert!(events
+        .iter()
+        .any(|e| e.event_type == "workspace_recovery_required"));
+    let state = StateStore::rebuild(&events[1..]).unwrap();
+    let task = state.task_run("task").unwrap();
+    assert_eq!(task.budget.consecutive_verification_failures, 1);
+    assert_eq!(task.status, TaskRunStatus::Running);
+    assert_eq!(task.attempts[0].status, AttemptStatus::Running);
+    assert!(task.reported_token_budget().unwrap().records().is_empty());
 }
 
 #[test]
@@ -1385,6 +2052,7 @@ fn failed_markdown_link_check_does_not_claim_completion_or_automatic_rollback() 
     let records = calls.read_all().unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].verification_status, "failed");
+    replay_markdown(directory.path(), &records, None, true);
     let events = fs::read_to_string(directory.path().join("events.jsonl")).unwrap();
     assert!(!events.contains("\"event_type\":\"loop_completed\""));
     assert!(events.contains("model_action_failed"));

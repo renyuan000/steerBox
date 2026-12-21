@@ -1611,12 +1611,7 @@ impl ReadOnlyLoopController {
                 )?;
             }
         }
-        self.append_model_event(
-            "loop_failed",
-            &format!("{}:failed", self.loop_run.loop_run_id),
-            json!({"status": "failed", "summary": "observation step failed"}),
-        )?;
-        Ok(())
+        self.append_failed_run("observation step failed")
     }
 
     fn record_attempt_verification(&mut self, status: &'static str) {
@@ -1686,22 +1681,32 @@ impl ReadOnlyLoopController {
             json!({"status": "completed"}),
             self.task_run.current_attempt_id.clone(),
         )?;
-        // A failed final report blocks token accounting. Persist that fact
-        // before closing the attempt, while keeping loop_completed durable.
+        self.report_terminal(ProgressStatus::Completed, "loop completed", None)?;
+        Ok(self.loop_run.clone())
+    }
+
+    // The loop event is durable first. With token accounting enabled the
+    // terminal report can still block the budget before the attempt closes.
+    fn report_terminal(
+        &mut self,
+        status: ProgressStatus,
+        summary: &str,
+        failure_id: Option<String>,
+    ) -> Result<(), LoopControllerError> {
         let settle_after_report =
             self.observation.is_some() && self.task_run.reported_token_budget.is_some();
         if self.observation.is_some() && !settle_after_report {
-            self.record_observation_result(None)?;
+            self.record_observation_result(failure_id.clone())?;
         }
         let report = self.report_progress(
             ProgressSubject::Loop,
             self.loop_run.loop_run_id.clone(),
-            ProgressStatus::Completed,
-            Some("loop completed"),
+            status,
+            Some(summary),
             None,
         );
         if settle_after_report {
-            if let Err(close_error) = self.record_observation_result(None) {
+            if let Err(close_error) = self.record_observation_result(failure_id) {
                 return Err(match report {
                     Ok(()) => close_error,
                     Err(original_error) => LoopControllerError::ObservationAndCloseFailed {
@@ -1711,8 +1716,7 @@ impl ReadOnlyLoopController {
                 });
             }
         }
-        report?;
-        Ok(self.loop_run.clone())
+        report
     }
 
     pub fn fail(&mut self, summary: impl Into<String>) -> Result<LoopRun, LoopControllerError> {
@@ -1723,29 +1727,41 @@ impl ReadOnlyLoopController {
             .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?
             .to_owned();
         let event_id = format!("{}:failed", self.loop_run.loop_run_id);
+        let mut evidence = if self.observation.is_some() {
+            self.task_run
+                .attempt(&attempt_id)
+                .ok_or_else(|| AttemptLineageError::AttemptNotFound(attempt_id.clone()))?
+                .evidence_refs
+                .clone()
+        } else {
+            Vec::new()
+        };
+        evidence.push(event_id.clone());
+        let verification = if self.observation.is_some() {
+            self.last_verification
+                .as_ref()
+                .filter(|(id, _)| id == &attempt_id)
+                .map_or("not_run", |(_, status)| *status)
+        } else {
+            "failed"
+        };
         self.finish_task_run(
             &attempt_id,
             AttemptStatus::Failed,
             TaskRunStatus::Failed,
-            "failed",
+            verification,
             Vec::new(),
-            vec![event_id.clone()],
+            evidence,
         )?;
         self.loop_run.status = LoopStatus::Failed;
         self.loop_run.object_version += 1;
         self.loop_run.finished_at = Some(chrono::Utc::now().to_rfc3339());
-        self.append_model_event(
+        let (stored_id, _) = self.append_model_event_with_id(
             "loop_failed",
             &event_id,
             json!({"status": "failed", "summary": summary}),
         )?;
-        self.report_progress(
-            ProgressSubject::Loop,
-            self.loop_run.loop_run_id.clone(),
-            ProgressStatus::Failed,
-            Some("loop failed"),
-            None,
-        )?;
+        self.report_terminal(ProgressStatus::Failed, "loop failed", Some(stored_id))?;
         Ok(self.loop_run.clone())
     }
 
@@ -2971,6 +2987,9 @@ impl ReadOnlyLoopController {
             "step-1:feedback_ready",
             json!({"verification_sequence": sequence, "changed": changed}),
         )?;
+        if self.observation.is_some() {
+            self.checkpoint_observation_step()?;
+        }
         self.no_progress.reset_after_progress();
         Ok(changed)
     }
@@ -3523,13 +3542,10 @@ impl ReadOnlyLoopController {
         if let Some(action) = resolved.response.action.as_ref() {
             let mut workspace_verification_passed = false;
             // A queued command can stop either tool before its budget charge.
-            let readonly_start = (self.observation.is_some()
-                && self.strategy.is_some()
-                && matches!(
-                    action_runtime,
-                    Some(ResolvedModelActionRuntime::ReadOnly(..))
-                ))
-            .then_some(self.budget.tool_calls_used);
+            let recorded_start = self
+                .observation
+                .as_ref()
+                .map(|_| self.budget.tool_calls_used);
             let failure = match action_runtime {
                 Some(ResolvedModelActionRuntime::ReadOnly(runtime, _)) => match self
                     .execute_model_action_with_audit(
@@ -3584,7 +3600,7 @@ impl ReadOnlyLoopController {
                 }),
             };
             if let Some(failure) = failure {
-                tool_call_count = readonly_start.map_or(failure.attempted_tool_calls, |before| {
+                tool_call_count = recorded_start.map_or(failure.attempted_tool_calls, |before| {
                     self.budget.tool_calls_used - before
                 });
                 verification_status = if workspace_verification_passed {
@@ -3820,20 +3836,30 @@ impl ReadOnlyLoopController {
                 failure_payload,
                 self.task_run.current_attempt_id.clone(),
             )?;
-            self.report_progress(
-                ProgressSubject::Model,
-                model_progress_id,
-                ProgressStatus::Failed,
-                Some("model action failed"),
-                None,
-            )?;
-            self.report_progress(
-                ProgressSubject::Step,
-                step.step_id.clone(),
-                ProgressStatus::Failed,
-                Some("action execution failed"),
-                None,
-            )?;
+            for (subject, id, summary) in [
+                (
+                    ProgressSubject::Model,
+                    model_progress_id,
+                    "model action failed",
+                ),
+                (
+                    ProgressSubject::Step,
+                    step.step_id.clone(),
+                    "action execution failed",
+                ),
+            ] {
+                if let Err(close_error) =
+                    self.report_progress(subject, id, ProgressStatus::Failed, Some(summary), None)
+                {
+                    if self.observation.is_some() && missing_links_failure_sequence.is_some() {
+                        return Err(LoopControllerError::ObservationAndCloseFailed {
+                            original_error: Box::new(error),
+                            close_error: Box::new(close_error),
+                        });
+                    }
+                    return Err(close_error);
+                }
+            }
             return Err(error);
         }
         let decision = resolved.response.decision;
@@ -4507,11 +4533,18 @@ impl ReadOnlyLoopController {
             return Ok(());
         }
         self.close_failed_routed_state()?;
-        self.append_model_event(
+        self.append_failed_run(summary)
+    }
+
+    fn append_failed_run(&mut self, summary: &str) -> Result<(), LoopControllerError> {
+        let (stored_id, _) = self.append_model_event_with_id(
             "loop_failed",
             &format!("{}:failed", self.loop_run.loop_run_id),
             json!({"status": "failed", "summary": summary}),
         )?;
+        if self.observation.is_some() {
+            self.record_observation_result(Some(stored_id))?;
+        }
         Ok(())
     }
 
@@ -4612,7 +4645,7 @@ impl ReadOnlyLoopController {
                 });
             }
         }
-        if self.strategy.is_some() {
+        if self.strategy.is_some() || self.observation.is_some() {
             if let Err(kind) = self.budget.consume_tool_call() {
                 self.append_model_event(
                     "loop_budget_exhausted",
@@ -4696,8 +4729,8 @@ impl ReadOnlyLoopController {
             step_id.clone(),
         )?;
         let progress = if let Some((progress, enforce_budget)) = progress {
-            // Strategy-aware request_tool_call already accounts for this call.
-            if enforce_budget && self.strategy.is_none() {
+            // Recorded and strategy-aware calls are charged before tool_call_requested.
+            if enforce_budget && self.strategy.is_none() && self.observation.is_none() {
                 self.budget
                     .consume_tool_call()
                     .map_err(LoopControllerError::BudgetExhausted)?;
@@ -5134,6 +5167,9 @@ impl ReadOnlyLoopController {
                 .consume_tool_call()
                 .map_err(LoopControllerError::BudgetExhausted)?;
             self.sync_task_run_budget();
+            if self.observation.is_some() {
+                self.record_tool_charge(&step_id, &action.tool_id)?;
+            }
         }
         progress.tool_calls += 1;
         let action_output = match workspace_executor.execute(
@@ -5271,6 +5307,7 @@ impl ReadOnlyLoopController {
             Some(VerificationBinding::Markdown(&expected_hash)),
         ) {
             Ok(output) => output,
+            Err(error) if self.observation_interrupted() => return Err(error),
             Err(error) => {
                 self.record_tool_audit(
                     registry,
@@ -5311,7 +5348,10 @@ impl ReadOnlyLoopController {
             self.record_attempt_verification("failed");
             // Keep the original verification error and recovery evidence even
             // when the failure allowance is exhausted.
-            if enforce_budget && self.budget.consume_verification_failure().is_ok() {
+            let mut next_budget = self.budget.clone();
+            let charged = enforce_budget && next_budget.consume_verification_failure().is_ok();
+            if charged && self.observation.is_none() {
+                self.budget = next_budget.clone();
                 self.sync_task_run_budget();
             }
             let (class, count, reason) = match failure {
@@ -5342,7 +5382,7 @@ impl ReadOnlyLoopController {
                     "recipe_ref": recipe_ref,
                     "phase": "verification",
                     "verification_failure": class,
-                    "consecutive_verification_failures": self.budget.consecutive_verification_failures,
+                    "consecutive_verification_failures": next_budget.consecutive_verification_failures,
                     "missing_local_links": count,
                     "verification_sequence": progress.verification_sequence,
                 }),
@@ -5367,12 +5407,26 @@ impl ReadOnlyLoopController {
                 &checkpoint_side_effect_refs,
                 crate::audit_store::RecoveryAction::RestoreRequired,
             )?;
+            // Do not let an uncertain budget append suppress the recovery instruction.
+            let error = LoopControllerError::WorkspaceToolExecution(reason.into());
+            if charged && self.observation.is_some() {
+                self.budget = next_budget;
+                self.sync_task_run_budget();
+                if let Err(close_error) =
+                    self.record_budget_charge("task_run_verification_failure_consumed", json!({}))
+                {
+                    return Err(LoopControllerError::ObservationAndCloseFailed {
+                        original_error: Box::new(error),
+                        close_error: Box::new(close_error),
+                    });
+                }
+            }
             // Only a conclusive link failure with recorded recovery evidence
             // can close this call. Invalid verifier output stays unresolved.
             if count.is_some() {
                 progress.missing_links_failure_sequence = Some(failure_sequence);
             }
-            return Err(LoopControllerError::WorkspaceToolExecution(reason.into()));
+            return Err(error);
         }
         progress.verification_passed = true;
         if enforce_budget && self.budget.consecutive_verification_failures != 0 {
@@ -5785,39 +5839,43 @@ impl ReadOnlyLoopController {
                     .map(str::to_owned)
             })
             .flatten();
+        let markdown_verified =
+            event_type == "model_action_verified" && event.payload["tool_id"] == "edit_markdown";
         let sequence = self.event_log.append(event)?;
-        if self.observation.is_some() && event_type == "loop_failed" {
-            // Use the actual persisted ID, including any cross-loop qualification.
-            self.record_observation_result(Some(stored_id.clone()))?;
-            return Ok((stored_id, sequence));
-        }
         // Stop diagnostics may follow loop completion. They cannot extend an
         // already finalized attempt's evidence after its durable receipt.
         if self.observation.is_some() && self.task_run.status != TaskRunStatus::Running {
             return Ok((stored_id, sequence));
         }
-        if matches!(
-            event_type,
-            "model_route_decided"
-                | "model_route_fallback"
-                | "model_call_started"
-                | "model_call_failed"
-                | "model_call_completed"
-                | "model_call_draft_rejected"
-                | "model_call_verification_failed"
-                | "model_quality_assessed"
-                | "model_effect_upgraded"
-                | "model_adaptation_stopped"
-                | "loop_budget_exhausted"
-                | "no_progress_detected"
-                | "plan_execution_started"
-                | "goal_revised_and_plan_replaced"
-                | "plan_execution_stage_changed"
-                | "plan_execution_completed"
-                | "plan_execution_failed"
-                | "loop_stop_condition"
-                | "loop_failed"
-        ) {
+        let workspace_evidence = self.observation.is_some()
+            && (matches!(
+                event_type,
+                "file_change_recorded" | "workspace_recovery_required" | "markdown_feedback_ready"
+            ) || markdown_verified);
+        if workspace_evidence
+            || matches!(
+                event_type,
+                "model_route_decided"
+                    | "model_route_fallback"
+                    | "model_call_started"
+                    | "model_call_failed"
+                    | "model_call_completed"
+                    | "model_call_draft_rejected"
+                    | "model_call_verification_failed"
+                    | "model_quality_assessed"
+                    | "model_effect_upgraded"
+                    | "model_adaptation_stopped"
+                    | "loop_budget_exhausted"
+                    | "no_progress_detected"
+                    | "plan_execution_started"
+                    | "goal_revised_and_plan_replaced"
+                    | "plan_execution_stage_changed"
+                    | "plan_execution_completed"
+                    | "plan_execution_failed"
+                    | "loop_stop_condition"
+                    | "loop_failed"
+            )
+        {
             if let Some(attempt) = self.task_run.attempts.iter_mut().find(|attempt| {
                 Some(attempt.attempt_id.as_str()) == self.task_run.current_attempt_id.as_deref()
             }) {
@@ -6547,10 +6605,17 @@ impl ReadOnlyLoopController {
                             AttemptLineageError::AttemptNotFound("current_attempt_id".into())
                         })?;
                     if !attempt.status.is_terminal() {
+                        let verification = self
+                            .last_verification
+                            .as_ref()
+                            .filter(|(id, _)| {
+                                self.observation.is_some() && id == &attempt.attempt_id
+                            })
+                            .map_or(attempt.verification_status.as_str(), |(_, status)| *status);
                         cancelled.finish_attempt(
                             &attempt.attempt_id.clone(),
                             AttemptStatus::Cancelled,
-                            attempt.verification_status.clone(),
+                            verification,
                             attempt.artifact_refs.clone(),
                             attempt.evidence_refs.clone(),
                         )?;
