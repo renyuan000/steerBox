@@ -2534,6 +2534,53 @@ fn command_poller(command: &UserCommand) -> CommandPoller<ScriptedReader> {
     CommandPoller::new(ScriptedReader::new([Ok(CommandRead::Data(input))]))
 }
 
+#[track_caller]
+fn assert_boundary_interrupt<'a>(
+    events: &'a [steerbox::domain::EventEnvelope],
+    command: &UserCommand,
+) -> &'a str {
+    let (kind, transition) = match command.command_kind {
+        CommandKind::Pause => ("pause", "loop_paused"),
+        CommandKind::Cancel => ("cancel", "loop_cancelled"),
+        _ => panic!("expected a pause or cancel command"),
+    };
+    let chain = events
+        .iter()
+        .filter(|event| event.payload["command_id"] == command.command_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        chain
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "interrupt_requested",
+            transition,
+            "interrupt_applied",
+            "user_command_applied"
+        ]
+    );
+    let interrupt_id = chain[0].payload["interrupt_id"].as_str().unwrap();
+    assert!(!interrupt_id.trim().is_empty());
+    for (event, status) in [(chain[0], "requested"), (chain[2], "applied")] {
+        assert_eq!(
+            event.payload,
+            serde_json::json!({
+                "interrupt_id": interrupt_id,
+                "command_id": command.command_id,
+                "target_type": "loop_run",
+                "target_id": command.loop_run_id,
+                "kind": kind,
+                "requested_at": command.requested_at,
+                "safe_boundary": "next_boundary",
+                "status": status,
+                "side_effect_state": "none",
+            })
+        );
+    }
+    interrupt_id
+}
+
 #[test]
 fn controller_polls_and_submits_before_next_safe_boundary_applies_pause_and_resume() {
     let directory = test_data_dir();
@@ -3134,6 +3181,20 @@ fn pause_command_is_applied_at_next_safe_boundary_and_resume_reopens_loop() {
         .expect("event log reopens")
         .read_all()
         .expect("events read");
+    let first = assert_boundary_interrupt(&events, &inbox.latest("pause-1").unwrap().command);
+    let second = assert_boundary_interrupt(&events, &inbox.latest("pause-2").unwrap().command);
+    assert_ne!(first, second);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type.starts_with("interrupt_"))
+            .map(|event| event.payload["command_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["pause-1", "pause-1", "pause-2", "pause-2"]
+    );
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("operator request"));
     assert!(events.iter().any(|event| event.event_type == "loop_paused"));
     let stop_condition_events = events
         .iter()
@@ -3192,6 +3253,96 @@ fn command_transition_requires_a_durable_event_before_changing_state() {
         assert_eq!(tick.applied_count, 1);
         assert_eq!(controller.status(), expected);
         assert_eq!(inbox.latest(id).unwrap().status, CommandStatus::Applied);
+    }
+}
+
+#[test]
+fn incomplete_pause_audit_preserves_first_error_and_blocks_replay_at_next_boundary() {
+    use steerbox::event_log::EventLogError;
+
+    for (reserved, expected) in [
+        ("pause:paused", LoopStatus::Running),
+        ("pause:interrupt_applied", LoopStatus::Paused),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let commands = dir.path().join("commands.jsonl");
+        let inbox = UserCommandInbox::open(&commands);
+        let mut log = EventLog::open(&events).unwrap();
+        // Reserve the local ID without simulating a successful transition.
+        let mut seed = steerbox::domain::EventEnvelope::new(
+            "test",
+            reserved,
+            "test_id_reserved",
+            "seed",
+            "seed",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        seed.loop_run_id = Some("loop".into());
+        log.append(seed).unwrap();
+        let mut controller = ReadOnlyLoopController::start(
+            log,
+            GoalContract::new("goal", "project", "inspect", vec![], vec![], vec![]),
+            "loop",
+            "task",
+            LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+        )
+        .unwrap()
+        .with_command_inbox(inbox.clone());
+        let task = controller.task_run().clone();
+        let budget = controller.budget().clone();
+        let pause = steering_command(
+            "pause",
+            "project",
+            "goal",
+            "task",
+            "loop",
+            CommandKind::Pause,
+        );
+        inbox.submit(pause).unwrap();
+        let pending = fs::read(&commands).unwrap();
+
+        assert!(matches!(
+            controller.run_observation("step-1", "not executed"),
+            Err(LoopControllerError::EventLog(EventLogError::DuplicateId))
+        ));
+        assert_eq!(controller.status(), expected);
+        assert_eq!(controller.task_run(), &task);
+        assert_eq!(controller.budget(), &budget);
+        assert_eq!(
+            inbox.latest("pause").unwrap().status,
+            CommandStatus::Pending
+        );
+        let prefix = EventLog::open(&events).unwrap().read_all().unwrap();
+        let mut kinds = vec!["test_id_reserved", "loop_started", "interrupt_requested"];
+        if expected == LoopStatus::Paused {
+            kinds.push("loop_paused");
+        }
+        assert_eq!(
+            prefix
+                .iter()
+                .map(|e| e.event_type.as_str())
+                .collect::<Vec<_>>(),
+            kinds
+        );
+        assert_eq!(prefix[2].payload["command_id"], "pause");
+        assert_eq!(prefix[2].payload["status"], "requested");
+        let history = fs::read(&events).unwrap();
+
+        assert!(matches!(
+            controller.run_observation("step-2", "must not execute"),
+            Err(LoopControllerError::InterruptAuditIncomplete)
+        ));
+        assert_eq!(controller.status(), expected);
+        assert_eq!(controller.task_run(), &task);
+        assert_eq!(controller.budget(), &budget);
+        assert_eq!(
+            inbox.latest("pause").unwrap().status,
+            CommandStatus::Pending
+        );
+        assert_eq!(fs::read(&commands).unwrap(), pending);
+        assert_eq!(fs::read(&events).unwrap(), history);
     }
 }
 
@@ -3268,12 +3419,16 @@ fn applied_commands_survive_loop_progress_failure_without_replay() {
         assert_eq!(controller.task_run(), &task);
         assert_eq!(controller.budget(), &budget);
         let log = EventLog::open(&events).unwrap().read_all().unwrap();
-        let recorded = log
-            .iter()
-            .filter(|event| event.payload["command_id"] == id)
-            .map(|event| event.event_type.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(recorded, [transition, "user_command_applied"]);
+        if kind == Resume {
+            let recorded = log
+                .iter()
+                .filter(|event| event.payload["command_id"] == id)
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(recorded, [transition, "user_command_applied"]);
+        } else {
+            assert_boundary_interrupt(&log, &command);
+        }
     }
 }
 
@@ -3291,10 +3446,16 @@ fn cancel_command_stops_loop_at_safe_boundary_without_logging_payload() {
         "loop-cancel",
         CommandKind::Cancel,
     );
-    command.payload = serde_json::json!({"reason": "stop", "note": "safe"});
+    command.payload = serde_json::json!({"reason": "stop", "note": "safe-private-cancel-note"});
+    let mut conflict = command.clone();
+    conflict.command_id = "cancel-conflict".into();
+    conflict.expected_object_version = Some(u64::MAX);
+    inbox.submit(conflict).unwrap();
     let mut duplicate = command.clone();
     duplicate.command_id = "cancel-2".into();
-    inbox.submit(command).expect("cancel command submits");
+    inbox
+        .submit(command.clone())
+        .expect("cancel command submits");
     inbox.submit(duplicate).unwrap();
     let goal = GoalContract::new(
         "goal-cancel",
@@ -3336,7 +3497,27 @@ fn cancel_command_stops_loop_at_safe_boundary_without_logging_payload() {
         inbox.latest("cancel-2").unwrap().status,
         CommandStatus::Rejected
     );
+    assert_eq!(
+        inbox.latest("cancel-conflict").unwrap().status,
+        CommandStatus::Conflict
+    );
     let events = EventLog::open(&events_path).unwrap().read_all().unwrap();
+    assert_boundary_interrupt(&events, &command);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type.starts_with("interrupt_"))
+            .count(),
+        2
+    );
+    for id in ["cancel-conflict", "cancel-2"] {
+        let recorded = events
+            .iter()
+            .filter(|event| event.payload["command_id"] == id)
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(recorded, ["user_command_rejected"]);
+    }
     assert_eq!(
         events
             .iter()
@@ -3350,7 +3531,8 @@ fn cancel_command_stops_loop_at_safe_boundary_without_logging_payload() {
         LoopStatus::Cancelled
     );
     let encoded = fs::read_to_string(events_path).expect("events readable");
-    assert!(!encoded.contains("safe"));
+    assert!(!encoded.contains("safe-private-cancel-note"));
+    assert!(!encoded.contains(r#""stop""#));
 }
 
 #[test]

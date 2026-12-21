@@ -64,6 +64,41 @@ fn control_command(id: &str, kind: CommandKind) -> UserCommand {
     .unwrap()
 }
 
+fn write_control_history(path: &Path, events: &mut [EventEnvelope]) {
+    // Keep the JSONL boundary valid so only command reconciliation is under test.
+    let mut bytes = Vec::new();
+    for (offset, event) in events.iter_mut().enumerate() {
+        event.sequence_no = Some(offset as u64 + 1);
+        serde_json::to_writer(&mut bytes, event).unwrap();
+        bytes.push(b'\n');
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+// Keep legacy receipt failures independent of interrupt ID, order and inbox checks.
+fn legacy_control_history(path: &Path) -> Vec<EventEnvelope> {
+    let mut events = EventLog::read_existing(path).unwrap();
+    events.retain(|e| {
+        !matches!(
+            e.event_type.as_str(),
+            "interrupt_requested" | "interrupt_applied"
+        )
+    });
+    for event in &mut events {
+        if matches!(event.event_type.as_str(), "loop_paused" | "loop_cancelled") {
+            let payload = event.payload.as_object_mut().unwrap();
+            payload.remove("interrupt_id");
+        }
+    }
+    events
+}
+
+fn apply_legacy_pending(c: &mut ReadOnlyLoopController, inbox_path: &Path) {
+    apply_pending(c);
+    let path = inbox_path.with_file_name("events.jsonl");
+    write_control_history(&path, &mut legacy_control_history(&path));
+}
+
 fn check_control_receipts(
     expected: RecoveryVerdict,
     edit: impl Fn(&mut Vec<EventEnvelope>, usize),
@@ -90,7 +125,7 @@ fn check_control_receipts(
         assert_eq!(tick.applied_count, index + 1);
 
         let path = dir.path().join("events.jsonl");
-        let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
+        let mut events = legacy_control_history(&path);
         let receipt = events
             .iter()
             .position(|e| e.event_type == "user_command_applied" && e.payload["command_id"] == id)
@@ -104,14 +139,7 @@ fn check_control_receipts(
         );
         edit(&mut events, receipt);
 
-        // Keep the JSONL boundary valid so only receipt reconciliation is under test.
-        let mut bytes = Vec::new();
-        for (offset, event) in events.iter_mut().enumerate() {
-            event.sequence_no = Some(offset as u64 + 1);
-            serde_json::to_writer(&mut bytes, event).unwrap();
-            bytes.push(b'\n');
-        }
-        fs::write(&path, bytes).unwrap();
+        write_control_history(&path, &mut events);
         let result = c.capture_recovery_input(&paths).unwrap().assess(&paths);
         assert!(!result.resume_authorized, "{kind:?}");
         verdicts.push((kind, result.verdict));
@@ -122,6 +150,203 @@ fn check_control_receipts(
 #[test]
 fn paired_control_receipts_match_without_authorizing_resume() {
     check_control_receipts(RecoveryVerdict::InputsMatchOnly, |_, _| {});
+}
+
+fn check_interrupt_chain(
+    case: &str,
+    expected: RecoveryVerdict,
+    edit: impl Fn(&mut Vec<EventEnvelope>),
+) {
+    for (kind, transition) in [
+        (CommandKind::Pause, "loop_paused"),
+        (CommandKind::Cancel, "loop_cancelled"),
+    ] {
+        let dir = private_dir();
+        let (c, paths) = controller(dir.path());
+        let inbox = UserCommandInbox::open(dir.path().join("commands.jsonl"));
+        inbox.submit(control_command("cmd", kind)).unwrap();
+        let mut c = c.with_command_inbox(inbox);
+        apply_pending(&mut c);
+        let path = dir.path().join("events.jsonl");
+        let mut events = EventLog::read_existing(&path).unwrap();
+        let mut chain = events.split_off(1);
+        assert_eq!(
+            chain
+                .iter()
+                .map(|e| e.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "interrupt_requested",
+                transition,
+                "interrupt_applied",
+                "user_command_applied"
+            ]
+        );
+        assert_eq!(chain[0].event_id, "cmd:interrupt_requested");
+        assert_eq!(chain[2].event_id, "cmd:interrupt_applied");
+        for event in &chain[..3] {
+            assert_eq!(event.payload["interrupt_id"], "cmd:interrupt");
+        }
+        edit(&mut chain);
+        let case = format!("{kind:?}: {case}");
+        // Without a transition, a paused/cancelled snapshot would itself
+        // conflict, masking the interrupt verdict under test.
+        if !chain.iter().any(|e| e.event_type == transition) {
+            let running = private_dir();
+            let (mut before, paths) = controller(running.path());
+            let path = running.path().join("events.jsonl");
+            let mut history = EventLog::read_existing(&path).unwrap();
+            history.extend(chain);
+            write_control_history(&path, &mut history);
+            let input = before.capture_recovery_input(&paths).unwrap();
+            assert_verdict(&case, &input, &paths, expected);
+        } else {
+            events.extend(chain);
+            write_control_history(&path, &mut events);
+            let input = c.capture_recovery_input(&paths).unwrap();
+            assert_verdict(&case, &input, &paths, expected);
+        }
+    }
+}
+
+#[test]
+fn paired_interrupts_match_without_authorizing_resume() {
+    check_interrupt_chain("complete", RecoveryVerdict::InputsMatchOnly, |_| {});
+    check_interrupt_chain(
+        "marked receipt",
+        RecoveryVerdict::InputsMatchOnly,
+        |chain| {
+            chain[3].payload["interrupt_id"] = "cmd:interrupt".into();
+        },
+    );
+    check_interrupt_chain("namespaced", RecoveryVerdict::InputsMatchOnly, |chain| {
+        for event in chain {
+            event.event_id = format!("@loop:loop:{}", event.event_id);
+        }
+    });
+}
+
+#[test]
+fn unfinished_interrupt_prefixes_leave_a_pending_audit() {
+    for len in 1..=3 {
+        let case = format!("prefix {len}");
+        check_interrupt_chain(&case, RecoveryVerdict::PendingAudit, |chain| {
+            chain.truncate(len);
+        });
+    }
+}
+
+fn check_interrupt_conflict(case: &str, edit: impl Fn(&mut Vec<EventEnvelope>)) {
+    check_interrupt_chain(case, RecoveryVerdict::InconsistentState, edit);
+}
+
+#[test]
+fn interrupt_requested_at_must_be_null_or_canonical_without_inbox() {
+    use serde_json::json;
+    use RecoveryVerdict::{InconsistentState, InputsMatchOnly};
+
+    for (at, expected) in [
+        (None, InconsistentState),
+        (Some(json!(false)), InconsistentState),
+        (Some(json!("not-a-time")), InconsistentState),
+        (Some(json!("2026-01-02T03:04:05Z")), InconsistentState),
+        (Some(json!(null)), InputsMatchOnly),
+        (Some(json!("2026-01-02T03:04:05+05:30")), InputsMatchOnly),
+    ] {
+        check_interrupt_chain(&format!("requested_at {at:?}"), expected, |chain| {
+            // Keep both payloads in sync so a mismatch cannot mask invalid input.
+            for index in [0, 2] {
+                let payload = chain[index].payload.as_object_mut().unwrap();
+                if let Some(value) = &at {
+                    payload.insert("requested_at".into(), value.clone());
+                } else {
+                    payload.remove("requested_at");
+                }
+            }
+        });
+    }
+    check_interrupt_conflict("request prefix missing requested_at", |chain| {
+        chain.truncate(1);
+        let payload = chain[0].payload.as_object_mut().unwrap();
+        payload.remove("requested_at");
+    });
+}
+
+#[test]
+fn unmarked_side_effect_uncertain_is_not_an_interrupt_receipt() {
+    check_interrupt_chain(
+        "ordinary effect",
+        RecoveryVerdict::InputsMatchOnly,
+        |chain| {
+            let mut effect = chain[0].clone();
+            effect.event_type = "side_effect_uncertain".into();
+            effect.event_id = "step:side_effect_uncertain".into();
+            effect.payload = serde_json::json!({"side_effect_status": "uncertain"});
+            chain.insert(0, effect);
+        },
+    );
+}
+
+#[test]
+fn missing_interrupt_events_with_applied_receipt_are_inconsistent() {
+    for index in 0..3 {
+        check_interrupt_conflict(&format!("missing {index}"), |chain| {
+            chain.remove(index);
+        });
+    }
+    check_interrupt_conflict("marked transition only", |chain| {
+        chain.remove(2);
+        chain.remove(0);
+    });
+    check_interrupt_conflict("missing marker", |chain| {
+        let payload = chain[1].payload.as_object_mut().unwrap();
+        payload.remove("interrupt_id");
+    });
+}
+
+#[test]
+fn orphan_interrupt_applied_is_inconsistent() {
+    check_interrupt_conflict("orphan applied", |chain| {
+        chain.retain(|e| e.event_type == "interrupt_applied");
+    });
+}
+
+#[test]
+fn mismatched_interrupt_ids_are_inconsistent() {
+    for index in 0..4 {
+        check_interrupt_conflict(&format!("wrong interrupt ID {index}"), |chain| {
+            chain[index].payload["interrupt_id"] = "other:interrupt".into();
+        });
+    }
+    check_interrupt_conflict("null receipt interrupt ID", |chain| {
+        chain[3].payload["interrupt_id"] = serde_json::Value::Null;
+    });
+    for index in [0, 2] {
+        check_interrupt_conflict(&format!("wrong event ID {index}"), |chain| {
+            chain[index].event_id = format!("other:{}", chain[index].event_type);
+        });
+    }
+}
+
+#[test]
+fn reordered_interrupt_events_are_inconsistent() {
+    for (a, b) in [(0, 1), (0, 2), (1, 2), (2, 3)] {
+        check_interrupt_conflict(&format!("swap {a} and {b}"), |chain| {
+            chain.swap(a, b);
+        });
+    }
+}
+
+#[test]
+fn duplicate_interrupt_events_with_distinct_event_ids_are_inconsistent() {
+    for index in [0, 2] {
+        check_interrupt_conflict(&format!("duplicate {index}"), |chain| {
+            // Distinct stored IDs avoid a decode error before reconciliation.
+            let mut duplicate = chain[index].clone();
+            duplicate.event_id = format!("@loop:loop:{}", duplicate.event_id);
+            chain.insert(index + 1, duplicate);
+        });
+    }
 }
 
 fn check_command_inbox(
@@ -213,13 +438,13 @@ fn applied_receipt_requires_matching_inbox_command_status_and_actor() {
         check_command_inbox(case, expected, |c, inbox, path| {
             let mut command = control_command("pause", CommandKind::Pause);
             inbox.submit(command.clone()).unwrap();
-            apply_pending(c);
+            apply_legacy_pending(c, path);
             assert_eq!(
                 inbox.latest("pause").unwrap().status,
                 CommandStatus::Applied
             );
 
-            // Keep the real event stream intact and rebuild only the synthetic inbox.
+            // Leave the legacy receipt intact and rebuild only the synthetic inbox.
             fs::write(path, b"").unwrap();
             if let Some((actor, status)) = counterpart {
                 command.actor_ref = actor.into();
@@ -502,7 +727,7 @@ fn receipts_must_fit_the_prior_loop_status_and_version() {
             |c, inbox, path| {
                 let mut command = control_command("control", kind);
                 inbox.submit(command.clone()).unwrap();
-                apply_pending(c);
+                apply_legacy_pending(c, path);
                 let status = inbox.latest("control").unwrap().status;
                 if kind == CommandKind::Resume {
                     assert_eq!(status, CommandStatus::Rejected);

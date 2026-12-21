@@ -1756,8 +1756,7 @@ fn restore_snapshot_preflight_failure_does_not_consume_approval_or_start_ledger(
         .any(|record| record.tool_id == "restore_workspace_snapshot"));
 }
 
-#[test]
-fn physical_restore_with_restored_event_failure_returns_side_effect_uncertain() {
+fn physical_restore_with_failed_audit() -> (Fixture, ReadOnlyLoopController) {
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -1823,6 +1822,80 @@ fn physical_restore_with_restored_event_failure_returns_side_effect_uncertain() 
         fs::read(fixture.workspace.join("README.md")).unwrap(),
         b"before\n"
     );
-    let request_log = fs::read_to_string(backup_path).unwrap();
+    let request_log = fs::read_to_string(&backup_path).unwrap();
     assert!(request_log.contains("workspace_snapshot_restore_requested"));
+    // Remove only the injected obstruction and put the original journal back.
+    fs::remove_dir(&fixture.events).unwrap();
+    fs::rename(backup_path, &fixture.events).unwrap();
+    (fixture, controller)
+}
+
+#[test]
+fn physical_restore_with_restored_event_failure_returns_side_effect_uncertain() {
+    let (fixture, _) = physical_restore_with_failed_audit();
+    assert!(!fixture
+        .events()
+        .iter()
+        .any(|event| event.event_type == "workspace_snapshot_restored"));
+}
+
+#[test]
+fn pause_or_cancel_after_restore_audit_failure_waits_for_human() {
+    use steerbox::loop_controller::LoopControllerError;
+    use steerbox::user_command_inbox::CommandStatus;
+
+    for kind in [CommandKind::Pause, CommandKind::Cancel] {
+        let (fixture, controller) = physical_restore_with_failed_audit();
+        let prefix = fs::read(&fixture.events).unwrap();
+        let inbox = UserCommandInbox::open(fixture._dir.path().join("commands.jsonl"));
+        let mut controller = controller.with_command_inbox(inbox.clone());
+        let id = "interrupt-after-restore";
+        inbox
+            .submit(
+                UserCommand::new(
+                    id,
+                    "operator",
+                    &fixture.goal.project_id,
+                    &fixture.goal.goal_id,
+                    "task-controller-snapshot",
+                    "loop-controller-snapshot",
+                    kind,
+                    "restore-boundary",
+                    serde_json::json!({}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        assert!(matches!(
+            controller.complete(),
+            Err(LoopControllerError::InterruptWaitingHuman)
+        ));
+        assert_eq!(
+            inbox.latest(id).unwrap().status,
+            CommandStatus::WaitingHuman
+        );
+        assert!(fs::read(&fixture.events).unwrap().starts_with(&prefix));
+        let events = fixture.events();
+        let mut interrupts = events.iter().filter(|e| e.payload["command_id"] == id);
+        let request = interrupts.next().unwrap();
+        let waiting = interrupts.next().unwrap();
+        assert_eq!(request.event_type, "interrupt_requested");
+        assert_eq!(request.payload["kind"], serde_json::json!(kind));
+        assert_eq!(waiting.event_type, "side_effect_uncertain");
+        assert_eq!(waiting.payload["status"], "waiting_human");
+        assert_eq!(waiting.payload["safe_boundary"], "human_required");
+        assert_eq!(
+            waiting.payload["side_effect_state"],
+            "side_effect_uncertain"
+        );
+        assert!(!events.iter().any(|e| matches!(
+            e.event_type.as_str(),
+            "interrupt_applied" | "user_command_applied" | "loop_paused" | "loop_cancelled"
+        )));
+        assert_eq!(
+            fs::read(fixture.workspace.join("README.md")).unwrap(),
+            b"before\n"
+        );
+    }
 }

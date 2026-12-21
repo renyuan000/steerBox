@@ -64,6 +64,7 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 pub mod empty_sum;
+mod interrupt;
 mod observation;
 mod project_memory;
 pub mod source_patch;
@@ -92,6 +93,10 @@ struct CallMeasurements<'a> {
 
 #[derive(Debug, Error)]
 pub enum LoopControllerError {
+    #[error("interrupt waiting for human review: side_effect_uncertain")]
+    InterruptWaitingHuman,
+    #[error("interrupt audit incomplete; human review required")]
+    InterruptAuditIncomplete,
     #[error("reported token budget rejected: {0}")]
     ReportedTokenBudget(#[from] ReportedTokenBudgetError),
     #[error("loop event log failed: {0}")]
@@ -326,6 +331,8 @@ pub struct ReadOnlyLoopController {
     approval_store: Option<ApprovalStore>,
     progress_sink: Option<ProgressSinkHolder>,
     command_inbox: Option<UserCommandInbox>,
+    interrupt_effect: interrupt::Effect,
+    interrupt_audit_open: bool,
     goal_revision: GoalRevision,
     plan_binding: Option<PlanRevisionBinding>,
     plan_execution: Option<PlanExecutionState>,
@@ -594,6 +601,8 @@ impl ReadOnlyLoopController {
             approval_store: None,
             progress_sink: None,
             command_inbox: None,
+            interrupt_effect: interrupt::Effect::None,
+            interrupt_audit_open: false,
             plan_execution: None,
             last_verification: None,
             markdown_plan_target: None,
@@ -1261,9 +1270,11 @@ impl ReadOnlyLoopController {
                 .ok_or_else(|| LoopControllerError::ApprovalRequired {
                     request_id: approval.approval_request_id.clone(),
                 })?;
+        let previous_effect = self.interrupt_effect;
         let result = match store.consume(&record.request) {
             Ok(true) => {
                 self.last_verification = None;
+                self.interrupt_effect = interrupt::Effect::Uncertain;
                 snapshot_store.restore_prepared(&self.goal, prepared)
             }
             Ok(false) => {
@@ -1289,6 +1300,7 @@ impl ReadOnlyLoopController {
                 });
             }
             Err(_error) => {
+                self.interrupt_effect = interrupt::Effect::Uncertain;
                 let ledger_result = append_restore_ledger(
                     &ledger,
                     &approval.snapshot_id,
@@ -1370,6 +1382,9 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::WorkspaceSnapshotAuditUncertain {
                 status: SideEffectAuditStatus::Uncertain,
             });
+        }
+        if previous_effect != interrupt::Effect::Uncertain {
+            self.interrupt_effect = interrupt::Effect::Known;
         }
         Ok(edit)
     }
@@ -5261,6 +5276,8 @@ impl ReadOnlyLoopController {
             }
         }
         progress.tool_calls += 1;
+        let previous_effect = self.interrupt_effect;
+        self.interrupt_effect = interrupt::Effect::Uncertain;
         let action_output = match workspace_executor.execute(
             registry,
             workspace,
@@ -5298,6 +5315,8 @@ impl ReadOnlyLoopController {
                         &checkpoint_side_effect_refs,
                         crate::audit_store::RecoveryAction::ManualIntervention,
                     )?;
+                } else {
+                    self.interrupt_effect = previous_effect;
                 }
                 self.record_tool_audit(
                     registry,
@@ -5364,6 +5383,9 @@ impl ReadOnlyLoopController {
             "completed",
             "workspace edit completed; output redacted",
         )?;
+        if previous_effect != interrupt::Effect::Uncertain {
+            self.interrupt_effect = interrupt::Effect::Known;
+        }
         self.report_progress(
             ProgressSubject::Tool,
             format!("{step_id}:workspace_write"),
@@ -6025,6 +6047,7 @@ impl ReadOnlyLoopController {
         &mut self,
     ) -> Result<Option<LoopStopCondition>, LoopControllerError> {
         let condition = match self.loop_run.status {
+            _ if self.interrupt_needs_review() => Some(LoopStopCondition::HumanRequired),
             LoopStatus::Completed => Some(LoopStopCondition::Completed),
             LoopStatus::Cancelled => Some(LoopStopCondition::Cancelled),
             LoopStatus::Failed => Some(LoopStopCondition::Failed),
@@ -6727,6 +6750,12 @@ impl ReadOnlyLoopController {
             &[crate::user_command_inbox::UserCommandEntry],
         ) -> Result<(), LoopControllerError>,
     ) -> Result<CommandApplyCounts, LoopControllerError> {
+        if self.interrupt_effect == interrupt::Effect::WaitingHuman {
+            return Err(LoopControllerError::InterruptWaitingHuman);
+        }
+        if self.interrupt_audit_open {
+            return Err(LoopControllerError::InterruptAuditIncomplete);
+        }
         let inbox = self.command_inbox.clone();
         let commands = match &inbox {
             Some(inbox) => {
@@ -6790,12 +6819,13 @@ impl ReadOnlyLoopController {
                 continue;
             }
 
+            let interrupt = self.request_interrupt(&command, &inbox)?;
             let progress = match command.command_kind {
                 CommandKind::Pause => {
                     self.append_model_event(
                         "loop_paused",
                         &format!("{}:paused", command.command_id),
-                        json!({"command_id": command.command_id}),
+                        json!({"command_id": command.command_id, "interrupt_id": interrupt.as_ref().map(interrupt::InterruptRequest::id)}),
                     )?;
                     self.loop_run.pause();
                     Some((ProgressStatus::Paused, "loop paused"))
@@ -6838,7 +6868,7 @@ impl ReadOnlyLoopController {
                     self.append_model_event(
                         "loop_cancelled",
                         &format!("{}:cancelled", command.command_id),
-                        json!({"command_id": command.command_id}),
+                        json!({"command_id": command.command_id, "interrupt_id": interrupt.as_ref().map(interrupt::InterruptRequest::id)}),
                     )?;
                     self.loop_run.cancel();
                     cancelled.status = TaskRunStatus::Cancelled;
@@ -6855,6 +6885,9 @@ impl ReadOnlyLoopController {
             };
 
             if let Some((status, summary)) = progress {
+                if let Some(request) = interrupt {
+                    self.record_applied_interrupt(request)?;
+                }
                 // A failing progress sink must not leave an applied command pending.
                 inbox.update_status(&command.command_id, CommandStatus::Applied)?;
                 self.append_model_event(
@@ -6866,6 +6899,7 @@ impl ReadOnlyLoopController {
                         "actor_ref": command.actor_ref,
                     }),
                 )?;
+                self.interrupt_audit_open = false;
                 counts.applied_count += 1;
                 self.report_progress(
                     ProgressSubject::Loop,

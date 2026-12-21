@@ -306,10 +306,10 @@ Memory 最小实现：
 - [ ] 支持 stop condition（controller 已提供显式评估 API：识别 loop 终态、策略审批标记、step/tool/model-call 预算耗尽及 no-progress，并为连续相同条件去重写入 metadata-only 事件；bounded `run_resolved_model_loop` 已在完成、typed 停止错误及迭代预算出口调用该 API，审计成功时保留原决策/错误。预算停止关联实际 step/pack，零次迭代及较低 caller 上限有审计；pause→resume 清除旧暂停去重标记。R02 已保留原停止错误、审计错误和只读 Provider 收尾错误。仍未统一接入所有执行入口，也未自动迁移所有 loop 状态；human-required/side-effect-uncertain、审计失败后的安全恢复与整体 stop 闭环仍待完成）
 - [ ] 支持失败后 reflection summary（`reflection_summary` 提供 metadata-only builder 和只读 CLI 查询 `execution reflection <config.json> <goal_id> <loop_run_id> <task_run_id>`，按完整 EventLog 连续序号回链失败/验证事件并校验初始 Attempt 身份；验证阶段失败同时进入两类引用，fallback/recovery/upgrade/draft-switch 转换在无完整持久 lineage 时 fail-closed。查询不创建/修复日志，缺失或不完整日志固定报错；尚未由失败运行自动调用或持久化，也不推断终止原因，故正式验收仍未完成）
 - [x] 实现 LoopBudget 与 NoProgressTracker 的领域级停止规则
-- [x] 实现 `UserCommandInbox` 持久化、command_id 幂等和按 loop 的 pending 读取；LoopController 已在安全边界应用 `pause` / `resume` / `cancel`，`takeover` 和 side-effect 不确定分支仍待完成
+- [x] 实现 `UserCommandInbox` 持久化、command_id 幂等和按 loop 的 pending 读取；LoopController 已在安全边界应用 `pause` / `resume` / `cancel`，`takeover` 仍待完成
 - [x] 增加注入式完整行 `CommandPoller`，并提供 poll → validate → submit → 下一安全边界 apply 的 controller API；真实 OS stdin、后台 polling 和 takeover 仍待完成
 - [x] 实现 `GoalRevision` / `PlanRevision` 的最小可序列化契约与旧 revision 失效（仅领域 metadata/stale-plan boundary；不接后台 takeover、自动重规划或审批恢复）
-- [ ] 实现 `InterruptRequest` 的安全边界和 `side_effect_uncertain` 分支
+- [ ] 实现 `InterruptRequest` 的安全边界和 `side_effect_uncertain` 分支（[暂停与取消已验证](PHASE_1_VALIDATION_PLAN.md#中断和拒绝引用复验)，包括受控写入与快照恢复不确定时等待人工；接管和拒绝高风险动作仍未完整接入）
 - [x] 实现 `LoopBudget` 与 `NoProgressObservation`，达到上限后停止自动重试（fixture/resolved model step 已接入基于 `model_id + goal_id + observation` fingerprint 的重复请求检测；完整 action payload、plan revision、失败分类和跨进程恢复仍待完成）
 
 验收：
@@ -426,7 +426,7 @@ Memory 最小实现：
 - [x] 明确 CLI/TUI/Web 共用结构化 `ProgressEvent`/execution projection，不由各 UI 重新解释事实（设计已记录；当前不代表 TUI/Web 已实现）
 - [x] 将 CLI 默认输出收敛为短状态、当前动作、耗时/预算和结果摘要；长参数、trace 和历史改为详情查询（[布局合同](CLI_OUTPUT_FORMAT.md)；宽屏显示本轮耗时和步数预算，窄屏、管道与受控 Markdown 保留各自限制）
 - [x] 验证 progress/action 生命周期逐事件 flush，且不输出 API key、endpoint、auth_ref、凭据响应或未授权正文（[V18](PHASE_1_VALIDATION_PLAN.md#cli-进度布局验收)；只读和受控 Markdown 动作含中断与输出故障，不替代全链路凭据验收）
-- [ ] 验证低风险只读动作、路由建议和性能档位升级不触发重复人工询问；安全边界触发时输出短拒绝原因和可查询审计引用
+- [ ] 验证低风险只读动作、路由建议和性能档位升级不触发重复人工询问；安全边界触发时输出短拒绝原因和可查询审计引用（已验证询问次数和只读响应拒绝；工具策略、受控写入与升档安全阻断的引用仍待完成）
 - [x] 定义[窄屏、宽屏和非交互 stdout 的稳定格式](CLI_OUTPUT_FORMAT.md)，避免大段竖向输出和无意义横向空白（进度已接线，使用 TTY 的 COLUMNS 提示，不代表系统窗口实时缩放）
 
 本项不提前实现完整 TUI/Web control plane；OpenCode 的鼠标交互、DeepSeek Harness 的历史时间线和 Codex 的 TUI 可达性作为后续 adapter 设计参考。

@@ -310,7 +310,17 @@ impl EventLog {
         let parent = AuditParent::open(&self.path, true)?
             .ok_or_else(|| event_io_error("parent open", io::ErrorKind::NotFound.into()))?;
         let mut file = parent.open_append()?;
-        self.append_with_file(event, &mut file, || parent.sync_directory())
+        self.append_with_file(event, &mut file, || {
+            #[cfg(test)]
+            if FAIL_NEXT_DIRECTORY_SYNC.replace(false) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            parent.sync_directory()
+        })
+    }
+
+    pub(crate) fn append_uncertain(&self) -> bool {
+        self.uncertain_append
     }
 
     fn append_with_file(
@@ -447,6 +457,11 @@ impl EventLog {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NEXT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 trait EventAppendFile: Write {

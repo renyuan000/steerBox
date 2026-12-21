@@ -1,0 +1,173 @@
+use super::{
+    command_target_matches, same_call_context, CommandKind, CommandStatus, EventEnvelope, HashMap,
+    HashSet, LoopStatus, RecoveryState, UserCommandEntry,
+};
+
+#[derive(Default)]
+pub(super) enum Chain<'a> {
+    #[default]
+    Idle,
+    Requested(&'a EventEnvelope),
+    Transitioned(&'a EventEnvelope),
+    Applied(&'a EventEnvelope),
+    Waiting,
+}
+
+impl<'a> Chain<'a> {
+    pub(super) fn pending(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    // The controller serializes transitions per loop. Keep legacy two-event
+    // receipts, but never downgrade a marked transition to a legacy one.
+    pub(super) fn observe(
+        &mut self,
+        event: &'a EventEnvelope,
+        state: &RecoveryState,
+        inbox: Option<&HashMap<String, UserCommandEntry>>,
+        status: Option<LoopStatus>,
+        version: u64,
+        settled: &HashSet<&str>,
+    ) -> bool {
+        let kind = event.event_type.as_str();
+        let payload = &event.payload;
+        let marked = payload.get("interrupt_id").is_some();
+        if !matches!(
+            kind,
+            "interrupt_requested"
+                | "interrupt_applied"
+                | "loop_paused"
+                | "loop_cancelled"
+                | "loop_resumed"
+                | "user_command_applied"
+                | "user_command_rejected"
+        ) && !(kind == "side_effect_uncertain" && marked)
+        {
+            return true;
+        }
+        let Some(id) = payload["command_id"].as_str() else {
+            return false;
+        };
+        let target = &state.loop_run.loop_run_id;
+        if matches!(
+            kind,
+            "interrupt_requested" | "interrupt_applied" | "side_effect_uncertain"
+        ) && (event.aggregate_type != "loop_run"
+            || event.aggregate_id != *target
+            || event.loop_run_id.as_ref() != Some(target)
+            || event.local_event_id() != format!("{id}:{kind}")
+            || payload["interrupt_id"] != format!("{id}:interrupt")
+            || payload["target_type"] != "loop_run"
+            || payload["target_id"] != *target)
+        {
+            return false;
+        }
+        *self = match (&*self, kind) {
+            (Self::Idle, "interrupt_requested") => {
+                let command = match payload["kind"].as_str() {
+                    Some("pause") => CommandKind::Pause,
+                    Some("cancel") => CommandKind::Cancel,
+                    _ => return false,
+                };
+                if settled.contains(id)
+                    || id.trim().is_empty()
+                    || !status.is_some_and(|s| command.transition_allowed(s))
+                    || payload["status"] != "requested"
+                    || !matches!(
+                        (
+                            payload["safe_boundary"].as_str(),
+                            payload["side_effect_state"].as_str()
+                        ),
+                        (Some("next_boundary"), Some("none" | "known"))
+                            | (Some("human_required"), Some("side_effect_uncertain"))
+                    )
+                {
+                    return false;
+                }
+                let Some(requested_at) = payload.get("requested_at") else {
+                    return false;
+                };
+                if let Some(rows) = inbox {
+                    let Some(row) = rows.get(id) else {
+                        return false;
+                    };
+                    let at = canonical_requested_at(&row.command.requested_at);
+                    if !command_target_matches(row, state)
+                        || row.command.command_kind != command
+                        || row
+                            .command
+                            .expected_object_version
+                            .is_some_and(|v| v != version)
+                        || requested_at != &serde_json::json!(at)
+                        || !matches!(
+                            row.status,
+                            CommandStatus::Pending
+                                | CommandStatus::Classified
+                                | CommandStatus::Applied
+                                | CommandStatus::WaitingHuman
+                        )
+                    {
+                        return false;
+                    }
+                } else if !requested_at.is_null() {
+                    let Some(raw) = requested_at.as_str() else {
+                        return false;
+                    };
+                    if canonical_requested_at(raw).as_deref() != Some(raw) {
+                        return false;
+                    }
+                }
+                Self::Requested(event)
+            }
+            (Self::Idle, "interrupt_applied" | "side_effect_uncertain") => return false,
+            (Self::Idle, _) => return !marked,
+            (Self::Requested(request), "loop_paused" | "loop_cancelled")
+                if request.payload["safe_boundary"] == "next_boundary"
+                    && request.payload["kind"]
+                        == if kind == "loop_paused" {
+                            "pause"
+                        } else {
+                            "cancel"
+                        }
+                    && request.payload["command_id"] == id
+                    && request.payload["interrupt_id"] == payload["interrupt_id"]
+                    && same_call_context(request, event) =>
+            {
+                Self::Transitioned(request)
+            }
+            (Self::Transitioned(request), "interrupt_applied")
+                if matches_request(request, event, "applied") =>
+            {
+                Self::Applied(request)
+            }
+            (Self::Applied(request), "user_command_applied")
+                if request.payload["command_id"] == id
+                    && (!marked || payload["interrupt_id"] == request.payload["interrupt_id"])
+                    && same_call_context(request, event) =>
+            {
+                Self::Idle
+            }
+            (Self::Requested(request), "side_effect_uncertain")
+                if request.payload["safe_boundary"] == "human_required"
+                    && matches_request(request, event, "waiting_human")
+                    && !inbox.is_some_and(|rows| rows[id].status == CommandStatus::Applied) =>
+            {
+                Self::Waiting
+            }
+            _ => return false,
+        };
+        true
+    }
+}
+
+fn canonical_requested_at(raw: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|time| time.to_rfc3339())
+}
+
+fn matches_request(request: &EventEnvelope, event: &EventEnvelope, status: &str) -> bool {
+    let mut expected = request.payload.clone();
+    expected["status"] = status.into();
+    same_call_context(request, event) && event.payload == expected
+}

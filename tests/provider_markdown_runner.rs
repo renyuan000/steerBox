@@ -1002,6 +1002,14 @@ mod markdown_source {
                     let (status, task_status, attempt_status) = match end {
                         Some(Cancelled) => {
                             assert!(matches!(result, Err(ProviderRunError::Cancelled)));
+                            if tools == 1 {
+                                assert_eq!(count("interrupt_applied"), 1);
+                                let applied = events
+                                    .iter()
+                                    .find(|e| e.event_type == "interrupt_applied")
+                                    .unwrap();
+                                assert_eq!(applied.payload["side_effect_state"], "known");
+                            }
                             (
                                 LoopStatus::Cancelled,
                                 TaskRunStatus::Cancelled,
@@ -1092,6 +1100,166 @@ mod markdown_source {
         #[test]
         fn paused_after_write_before_verification() {
             check(Some(Paused), 1);
+        }
+
+        #[test]
+        fn concurrent_edit_waits_for_human_on_pause_or_cancel() {
+            check_concurrent_edit(false);
+        }
+
+        #[test]
+        fn concurrent_edit_settles_once_when_first_interrupt_request_id_conflicts() {
+            check_concurrent_edit(true);
+        }
+
+        fn check_concurrent_edit(request_conflict: bool) {
+            struct ConcurrentEdit {
+                target: std::path::PathBuf,
+                interrupt: CommandOnProgress,
+            }
+
+            impl ProgressSink for ConcurrentEdit {
+                fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+                    if (self.interrupt.when)(&event) {
+                        // Change the target after the checkpoint but before the editor runs.
+                        assert_eq!(fs::read_to_string(&self.target)?, "before\n");
+                        fs::write(&self.target, CHANGED)?;
+                    }
+                    self.interrupt.report(event)
+                }
+            }
+
+            for kind in [CommandKind::Pause, CommandKind::Cancel] {
+                let directory = tempfile::tempdir().unwrap();
+                let root = directory.path();
+                if request_conflict {
+                    // Occupy both ID choices without claiming the incoming run identity.
+                    let mut log = EventLog::open(root.join("events.jsonl")).unwrap();
+                    for id in [
+                        "interrupt:interrupt_requested",
+                        "@loop:loop:interrupt:interrupt_requested",
+                    ] {
+                        let mut prior = EventEnvelope::new(
+                            "fixture",
+                            id,
+                            "fixture",
+                            "prior",
+                            "prior",
+                            json!({}),
+                        )
+                        .unwrap();
+                        prior.loop_run_id = Some("prior-loop".into());
+                        log.append(prior).unwrap();
+                    }
+                }
+                let inbox = UserCommandInbox::open(root.join("commands.jsonl"));
+                let progress = ConcurrentEdit {
+                    target: root.join("README.md"),
+                    interrupt: CommandOnProgress {
+                        inbox: inbox.clone(),
+                        kind,
+                        when: |e| {
+                            e.subject == Tool
+                                && e.subject_id == "step-1:workspace_write"
+                                && e.status == Started
+                        },
+                    },
+                };
+                let (result, calls) = run_with_progress(
+                    root,
+                    "after\n",
+                    true,
+                    "README.md",
+                    "complete_loop",
+                    RECORDED_LIMIT,
+                    progress,
+                );
+                let error = result.unwrap_err();
+                let ProviderRunError::MarkdownRunAndCloseFailed {
+                    original_error,
+                    close_error,
+                } = error
+                else {
+                    panic!("expected write and interrupt errors for {kind:?}: {error:?}");
+                };
+                assert!(matches!(
+                    *original_error,
+                    ProviderRunError::Controller(LoopControllerError::WorkspaceToolExecution(
+                        ref message
+                    )) if message.contains("expected file content did not match")
+                ));
+                let events = EventLog::read_existing(root.join("events.jsonl")).unwrap();
+                let mut interrupts = events.iter().filter(|e| {
+                    matches!(
+                        e.event_type.as_str(),
+                        "interrupt_requested" | "side_effect_uncertain"
+                    )
+                });
+                let status = inbox.latest("interrupt").unwrap().status;
+                if request_conflict {
+                    assert!(matches!(
+                        *close_error,
+                        LoopControllerError::EventLog(
+                            steerbox::event_log::EventLogError::DuplicateId
+                        )
+                    ));
+                    assert_eq!(status, CommandStatus::Pending);
+                    assert!(interrupts.next().is_none());
+                } else {
+                    assert!(matches!(
+                        *close_error,
+                        LoopControllerError::InterruptWaitingHuman
+                    ));
+                    assert_eq!(status, CommandStatus::WaitingHuman);
+                    let request = interrupts.next().unwrap();
+                    let waiting = interrupts.next().unwrap();
+                    assert!(interrupts.next().is_none());
+                    assert_eq!(request.event_type, "interrupt_requested");
+                    assert_eq!(waiting.event_type, "side_effect_uncertain");
+                    assert_eq!(request.payload["status"], "requested");
+                    assert_eq!(waiting.payload["status"], "waiting_human");
+                    for event in [request, waiting] {
+                        assert_eq!(event.payload["command_id"], "interrupt");
+                        assert_eq!(event.payload["kind"], json!(kind));
+                        assert_eq!(event.payload["safe_boundary"], "human_required");
+                        assert_eq!(event.payload["side_effect_state"], "side_effect_uncertain");
+                    }
+                }
+                let state = StateStore::rebuild(&events).unwrap();
+                assert_eq!(state.loop_run("loop").unwrap().status, LoopStatus::Running);
+                let task = state.task_run("task").unwrap();
+                assert_eq!(task.status, TaskRunStatus::Running);
+                assert_eq!(task.attempts.len(), 1);
+                assert_eq!(task.attempts[0].status, AttemptStatus::Running);
+                assert_eq!(task.budget.model_calls_used, 1);
+                assert_eq!(task.budget.tool_calls_used, 1);
+                let records = calls.read_all().unwrap();
+                assert_eq!(records.len(), 1);
+                let settlements = events
+                    .iter()
+                    .filter(|e| e.event_type == "task_run_model_settled")
+                    .collect::<Vec<_>>();
+                assert_eq!(settlements.len(), 1, "{kind:?}");
+                let tokens = task.reported_token_budget().unwrap();
+                assert_eq!(tokens.records().len(), 1);
+                assert_eq!(tokens.known_total_tokens(), 2);
+                let usage = &tokens.records()[0];
+                assert_eq!(usage.model_call_id(), records[0].model_call_id);
+                assert_eq!(usage.input_tokens(), records[0].input_tokens);
+                assert_eq!(usage.output_tokens(), records[0].output_tokens);
+                assert_eq!(settlements[0].payload, json!(usage));
+                assert!(!events.iter().any(|e| matches!(
+                    e.event_type.as_str(),
+                    "loop_cancelled" | "loop_paused" | "interrupt_applied" | "user_command_applied"
+                )));
+                assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), CHANGED);
+                let tools = tool_call_records(root);
+                assert_eq!(tools.len(), 2);
+                assert_eq!(tools[0].tool_id, "edit_markdown");
+                assert_eq!(tools[0].status, "started");
+                assert_eq!(tools[1].status, "failed");
+                assert_eq!(tools[0].tool_call_id, tools[1].tool_call_id);
+            }
         }
 
         #[test]

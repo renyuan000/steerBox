@@ -1781,13 +1781,14 @@ impl BoundedMarkdownProviderRun {
         } else {
             Ok(())
         };
-        // fail() itself drains commands. Account for a pause or cancellation
-        // that took precedence there, without discarding either earlier error.
+        // fail() drains commands. A human hold leaves the attempt open too;
+        // persist its usage without inventing a successful cancellation.
         if !controller.observation_interrupted()
-            && matches!(
-                controller.status(),
-                LoopStatus::Paused | LoopStatus::Cancelled
-            )
+            && (controller.interrupt_needs_review()
+                || matches!(
+                    controller.status(),
+                    LoopStatus::Paused | LoopStatus::Cancelled
+                ))
         {
             if let Err(close_error) = controller.record_open_observation() {
                 close = Err(match close {

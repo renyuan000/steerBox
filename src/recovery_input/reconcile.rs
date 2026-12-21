@@ -10,6 +10,8 @@ use crate::user_command_inbox::{CommandKind, CommandStatus, UserCommandEntry};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod interrupt;
+
 pub(super) const RECORD_LIMIT: u32 = 10_000;
 pub(super) const LINE_CAP: usize = 1024 * 1024;
 
@@ -293,9 +295,13 @@ fn reconcile_commands(
     // The controller finishes a command's receipt before applying the next command.
     let mut open = None;
     let mut settled = HashSet::new();
+    let mut interrupt = interrupt::Chain::default();
     for event in events {
         if event.aggregate_id != loop_id && !belongs_to_loop(event, loop_id) {
             continue;
+        }
+        if !interrupt.observe(event, state, inbox.as_ref(), status, version, &settled) {
+            return false;
         }
         // Only lifecycle changes advance LoopRun.object_version, not steps or receipts.
         let prior_status = status;
@@ -388,7 +394,7 @@ fn reconcile_commands(
             }
         }
     }
-    *pending |= open.is_some();
+    *pending |= open.is_some() || interrupt.pending();
     if let Some(rows) = inbox {
         *pending |= rows.values().any(|row| {
             row.command.project_id == state.goal.project_id && row.command.loop_run_id == loop_id

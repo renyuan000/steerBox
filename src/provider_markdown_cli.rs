@@ -24,11 +24,26 @@ const EXECUTION_FAILED: &str = "provider-markdown execution failed; audit or wor
 const PROJECTION_FAILED: &str = "provider-markdown state projection failed; audit or workspace may have changed; no automatic rollback";
 
 fn execution_failure(error: &ProviderRunError, projection_failed: bool) -> String {
-    let (original, close_failed) = match error {
-        ProviderRunError::MarkdownRunAndCloseFailed { original_error, .. } => {
-            (original_error.as_ref(), true)
+    let (original, close) = match error {
+        ProviderRunError::MarkdownRunAndCloseFailed {
+            original_error,
+            close_error,
+        } => (original_error.as_ref(), Some(close_error.as_ref())),
+        other => (other, None),
+    };
+    let close_failed = close.is_some();
+    let interrupt = match close {
+        Some(LoopControllerError::ObservationAndCloseFailed { original_error, .. }) => {
+            Some(original_error.as_ref())
         }
-        other => (other, false),
+        other => other,
+    };
+    let detail = match interrupt {
+        Some(LoopControllerError::InterruptWaitingHuman) => {
+            " interrupt=waiting_human side_effect_state=side_effect_uncertain"
+        }
+        Some(LoopControllerError::InterruptAuditIncomplete) => " interrupt=audit_incomplete",
+        _ => "",
     };
     if !close_failed
         && !projection_failed
@@ -55,8 +70,35 @@ fn execution_failure(error: &ProviderRunError, projection_failed: bool) -> Strin
         _ => "execution",
     };
     format!(
-        "{EXECUTION_FAILED}; cause={cause} close_failed={close_failed} projection_failed={projection_failed}"
+        "{EXECUTION_FAILED}; cause={cause} close_failed={close_failed} projection_failed={projection_failed}{detail}"
     )
+}
+
+#[test]
+fn waiting_for_human_survives_settlement_and_projection_failure() {
+    for nested in [false, true] {
+        let waiting = LoopControllerError::InterruptWaitingHuman;
+        let close = if nested {
+            LoopControllerError::ObservationAndCloseFailed {
+                original_error: Box::new(waiting),
+                close_error: Box::new(LoopControllerError::WorkspaceToolExecution(
+                    "private".into(),
+                )),
+            }
+        } else {
+            waiting
+        };
+        let error = ProviderRunError::MarkdownRunAndCloseFailed {
+            original_error: Box::new(ProviderRunError::IncompleteMarkdownRun),
+            close_error: Box::new(close),
+        };
+        for projection in [false, true] {
+            assert_eq!(
+                execution_failure(&error, projection),
+                format!("{EXECUTION_FAILED}; cause=incomplete_decision close_failed=true projection_failed={projection} interrupt=waiting_human side_effect_state=side_effect_uncertain")
+            );
+        }
+    }
 }
 
 struct Arguments {
