@@ -946,6 +946,26 @@ mod tests {
                 .read_all()
                 .unwrap();
             assert_eq!(state, StateStore::rebuild(&events).unwrap());
+            assert!(!events
+                .iter()
+                .any(|event| event.event_type == "human_intervention_required"));
+            let policies: Vec<_> = events
+                .iter()
+                .filter(|event| event.event_type == "policy_decision")
+                .map(|event| {
+                    (
+                        event.payload["tool_id"].as_str(),
+                        event.payload["decision"].as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                policies,
+                [
+                    (Some("git_status"), Some("allow")),
+                    (Some("markdown_link_check"), Some("allow")),
+                ]
+            );
             let task = state.task_run("task").unwrap();
             assert_eq!(task.status, TaskRunStatus::Succeeded);
             assert_eq!(task.verification_status, "passed");

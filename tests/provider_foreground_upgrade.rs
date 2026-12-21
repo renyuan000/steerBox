@@ -323,6 +323,9 @@ fn opt_in_foreground_upgrades_once_and_preserves_wire_audit_and_projection() {
         .filter(|event| event.event_type == "model_route_decided")
         .collect();
     assert_eq!(routes.len(), 2);
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "human_intervention_required"));
     assert_eq!(
         routes[0].attempt_id.as_deref(),
         Some("loop-upgrade:attempt:1")

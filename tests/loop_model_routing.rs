@@ -348,6 +348,13 @@ fn routed_model_step_records_route_decision_before_model_call() {
         .position(|event| event.event_type == "model_call_started")
         .expect("model call event exists");
     assert!(route_index < call_index);
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "human_intervention_required"));
+    assert_eq!(
+        events[route_index].payload["approval_required"],
+        json!(false)
+    );
     assert_eq!(
         events[route_index].payload["selected_model"],
         json!("fixture-model")
