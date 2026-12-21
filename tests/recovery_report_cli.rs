@@ -9,7 +9,10 @@ use std::process::{Command, Output};
 use steerbox::agent_watch::AgentWatch;
 use steerbox::agent_watch_store::WatchStore;
 use steerbox::audit_store::append_jsonl;
-use steerbox::domain::EventEnvelope;
+use steerbox::domain::{EventEnvelope, LoopBudget};
+use steerbox::event_log::EventLog;
+use steerbox::model_call_store::ModelCallStore;
+use steerbox::recovery_input::cold_start::reference;
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
 use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandEntry, UserCommandInbox};
@@ -286,6 +289,354 @@ fn completed_loop_cannot_hide_an_unfinished_run() {
     assert_eq!(row["attempts_used"], 1);
     assert_eq!(row["max_attempts"], 1);
     assert_eq!(row["liveness"], "unknown");
+    assert_eq!(row["object_version"], 2);
+    assert_eq!(row.get("parent_attempt_ref"), Some(&Value::Null));
+    assert_eq!(row.get("reported_token_budget"), Some(&Value::Null));
+    assert_eq!(
+        row["model_accounting"].get("without_settlement"),
+        Some(&Value::Null)
+    );
+}
+
+const PARENT: &str = "private-parent";
+const RETRY: &str = "private-retry";
+const CALL: &str = "private-call";
+
+fn retry_event(
+    project: &Project,
+    kind: &str,
+    attempt: Option<&str>,
+    payload: Value,
+) -> EventEnvelope {
+    let mut row = EventEnvelope::new(
+        "task_run",
+        format!("private-{kind}-{}", attempt.unwrap_or("run")),
+        kind,
+        TASK_ID,
+        LOOP_ID,
+        payload,
+    )
+    .unwrap();
+    row.project_id = Some(project.config.project_ref.clone());
+    row.goal_id = Some("private-goal".into());
+    row.loop_run_id = Some(LOOP_ID.into());
+    row.task_id = Some("private-task".into());
+    row.task_run_id = Some(TASK_ID.into());
+    row.attempt_id = attempt.map(String::from);
+    row
+}
+
+fn charged_retry(limit: Option<u64>) -> (Project, LoopBudget, EventEnvelope) {
+    let project = Project::new();
+    project.history(&["loop_started"], false);
+    let mut budget = LoopBudget::new(8, 7, 6, 2, 5, 4, 3, 2);
+    let mut start = json!({"budget": budget});
+    if let Some(limit) = limit {
+        start["reported_token_limit"] = json!(limit);
+    }
+    let event =
+        |kind: &str, attempt: Option<&str>, payload| retry_event(&project, kind, attempt, payload);
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    for row in [
+        event("task_run_started", None, start),
+        event("attempt_started", Some(PARENT), json!({"reason":"initial"})),
+        event(
+            "attempt_finished",
+            Some(PARENT),
+            json!({
+                "status":"failed", "verification_status":"failed",
+                "artifact_refs":[], "evidence_refs":[]
+            }),
+        ),
+        event(
+            "attempt_started",
+            Some(RETRY),
+            json!({
+                "reason":"retry", "parent_attempt_id":PARENT,
+                "route_decision_id":"private-route",
+                "resolved_prompt_pack_id":"private-pack"
+            }),
+        ),
+        event(
+            "task_run_model_step_consumed",
+            Some(RETRY),
+            json!({"model_call_id":CALL}),
+        ),
+    ] {
+        log.append(row).unwrap();
+    }
+    drop(log);
+    budget.attempts_used = 2;
+    budget.steps_used = 1;
+    budget.model_calls_used = 1;
+
+    let mut started = event(
+        "model_call_started",
+        Some(RETRY),
+        json!({
+            "model_call_id":CALL, "model_id":"private-model",
+            "route_decision_id":"private-route",
+            "resolved_prompt_pack_id":"private-pack",
+            "reported_token_limit":limit
+        }),
+    );
+    started.aggregate_type = "loop_run".into();
+    started.aggregate_id = LOOP_ID.into();
+    started.event_id = "private-step:model_started".into();
+    started.task_id = None;
+    (project, budget, started)
+}
+
+#[test]
+fn cold_start_tracks_model_charge_start_and_settlement_across_retry() {
+    for limit in [None, Some(20)] {
+        let (project, budget, started) = charged_retry(limit);
+        let path = project.config.events_path();
+        let check = |without_start: u32, settled: u32| {
+            let report = project.report(&[], 2);
+            assert_eq!(report["sources"]["state"], "missing");
+            assert_eq!(report["models"]["actual_cost"], "unknown");
+            assert_eq!(report["task_runs"].as_array().unwrap().len(), 1);
+            let row = &report["task_runs"][0];
+            assert_refs(
+                row,
+                &["task_ref", "parent_attempt_ref", "current_attempt_ref"],
+            );
+            assert_eq!(row["task_ref"], reference("private-task"));
+            assert_eq!(row["task_run_ref"], reference(TASK_ID));
+            assert_eq!(row["parent_attempt_ref"], reference(PARENT));
+            assert_eq!(row["current_attempt_ref"], reference(RETRY));
+            assert_eq!(row["status"], "running");
+            assert_eq!(row["attempt_status"], "running");
+            assert_eq!(row["object_version"], 5 + settled);
+            assert_eq!(row["budget"], json!(budget));
+            let accounting = &row["model_accounting"];
+            assert_eq!(accounting["charged_calls"], 1);
+            assert_eq!(accounting["without_start"], without_start);
+            assert_eq!(
+                accounting.get("without_settlement"),
+                Some(&json!(limit.map(|_| 1 - settled)))
+            );
+            assert_eq!(accounting["conflict"], false);
+            assert_eq!(accounting["review_required"], true);
+            assert_eq!(accounting["without_evidence"], 1);
+            if without_start == 0 {
+                assert_eq!(report["models"]["status"], "unresolved");
+            }
+            let tokens = limit.map(|limit| {
+                json!({
+                    "limit": limit,
+                    "known_input_tokens": 3 * settled,
+                    "known_output_tokens": 2 * settled,
+                    "known_total_tokens": 5 * settled,
+                    "blocked": null,
+                    "settled_calls": settled
+                })
+            });
+            assert_eq!(row.get("reported_token_budget"), Some(&json!(tokens)));
+        };
+        check(1, 0);
+        EventLog::open(&path).unwrap().append(started).unwrap();
+        check(0, 0);
+
+        if limit.is_some() {
+            let usage = json!({"model_call_id":CALL, "input_tokens":3, "output_tokens":2});
+            let settled = retry_event(&project, "task_run_model_settled", Some(RETRY), usage);
+            EventLog::open(&path).unwrap().append(settled).unwrap();
+            check(0, 1);
+        }
+    }
+}
+
+#[test]
+fn cold_start_inherits_repair_usage_without_charging_a_local_call() {
+    let project = Project::new();
+    project.history(&["loop_started"], false);
+    let start = retry_event(
+        &project,
+        "task_run_started",
+        None,
+        json!({
+            "budget": LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1),
+            "reported_token_limit": 10,
+            "repair": {
+                "parent_loop_run_id": "private-parent",
+                "parent_task_run_id": "private-prior-run",
+                "usage": {
+                    "model_call_id": "call-private-parent-step-1",
+                    "input_tokens": 3, "output_tokens": 2
+                }
+            }
+        }),
+    );
+    EventLog::open(project.config.events_path())
+        .unwrap()
+        .append(start)
+        .unwrap();
+    let report = project.report(&[], 2);
+    let run = &report["task_runs"][0];
+    assert_eq!(run["budget"]["model_calls_used"], 0);
+    assert_eq!(run["reported_token_budget"]["known_total_tokens"], 5);
+    assert_eq!(run["reported_token_budget"]["settled_calls"], 1);
+    let accounting = &run["model_accounting"];
+    assert_eq!(accounting["charged_calls"], 0);
+    assert_eq!(accounting["without_settlement"], 0);
+    assert_eq!(accounting["without_evidence"], 0);
+    assert_eq!(accounting["review_required"], false);
+    assert_eq!(report["review_required"], true);
+}
+
+#[test]
+fn cold_start_rejects_parent_start_for_retry_charge() {
+    let (project, budget, mut started) = charged_retry(Some(20));
+    started.attempt_id = Some(PARENT.into());
+    EventLog::open(project.config.events_path())
+        .unwrap()
+        .append(started)
+        .unwrap();
+    let report = project.report(&[], 2);
+    let row = &report["task_runs"][0];
+    assert_eq!(row["current_attempt_ref"], reference(RETRY));
+    assert_eq!(row["budget"], json!(budget));
+    let accounting = &row["model_accounting"];
+    assert_eq!(accounting["charged_calls"], 1);
+    assert_eq!(accounting["without_start"], 1);
+    assert_eq!(accounting["without_settlement"], 1);
+    assert_eq!(accounting["without_evidence"], 1);
+    assert_eq!(accounting["conflict"], true);
+    assert_eq!(accounting["review_required"], true);
+}
+
+fn completed_retry_with_journal(input: u64, output: u64, model_terminal: bool) -> Project {
+    let (project, _, started) = charged_retry(Some(20));
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    let mut completed = started.clone();
+    log.append(started).unwrap();
+    completed.event_type = "model_call_completed".into();
+    completed.event_id = "private-step:model_completed".into();
+    completed.payload = json!({
+        "model_call_id": CALL, "model_id": "private-model",
+        "provider_id": "private-provider", "endpoint_id": "private-endpoint",
+        "route_decision_id": "private-route", "resolved_prompt_pack_id": "private-pack",
+        "input_context_hash": "private-hash", "output_artifact_ref": "private-artifact",
+        "decision": "complete_loop", "summary": "private-result"
+    });
+    let record = serde_json::from_value(json!({
+        "model_call_id": CALL, "task_id": "private-task", "task_run_id": TASK_ID,
+        "agent_role": "reviewer", "model_id": "private-model",
+        "provider_id": "private-provider", "endpoint_id": "private-endpoint",
+        "route_decision_id": "private-route", "resolved_prompt_pack_id": "private-pack",
+        "input_context_hash": "private-hash", "output_artifact_ref": "private-artifact",
+        "input_tokens": input, "output_tokens": output, "streaming": false,
+        "finish_reason": "stop", "tool_call_count": 0, "verification_status": "not_run",
+        "started_at": completed.occurred_at, "created_at": completed.occurred_at
+    }))
+    .unwrap();
+    ModelCallStore::open(project.config.model_calls_path())
+        .unwrap()
+        .append(&record)
+        .unwrap();
+    let mut closed = completed.clone();
+    closed.event_type = "loop_completed".into();
+    closed.event_id = "private-loop:completed".into();
+    closed.payload = json!({"status":"completed"});
+    if model_terminal {
+        log.append(completed).unwrap();
+    }
+    let event = |kind: &str, payload| retry_event(&project, kind, Some(RETRY), payload);
+    for row in [
+        closed,
+        event(
+            "task_run_model_settled",
+            json!({"model_call_id":CALL, "input_tokens":3, "output_tokens":2}),
+        ),
+        event(
+            "attempt_finished",
+            json!({
+                "status":"succeeded", "verification_status":"not_run",
+                "artifact_refs":[], "evidence_refs":[]
+            }),
+        ),
+        event("task_run_succeeded", json!({})),
+    ] {
+        log.append(row).unwrap();
+    }
+    StateStore::rebuild(&log.read_all().unwrap())
+        .unwrap()
+        .persist(project.config.state_path())
+        .unwrap();
+    project
+}
+
+fn settled_accounting(report: &Value) -> &Value {
+    assert_eq!(report["sources"]["state"], "matches");
+    assert_eq!(report["loops"][0]["status"], "completed");
+    let run = &report["task_runs"][0];
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(run["current_attempt_ref"], reference(RETRY));
+    assert_eq!(run["reported_token_budget"]["known_input_tokens"], 3);
+    assert_eq!(run["reported_token_budget"]["known_output_tokens"], 2);
+    assert_eq!(run["reported_token_budget"]["settled_calls"], 1);
+    let accounting = &run["model_accounting"];
+    assert_eq!(accounting["charged_calls"], 1);
+    assert_eq!(accounting["without_start"], 0);
+    assert_eq!(accounting["without_settlement"], 0);
+    accounting
+}
+
+#[test]
+fn cold_start_matches_settlement_to_model_journal() {
+    let project = completed_retry_with_journal(3, 2, true);
+    let report = project.report_with_stores(&[], 0);
+    assert_eq!(report["models"]["status"], "reconciled");
+    let model = &report["models"]["by_task"][0];
+    assert_eq!(model["task_run_ref"], reference(TASK_ID));
+    assert_eq!(model["coverage"]["matched_success_calls"], 1);
+    let accounting = settled_accounting(&report);
+    assert_eq!(accounting["without_evidence"], 0);
+    assert_eq!(accounting["conflict"], false);
+    assert_eq!(accounting["review_required"], false);
+}
+
+#[test]
+fn cold_start_requires_task_review_when_only_model_terminal_is_missing() {
+    let project = completed_retry_with_journal(3, 2, false);
+    let report = project.report_with_stores(&[], 2);
+    assert_eq!(report["models"]["status"], "unresolved");
+    let coverage = &report["models"]["by_task"][0]["coverage"];
+    assert_eq!(coverage["matched_success_calls"], 1);
+    assert_eq!(coverage["started_without_model_terminal"], 1);
+    let accounting = settled_accounting(&report);
+    assert_eq!(accounting["without_evidence"], 0);
+    assert_eq!(accounting["review_required"], true);
+}
+
+#[test]
+fn cold_start_detects_swapped_journal_tokens_despite_equal_total() {
+    let project = completed_retry_with_journal(2, 3, true);
+    let report = project.report_with_stores(&[], 2);
+    assert_eq!(report["models"]["status"], "reconciled");
+    let accounting = settled_accounting(&report);
+    assert_eq!(accounting["without_evidence"], 0);
+    assert_eq!(accounting["conflict"], true);
+    assert_eq!(accounting["review_required"], true);
+}
+
+#[test]
+fn cold_start_keeps_evidence_unknown_if_either_model_journal_is_corrupt() {
+    for (index, source) in ["model_calls", "model_failures"].into_iter().enumerate() {
+        let project = completed_retry_with_journal(3, 2, true);
+        let paths = ModelCallStore::storage_paths_for(project.config.model_calls_path());
+        // Keep the valid success row; neither journal permits partial reconciliation.
+        append_jsonl(&paths[index], &json!({})).unwrap();
+        let report = project.report_with_stores(&[], 2);
+        assert_eq!(report["sources"][source], "invalid");
+        assert_eq!(report["models"]["status"], "unavailable");
+        let accounting = settled_accounting(&report);
+        assert_eq!(accounting.get("without_evidence"), Some(&Value::Null));
+        assert_eq!(accounting["conflict"], false);
+        assert_eq!(accounting["review_required"], true);
+    }
 }
 
 #[test]

@@ -1,4 +1,5 @@
 //! Read-only inventory after an unclean shutdown. No writer locks or store constructors.
+mod accounting;
 mod actions;
 
 use super::{decode_strict, reconcile, RecoveryInputError, AUDIT_CAP, EVENT_CAP, RECORD_CAP};
@@ -72,6 +73,9 @@ impl Sources {
         &mut self,
         path: &Path,
         events: Option<&[EventEnvelope]>,
+        calls: Option<&[ModelCallRecord]>,
+        failures: Option<&[ModelCallFailureRecord]>,
+        models: &Value,
     ) -> (Vec<Value>, Vec<Value>) {
         let stored = self.read::<StateStore>("state", path, RECORD_CAP, |bytes| {
             crate::recovery_inspector::decode_state_strict(bytes)
@@ -99,12 +103,64 @@ impl Sources {
                 },
             );
         }
+        // Reuse the model reconciler's terminal and identity checks. A matching
+        // token settlement alone does not establish a complete model history.
+        let evidence_available = matches!(
+            models["status"].as_str(),
+            Some("reconciled" | "unresolved" | "no_evidence")
+        );
+        let coverage: BTreeMap<_, _> = models["by_task"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| Some((row["task_run_ref"].as_str()?, row["unresolved"].as_bool()?)))
+            .collect();
+        let accounting = accounting::index(events, calls, failures);
         let runs = state
             .task_runs()
             .map(|run| {
                 self.review |= run.status != TaskRunStatus::Succeeded;
+                let run_ref = reference(&run.task_run_id);
+                let tokens = run.reported_token_budget();
+                let charges = accounting
+                    .get(run.task_run_id.as_str())
+                    .copied()
+                    .unwrap_or_default();
+                let missing = tokens.map(|_| charges.without_settlement);
+                let without_evidence = evidence_available.then_some(charges.without_evidence);
+                let unresolved = charges.without_start != 0
+                    || missing.is_some_and(|n| n != 0)
+                    || without_evidence != Some(0)
+                    || coverage
+                        .get(run_ref.as_str())
+                        .copied()
+                        .unwrap_or(charges.total != 0)
+                    || charges.conflict
+                    || tokens.is_some_and(|b| b.blocked().is_some());
+                self.review |= unresolved;
                 json!({
-                    "task_run_ref": reference(&run.task_run_id),
+                    "task_ref": reference(&run.task_id),
+                    "task_run_ref": run_ref,
+                    "object_version": run.object_version,
+                    "budget": run.budget,
+                    "reported_token_budget": tokens.map(|b| json!({
+                        "limit": b.limit(),
+                        "known_input_tokens": b.known_input_tokens(),
+                        "known_output_tokens": b.known_output_tokens(),
+                        "known_total_tokens": b.known_total_tokens(),
+                        "settled_calls": b.records().len(),
+                        "blocked": b.blocked(),
+                    })),
+                    "model_accounting": {
+                        "charged_calls": charges.total,
+                        "without_start": charges.without_start,
+                        "without_settlement": missing,
+                        "without_evidence": without_evidence,
+                        "conflict": charges.conflict,
+                        "review_required": unresolved,
+                    },
+                    "parent_attempt_ref": run.attempts.last()
+                        .and_then(|a| a.parent_attempt_id.as_deref()).map(reference),
                     "status": run.status,
                     "current_attempt_ref": run.current_attempt_id.as_deref().map(reference),
                     "attempt_status": run.attempts.last().map(|attempt| attempt.status),
@@ -227,7 +283,6 @@ pub fn inspect(
     let events = sources.read("events", &config.events_path(), EVENT_CAP, |bytes| {
         reconcile::decode_events(&reconcile::lines(bytes)?)
     });
-    let (loops, runs) = sources.projection(&config.state_path(), events.as_deref());
     let approvals = sources.approvals(&config.approvals_path(), now);
     let commands = sources.commands(&config.commands_path());
     let agents = sources.agents(
@@ -240,6 +295,13 @@ pub fn inspect(
     let failures = sources.journal("model_failures", &failure);
     let (models, model_review) =
         summarize_models(events.as_deref(), calls.as_deref(), failures.as_deref());
+    let (loops, runs) = sources.projection(
+        &config.state_path(),
+        events.as_deref(),
+        calls.as_deref(),
+        failures.as_deref(),
+        &models,
+    );
     let tools = sources.journal("tools", &config.tool_calls_path());
     let effects = sources.journal("side_effects", &config.side_effects_path());
     let (mut actions, action_review) = actions::summarize(
