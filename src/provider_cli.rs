@@ -13,7 +13,7 @@ use steerbox::provider_runner::{
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::{
-    ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject, StreamReporter,
+    ProgressDetails, ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject, StreamReporter,
 };
 
 pub(crate) struct ProviderProgress<S, W> {
@@ -39,10 +39,8 @@ impl<S, W> ProviderProgress<S, W> {
             ..Self::new(inner, warnings)
         }
     }
-}
 
-impl<S: ProgressSink, W: std::io::Write> ProgressSink for ProviderProgress<S, W> {
-    fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+    fn project_start_once(&mut self, event: &ProgressEvent) {
         if event.subject == ProgressSubject::Loop && event.status == ProgressStatus::Started {
             if let Some(path) = self.observation_history.take() {
                 // loop_started is durable; command checks and step accounting still follow.
@@ -50,7 +48,22 @@ impl<S: ProgressSink, W: std::io::Write> ProgressSink for ProviderProgress<S, W>
                 let _ = project_running_loop(&path, &event.subject_id);
             }
         }
+    }
+}
+
+impl<S: ProgressSink, W: std::io::Write> ProgressSink for ProviderProgress<S, W> {
+    fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+        self.project_start_once(&event);
         self.inner.report(event)
+    }
+
+    fn report_with_details(
+        &mut self,
+        event: ProgressEvent,
+        details: ProgressDetails,
+    ) -> std::io::Result<()> {
+        self.project_start_once(&event);
+        self.inner.report_with_details(event, details)
     }
 
     fn reported_model_differs(&mut self) {
@@ -375,6 +388,68 @@ mod tests {
     };
     use steerbox::provider_adapter::ProviderErrorClass;
     use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
+
+    #[test]
+    fn provider_progress_forwards_details_and_projects_start_only_once() {
+        use steerbox::domain::{EventEnvelope, LoopStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut events = EventLog::open(dir.path().join("events.jsonl")).unwrap();
+        let mut start = EventEnvelope::new(
+            "loop_run",
+            "start",
+            "loop_started",
+            "loop-1",
+            "corr",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        start.loop_run_id = Some("loop-1".into());
+        start.goal_id = Some("goal".into());
+        start.task_run_id = Some("task".into());
+        events.append(start).unwrap();
+
+        let mut output = Vec::new();
+        let mut reporter = StreamReporter::new(&mut output);
+        reporter.set_layout(true, Some("80"));
+        let mut wrapper = ProviderProgress::observation(reporter, Vec::new(), &events);
+        let sink: &mut dyn ProgressSink = &mut wrapper;
+        let event = ProgressEvent {
+            subject: ProgressSubject::Loop,
+            subject_id: "loop-1".into(),
+            status: ProgressStatus::Started,
+            summary: None,
+            progress: None,
+        };
+        let details = ProgressDetails {
+            elapsed_ms: Some(12),
+            steps: Some((0, 4)),
+            ..Default::default()
+        };
+        sink.report_with_details(event.clone(), details).unwrap();
+        let path = dir.path().join("state.json");
+        let state = StateStore::load(&path).unwrap();
+        assert_eq!(
+            state.loop_run("loop-1").unwrap().status,
+            LoopStatus::Running
+        );
+
+        // A repeated start through either entry point must not recreate the snapshot.
+        fs::rename(&path, dir.path().join("first.json")).unwrap();
+        sink.report(event.clone()).unwrap();
+        sink.report_with_details(event, details).unwrap();
+        assert!(!path.exists());
+        assert!(wrapper.warnings.is_empty());
+        assert_eq!(
+            output,
+            concat!(
+                "loop loop-1 started elapsed_ms=12 steps=0/4\n",
+                "loop loop-1 started\n",
+                "loop loop-1 started elapsed_ms=12 steps=0/4\n",
+            )
+            .as_bytes()
+        );
+    }
 
     #[test]
     fn reported_model_notice_is_best_effort_and_once_per_run() {

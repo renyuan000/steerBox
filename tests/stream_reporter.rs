@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use steerbox::provider_adapter::ProviderStreamEvent;
 use steerbox::stream_reporter::{
-    report_provider_stream, ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject,
-    ProviderStreamLifecycle, StreamReporter,
+    report_provider_stream, ProgressDetails, ProgressEvent, ProgressSink, ProgressStatus,
+    ProgressSubject, ProviderStreamLifecycle, StreamReporter,
 };
 
 #[test]
@@ -376,6 +376,68 @@ fn progress_sink_accepts_explicit_events() {
         String::from_utf8(output).unwrap(),
         "tool tool-3 started - read-only check\n"
     );
+}
+
+#[test]
+fn dyn_sink_renders_details_only_on_wide_terminals() {
+    let event = ProgressEvent {
+        subject: ProgressSubject::Tool,
+        subject_id: "tool-1".into(),
+        status: ProgressStatus::Progress,
+        summary: Some("visible".into()),
+        progress: Some((1, 2)),
+    };
+    let details = ProgressDetails {
+        elapsed_ms: Some(120),
+        steps: Some((1, 4)),
+        ..Default::default()
+    };
+    for (tty, columns, expected) in [
+        (
+            true,
+            "80",
+            "tool tool-1 progress [1/2] elapsed_ms=120 steps=1/4 - visible\n",
+        ),
+        (true, "40", "tool tool-1 progress [1/2]\n"),
+        (false, "160", "tool tool-1 progress [1/2] - visible\n"),
+    ] {
+        let mut output = Vec::new();
+        let mut reporter = StreamReporter::new(&mut output);
+        reporter.set_layout(tty, Some(columns));
+        let sink: &mut dyn ProgressSink = &mut reporter;
+        sink.report_with_details(event.clone(), details).unwrap();
+        assert_eq!(output, expected.as_bytes(), "tty={tty}, columns={columns}");
+    }
+}
+
+#[test]
+fn dyn_sink_default_forwards_the_original_event_and_error() {
+    struct LegacySink(Vec<ProgressEvent>);
+    impl ProgressSink for LegacySink {
+        fn report(&mut self, event: ProgressEvent) -> io::Result<()> {
+            self.0.push(event);
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    let event = ProgressEvent {
+        subject: ProgressSubject::Step,
+        subject_id: "step-1".into(),
+        status: ProgressStatus::Started,
+        summary: Some("step started".into()),
+        progress: None,
+    };
+    let mut legacy = LegacySink(Vec::new());
+    let sink: &mut dyn ProgressSink = &mut legacy;
+    let details = ProgressDetails {
+        elapsed_ms: Some(42),
+        ..Default::default()
+    };
+    let error = sink
+        .report_with_details(event.clone(), details)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(legacy.0, [event]);
 }
 
 #[test]

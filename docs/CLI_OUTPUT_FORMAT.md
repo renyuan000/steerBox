@@ -2,7 +2,7 @@
 
 对应 [P12.2](PHASE_1_TODO.md#p122-紧凑交互与结构化进度边界) 和 [V18 / V26](PHASE_1_VALIDATION_PLAN.md)。
 **状态：进度布局已接入 CLI。** 2026-12-21 在伪终端运行合成 `loop readonly`，
-`COLUMNS=40` 时只显示核心，`COLUMNS=160` 时显示安全摘要，两次均保留完整结果并退出 0。
+`COLUMNS=40` 时只显示核心，`COLUMNS=160` 时显示耗时、步数预算和安全摘要，两次均保留完整结果并退出 0。
 不可信进度标识和自由文本现在可能变为 `[REDACTED]`，不承诺与旧版逐字节相同。
 
 ## 适用范围
@@ -111,7 +111,9 @@ N 个可见事件恰有 N 行，不合并、不重复、不回放历史；禁用
 - [ProgressEvent 与 StreamReporter](../src/stream_reporter.rs#L53) 只有主体、标识、状态、摘要和可选计数。
   [report_with_details](../src/stream_reporter.rs#L540) 检查计数、写行、flush；[测试](../tests/stream_reporter.rs#L146)
   包含 `step step-1 progress [1/3] - step running` 和 `action action-1 failed - verification failed`，
-  并检查非法计数及逐事件刷新。没有通用耗时、预算、下一步或安全详情引用字段。
+  并检查非法计数及逐事件刷新。控制器另传同一事件的 `ProgressDetails`；原有 sink 可以只接收事件。
+  `elapsed_ms` 是自本次接入进度接收器以来的单调时钟毫秒数，不是跨重启总耗时或模型延迟。
+  `steps` 是该时刻已消耗步数和上限，不代表费用或完成率。
 - [本地运行](../src/main.rs#L718) 和 [只读 provider](../src/provider_readonly_cli.rs#L183) 使用 stdout reporter；
   [模型差异告警](../src/provider_cli.rs#L56) 另走 stderr。[Markdown 适配器](../src/provider_markdown_cli.rs#L280)
   收紧了元数据。[fixture 断言](../tests/runtime_cli.rs#L1044) 区分完成、继续和人工介入。
@@ -119,7 +121,7 @@ N 个可见事件恰有 N 行，不合并、不重复、不回放历史；禁用
   `decision=CompleteLoop stop_reason=CompleteLoop iterations=2 loop_status=Completed`。
 - [布局测试](../tests/cli_output_format.rs)覆盖宽度边界、整字段取舍、注入投影、脱敏及刷新；
   [子进程测试](../tests/cli_stdout_contract.rs)对比 40/160 两种非交互输出，含生命周期、结果、查询和错误。
-  自定义结构化 sink 保留原始身份，文本 reporter 限制可见字段。生产者尚未提供完整的耗时和预算投影。
+  自定义结构化 sink 保留原始身份，文本 reporter 限制可见字段。下一步和公开引用不自动填充。
   `loop readonly` 最终结果与进度行使用相同的公开标识规则；自定义运行和步骤 ID 显示为
   `[REDACTED]`，不改变审计身份。工具表仍按内容宽度排版。
 

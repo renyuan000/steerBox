@@ -65,6 +65,15 @@ pub struct ProgressEvent {
 pub trait ProgressSink {
     fn report(&mut self, event: ProgressEvent) -> io::Result<()>;
 
+    /// Sinks without a details view still receive the original event.
+    fn report_with_details(
+        &mut self,
+        event: ProgressEvent,
+        _details: ProgressDetails,
+    ) -> io::Result<()> {
+        self.report(event)
+    }
+
     /// Advisory only: no untrusted model strings and no effect on call settlement.
     fn reported_model_differs(&mut self) {}
 }
@@ -563,6 +572,14 @@ impl<W: Write> StreamReporter<W> {
 impl<W: Write> ProgressSink for StreamReporter<W> {
     fn report(&mut self, event: ProgressEvent) -> io::Result<()> {
         self.report_with_details(event, ProgressDetails::default())
+    }
+
+    fn report_with_details(
+        &mut self,
+        event: ProgressEvent,
+        details: ProgressDetails,
+    ) -> io::Result<()> {
+        StreamReporter::report_with_details(self, event, details)
     }
 }
 

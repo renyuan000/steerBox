@@ -43,6 +43,57 @@ impl Probe {
 }
 
 #[test]
+fn wide_readonly_progress_tracks_charged_steps_and_elapsed_time() {
+    use steerbox::domain::GoalContract;
+    use steerbox::event_log::EventLog;
+    use steerbox::loop_controller::ReadOnlyLoopController;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
+    let goal = GoalContract::new(
+        "goal",
+        "project",
+        "test observation",
+        vec![".".into()],
+        Vec::new(),
+        vec!["manual_review".into()],
+    );
+    let probe = Probe::default();
+    let mut reporter = StreamReporter::new(probe.clone());
+    reporter.set_layout(true, Some("120"));
+    let (_, _, task) = ReadOnlyLoopController::run_recorded_observation(
+        log,
+        goal,
+        "loop-1".into(),
+        "task-1".into(),
+        "step-1".into(),
+        "private observation".into(),
+        reporter,
+    )
+    .unwrap();
+    assert_eq!(task.budget.steps_used, 1);
+    let buffer = probe.0.borrow();
+    assert_eq!(buffer.frames.len(), 4);
+    let mut previous = 0;
+    for (index, frame) in buffer.frames.iter().enumerate() {
+        let line = std::str::from_utf8(frame).unwrap();
+        let mut fields = line.split_ascii_whitespace().skip(3);
+        let elapsed = fields
+            .next()
+            .unwrap()
+            .strip_prefix("elapsed_ms=")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(elapsed >= previous);
+        previous = elapsed;
+        let steps = if index == 0 { "steps=0/1" } else { "steps=1/1" };
+        assert_eq!(fields.next(), Some(steps));
+        assert!(!line.contains("private observation"));
+    }
+}
+
+#[test]
 fn every_visible_subject_and_status_flushes_exactly_one_complete_line() {
     use ProgressStatus::*;
     use ProgressSubject::*;

@@ -22,6 +22,11 @@ cargo test --locked --offline -j 2 --test progress_lifecycle --test model_call_c
 检查成功、断链、策略拒绝、暂停、取消、写入后中断和刷新故障；完成通知失败不把已通过的验证改为失败。
 进度输出脱敏不代表所有持久化和网络边界均已通过凭据验收。
 
+同日接入耗时和步数预算后，`progress_lifecycle` 10 项通过。两个独立合成项目执行
+`init` 和 `loop readonly`，真实 PTY 40 列仅显示四条核心进度，160 列依次观察到
+`elapsed_ms=0/2/4/9`（四次采样，不作为时延门槛），步数从 `0/1` 变为 `1/1`。
+两者同样输出完整成功结果并退出 0。管道兼容性见 `cli_stdout_contract`。
+
 ## 离线质量矩阵
 
 2026-12-21 在工作区运行：

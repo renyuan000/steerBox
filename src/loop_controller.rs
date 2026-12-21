@@ -39,7 +39,9 @@ use crate::redaction::{RedactionError, Redactor, FAIL_CLOSED_MARKER};
 use crate::reported_token_budget::{ReportedTokenBudget, ReportedTokenBudgetError};
 use crate::resolved_prompt::{PromptResolutionError, ResolvedPromptPack};
 use crate::strategy_selector::{StrategyDecision, StrategySelectionError, StrategySelector};
-use crate::stream_reporter::{ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject};
+use crate::stream_reporter::{
+    ProgressDetails, ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject,
+};
 use crate::task_features::TaskFeatures;
 use crate::tool_call_store::{ToolCallRecordStore, ToolCallStoreError};
 use crate::tool_executor::{
@@ -264,6 +266,7 @@ impl LoopControllerError {
 
 struct ProgressSinkHolder {
     sink: Box<dyn ProgressSink>,
+    started: std::time::Instant,
     action_started: bool,
 }
 
@@ -1388,6 +1391,7 @@ impl ReadOnlyLoopController {
     pub fn with_progress_sink<S: ProgressSink + 'static>(mut self, sink: S) -> Self {
         self.progress_sink = Some(ProgressSinkHolder {
             sink: Box::new(sink),
+            started: std::time::Instant::now(),
             action_started: false,
         });
         self
@@ -6434,15 +6438,23 @@ impl ReadOnlyLoopController {
     ) -> Result<(), LoopControllerError> {
         let summary = summary.map(str::to_owned);
         if let Some(holder) = &mut self.progress_sink {
+            let details = ProgressDetails {
+                elapsed_ms: holder.started.elapsed().as_millis().try_into().ok(),
+                steps: Some((self.budget.steps_used, self.budget.max_steps)),
+                ..Default::default()
+            };
             let result = holder
                 .sink
-                .report(ProgressEvent {
-                    subject,
-                    subject_id,
-                    status,
-                    summary,
-                    progress,
-                })
+                .report_with_details(
+                    ProgressEvent {
+                        subject,
+                        subject_id,
+                        status,
+                        summary,
+                        progress,
+                    },
+                    details,
+                )
                 .map_err(|error| LoopControllerError::ProgressReport(error.to_string()));
             if result.is_err() {
                 self.block_reported_token_budget_for_audit();

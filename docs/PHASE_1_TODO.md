@@ -424,7 +424,7 @@ Memory 最小实现：
 ### P12.2 紧凑交互与结构化进度边界
 
 - [x] 明确 CLI/TUI/Web 共用结构化 `ProgressEvent`/execution projection，不由各 UI 重新解释事实（设计已记录；当前不代表 TUI/Web 已实现）
-- [ ] 将 CLI 默认输出收敛为短状态、当前动作、耗时/预算和结果摘要；长参数、trace 和历史改为详情查询
+- [x] 将 CLI 默认输出收敛为短状态、当前动作、耗时/预算和结果摘要；长参数、trace 和历史改为详情查询（[布局合同](CLI_OUTPUT_FORMAT.md)；宽屏显示本轮耗时和步数预算，窄屏、管道与受控 Markdown 保留各自限制）
 - [x] 验证 progress/action 生命周期逐事件 flush，且不输出 API key、endpoint、auth_ref、凭据响应或未授权正文（[V18](PHASE_1_VALIDATION_PLAN.md#cli-进度布局验收)；只读和受控 Markdown 动作含中断与输出故障，不替代全链路凭据验收）
 - [ ] 验证低风险只读动作、路由建议和性能档位升级不触发重复人工询问；安全边界触发时输出短拒绝原因和可查询审计引用
 - [x] 定义[窄屏、宽屏和非交互 stdout 的稳定格式](CLI_OUTPUT_FORMAT.md)，避免大段竖向输出和无意义横向空白（进度已接线，使用 TTY 的 COLUMNS 提示，不代表系统窗口实时缩放）
