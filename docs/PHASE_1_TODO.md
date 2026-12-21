@@ -449,7 +449,7 @@ Memory 最小实现：
 - [x] 校验自适应决策不能改变 provider allowlist、endpoint、auth_ref、隐私等级、工具权限和安全底线（契约决策不携带这些字段；route planner 只返回已声明 fallback）
 - [ ] 对低质量、不可重试、安全阻断、预算耗尽分别生成可解释的 metadata-only 审计事件（resolved 效果升档的步骤、模型调用、Attempt 预算耗尽现记录 route/step、固定停止原因、预算类别与质量 signal；升档观察遇安全/策略阻断、其他非授权质量状态或 child 验收失败均记录 status/signal 后停止且不再请求；resolved retryable fallback 链耗尽也记录 route/step/status/signal；跨所有 provider/adapter 的统一自适应事件矩阵仍待完成）
   普通路由的主模型和备用模型不可重试错误、步骤入口预算耗尽已补停止事件和审计故障回归，见 [V37](PHASE_1_VALIDATION_PLAN.md#v37-普通路由停止审计)。
-- [ ] 用 fake/localhost provider 覆盖 Verified、NeedsUpgrade、Retryable、Blocked、Failed 和预算耗尽分支
+- [x] 用 fake/localhost provider 覆盖 Verified、NeedsUpgrade、Retryable、Blocked、Failed 和预算耗尽分支（[离线质量矩阵](PHASE_1_VALIDATION_PLAN.md#离线质量矩阵)，不代表跨适配器自动路由已完成）
 - [x] 将两协议决策 parser 的 JSON 语法、结构、空摘要、动作合同及脱敏拒绝区分为无正文 typed 诊断（公开错误契约变化；controller 审计仍为 `response_unmappable`、质量仍保守失败，不授予重调/升级；保留首先拒绝而非完整安全结论）
 - [x] 让 resolved 解析/后置边界失败保留已知的安全 usage/hash/finish reason 证据；未知用量保持未知，本failure-evidence切片不实现累计预算；已报告token累计与门禁见独立条目，金额预算仍待完成，不能将八维次数预算当作计费预算（`ResolvedCallFailure`/`ResolvedCallEvidence` 已接入 OpenAI-compatible、Anthropic、Markdown wrapper 和 controller；focused 101项、全量62套/733项为该切片历史验收，严格 clippy、lib/bin build、fmt/diff 均通过；不代表自动升级生产入口、金额预算或 live provider 已完成）
 

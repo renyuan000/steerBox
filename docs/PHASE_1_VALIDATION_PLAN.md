@@ -1,5 +1,28 @@
 # Phase 1 Validation Plan
 
+## 离线质量矩阵
+
+2026-12-21 在工作区运行：
+
+```bash
+cargo test --locked --offline -j 2 --test provider_fallback_run --test provider_foreground_upgrade --test model_call_controller_audit
+```
+
+三组共 153 项通过。使用合成 transport，验收分支如下：
+
+| 分支 | 可复核证据 |
+| --- | --- |
+| Verified | `resolved_action_executes_verification_and_persists_final_audit_fields` 实际执行工具和验证器 |
+| NeedsUpgrade | `opt_in_foreground_upgrades_once_and_preserves_wire_audit_and_projection` 单级升档并保留父调用 |
+| Retryable | `primary_timeout_is_retryable_before_the_authorized_fallback` 超时评估先于切换，只发送指定备用，子响应仅为 acceptable |
+| Blocked | `security_or_missing_host_evidence_does_not_upgrade` 安全阻断优先于质量升级 |
+| Failed | `resolved_routed_decision_rejection_keeps_failure_audit_without_fallback_or_upgrade` 合同拒绝不切换 |
+| 预算耗尽 | `resolved_effect_upgrade_exhausted_budgets_stop_before_second_resolution` 及前台 token 额度回归 |
+
+同日另对提交 `51c0cb6` 执行 `bash scripts/verify_local_install.sh --committed`，
+退出 0，`local_install=passed`。安装版初始化、合成中转配置导入及三协议回环追加成功、
+断链失败用例均通过。未启用扩展构建测试授权，未调用真实中转，不覆盖此后工作区改动。
+
 ## 发布前原版复现
 
 2026-12-21 专项复验：

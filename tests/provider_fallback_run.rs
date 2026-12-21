@@ -424,6 +424,90 @@ fn routed_foreground_falls_back_from_chat_to_responses_to_anthropic() {
 }
 
 #[test]
+fn primary_timeout_is_retryable_before_the_authorized_fallback() {
+    struct Timeout(SendOrder);
+
+    impl ProviderTransport for Timeout {
+        fn send(
+            &self,
+            endpoint: &str,
+            _: Option<&str>,
+            body: &str,
+            _: Duration,
+            _: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert_eq!(endpoint, "https://chat.example.test/v1/chat/completions");
+            let payload: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(payload["model"], "wire-chat");
+            self.0.borrow_mut().push("chat");
+            Err(TransportError::Timeout)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let (config, request) = routed_fixture();
+    let path = directory.path().join("events.jsonl");
+    let calls = ModelCallStore::open(directory.path().join("model-calls.jsonl")).unwrap();
+    let order = SendOrder::default();
+    let outcome =
+        ForegroundProviderRun::prepare_routed(&config, request, vec!["anthropic".into()], 120_000)
+            .unwrap()
+            .run_with_transports(
+                Timeout(order.clone()),
+                AnthropicFixture(order.clone()),
+                EventLog::open(&path).unwrap(),
+                calls.clone(),
+                StreamReporter::new(Vec::new()),
+            )
+            .unwrap();
+    assert_eq!(*order.borrow(), ["chat", "anthropic"]);
+    assert_eq!(outcome.loop_status, LoopStatus::Completed);
+    let events = EventLog::open(path).unwrap().read_all().unwrap();
+    let run = replay_fallback(&events, 2, 2, LoopStatus::Completed, None);
+    let failures = calls.read_failures().unwrap();
+    let successes = calls.read_all().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].failure_class, "timeout");
+    assert_eq!(successes.len(), 1);
+    assert_eq!(successes[0].model_id, "anthropic");
+
+    let mut assessments = events
+        .iter()
+        .filter(|e| e.event_type == "model_quality_assessed");
+    let parent = assessments.next().unwrap();
+    assert_eq!(
+        parent.attempt_id.as_ref(),
+        Some(&run.attempts[0].attempt_id)
+    );
+    assert_eq!(
+        parent.payload["route_decision_id"],
+        failures[0].route_decision_id
+    );
+    assert_eq!(
+        parent.payload["measurements"]["model_call_id"],
+        failures[0].model_call_id
+    );
+    assert_eq!(parent.payload["evidence_kind"], "provider_failure");
+    assert_eq!(parent.payload["status"], "retryable");
+    assert_eq!(parent.payload["signal"], "provider_timeout");
+    let hop = events
+        .iter()
+        .find(|e| e.event_type == "model_route_fallback")
+        .unwrap();
+    assert!(parent.sequence_no.unwrap() < hop.sequence_no.unwrap());
+    assert_eq!(hop.payload["error_class"], "timeout");
+    assert_eq!(
+        hop.payload["to_route_decision_id"],
+        successes[0].route_decision_id
+    );
+    let child = assessments.next().unwrap();
+    assert_eq!(child.attempt_id.as_ref(), Some(&run.attempts[1].attempt_id));
+    assert_eq!(child.payload["status"], "acceptable");
+    assert_eq!(child.payload["signal"], "accepted");
+    assert!(assessments.next().is_none());
+}
+
+#[test]
 fn interrupted_fallback_keeps_the_durable_prefix_without_sending_the_child() {
     use steerbox::event_log::EventLogError;
 
