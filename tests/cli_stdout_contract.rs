@@ -68,11 +68,10 @@ fn missing_preflight_arguments_only_emit_the_fixed_diagnostic() {
     );
 }
 
-#[test]
-fn readonly_preserves_lifecycle_order_and_the_final_result() {
+fn readonly(loop_id: &str, step_id: &str) -> Output {
     std::fs::create_dir_all("/temp/steerbox").unwrap();
-    let output = captured(|columns| {
-        // Separate histories let both invocations use identical public IDs.
+    captured(|columns| {
+        // Separate histories let both invocations use identical IDs.
         let dir = tempfile::Builder::new()
             .prefix("cli-stdout-")
             .tempdir_in("/temp/steerbox")
@@ -87,15 +86,20 @@ fn readonly_preserves_lifecycle_order_and_the_final_result() {
             .args([
                 "project-cli",
                 "goal-cli",
-                "loop-cli",
+                loop_id,
                 "task-cli",
-                "step-1",
+                step_id,
                 "synthetic objective",
                 "synthetic observation",
             ])
             .output()
             .unwrap()
-    });
+    })
+}
+
+#[test]
+fn readonly_preserves_lifecycle_order_and_the_final_result() {
+    let output = readonly("loop-cli", "step-1");
     let expected = concat!(
         "loop loop-cli started - loop started\n",
         "step step-1 started - step started\n",
@@ -104,4 +108,29 @@ fn readonly_preserves_lifecycle_order_and_the_final_result() {
         "loop=loop-cli status=Completed step=step-1 step_status=Completed\n",
     );
     assert_eq!(success(output), expected.as_bytes());
+}
+
+#[test]
+fn readonly_redacts_custom_ids_in_progress_and_final_result() {
+    let output = readonly("loop-private-marker", "step-private-marker\r\n\x1b[2J");
+    let expected = concat!(
+        "loop [REDACTED] started - loop started\n",
+        "step [REDACTED] started - step started\n",
+        "step [REDACTED] completed - step completed\n",
+        "loop [REDACTED] completed - loop completed\n",
+        "loop=[REDACTED] status=Completed step=[REDACTED] step_status=Completed\n",
+    );
+    assert_eq!(success(output), expected.as_bytes());
+}
+
+#[test]
+fn readonly_identity_rejection_does_not_echo_custom_ids() {
+    let id = "private-marker\r\n\x1b[2J";
+    let output = readonly(id, id);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"steerbox: readonly run requires nonempty identities and distinct loop and step IDs\n"
+    );
 }

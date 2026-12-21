@@ -632,9 +632,9 @@ fn progress_line(event: &ProgressEvent, details: ProgressDetails, width: Option<
 
 const REDACTED: &str = "[REDACTED]";
 
-// A well-formed opaque ID can itself be a credential. Only render public
-// aliases, numbered subjects and built-in tool labels, never arbitrary slugs.
-fn public_id(subject: ProgressSubject, id: &str) -> &str {
+/// Render only public aliases, numbered subjects and built-in tool labels.
+/// Use the same boundary for progress and final text, never for audit identity.
+pub fn public_id(subject: ProgressSubject, id: &str) -> &str {
     use ProgressSubject::*;
     let public = match (subject, id) {
         (_, "bounded-markdown") | (Model, "local-fixture" | "provider-model") => true,

@@ -26,7 +26,7 @@ use steerbox::policy_gate::{PolicyDecision, PolicyGate, PolicyRequest};
 use steerbox::provider_runner::check_repair_reservations;
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
-use steerbox::stream_reporter::StreamReporter;
+use steerbox::stream_reporter::{public_id, ProgressSubject, StreamReporter};
 use steerbox::tool_call_store::{ToolCallRecordStore, ToolCallStoreError};
 use steerbox::tool_registry::{SideEffectClass, ToolProfile, ToolRegistry};
 use steerbox::user_command_inbox::{
@@ -793,7 +793,10 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             checkpoint_log.append(checkpoint_event)?;
             println!(
                 "loop={} status={:?} step={} step_status={:?}",
-                run.loop_run_id, run.status, step.step_id, step.status
+                public_id(ProgressSubject::Loop, &run.loop_run_id),
+                run.status,
+                public_id(ProgressSubject::Step, &step.step_id),
+                step.status
             );
         }
         (Some("loop"), Some("fixture")) => {
