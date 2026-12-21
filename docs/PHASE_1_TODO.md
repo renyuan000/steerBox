@@ -215,7 +215,7 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 - [x] UserCommandInbox I1（基线 `d271f7c`）：安全读取/完整JSON+LF追加、同fd与pinned parent ACK；独立审核及全量1122项、严格Clippy/build/fmt/diff通过，提交/合入见交付收据；不新增锁/并发原子判重/尾修，同intent公开重试不重新sync，不保证Applied事务或完整恢复
 - [ ] 补齐其余实际 runtime I/O：审批 A1 已验证数据及锁文件符号链接、父目录链接和回退、数据硬链接、数据及锁文件 FIFO；真实降权权限、其余真实锁及 State/workspace 替换端仍须独立验收，各已交付切片不能单独解除 live 写 CLI 的安全阻断
 - [ ] 只读崩溃恢复检查、持久 TaskRun/Attempt/预算/授权输入与对账式受控续跑；按[无预警停机要求](CRASH_RECOVERY_BOUNDARIES.md)核对子任务、人工暂停、未决费用和审批。不能以 inbox Resume、顺序 reopen 或显式单文件 restore 冒充进程重启恢复
-  - 2026-12-21 增量：本地 `loop readonly` 已写入启动、步数扣账、尝试及任务终态；下一步核对 Provider 的路由、模型与工具预算和失败证据，未授权自动续跑。
+  - 2026-12-21 增量：本地 `loop readonly` 和受限 `loop provider-readonly` 已接入任务历史。尚需核对写入路径、跨账本未决费用和续跑授权。
 - [x] 实现从 EventLog 重建 loop/step current state 的最小 StateStore fixture
   2026-12-18：本地 `dev markdown` 已从 `goal_created` 投影 GoalContract；可复用相同合同、
   拒绝冲突并显式重建仅含 Goal 的历史前缀。统一状态更新和跨进程续跑仍未完成。
@@ -224,7 +224,8 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 - [x] 显式 TaskRun/Attempt 生命周期事件重放、State 持久化、严格前缀重建及只读冷启动诊断（见核心合同第四节）。生产者统一接入、完整预算和续跑仍按原任务验收。
   2026-12-21 增量：本地单步、普通单次 Provider 观察、显式一次恢复及纯观察备用链已接入；
   覆盖模型步扣账、可选 Token 结算、暂停、取消及重试和跨模型切换的直接父链。
-  工具、多轮自主执行、其他切换路径、修订和受控续跑仍未统一覆盖。
+  受限只读循环在同一 Attempt 内记录多轮模型调用、动作和验证扣账以及暂停时新增的证据。
+  其他工具、写入、其他切换路径、修订和受控续跑仍未统一覆盖。
 
 - [ ] 初始化 `events.sqlite`（与当前 `EventLog` JSONL 事实源的正式合同尚未对齐；实现范围和 Contracts 使用可重建 JSONL，TODO 仍要求 SQLite。先裁定该文件是否为硬验收要求，再决定迁移；当前未实现 `events.sqlite`）
 - [ ] 初始化 `state.sqlite`（与当前 JSON `StateStore` 可重建投影的正式合同尚未对齐；TODO 仍要求 SQLite。先裁定是否为硬验收要求；当前未实现 `state.sqlite`）

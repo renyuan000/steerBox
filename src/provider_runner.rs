@@ -758,6 +758,18 @@ impl ForegroundProviderRun {
         controller: &mut ReadOnlyLoopController,
         result: Result<ModelDecision, ProviderRunError>,
     ) -> Result<ProviderRunOutcome, ProviderRunError> {
+        let decision = Self::finish_recorded_run(controller, result)?;
+        Ok(ProviderRunOutcome {
+            decision,
+            loop_status: controller.status(),
+            reported_token_budget: controller.task_run().reported_token_budget.clone(),
+        })
+    }
+
+    fn finish_recorded_run<T>(
+        controller: &mut ReadOnlyLoopController,
+        result: Result<T, ProviderRunError>,
+    ) -> Result<T, ProviderRunError> {
         // Choose one close path before writing: a failed append may already
         // have persisted the settlement. Never retry it as an open observation.
         let status_before_close = controller.status();
@@ -769,7 +781,7 @@ impl ForegroundProviderRun {
             }
             LoopStatus::Completed | LoopStatus::Failed => Ok(()),
         };
-        let decision = match (result, close) {
+        match (result, close) {
             (Err(ProviderRunError::Controller(original_error)), Err(close_error)) => {
                 // Ordinary foreground failures still give the close error precedence.
                 // Preserve existing error chains and failures of open-state accounting.
@@ -784,26 +796,20 @@ impl ForegroundProviderRun {
                 {
                     return Err(close_error.into());
                 }
-                return Err(LoopControllerError::ObservationAndCloseFailed {
+                Err(LoopControllerError::ObservationAndCloseFailed {
                     original_error: Box::new(original_error),
                     close_error: Box::new(close_error),
                 }
-                .into());
+                .into())
             }
             (Err(ProviderRunError::Controller(LoopControllerError::Terminal)), Ok(()))
                 if controller.status() == LoopStatus::Cancelled =>
             {
-                return Err(ProviderRunError::Cancelled);
+                Err(ProviderRunError::Cancelled)
             }
-            (Err(error), Ok(())) => return Err(error),
-            (_, Err(error)) => return Err(error.into()),
-            (Ok(decision), Ok(())) => decision,
-        };
-        Ok(ProviderRunOutcome {
-            decision,
-            loop_status: controller.status(),
-            reported_token_budget: controller.task_run().reported_token_budget.clone(),
-        })
+            (_, Err(error)) => Err(error.into()),
+            (result, Ok(())) => result,
+        }
     }
 
     /// Library-only injection seam for Anthropic's independent wire protocol.

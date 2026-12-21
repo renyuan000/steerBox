@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum Recording {
     Active,
     RetryCheckpoint,
+    StepCheckpoint { evidence_count: usize },
     // An append may have reached disk even when it returned an error.
     Interrupted,
 }
@@ -109,26 +110,66 @@ impl ReadOnlyLoopController {
             &self.loop_run.loop_run_id,
             task,
         );
-        match call {
+        let charge = match call {
             Some(id) => history.append(
                 "task_run_model_step_consumed",
                 timestamp,
                 json!({"model_call_id": id}),
             ),
             None => history.append("task_run_step_consumed", timestamp, json!({})),
+        };
+        if call.is_some() {
+            self.observation = Some(if charge.is_ok() {
+                Recording::Active
+            } else {
+                Recording::Interrupted
+            });
         }
+        charge
     }
 
-    // Each attempt has at most one call. A retry can only start after the
-    // preceding call settled (when enabled); never charge its usage again.
+    pub(super) fn record_tool_charge(
+        &mut self,
+        step_id: &str,
+        tool_id: &str,
+    ) -> Result<(), LoopControllerError> {
+        self.observation = Some(Recording::Interrupted);
+        let task = &self.task_run;
+        ObservationHistory::new(
+            &mut self.event_log,
+            &self.goal,
+            &self.loop_run.loop_run_id,
+            task,
+        )
+        .append(
+            "task_run_tool_call_consumed",
+            task.heartbeat_at
+                .as_deref()
+                .expect("just synchronized budget"),
+            json!({"step_id": step_id, "tool_id": tool_id}),
+        )?;
+        self.observation = Some(Recording::Active);
+        Ok(())
+    }
+
+    fn at_observation_checkpoint(&self) -> bool {
+        matches!(
+            self.observation,
+            Some(Recording::RetryCheckpoint | Recording::StepCheckpoint { .. })
+        )
+    }
+
+    // Each charge has at most one usage record. An interrupted send may have
+    // none; never substitute the previous call's usage for it.
     fn record_observation_accounting(&mut self) -> Result<(), LoopControllerError> {
         let Some(budget) = self.task_run.reported_token_budget() else {
             return Ok(());
         };
         let audit_failed = budget.blocked() == Some(ReportedTokenBudgetError::AuditFailure);
         let now = chrono::Utc::now().to_rfc3339();
-        if self.observation != Some(Recording::RetryCheckpoint) {
-            if let Some(usage) = budget.records().get(self.task_run.attempts.len() - 1) {
+        if !self.at_observation_checkpoint() {
+            let calls = self.task_run.budget.model_calls_used as usize;
+            if let Some(usage) = calls.checked_sub(1).and_then(|i| budget.records().get(i)) {
                 self.append_accounting("task_run_model_settled", &now, json!(usage))?;
             }
         }
@@ -166,7 +207,13 @@ impl ReadOnlyLoopController {
             .last()
             .expect("active attempt")
             .evidence_refs;
-        if !refs.is_empty() && self.observation != Some(Recording::RetryCheckpoint) {
+        // A pause between calls may add stop evidence without a new charge.
+        let changed = match self.observation {
+            Some(Recording::StepCheckpoint { evidence_count }) => refs.len() > evidence_count,
+            Some(Recording::RetryCheckpoint) => false,
+            _ => !refs.is_empty(),
+        };
+        if changed {
             ObservationHistory::new(
                 &mut self.event_log,
                 &self.goal,
@@ -185,6 +232,16 @@ impl ReadOnlyLoopController {
 
     pub(crate) fn observation_interrupted(&self) -> bool {
         self.observation == Some(Recording::Interrupted)
+    }
+
+    pub(super) fn checkpoint_observation_step(&mut self) -> Result<(), LoopControllerError> {
+        self.observation = Some(Recording::Interrupted);
+        self.record_open_observation()?;
+        let attempt = self.task_run.attempts.last().expect("active attempt");
+        self.observation = Some(Recording::StepCheckpoint {
+            evidence_count: attempt.evidence_refs.len(),
+        });
+        Ok(())
     }
 
     pub(crate) fn checkpoint_observation_retry(&mut self) -> Result<(), LoopControllerError> {
@@ -335,6 +392,27 @@ impl<'a> ObservationHistory<'a> {
         payload: serde_json::Value,
     ) -> Result<(), LoopControllerError> {
         let local = match self.task.attempts.len() {
+            1 if kind == "task_run_evidence" && self.task.budget.tool_calls_used > 0 => {
+                let count = self.task.attempts[0].evidence_refs.len();
+                format!("{}:refs:{count}:{kind}", self.loop_id)
+            }
+            1 if kind == "task_run_tool_call_consumed" => {
+                format!(
+                    "{}:tool:{}:{kind}",
+                    self.loop_id, self.task.budget.tool_calls_used
+                )
+            }
+            1 if self.task.budget.model_calls_used > 1
+                && matches!(
+                    kind,
+                    "task_run_model_step_consumed" | "task_run_model_settled"
+                ) =>
+            {
+                format!(
+                    "{}:call:{}:{kind}",
+                    self.loop_id, self.task.budget.model_calls_used
+                )
+            }
             1 => format!("{}:{kind}", self.loop_id),
             n => format!("{}:attempt:{n}:{kind}", self.loop_id),
         };

@@ -1,5 +1,29 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 受限只读循环的任务历史
+
+```bash
+cargo test --locked --offline -j 2 --quiet --no-fail-fast --lib --bin steerbox \
+  --test provider_observation_cli --test provider_response_recovery --test provider_run_identity \
+  --test provider_foreground_runner --test provider_interruption --test provider_inflight_cancel \
+  --test provider_fallback_run --test provider_markdown_runner --test model_call_store \
+  --test model_call_store_paths --test task_run_state --test recovery_input \
+  --test model_call_controller_audit --test readonly_provider_loop --test provider_fallback_cli \
+  --test provider_readonly_cli --test readonly_preflight_cli --test source_proposal_runner \
+  --test source_proposal_cli --test source_proposal_preflight_cli --test source_proposal_set_cli \
+  -- --test-threads=1
+cargo test --locked --offline -j 2 --test responses_protocol --test source_patch_apply_cli \
+  --test empty_sum_model_source_cli -- responses_readonly_runner proposal model_publication \
+  model_fixed_and_comment_publications_bind_preflight_without_execution --test-threads=1
+```
+
+第一组 23 个目标 933 项通过，零失败、零忽略。第二组按名称选中的 15 项通过。
+双协议合成响应核对 CLI 重开投影和事件重建一致；先验证再完成时，两次模型、两次工具、
+一次尝试，启用计量时共 10 Token。下一轮发送前暂停仅新增证据，不重复结算。
+动作前和验证前取消分别计 0、1 次工具。两次模型扣账、两次工具扣账、首次结算和
+首次证据共六处模拟日志写后序号溢出，核对发送数和中断前缀；两处工具扣账另叠加
+模型回执失败，须保留双错且不补写终态。不是实际掉电、真实中转或授权续跑测试。
+
 ## 2026-12-21 纯观察备用模型链
 
 ```bash

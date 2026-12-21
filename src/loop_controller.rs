@@ -723,8 +723,12 @@ impl ReadOnlyLoopController {
             .no_progress
             .same_action_repetitions
             .max(budget.same_action_repetitions_used);
-        self.budget = budget;
-        self.sync_task_run_budget();
+        // Recorded readonly runs select a strategy within the exact startup
+        // allocation. Selection alone is neither a charge nor a heartbeat.
+        if self.observation.is_none() || self.budget != budget {
+            self.budget = budget;
+            self.sync_task_run_budget();
+        }
         self.strategy = Some(decision.clone());
         if decision.approval_required {
             self.append_model_event(
@@ -2640,6 +2644,9 @@ impl ReadOnlyLoopController {
                     });
                 }
                 (ModelDecision::ContinueObservation, Some(execution)) => {
+                    if self.observation.is_some() && iteration + 1 < max_iterations {
+                        self.checkpoint_observation_step()?;
+                    }
                     let action_id =
                         validate_model_context_identifier(&execution.action_id, "action_id")?;
                     let tool_id = validate_model_context_identifier(&execution.tool_id, "tool_id")?;
@@ -3515,6 +3522,14 @@ impl ReadOnlyLoopController {
         let mut error_class = None;
         if let Some(action) = resolved.response.action.as_ref() {
             let mut workspace_verification_passed = false;
+            // A queued command can stop either tool before its budget charge.
+            let readonly_start = (self.observation.is_some()
+                && self.strategy.is_some()
+                && matches!(
+                    action_runtime,
+                    Some(ResolvedModelActionRuntime::ReadOnly(..))
+                ))
+            .then_some(self.budget.tool_calls_used);
             let failure = match action_runtime {
                 Some(ResolvedModelActionRuntime::ReadOnly(runtime, _)) => match self
                     .execute_model_action_with_audit(
@@ -3569,7 +3584,9 @@ impl ReadOnlyLoopController {
                 }),
             };
             if let Some(failure) = failure {
-                tool_call_count = failure.attempted_tool_calls;
+                tool_call_count = readonly_start.map_or(failure.attempted_tool_calls, |before| {
+                    self.budget.tool_calls_used - before
+                });
                 verification_status = if workspace_verification_passed {
                     "passed".into()
                 } else if failure.verification_started {
@@ -3649,7 +3666,21 @@ impl ReadOnlyLoopController {
             completed_at: Some(completed_at),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
-        if let Err(error) = store.append(&record) {
+        // Keep the independent provider receipt, but never append another
+        // event after an uncertain tool charge, even if the receipt fails.
+        let receipt = store.append(&record);
+        if self.observation_interrupted() {
+            if let Some(original_error) = action_failure {
+                return Err(match receipt {
+                    Ok(_) => original_error,
+                    Err(error) => LoopControllerError::ObservationAndCloseFailed {
+                        original_error: Box::new(original_error),
+                        close_error: Box::new(LoopControllerError::ModelCallStore(error)),
+                    },
+                });
+            }
+        }
+        if let Err(error) = receipt {
             self.append_model_event(
                 "model_call_failed",
                 &format!("{step_id}:audit_failed"),
@@ -3871,7 +3902,7 @@ impl ReadOnlyLoopController {
                 self.complete()?;
             }
         } else if self.observation.is_some() {
-            // A single-call runner has no next iteration to drain the inbox.
+            // A stop or a no-action response may not have a next iteration.
             self.prepare_action()?;
         }
         Ok(ResolvedStepOutcome {
@@ -4591,6 +4622,9 @@ impl ReadOnlyLoopController {
                 return Err(LoopControllerError::BudgetExhausted(kind));
             }
             self.sync_task_run_budget();
+            if self.observation.is_some() {
+                self.record_tool_charge(&step_id, &tool_id)?;
+            }
         }
         let request_sequence = self.append_model_event(
             "tool_call_requested",
@@ -5755,6 +5789,11 @@ impl ReadOnlyLoopController {
         if self.observation.is_some() && event_type == "loop_failed" {
             // Use the actual persisted ID, including any cross-loop qualification.
             self.record_observation_result(Some(stored_id.clone()))?;
+            return Ok((stored_id, sequence));
+        }
+        // Stop diagnostics may follow loop completion. They cannot extend an
+        // already finalized attempt's evidence after its durable receipt.
+        if self.observation.is_some() && self.task_run.status != TaskRunStatus::Running {
             return Ok((stored_id, sequence));
         }
         if matches!(

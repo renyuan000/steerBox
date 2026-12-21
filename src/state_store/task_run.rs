@@ -34,6 +34,13 @@ struct ModelSettled<'a> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ToolCallConsumed<'a> {
+    step_id: &'a str,
+    tool_id: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RunEvidence {
     evidence_refs: Vec<String>,
 }
@@ -62,6 +69,8 @@ pub(super) struct Replay<'a> {
     loop_bindings: BTreeMap<&'a str, &'a EventEnvelope>,
     // Run -> pending call -> owning attempt. Settled IDs are guarded by check_send.
     pending_calls: BTreeMap<&'a str, BTreeMap<&'a str, &'a str>>,
+    // A tool step is charged once for the lifetime of its task run.
+    tool_call_steps: BTreeMap<&'a str, BTreeSet<&'a str>>,
     seen: BTreeSet<&'a str>,
     last_sequence: Option<u64>,
 }
@@ -73,6 +82,7 @@ pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
         "task_run_started"
         | "task_run_heartbeat"
         | "task_run_step_consumed"
+        | "task_run_tool_call_consumed"
         | "task_run_model_step_consumed"
         | "task_run_model_settled"
         | "task_run_audit_blocked"
@@ -310,6 +320,22 @@ impl<'a> Replay<'a> {
                     return Err(invalid("invalid attempt evidence or changed prefix"));
                 }
                 current.evidence_refs = evidence_refs;
+            }
+            ("task_run_tool_call_consumed", AttemptStatus::Running) => {
+                let tool = ToolCallConsumed::deserialize(&event.payload)
+                    .map_err(|_| invalid("invalid tool call payload"))?;
+                if tool.step_id.trim().is_empty() || tool.tool_id.trim().is_empty() {
+                    return Err(invalid("empty tool step or ID"));
+                }
+                let steps = self.tool_call_steps.entry(id).or_default();
+                if steps.contains(tool.step_id) {
+                    return Err(invalid("duplicate tool call step"));
+                }
+                run.budget
+                    .consume_tool_call()
+                    .map_err(|_| invalid("tool call budget exhausted"))?;
+                steps.insert(tool.step_id);
+                run.heartbeat_at = Some(event.occurred_at.clone());
             }
             _ if !payload.is_empty() => return Err(invalid("expected empty lifecycle payload")),
             ("task_run_audit_blocked", AttemptStatus::Running) => {

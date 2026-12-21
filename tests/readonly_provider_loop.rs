@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -13,7 +14,10 @@ use std::{
     time::Duration,
 };
 use steerbox::anthropic_adapter::{AnthropicHeaders, AnthropicTransport, AnthropicTransportError};
-use steerbox::domain::{BudgetKind, LoopStatus, LoopStepStatus};
+use steerbox::domain::{
+    AttemptReason, AttemptStatus, BudgetKind, EventEnvelope, LoopStatus, LoopStepStatus, TaskRun,
+    TaskRunStatus,
+};
 use steerbox::event_log::EventLog;
 use steerbox::execution_query::ExecutionQuery;
 use steerbox::http_transport::{CredentialError, CredentialResolver, ResolvedCredential};
@@ -132,7 +136,10 @@ impl Fixture {
             assert_eq!(event.goal_id.as_deref(), Some("goal"));
             assert_eq!(event.loop_run_id.as_deref(), Some("loop"));
             assert_eq!(event.task_run_id.as_deref(), Some("task"));
-            if event.event_type == "policy_decision" {
+            if matches!(
+                event.event_type.as_str(),
+                "policy_decision" | "task_run_started"
+            ) {
                 assert_eq!(event.attempt_id, None);
             } else {
                 assert_eq!(event.attempt_id.as_deref(), Some("loop:attempt:1"));
@@ -407,6 +414,268 @@ fn execute_prepared(
     }
 }
 
+fn replay_task(
+    events: &[EventEnvelope],
+    status: TaskRunStatus,
+    models: usize,
+    tools: usize,
+    limit: Option<u64>,
+) -> TaskRun {
+    let mut ids = HashSet::new();
+    for event in events {
+        assert!(ids.insert(&event.event_id), "duplicate {}", event.event_id);
+    }
+    let kinds: Vec<_> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        kinds[..3],
+        ["task_run_started", "attempt_started", "loop_started"]
+    );
+    assert_eq!(events[0].attempt_id, None);
+    let count = |kind: &str| kinds.iter().filter(|&&k| k == kind).count();
+    assert_eq!(count("attempt_started"), 1);
+    assert_eq!(count("task_run_model_step_consumed"), models);
+    assert_eq!(count("model_call_started"), models);
+    assert_eq!(count("task_run_tool_call_consumed"), tools);
+    assert_eq!(count("tool_call_requested"), tools);
+    assert_eq!(count("task_run_model_settled"), limit.map_or(0, |_| models));
+
+    let state = StateStore::rebuild(events).unwrap();
+    assert_eq!(state.task_runs().count(), 1);
+    let task = state.task_run("task").unwrap();
+    assert_eq!(task.status, status);
+    assert_eq!(task.budget.attempts_used, 1);
+    assert_eq!(task.budget.steps_used as usize, models);
+    assert_eq!(task.budget.model_calls_used as usize, models);
+    assert_eq!(task.budget.tool_calls_used as usize, tools);
+    assert_eq!(task.reported_token_budget().map(|b| b.limit()), limit);
+    if let Some(tokens) = task.reported_token_budget() {
+        assert_eq!(tokens.records().len(), models);
+        assert_eq!(tokens.known_total_tokens(), 5 * models as u64);
+    }
+    let [attempt] = task.attempts.as_slice() else {
+        panic!("expected one attempt for the entire readonly loop");
+    };
+    assert_eq!(task.current_attempt_id.as_ref(), Some(&attempt.attempt_id));
+    assert_eq!(attempt.reason, AttemptReason::Initial);
+    assert_eq!(attempt.parent_attempt_id, None);
+    let (expected, terminal) = match status {
+        TaskRunStatus::Succeeded => (AttemptStatus::Succeeded, Some("task_run_succeeded")),
+        TaskRunStatus::Failed => (AttemptStatus::Failed, Some("task_run_failed")),
+        TaskRunStatus::Cancelled => (AttemptStatus::Cancelled, Some("task_run_cancelled")),
+        TaskRunStatus::Running => (AttemptStatus::Running, None),
+        _ => panic!("unexpected readonly task status: {status:?}"),
+    };
+    assert_eq!(attempt.status, expected);
+    assert_eq!(count("attempt_finished"), usize::from(terminal.is_some()));
+    assert_eq!(task.finished_at.is_some(), terminal.is_some());
+    assert_eq!(attempt.finished_at.is_some(), terminal.is_some());
+    if let Some(kind) = terminal {
+        let finish = kinds.iter().position(|&k| k == "attempt_finished").unwrap();
+        assert_eq!(kinds[finish + 1], kind);
+        assert_eq!(task.evidence_refs, attempt.evidence_refs);
+    }
+    for event in events.iter().filter(|e| {
+        matches!(
+            e.event_type.as_str(),
+            "model_call_started" | "model_call_completed" | "model_call_failed" | "loop_failed"
+        )
+    }) {
+        assert!(
+            attempt.evidence_refs.contains(&event.event_id),
+            "missing {}",
+            event.event_id
+        );
+    }
+    task.clone()
+}
+
+#[test]
+fn interrupted_readonly_accounting_never_dispatches_past_the_durable_prefix() {
+    use steerbox::event_log::EventLogError;
+
+    // Locate the boundaries on an ordinary run, then fail the corresponding
+    // append after sync by exhausting the log's sequence numbers.
+    let run = |fixture: &Fixture, fail_receipt: bool| {
+        let mut script = Script::new(vec![action(&fixture.workspace), decision("complete_loop")]);
+        if fail_receipt {
+            let path = fixture.directory.path().join("calls.jsonl");
+            script.hook = Some(Box::new(move || fs::create_dir(&path).unwrap()));
+        }
+        let result = execute(fixture, "openai-compatible", &script, 2, Some(100));
+        (result, script.calls.get())
+    };
+    let baseline = Fixture::new();
+    run(&baseline, false).0.unwrap();
+    let history = baseline.events().read_all().unwrap();
+    for (kind, index, sent, charged, requested, settled) in [
+        ("task_run_model_step_consumed", 0, 0, 0, 0, 0),
+        ("task_run_tool_call_consumed", 0, 1, 1, 0, 0),
+        ("task_run_tool_call_consumed", 1, 1, 2, 1, 0),
+        ("task_run_model_settled", 0, 1, 2, 2, 1),
+        ("task_run_evidence", 0, 1, 2, 2, 1),
+        ("task_run_model_step_consumed", 1, 1, 2, 2, 1),
+    ] {
+        let offset = history
+            .iter()
+            .filter(|event| event.event_type == kind)
+            .nth(index)
+            .unwrap()
+            .sequence_no
+            .unwrap();
+        let fixture = Fixture::new();
+        let reader = fixture.events();
+        let mut prior =
+            EventEnvelope::new("fixture", "prior", "fixture", "prior", "prior", json!({})).unwrap();
+        prior.sequence_no = Some(u64::MAX - offset);
+        fs::write(
+            fixture.events_path(),
+            format!("{}\n", serde_json::to_string(&prior).unwrap()),
+        )
+        .unwrap();
+        let (result, sends) = run(&fixture, false);
+        assert!(
+            matches!(
+                result,
+                Err(ProviderRunError::Controller(LoopControllerError::EventLog(
+                    EventLogError::SequenceOverflow
+                )))
+            ),
+            "{kind} {index}: {result:?}"
+        );
+        assert_eq!(sends, sent);
+        assert_eq!(fixture.calls().read_all().unwrap().len(), sent);
+        assert!(fixture.calls().read_failures().unwrap().is_empty());
+        let events = reader.read_all().unwrap();
+        assert_eq!(events.last().unwrap().event_type, kind);
+        assert_eq!(events.last().unwrap().sequence_no, Some(u64::MAX));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event_type == "tool_call_requested")
+                .count(),
+            requested
+        );
+        assert_eq!(fixture.tools().len(), requested * 2);
+        let state = StateStore::rebuild(&events[1..]).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, TaskRunStatus::Running);
+        assert_eq!(task.attempts[0].status, AttemptStatus::Running);
+        assert_eq!(task.budget.tool_calls_used, charged);
+        let models = if kind == "task_run_model_step_consumed" {
+            index + 1
+        } else {
+            1
+        };
+        assert_eq!(task.budget.model_calls_used as usize, models);
+        assert_eq!(
+            task.reported_token_budget().unwrap().records().len(),
+            settled
+        );
+        fixture.assert_unchanged();
+        if kind == "task_run_tool_call_consumed" {
+            let dual = Fixture::new();
+            let reader = dual.events();
+            fs::write(
+                dual.events_path(),
+                format!("{}\n", serde_json::to_string(&prior).unwrap()),
+            )
+            .unwrap();
+            let (result, sends) = run(&dual, true);
+            let Err(ProviderRunError::Controller(LoopControllerError::ObservationAndCloseFailed {
+                original_error,
+                close_error,
+            })) = result
+            else {
+                panic!("expected both charge and receipt failures, got {result:?}");
+            };
+            assert!(matches!(
+                *original_error,
+                LoopControllerError::EventLog(EventLogError::SequenceOverflow)
+            ));
+            assert!(matches!(
+                *close_error,
+                LoopControllerError::ModelCallStore(_)
+            ));
+            assert_eq!(sends, 1);
+            assert_eq!(dual.tools().len(), requested * 2);
+            let events = reader.read_all().unwrap();
+            assert_eq!(events.last().unwrap().event_type, kind);
+            assert_eq!(events.last().unwrap().sequence_no, Some(u64::MAX));
+            let state = StateStore::rebuild(&events[1..]).unwrap();
+            assert_eq!(
+                state.task_run("task").unwrap().status,
+                TaskRunStatus::Running
+            );
+            dual.assert_unchanged();
+        }
+    }
+}
+
+#[test]
+fn readonly_pause_after_checkpoint_preserves_stop_evidence_without_recharging() {
+    use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
+
+    struct PauseNext(UserCommandInbox);
+    impl ProgressSink for PauseNext {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Step
+                && event.status == ProgressStatus::Started
+                && event.subject_id == "step-1:loop:2"
+            {
+                let pause = UserCommand::new(
+                    "pause",
+                    "operator",
+                    "project",
+                    "goal",
+                    "task",
+                    "loop",
+                    CommandKind::Pause,
+                    "correlation",
+                    json!({}),
+                )
+                .unwrap();
+                self.0.submit(pause).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let inbox = UserCommandInbox::open(fixture.directory.path().join("commands.jsonl"));
+    let script = Script::new(vec![action(&fixture.workspace), decision("complete_loop")]);
+    let result = fixture
+        .prepared("openai-compatible", 2, Some(100))
+        .run_with_transport(
+            &script,
+            fixture.events(),
+            fixture.calls(),
+            PauseNext(inbox.clone()),
+        );
+    assert!(
+        matches!(
+            result,
+            Err(ProviderRunError::Controller(LoopControllerError::Paused))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        inbox.latest("pause").unwrap().status,
+        CommandStatus::Applied
+    );
+    assert_eq!(script.calls.get(), 1);
+    let events = fixture.events().read_all().unwrap();
+    let state = StateStore::rebuild(&events).unwrap();
+    assert_eq!(state.loop_run("loop").unwrap().status, LoopStatus::Paused);
+    let task = replay_task(&events, TaskRunStatus::Running, 1, 2, Some(100));
+    let stop = events
+        .iter()
+        .rev()
+        .find(|e| e.event_type == "loop_stop_condition")
+        .unwrap();
+    assert!(task.attempts[0].evidence_refs.contains(&stop.event_id));
+    fixture.assert_unchanged();
+}
+
 #[test]
 fn queued_cancel_prevents_provider_calls_and_preserves_cancelled_projection() {
     use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
@@ -445,7 +714,9 @@ fn queued_cancel_prevents_provider_calls_and_preserves_cancelled_projection() {
             CommandStatus::Applied
         );
         fixture.assert_projection(LoopStatus::Cancelled, &[]);
-        assert!(fixture.events().read_all().unwrap().iter().all(|event| {
+        let events = fixture.events().read_all().unwrap();
+        replay_task(&events, TaskRunStatus::Cancelled, 0, 0, None);
+        assert!(events.iter().all(|event| {
             !matches!(event.event_type.as_str(), "loop_failed" | "loop_completed")
         }));
         fixture.assert_unchanged();
@@ -482,9 +753,63 @@ fn cancellation_during_transport_stops_before_next_tool_or_model_call() {
         assert_eq!(script.calls.get(), 1);
         assert_eq!(inbox.latest("stop").unwrap().status, CommandStatus::Applied);
         assert!(fixture.tools().is_empty());
+        assert_eq!(fixture.calls().read_all().unwrap()[0].tool_call_count, 0);
         fixture.assert_projection(LoopStatus::Cancelled, &[("step-1", LoopStepStatus::Failed)]);
+        let events = fixture.events().read_all().unwrap();
+        replay_task(&events, TaskRunStatus::Cancelled, 1, 0, None);
         fixture.assert_unchanged();
     }
+}
+
+#[test]
+fn cancellation_after_action_charges_only_the_first_tool() {
+    use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
+    struct CancelAfterAction(UserCommandInbox);
+    impl ProgressSink for CancelAfterAction {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Tool && event.status == ProgressStatus::Completed {
+                let cancel = UserCommand::new(
+                    "cancel",
+                    "operator",
+                    "project",
+                    "goal",
+                    "task",
+                    "loop",
+                    CommandKind::Cancel,
+                    "correlation",
+                    json!({}),
+                )
+                .unwrap();
+                self.0.submit(cancel).unwrap();
+            }
+            Ok(())
+        }
+    }
+    let fixture = Fixture::new();
+    let inbox = UserCommandInbox::open(fixture.directory.path().join("commands.jsonl"));
+    let script = Script::new(vec![action(&fixture.workspace)]);
+    let result = fixture
+        .prepared("openai-compatible", 2, Some(100))
+        .run_with_transport(
+            &script,
+            fixture.events(),
+            fixture.calls(),
+            CancelAfterAction(inbox.clone()),
+        );
+    assert!(
+        matches!(result, Err(ProviderRunError::Cancelled)),
+        "{result:?}"
+    );
+    assert_eq!(
+        inbox.latest("cancel").unwrap().status,
+        CommandStatus::Applied
+    );
+    assert_eq!(script.calls.get(), 1);
+    assert_eq!(fixture.tools().len(), 2);
+    let events = fixture.events().read_all().unwrap();
+    replay_task(&events, TaskRunStatus::Cancelled, 1, 1, Some(100));
+    assert_eq!(fixture.calls().read_all().unwrap()[0].tool_call_count, 1);
+    fixture.assert_unchanged();
 }
 
 #[test]
@@ -502,10 +827,15 @@ fn readonly_provider_loop_exposes_caller_owned_configuration() {
 
 #[test]
 fn both_protocols_execute_verified_action_then_complete_with_shared_audit() {
-    for provider in ["openai-compatible", "anthropic"] {
+    for (provider, limit) in [
+        ("openai-compatible", Some(100)),
+        ("anthropic", Some(100)),
+        ("openai-compatible", None),
+        ("anthropic", None),
+    ] {
         let fixture = Fixture::new();
         let script = Script::new(vec![action(&fixture.workspace), decision("complete_loop")]);
-        let outcome = execute(&fixture, provider, &script, 2, Some(100)).unwrap();
+        let outcome = execute(&fixture, provider, &script, 2, limit).unwrap();
         assert_eq!(outcome.loop_status, LoopStatus::Completed);
         assert_eq!(outcome.outcome.iterations, 2);
         assert_eq!(outcome.budget().tool_calls_used, 2);
@@ -517,16 +847,20 @@ fn both_protocols_execute_verified_action_then_complete_with_shared_audit() {
             outcome.outcome.stop_reason,
             ResolvedModelLoopStopReason::CompleteLoop
         );
-        assert!(fixture
-            .events()
-            .read_all()
-            .unwrap()
+        let events = fixture.events().read_all().unwrap();
+        assert!(events
             .iter()
             .any(|event| event.event_type == "loop_stop_condition"
                 && event.payload["condition"] == "completed"));
-        let budget = outcome.reported_token_budget().unwrap();
-        assert_eq!(budget.records().len(), 2);
-        assert_eq!(budget.known_total_tokens(), 10);
+        let task = replay_task(&events, TaskRunStatus::Succeeded, 2, 2, limit);
+        assert_eq!(&task.budget, outcome.budget());
+        assert_eq!(
+            task.reported_token_budget(),
+            outcome.reported_token_budget()
+        );
+        assert_eq!(task.verification_status, "passed");
+        let attempt = &task.attempts[0];
+        assert_eq!(attempt.verification_status, "passed");
         assert_eq!(script.calls.get(), 2);
         let calls = fixture.calls().read_all().unwrap();
         assert_eq!(calls.len(), 2);
@@ -538,6 +872,74 @@ fn both_protocols_execute_verified_action_then_complete_with_shared_audit() {
         assert_eq!(calls[0].tool_call_count, 2);
         assert_eq!(calls[1].tool_call_count, 0);
         assert_eq!(calls[0].verification_status, "passed");
+        assert_eq!(
+            attempt.route_decision_id.as_ref(),
+            Some(&calls[0].route_decision_id)
+        );
+        assert_eq!(
+            attempt.resolved_prompt_pack_id.as_ref(),
+            Some(&calls[0].resolved_prompt_pack_id)
+        );
+        let indices = |kind: &str| {
+            events
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| (e.event_type == kind).then_some(i))
+                .collect::<Vec<_>>()
+        };
+        let charges = indices("task_run_model_step_consumed");
+        let steps = indices("step_started");
+        let starts = indices("model_call_started");
+        let completions = indices("model_call_completed");
+        assert_eq!(steps.len(), 2);
+        assert_eq!(completions.len(), 2);
+        for (i, call) in calls.iter().enumerate() {
+            assert!(charges[i] < steps[i] && steps[i] < starts[i] && starts[i] < completions[i]);
+            for index in [charges[i], starts[i], completions[i]] {
+                assert_eq!(events[index].payload["model_call_id"], call.model_call_id);
+            }
+        }
+        let tool_charges = indices("task_run_tool_call_consumed");
+        let requests = indices("tool_call_requested");
+        for (i, (step, tool)) in [
+            ("step-1", "git_status"),
+            ("step-1:verification", "markdown_link_check"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let charge = &events[tool_charges[i]];
+            let request = &events[requests[i]];
+            assert_eq!(charge.payload, json!({"step_id": step, "tool_id": tool}));
+            assert_eq!(request.payload["step_id"], step);
+            assert_eq!(request.payload["tool_id"], tool);
+            assert!(tool_charges[i] < requests[i]);
+        }
+        assert!(starts[0] < tool_charges[0] && requests[0] < tool_charges[1]);
+        assert!(requests[1] < completions[0] && completions[0] < charges[1]);
+
+        let prefix = replay_task(&events[..charges[1]], TaskRunStatus::Running, 1, 2, limit);
+        assert_eq!(prefix.current_attempt_id, task.current_attempt_id);
+        if limit.is_some() {
+            let budget = outcome.reported_token_budget().unwrap();
+            assert_eq!(budget.records().len(), 2);
+            assert_eq!(budget.known_total_tokens(), 10);
+            assert_eq!(
+                prefix.reported_token_budget().unwrap().records(),
+                &budget.records()[..1]
+            );
+            let settlements = indices("task_run_model_settled");
+            for (i, usage) in budget.records().iter().enumerate() {
+                assert_eq!(usage.model_call_id(), calls[i].model_call_id);
+                assert_eq!(usage.input_tokens(), Some(3));
+                assert_eq!(usage.output_tokens(), Some(2));
+                assert_eq!(events[settlements[i]].payload, json!(usage));
+                assert!(completions[i] < settlements[i]);
+            }
+            assert!(settlements[0] < charges[1]);
+            assert!(settlements[1] < indices("attempt_finished")[0]);
+        }
+        assert!(indices("loop_completed")[0] < indices("attempt_finished")[0]);
         let tools = fixture.tools();
         assert_eq!(
             tools
@@ -1917,6 +2319,7 @@ fn bounded_resolved_loop_audits_budget_stop_without_an_extra_model_call() {
         assert_eq!(stop_events.len(), 1);
         assert_eq!(stop_events[0].payload["condition"], "budget_exhausted");
         assert_eq!(stop_events[0].payload["budget_kind"], "Steps");
+        replay_task(&events, TaskRunStatus::Failed, 1, 2, None);
     }
 }
 
@@ -1938,6 +2341,13 @@ fn explicit_human_and_no_action_stops_do_not_spin_or_pretend_complete() {
             assert_eq!(outcome.loop_status, LoopStatus::Running);
             assert_eq!(script.calls.get(), 1);
             assert!(fixture.tools().is_empty());
+            let events = fixture.events().read_all().unwrap();
+            let task = replay_task(&events, TaskRunStatus::Running, 1, 0, None);
+            assert_eq!(&task.budget, outcome.budget());
+            assert_eq!(
+                task.reported_token_budget(),
+                outcome.reported_token_budget()
+            );
             fixture.assert_projection(
                 LoopStatus::Running,
                 &[("step-1", LoopStepStatus::Completed)],
@@ -2085,6 +2495,14 @@ fn zero_and_cumulative_reported_tokens_iteration_ceiling_and_repeat_guard_are_ta
             );
             assert_eq!(fixture.calls().read_all().unwrap().len(), expected_sends);
             fixture.assert_failed();
+            let events = fixture.events().read_all().unwrap();
+            replay_task(
+                &events,
+                TaskRunStatus::Failed,
+                expected_sends,
+                expected_tools,
+                tokens,
+            );
             fixture.assert_unchanged();
         }
     }
@@ -2131,6 +2549,8 @@ fn verifier_semantic_failure_stops_before_second_send_and_records_failed_verific
                 .iter()
                 .any(|event| event.event_type == "model_action_verified"));
             fixture.assert_failed();
+            let events = fixture.events().read_all().unwrap();
+            replay_task(&events, TaskRunStatus::Failed, 1, 2, None);
             fixture.assert_projection(LoopStatus::Failed, &[("step-1", LoopStepStatus::Failed)]);
         }
     }
@@ -2531,6 +2951,8 @@ fn provider_parse_and_audit_failures_close_active_runs_without_raw_upstream_mate
             let events = fs::read_to_string(fixture.events_path()).unwrap();
             assert!(!events.contains("RAW_SYNTHETIC_UPSTREAM_SECRET"));
             fixture.assert_failed();
+            let history = fixture.events().read_all().unwrap();
+            replay_task(&history, TaskRunStatus::Failed, 1, 0, None);
             fixture.assert_unchanged();
         }
     }

@@ -405,11 +405,12 @@ impl BoundedReadOnlyProviderRun {
         goal.allowed_models = vec![request.model_id.clone()];
         let limit = self.run.max_iterations;
         let budget = LoopBudget::new(limit, 2 * limit, limit, 1, 0, limit + 1, 2, 1);
-        let mut controller = ReadOnlyLoopController::start_with_progress_sink(
+        let mut controller = ReadOnlyLoopController::start_provider_observation(
             events,
             goal,
-            &request.loop_run_id,
-            &request.task_run_id,
+            request.loop_run_id.clone(),
+            &self.inner.prompt,
+            self.inner.reported_token_limit,
             budget.clone(),
             sink,
         )?
@@ -431,7 +432,6 @@ impl BoundedReadOnlyProviderRun {
                 },
                 &budget,
             )?;
-            configure_reported_token_budget(&mut controller, self.inner.reported_token_limit)?;
             let registry =
                 ToolRegistry::baseline().map_err(|_| ProviderRunError::InvalidRequest)?;
             let gate = PolicyGate::new();
@@ -507,27 +507,25 @@ impl BoundedReadOnlyProviderRun {
                     .and_then(|review| review.decision.into_inner()),
             })
         })();
-        let outcome = result.map_err(|error| match controller.close_failed_foreground_run() {
-            Ok(())
-                if controller.status() == LoopStatus::Cancelled
-                    && matches!(
-                        error,
-                        ProviderRunError::Controller(LoopControllerError::Terminal)
-                    ) =>
-            {
-                ProviderRunError::Cancelled
-            }
-            Ok(()) => error,
-            Err(close_error) => match error {
-                ProviderRunError::Controller(
-                    stop_error @ LoopControllerError::StopConditionAuditFailed { .. },
-                ) => ProviderRunError::StopAuditAndCloseFailed {
-                    stop_error: Box::new(stop_error),
-                    close_error: Box::new(close_error),
-                },
-                _ => close_error.into(),
+        // Keep the readonly API's typed stop + audit + close error.
+        let outcome = ForegroundProviderRun::finish_recorded_run(&mut controller, result).map_err(
+            |error| match error {
+                ProviderRunError::Controller(LoopControllerError::ObservationAndCloseFailed {
+                    original_error,
+                    close_error,
+                }) if matches!(
+                    *original_error,
+                    LoopControllerError::StopConditionAuditFailed { .. }
+                ) =>
+                {
+                    ProviderRunError::StopAuditAndCloseFailed {
+                        stop_error: original_error,
+                        close_error,
+                    }
+                }
+                _ => error,
             },
-        })?;
+        )?;
         // The final progress callback runs after loop_completed. Release the
         // sink before handing a private proposal back to the caller.
         drop(controller);

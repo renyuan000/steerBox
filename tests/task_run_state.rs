@@ -191,6 +191,122 @@ fn steps_require_task_run_current_running_attempt_and_empty_object() {
     assert!(StateStore::rebuild(&rows).is_err());
 }
 
+const TOOL_CALL: &str = "task_run_tool_call_consumed";
+
+#[test]
+fn interrupted_action_and_verification_prefixes_charge_only_tool_budget() {
+    let mut rows = model_history();
+    rows[0].payload["budget"]["max_tool_calls"] = json!(2);
+    let before = StateStore::rebuild(&rows).unwrap();
+    let mut expected = before.task_run("run").unwrap().clone();
+    assert_eq!(expected.budget.tool_calls_used, 0);
+    assert_eq!(expected.status, TaskRunStatus::Running);
+    assert_eq!(expected.attempts[0].status, AttemptStatus::Running);
+
+    // Each charge must survive a stop before the corresponding tool result.
+    for (seq, step_id, tool_id) in [
+        (5, "step-1", "git_status"),
+        (6, "step-1:verification", "markdown_link_check"),
+    ] {
+        let mut row = event(
+            seq,
+            TOOL_CALL,
+            Some("a"),
+            json!({"step_id":step_id,"tool_id":tool_id}),
+        );
+        row.occurred_at = format!("2026-01-01T00:00:{seq:02}Z");
+        expected.budget.tool_calls_used += 1;
+        expected.heartbeat_at = Some(row.occurred_at.clone());
+        expected.object_version += 1;
+        rows.push(row);
+        let state = StateStore::rebuild(&rows).unwrap();
+        assert_eq!(state.task_run("run"), Some(&expected));
+    }
+    reject_next(
+        &rows,
+        TOOL_CALL,
+        json!({"step_id":"step-1:loop:2","tool_id":"git_status"}),
+    );
+    rows.push(event(
+        7,
+        "attempt_finished",
+        Some("a"),
+        history()[5].payload.clone(),
+    ));
+    rows.push(event(8, "task_run_succeeded", Some("a"), json!({})));
+    let state = StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run("run").unwrap();
+    assert_eq!(run.status, TaskRunStatus::Succeeded);
+    assert_eq!(run.budget, expected.budget);
+    assert_eq!(run.heartbeat_at, expected.heartbeat_at);
+    assert_eq!(run.object_version, expected.object_version + 2);
+}
+
+#[test]
+fn tool_charges_require_closed_payload_and_current_running_attempt() {
+    let rows = history();
+    for payload in [
+        json!({"step_id":"step-1"}),
+        json!({"tool_id":"git_status"}),
+        json!({"step_id":" ","tool_id":"git_status"}),
+        json!({"step_id":"step-1","tool_id":""}),
+        json!({"step_id":1,"tool_id":"git_status"}),
+        json!({"step_id":"step-1","tool_id":null}),
+        json!({"step_id":"step-1","tool_id":"git_status","tool_calls_used":1}),
+        json!({"step_id":"step-1","tool_id":"git_status","count":1}),
+        json!(["step-1", "git_status"]),
+        Value::Null,
+    ] {
+        reject_next(&rows[..2], TOOL_CALL, payload);
+    }
+    let valid = json!({"step_id":"step-1","tool_id":"git_status"});
+    for (index, attempt) in [(1, Some("a")), (2, None), (4, Some("a")), (5, Some("a"))] {
+        reject_at(index, |e| {
+            *e = event(index as u64 + 1, TOOL_CALL, attempt, valid.clone());
+        });
+    }
+    let mut closed = rows;
+    closed.push(event(8, TOOL_CALL, Some("b"), valid));
+    assert!(StateStore::rebuild(&closed).is_err());
+}
+
+#[test]
+fn tool_steps_are_unique_per_run_even_across_tools_and_attempts() {
+    let mut rows = history();
+    rows.truncate(5);
+    let charge = json!({"step_id":"step-1","tool_id":"git_status"});
+    rows[2] = event(3, TOOL_CALL, Some("a"), charge.clone());
+    reject_next(&rows[..3], TOOL_CALL, charge.clone());
+    reject_next(
+        &rows[..3],
+        TOOL_CALL,
+        json!({"step_id":"step-1","tool_id":"markdown_link_check"}),
+    );
+
+    let retry = StateStore::rebuild(&rows).unwrap();
+    let run = retry.task_run("run").unwrap();
+    assert_eq!(run.current_attempt_id.as_deref(), Some("b"));
+    assert_eq!(run.budget.tool_calls_used, 1);
+    assert!(run.budget.max_tool_calls > 1);
+    rows.push(event(6, TOOL_CALL, Some("b"), charge));
+    assert!(StateStore::rebuild(&rows).is_err());
+    rows[5].payload["step_id"] = json!("step-1:loop:2");
+    let next = StateStore::rebuild(&rows).unwrap();
+    assert_eq!(next.task_run("run").unwrap().budget.tool_calls_used, 2);
+
+    let mut other = rows[..3].to_vec();
+    for (seq, row) in (7..).zip(&mut other) {
+        row.task_run_id = Some("other".into());
+        row.aggregate_id = "other".into();
+        row.event_id = format!("e-{seq}");
+        row.sequence_no = Some(seq);
+    }
+    rows.extend(other);
+    let state = StateStore::rebuild(&rows).unwrap();
+    assert_eq!(state.task_run("run"), next.task_run("run"));
+    assert_eq!(state.task_run("other").unwrap().budget.tool_calls_used, 1);
+}
+
 #[test]
 fn model_step_and_settlement_advance_once_and_only_the_step_refreshes_heartbeat() {
     let mut rows = model_history();

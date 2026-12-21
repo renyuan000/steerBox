@@ -99,7 +99,16 @@ their explicit existing stopped outcomes, do not spin or report completion.
 Their inherited controller status may remain Running; this synchronous library
 return does not mean a worker is still running or that durable resume exists.
 
-Post-construction execution errors close a still-Running controller with the
+The runner records one TaskRun and Attempt. Charge each model step before
+dispatch and each permitted tool step before its request. A cancellation
+before either tool charge excludes that tool from the model receipt.
+Before continuing, persist the current call's optional token settlement
+and cumulative evidence. A subsequent pause before dispatch may extend
+evidence but must not repeat the settlement. An uncertain charge or
+checkpoint stops event writes. Still attempt the independent model receipt
+after a tool charge error and retain both errors if the receipt also fails.
+
+Other post-construction execution errors close a still-Running controller with the
 existing state-first foreground failure closure. Preserve original errors,
 unless terminal auditing itself fails. Existing completed/paused/terminal state
 is not overwritten. Duplicate run-history rejection remains before send and
@@ -122,9 +131,9 @@ failures and redacted follow-up wire. Test denied cases for zero tool records
 and unchanged workspace content; preflight failures have zero sends/resolutions.
 Rebuild StateStore and ExecutionQuery from actual runner events for complete,
 explicit stopped, scope-rejection and verifier-failure cases; correlate loop,
-task, attempt, step, model and tool evidence. The existing policy-decision
-envelope has no attempt field value; other runner events retain their attempt
-identity. Projection checks are not state-file persistence or durable recovery.
+task, attempt, step, model and tool evidence. Neither `task_run_started` nor
+`policy_decision` carries an attempt ID. Projection checks alone do not
+establish state-file persistence or durable recovery.
 
 This increment delivers an injected/HTTP library runner.
 Standalone CLI wiring, live-provider acceptance, arbitrary coding tools,

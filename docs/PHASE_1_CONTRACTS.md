@@ -135,6 +135,7 @@ task_run_started
 task_run_heartbeat
 task_run_step_consumed
 task_run_model_step_consumed
+task_run_tool_call_consumed
 task_run_model_settled
 task_run_audit_blocked
 task_run_evidence
@@ -364,6 +365,7 @@ Attempt 结束后不能重新变成运行中。需要继续执行时创建新 At
 | `task_run_heartbeat` | 当前运行中 | 空对象；仅更新心跳和版本，不证明当前存活 |
 | `task_run_step_consumed` | 当前运行中 | 空对象；从现有预算扣一步并更新心跳，拒绝超限或外部指定计数；只记录扣账，不证明步骤完成 |
 | `task_run_model_step_consumed` | 当前运行中 | `model_call_id`，要求 Attempt 已绑定路由与提示包；同时消耗一步和一次模型额度并刷新心跳，不证明网络已发送 |
+| `task_run_tool_call_consumed` | 当前运行中 | 仅含非空 `step_id`、`tool_id`；同一 TaskRun 内按工具步骤 ID 跨尝试去重，扣一次工具额度并刷新心跳。拒绝超额，不代表已请求、执行或通过 |
 | `task_run_model_settled` | 当前运行中 | 只为已启用 Token 预算且同一 Attempt 尚未结算的 `model_call_id` 记录 `input_tokens` 和 `output_tokens`；未知显式写 null，未知或溢出阻止后续发送 |
 | `task_run_audit_blocked` | 当前运行中 | 空对象，标记已启用的 Token 账本审计失败，不等同于模型调用失败 |
 | `task_run_evidence` | 当前运行中 | 非空、不重复的 `evidence_refs` 列表，保留已有前缀；供尚未结束的尝试记录证据 |
@@ -390,7 +392,14 @@ n 次尝试和可选 Token 总额。启动前只对本次选中的步骤及对�
 允许切换的失败先保存父项的结算（若启用）和证据，检查命令、预算及候选绑定，
 再次检查命令后才结束直接父项（`model_retryable_failure`）。子项以 `Fallback`
 启动并绑定自己的路由和提示包，随后记录 `model_route_fallback`，实际调用才扣模型步。
-写入结果不确定时不得重发或补造终态。工具、多轮自主执行和其他切换入口仍未统一接线。
+写入结果不确定时不得重发或补造终态。
+
+`loop provider-readonly` 在一次 Attempt 内共享 n 步、n 次模型调用和 2n 次工具调用。
+动作和验证各有独立步骤，策略允许后先记工具扣账，再写 `tool_call_requested`。
+取消先于扣账时，模型回执不计该工具。进入下一轮前记录本次可选 Token 结算和累计尝试证据；
+下一次模型扣账前暂停只追加有增长的证据，不重复结算。暂停不终结 Attempt。
+工具扣账结果不确定时仍尝试独立写模型回执；若两者都失败须保留两个错误，不再续写事件。
+其他工具、写入和切换入口仍未统一接线。
 此投影不从 Loop 事件猜测缺失的 Attempt 或扣账。未接线预算只保留启动值，不能作剩余额度依据。
 同一 run 有生命周期事实时，私有恢复输入必须与投影完整一致且 Project、Goal 绑定相符；
 记录不全时不推测一致。旧日志无此事实时保留原诊断边界，两种情况均不授予续跑权限。

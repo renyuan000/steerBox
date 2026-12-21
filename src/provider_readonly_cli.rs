@@ -228,7 +228,7 @@ mod tests {
     use steerbox::anthropic_adapter::{
         AnthropicHeaders, AnthropicTransport, AnthropicTransportError,
     };
-    use steerbox::domain::LoopStatus;
+    use steerbox::domain::{AttemptStatus, LoopStatus, TaskRunStatus};
     use steerbox::execution_query::ExecutionQuery;
     use steerbox::http_transport::CredentialResolver;
     use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
@@ -752,6 +752,18 @@ mod tests {
                     .unwrap()
                     .read_all()
                     .unwrap();
+                assert_eq!(state, StateStore::rebuild(&events).unwrap());
+                let task = state.task_run("task").unwrap();
+                assert_eq!(task.budget.model_calls_used, 1);
+                assert_eq!(task.budget.tool_calls_used, 0);
+                assert_eq!(task.attempts.len(), 1);
+                let (task_status, attempt_status) = if status == LoopStatus::Completed {
+                    (TaskRunStatus::Succeeded, AttemptStatus::Succeeded)
+                } else {
+                    (TaskRunStatus::Running, AttemptStatus::Running)
+                };
+                assert_eq!(task.status, task_status);
+                assert_eq!(task.attempts[0].status, attempt_status);
                 for event in &events {
                     assert_eq!(event.project_id.as_deref(), Some("project"));
                     assert_eq!(event.goal_id.as_deref(), Some("goal"));
@@ -891,7 +903,12 @@ mod tests {
     #[test]
     fn readonly_cli_two_protocol_action_verification_and_completion_share_identity_and_budget() {
         for provider in ["fixture", "anthropic"] {
-            let fixture = Fixture::new(provider);
+            let mut fixture = Fixture::new(provider);
+            fixture.config.reported_token_limit = Some(100);
+            fixture
+                .config
+                .write_json(fixture.config.config_path())
+                .unwrap();
             assert!(std::process::Command::new("git")
                 .args(["init", "--quiet"])
                 .current_dir(&fixture.workspace)
@@ -931,6 +948,17 @@ mod tests {
                 .unwrap()
                 .read_all()
                 .unwrap();
+            assert_eq!(state, StateStore::rebuild(&events).unwrap());
+            let task = state.task_run("task").unwrap();
+            assert_eq!(task.status, TaskRunStatus::Succeeded);
+            assert_eq!(task.verification_status, "passed");
+            assert_eq!(task.budget.attempts_used, 1);
+            assert_eq!(task.budget.steps_used, 2);
+            assert_eq!(task.budget.model_calls_used, 2);
+            assert_eq!(task.budget.tool_calls_used, 2);
+            let tokens = task.reported_token_budget().unwrap();
+            assert_eq!(tokens.known_total_tokens(), 10);
+            assert_eq!(tokens.records().len(), 2);
             let query = ExecutionQuery::from_events(&events).unwrap();
             assert_eq!(query.list().len(), 1);
             let calls = ModelCallStore::open(fixture.config.model_calls_path())
