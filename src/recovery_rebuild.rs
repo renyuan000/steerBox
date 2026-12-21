@@ -1,4 +1,4 @@
-//! Explicit reconstruction of the derived loop/step view, never execution.
+//! Explicit reconstruction of derived state, never execution.
 use crate::audit_store::AuditParent;
 use crate::recovery_inspector::{bounded_state, decode_state_strict, sealed_events, InspectLimits};
 use crate::runtime_config::RuntimeConfig;
@@ -43,11 +43,27 @@ pub fn rebuild_state(
                 None
             }
         });
+        // Each accepted run lifecycle event advances its version exactly once.
+        // This only locates a candidate prefix; equality below verifies all fields.
+        let mut versions = std::collections::BTreeMap::new();
+        let run_sequences = events.iter().filter_map(|event| {
+            if !crate::state_store::is_lifecycle_event(event) {
+                return None;
+            }
+            let id = event.task_run_id.as_deref()?;
+            let run = stored.task_run(id)?;
+            let version = versions.entry(id).or_insert(0_u64);
+            *version += 1;
+            (*version == run.object_version)
+                .then_some(event.sequence_no)
+                .flatten()
+        });
         let last = stored
             .loops()
             .filter_map(|row| row.last_sequence_no)
             .chain(stored.steps().filter_map(|row| row.last_sequence_no))
             .chain(goal_sequences)
+            .chain(run_sequences)
             .max()
             .ok_or(CONFLICT)?;
         let end = usize::try_from(last).map_err(|_| CONFLICT)?;

@@ -1,5 +1,21 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 生命周期事件重放
+
+以下 11 组离线专项共 180 通过，无失败、无忽略。目标目录位于降权测试进程可遍历的
+`/tmp` 下；仓库默认目标目录的只读降权探针曾在启动子进程时返回 PermissionDenied。
+
+```bash
+cargo test --offline --locked -j 2 --target-dir /tmp/steerbox-phase1-replay-20261221 \
+  --test task_run_state --test state_store --test state_store_io --test task_attempt_lineage \
+  --test board_projection --test recovery_input --test recovery_rebuild_cli \
+  --test recovery_inspect_cli --test recovery_report_cli --test loop_step_projection --test runtime_cli
+```
+
+覆盖合成 EventLog 重开、失败后重试、预算耗尽与错配拒绝、旧 State 显式空 goals 兼容、
+仅有 TaskRun 的历史前缀重建、篡改拒绝以及已完成 Loop 不掩盖未结束 TaskRun。
+全目标严格 Clippy 与格式检查通过。不是系统掉电、真实请求或自动恢复执行的验收。
+
 ## 2026-12-21 安装回查与失败保真
 
 `b41c867`、`1e8a2fc`、`c55db76` 分别交付 P13 嵌套 span 高亮边界、Markdown 失败验证的复合收尾错误、

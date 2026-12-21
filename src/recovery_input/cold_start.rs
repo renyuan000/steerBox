@@ -4,7 +4,7 @@ mod actions;
 use super::{decode_strict, reconcile, RecoveryInputError, AUDIT_CAP, EVENT_CAP, RECORD_CAP};
 use crate::agent_watch::{AgentWatch, WatchStatus};
 use crate::approval_contract::ApprovalStatus;
-use crate::domain::{EventEnvelope, LoopStatus, LoopStepStatus};
+use crate::domain::{EventEnvelope, LoopStatus, LoopStepStatus, TaskRunStatus};
 use crate::model_call_store::ModelCallStore;
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use crate::recovery_inspector::bounded_bytes;
@@ -68,24 +68,25 @@ impl Sources {
         })
     }
 
-    fn projection(&mut self, path: &Path, events: Option<&[EventEnvelope]>) -> Vec<Value> {
+    fn projection(
+        &mut self,
+        path: &Path,
+        events: Option<&[EventEnvelope]>,
+    ) -> (Vec<Value>, Vec<Value>) {
         let stored = self.read::<StateStore>("state", path, RECORD_CAP, |bytes| {
-            let value = decode_strict(bytes)?;
-            let raw: Value =
-                serde_json::from_slice(bytes).map_err(|_| RecoveryInputError::InvalidRecord)?;
-            if serde_json::to_value(&value).ok() != Some(raw) {
-                return Err(RecoveryInputError::InvalidRecord);
-            }
-            Ok(value)
+            crate::recovery_inspector::decode_state_strict(bytes)
+                .ok_or(RecoveryInputError::InvalidRecord)
         });
         if stored.is_some() {
             self.status.insert("state", "not_compared");
         }
-        let Some(events) = events else { return vec![] };
+        let Some(events) = events else {
+            return Default::default();
+        };
         let Ok(state) = StateStore::rebuild(events) else {
             self.status.insert("events", "invalid_lifecycle");
             self.review = true;
-            return vec![];
+            return Default::default();
         };
         if let Some(stored) = stored {
             self.review |= state != stored;
@@ -98,6 +99,21 @@ impl Sources {
                 },
             );
         }
+        let runs = state
+            .task_runs()
+            .map(|run| {
+                self.review |= run.status != TaskRunStatus::Succeeded;
+                json!({
+                    "task_run_ref": reference(&run.task_run_id),
+                    "status": run.status,
+                    "current_attempt_ref": run.current_attempt_id.as_deref().map(reference),
+                    "attempt_status": run.attempts.last().map(|attempt| attempt.status),
+                    "attempts_used": run.budget.attempts_used,
+                    "max_attempts": run.budget.max_attempts,
+                    "liveness": "unknown",
+                })
+            })
+            .collect();
         self.review |= state.loops().next().is_none()
             || state.steps().any(|s| s.status == LoopStepStatus::Running);
         let mut attempts = BTreeMap::new();
@@ -108,7 +124,7 @@ impl Sources {
                 attempts.insert((run, task), id.as_str());
             }
         }
-        state.loops().map(|row| {
+        let loops = state.loops().map(|row| {
             self.review |= row.status != LoopStatus::Completed;
             let step = row.current_step_id.as_deref().and_then(|id| state.step(&row.loop_run_id, id));
             json!({
@@ -118,7 +134,8 @@ impl Sources {
                 "step_status": step.map(|s| s.status), "last_sequence_no": row.last_sequence_no,
                 "status": row.status, "liveness": "unknown",
             })
-        }).collect()
+        }).collect();
+        (loops, runs)
     }
 
     fn approvals(&mut self, path: &Path, now_ms: i64) -> Vec<Value> {
@@ -210,7 +227,7 @@ pub fn inspect(
     let events = sources.read("events", &config.events_path(), EVENT_CAP, |bytes| {
         reconcile::decode_events(&reconcile::lines(bytes)?)
     });
-    let loops = sources.projection(&config.state_path(), events.as_deref());
+    let (loops, runs) = sources.projection(&config.state_path(), events.as_deref());
     let approvals = sources.approvals(&config.approvals_path(), now);
     let commands = sources.commands(&config.commands_path());
     let agents = sources.agents(
@@ -240,7 +257,7 @@ pub fn inspect(
         "execution_resumed": false, "resume_authorized": false,
         "complete_recovery_coverage": false, "cross_store_atomic": false,
         "sources": sources.status, "heartbeat_timeout_ms": timeout,
-        "loops": loops, "approvals": approvals, "commands": commands, "agents": agents,
+        "loops": loops, "task_runs": runs, "approvals": approvals, "commands": commands, "agents": agents,
         "models": models, "actions": actions,
     });
     Ok((report, review))

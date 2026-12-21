@@ -4,7 +4,7 @@ mod audits;
 pub use audits::{inspect_files_with_audits, AuditInspectLimits, AuditRecoveryInspectionReport};
 
 use crate::{audit_store::AuditParent, domain::EventEnvelope, state_store::StateStore};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{self, Read},
@@ -190,12 +190,19 @@ pub(crate) fn bounded_state(path: &Path) -> Result<Option<Vec<u8>>, &'static str
 }
 
 pub(crate) fn decode_state_strict(bytes: &[u8]) -> Option<StateStore> {
-    let stored: StateStore = crate::recovery_input::decode_strict(bytes).ok()?;
-    // Accept the one additive field introduced after older StateStore records.
-    let mut raw = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-    raw.as_object_mut()?
-        .entry("goals")
-        .or_insert_with(|| serde_json::json!({}));
+    let crate::recovery_input::UniqueJson(mut raw) = serde_json::from_slice(bytes).ok()?;
+    // Empty maps may be explicit in older snapshots or omitted by the writer.
+    let object = raw.as_object_mut()?;
+    for key in ["goals", "task_runs"] {
+        if object
+            .get(key)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|map| map.is_empty())
+        {
+            object.remove(key);
+        }
+    }
+    let stored = StateStore::deserialize(&raw).ok()?;
     (raw == serde_json::to_value(&stored).ok()?).then_some(stored)
 }
 
@@ -302,19 +309,21 @@ fn scan_events(
                 report.event_issue("invalid_sequence", line_no, offset);
                 return parsed;
             }
-            if !matches!(
-                event.event_type.as_str(),
-                "goal_created"
-                    | "loop_started"
-                    | "loop_completed"
-                    | "loop_failed"
-                    | "loop_paused"
-                    | "loop_resumed"
-                    | "loop_cancelled"
-                    | "step_started"
-                    | "step_completed"
-                    | "step_failed"
-            ) {
+            if !crate::state_store::is_lifecycle_event(&event)
+                && !matches!(
+                    event.event_type.as_str(),
+                    "goal_created"
+                        | "loop_started"
+                        | "loop_completed"
+                        | "loop_failed"
+                        | "loop_paused"
+                        | "loop_resumed"
+                        | "loop_cancelled"
+                        | "step_started"
+                        | "step_completed"
+                        | "step_failed"
+                )
+            {
                 report.events.ignored_event_count += 1;
             }
             report.events.last_sequence_no = expected;

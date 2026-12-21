@@ -1261,7 +1261,21 @@ fn projected_state_matches(events: &[EventEnvelope], state: &RecoveryState) -> b
     let Some(loop_state) = projected.loop_run(&state.loop_run.loop_run_id) else {
         return false;
     };
-    // Projection timestamps are event times, not the independently created domain times.
+    // Legacy histories lack run facts. Once present, an incomplete or divergent
+    // lineage must not be reported as matching a more advanced private snapshot.
+    if let Some(run) = projected.task_run(&state.task_run.task_run_id) {
+        if run != &state.task_run
+            || events.iter().any(|event| {
+                event.event_type == "task_run_started"
+                    && event.task_run_id.as_ref() == Some(&run.task_run_id)
+                    && (event.project_id.as_ref() != Some(&state.goal.project_id)
+                        || event.goal_id.as_ref() != Some(&state.goal.goal_id))
+            })
+        {
+            return false;
+        }
+    }
+    // Loop timestamps are event times, not the independently created domain times.
     if loop_state.goal_id != state.goal.goal_id
         || loop_state.task_run_id != state.task_run.task_run_id
         || loop_state.status != state.loop_run.status

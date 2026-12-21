@@ -1,5 +1,5 @@
 use crate::audit_store::AuditParent;
-use crate::domain::{EventEnvelope, GoalContract, LoopStatus, LoopStepStatus};
+use crate::domain::{EventEnvelope, GoalContract, LoopStatus, LoopStepStatus, TaskRun};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -9,6 +9,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+mod task_run;
+pub(crate) use task_run::is_lifecycle_event;
 
 static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -109,8 +112,10 @@ pub struct StepState {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateStore {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     goals: BTreeMap<String, GoalContract>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    task_runs: BTreeMap<String, TaskRun>,
     loops: BTreeMap<String, LoopState>,
     // Nonempty legacy flat projections must be rebuilt from EventLog.
     steps: BTreeMap<String, BTreeMap<String, StepState>>,
@@ -121,7 +126,9 @@ impl StateStore {
     /// Unknown event types are ignored so the projection remains forward-compatible.
     pub fn rebuild(events: &[EventEnvelope]) -> Result<Self, StateStoreError> {
         let mut state = Self::default();
+        let mut lineage = task_run::Replay::default();
         for event in events {
+            lineage.apply(&mut state.task_runs, event)?;
             state.apply(event)?;
         }
         Ok(state)
@@ -190,6 +197,15 @@ impl StateStore {
 
     pub fn goal(&self, goal_id: &str) -> Option<&GoalContract> {
         self.goals.get(goal_id)
+    }
+
+    /// Lifecycle evidence only. Not a live budget or permission to resume.
+    pub fn task_run(&self, task_run_id: &str) -> Option<&TaskRun> {
+        self.task_runs.get(task_run_id)
+    }
+
+    pub fn task_runs(&self) -> impl Iterator<Item = &TaskRun> {
+        self.task_runs.values()
     }
 
     /// Finds a step by its loop-scoped identity.

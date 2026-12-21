@@ -228,6 +228,67 @@ fn completed_loop_with_matching_state_needs_no_optional_stores() {
 }
 
 #[test]
+fn explicit_empty_goals_in_a_legacy_projection_still_match() {
+    let project = Project::new();
+    project.history(&["loop_started", "loop_completed"], true);
+    let path = project.config.state_path();
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["goals"] = json!({});
+    fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let report = project.report(&[], 0);
+    assert_eq!(report["sources"]["state"], "matches");
+}
+
+#[test]
+fn completed_loop_cannot_hide_an_unfinished_run() {
+    let project = Project::new();
+    project.history(&["loop_started", "loop_completed"], false);
+    let budget = steerbox::domain::LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1);
+    let mut start = EventEnvelope::new(
+        "task_run",
+        "private-run-start",
+        "task_run_started",
+        TASK_ID,
+        "private-correlation",
+        json!({"budget":budget}),
+    )
+    .unwrap();
+    start.task_run_id = Some(TASK_ID.into());
+    start.task_id = Some("private-task".into());
+    let mut log = steerbox::event_log::EventLog::open(project.config.events_path()).unwrap();
+    log.append(start).unwrap();
+    let mut attempt = EventEnvelope::new(
+        "task_run",
+        "private-attempt-start",
+        "attempt_started",
+        TASK_ID,
+        "private-correlation",
+        json!({"reason":"initial"}),
+    )
+    .unwrap();
+    attempt.task_run_id = Some(TASK_ID.into());
+    attempt.task_id = Some("private-task".into());
+    attempt.attempt_id = Some("private-attempt".into());
+    log.append(attempt).unwrap();
+    StateStore::rebuild(&log.read_all().unwrap())
+        .unwrap()
+        .persist(project.config.state_path())
+        .unwrap();
+    drop(log);
+    let report = project.report(&[], 2);
+    assert_eq!(report["sources"]["state"], "matches");
+    assert_loop(&report, "completed", 2);
+    let row = &report["task_runs"][0];
+    assert_refs(row, &["task_run_ref", "current_attempt_ref"]);
+    assert_eq!(row["task_run_ref"], report["loops"][0]["task_run_ref"]);
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["attempt_status"], "running");
+    assert_eq!(row["attempts_used"], 1);
+    assert_eq!(row["max_attempts"], 1);
+    assert_eq!(row["liveness"], "unknown");
+}
+
+#[test]
 fn interrupted_running_loop_has_unknown_liveness() {
     for saved in [false, true] {
         let project = Project::new();

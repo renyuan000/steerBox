@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::fs;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
-use steerbox::domain::{EventEnvelope, GoalContract};
+use steerbox::domain::{AttemptStatus, EventEnvelope, GoalContract, LoopBudget};
 use steerbox::event_log::EventLog;
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
@@ -128,6 +128,76 @@ fn rebuilds_an_exact_earlier_prefix() {
     project.expect_status("rebuilt");
 }
 
+fn task_run_project() -> (Project, Vec<EventEnvelope>) {
+    use serde_json::json;
+
+    let project = Project::empty();
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    let budget = LoopBudget::new(10, 5, 4, 2, 3, 2, 2, 2);
+    for (id, kind, payload) in [
+        ("start", "task_run_started", json!({"budget": budget})),
+        ("initial", "attempt_started", json!({"reason": "initial"})),
+        ("beat-1", "task_run_heartbeat", json!({})),
+        ("beat-2", "task_run_heartbeat", json!({})),
+    ] {
+        let mut event = EventEnvelope::new("task_run", id, kind, "run-a", "corr", payload).unwrap();
+        event.task_id = Some("task-a".into());
+        event.task_run_id = Some("run-a".into());
+        if kind != "task_run_started" {
+            event.attempt_id = Some("attempt-a".into());
+        }
+        log.append(event).unwrap();
+    }
+    (project, log.read_all().unwrap())
+}
+
+#[test]
+fn rebuilds_task_run_only_prefixes_and_leaves_matching_state_unchanged() {
+    let (project, events) = task_run_project();
+    let path = project.config.state_path();
+    // No loop or step sequence can stand in for the run's own version.
+    for end in 1..events.len() {
+        StateStore::rebuild(&events[..end])
+            .unwrap()
+            .persist(&path)
+            .unwrap();
+        project.expect_status("rebuilt");
+    }
+    let state = StateStore::load(&path).unwrap();
+    let run = state.task_run("run-a").unwrap();
+    assert_eq!(run.object_version, 4);
+    assert_eq!(run.heartbeat_at.as_ref(), Some(&events[3].occurred_at));
+    assert_eq!(run.budget.attempts_used, 1);
+    assert_eq!(run.attempts.len(), 1);
+    assert_eq!(
+        run.attempt("attempt-a").unwrap().status,
+        AttemptStatus::Running
+    );
+
+    let compact = serde_json::to_vec(&state).unwrap();
+    fs::write(&path, &compact).unwrap();
+    project.expect_status("unchanged");
+    assert_eq!(fs::read(path).unwrap(), compact);
+}
+
+#[test]
+fn rejects_tampered_budget_in_an_otherwise_exact_heartbeat_prefix() {
+    let (project, events) = task_run_project();
+    let path = project.config.state_path();
+    let prefix = StateStore::rebuild(&events[..3]).unwrap();
+    let mut state = serde_json::to_value(&prefix).unwrap();
+    let limit = &mut state["task_runs"]["run-a"]["budget"]["max_attempts"];
+    assert_eq!(*limit, 2);
+    *limit = Value::from(3);
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    StateStore::load(&path).unwrap();
+    let error = project.rejected();
+    assert!(
+        error.contains("state conflicts with event history"),
+        "{error}"
+    );
+}
+
 #[test]
 fn rebuilds_goal_only_prefix_after_a_later_event_was_appended() {
     let project = Project::empty();
@@ -167,6 +237,18 @@ fn rebuilds_goal_only_prefix_after_a_later_event_was_appended() {
         .unwrap()
         .goal("goal-only")
         .is_some());
+}
+
+#[test]
+fn preserves_legacy_explicit_empty_goals_without_rewriting() {
+    let project = Project::new();
+    let path = project.config.state_path();
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["goals"] = serde_json::json!({});
+    let bytes = serde_json::to_vec(&state).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    project.expect_status("unchanged");
+    assert_eq!(fs::read(path).unwrap(), bytes);
 }
 
 #[test]

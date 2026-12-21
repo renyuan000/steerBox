@@ -1,0 +1,230 @@
+use super::{check_identity, invalid_field, StateStoreError};
+use crate::domain::{
+    AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, TaskRun, TaskRunStatus,
+};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunStarted {
+    budget: LoopBudget,
+    worker_id: Option<String>,
+    workspace_ref: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptStarted {
+    reason: AttemptReason,
+    parent_attempt_id: Option<String>,
+    route_decision_id: Option<String>,
+    resolved_prompt_pack_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptFinished {
+    status: AttemptStatus,
+    verification_status: String,
+    artifact_refs: Vec<String>,
+    evidence_refs: Vec<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Replay<'a> {
+    origins: BTreeMap<&'a str, &'a EventEnvelope>,
+    seen: BTreeSet<&'a str>,
+    last_sequence: Option<u64>,
+}
+
+pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
+    // Legacy BoardProjection events close a task's attempt without lineage data.
+    match event.event_type.as_str() {
+        "attempt_finished" => event.aggregate_type != "task",
+        "task_run_started" | "task_run_heartbeat" | "attempt_started" | "task_run_succeeded"
+        | "task_run_failed" | "task_run_waiting" => true,
+        _ => false,
+    }
+}
+
+impl<'a> Replay<'a> {
+    pub(super) fn apply(
+        &mut self,
+        runs: &mut BTreeMap<String, TaskRun>,
+        event: &'a EventEnvelope,
+    ) -> Result<(), StateStoreError> {
+        let kind = event.event_type.as_str();
+        if !is_lifecycle_event(event) {
+            return Ok(());
+        }
+        let invalid = |reason| invalid_field(event, "task_run", reason);
+        if event.aggregate_type != "task_run" || event.schema_version != 1 {
+            return Err(invalid("unsupported aggregate or schema"));
+        }
+        if event.event_id.trim().is_empty() || !self.seen.insert(&event.event_id) {
+            return Err(invalid("missing or repeated lifecycle event ID"));
+        }
+        if let Some(sequence) = event.sequence_no {
+            if sequence <= self.last_sequence.unwrap_or(0) {
+                return Err(invalid("out-of-order lifecycle event"));
+            }
+            self.last_sequence = Some(sequence);
+        }
+        if !chrono::DateTime::parse_from_rfc3339(&event.occurred_at)
+            .is_ok_and(|time| time.offset().local_minus_utc() == 0)
+        {
+            return Err(invalid("expected UTC occurred_at"));
+        }
+        let task = required_id(event, "task_id", event.task_id.as_deref())?;
+        let id = required_id(event, "task_run_id", event.task_run_id.as_deref())?;
+        check_identity(event, "aggregate_id", id, &event.aggregate_id)?;
+        if kind == "task_run_started" {
+            if event.attempt_id.is_some() || runs.contains_key(id) {
+                return Err(invalid("duplicate run start or unexpected attempt"));
+            }
+            if !event.payload.is_object() || !event.payload["budget"].is_object() {
+                return Err(invalid("expected start and budget objects"));
+            }
+            let start = RunStarted::deserialize(&event.payload)
+                .map_err(|_| invalid("invalid start payload"))?;
+            // LoopBudget is permissive in older records; this event has a closed schema.
+            if serde_json::to_value(&start.budget).as_ref().ok() != event.payload.get("budget") {
+                return Err(invalid("invalid budget fields"));
+            }
+            if start.budget.attempts_used != 0
+                || blank(&start.worker_id)
+                || blank(&start.workspace_ref)
+            {
+                return Err(invalid("invalid initial attempt count or binding"));
+            }
+            let mut run = TaskRun::new(id, task, start.budget)
+                .map_err(|_| invalid("invalid run identity"))?;
+            run.started_at = event.occurred_at.clone();
+            run.worker_id = start.worker_id;
+            run.workspace_ref = start.workspace_ref;
+            runs.insert(id.to_owned(), run);
+            self.origins.insert(id, event);
+            return Ok(());
+        }
+        let origin = self
+            .origins
+            .get(id)
+            .ok_or_else(|| invalid("run not started"))?;
+        if origin.project_id != event.project_id
+            || origin.goal_id != event.goal_id
+            || origin.portfolio_id != event.portfolio_id
+        {
+            return Err(invalid("scope differs from run start"));
+        }
+        let run = runs.get_mut(id).ok_or_else(|| invalid("run not started"))?;
+        check_identity(event, "task_id", &run.task_id, task)?;
+        if run.status != TaskRunStatus::Running {
+            return Err(invalid("run already closed"));
+        }
+        let attempt = required_id(event, "attempt_id", event.attempt_id.as_deref())?;
+        if !event.payload.is_object() {
+            return Err(invalid("expected lifecycle object"));
+        }
+        if kind == "attempt_started" {
+            return start_attempt(run, event, attempt);
+        }
+        if run.current_attempt_id.as_deref() != Some(attempt) {
+            return Err(invalid("not the current attempt"));
+        }
+        if kind == "attempt_finished" {
+            let finish = AttemptFinished::deserialize(&event.payload)
+                .map_err(|_| invalid("invalid attempt result"))?;
+            if finish.verification_status.trim().is_empty()
+                || finish
+                    .artifact_refs
+                    .iter()
+                    .chain(&finish.evidence_refs)
+                    .any(|value| value.trim().is_empty())
+            {
+                return Err(invalid("empty verification status or reference"));
+            }
+            run.finish_attempt(
+                attempt,
+                finish.status,
+                finish.verification_status,
+                finish.artifact_refs,
+                finish.evidence_refs,
+            )
+            .map_err(|_| invalid("invalid attempt finish"))?;
+            run.attempts
+                .last_mut()
+                .expect("current attempt")
+                .finished_at = Some(event.occurred_at.clone());
+            return Ok(());
+        }
+        if !event
+            .payload
+            .as_object()
+            .is_some_and(|payload| payload.is_empty())
+        {
+            return Err(invalid("expected empty lifecycle payload"));
+        }
+        let current = run.attempts.last().ok_or_else(|| invalid("no attempt"))?;
+        if kind == "task_run_heartbeat" && current.status == AttemptStatus::Running {
+            run.heartbeat_at = Some(event.occurred_at.clone());
+        } else {
+            run.status = match (kind, current.status) {
+                ("task_run_succeeded", AttemptStatus::Succeeded) => TaskRunStatus::Succeeded,
+                ("task_run_failed", AttemptStatus::Failed) => TaskRunStatus::Failed,
+                ("task_run_waiting", AttemptStatus::WaitingHuman) => TaskRunStatus::WaitingHuman,
+                _ => return Err(invalid("run event conflicts with current attempt status")),
+            };
+            run.verification_status
+                .clone_from(&current.verification_status);
+            run.artifact_refs.clone_from(&current.artifact_refs);
+            run.evidence_refs.clone_from(&current.evidence_refs);
+            if run.status != TaskRunStatus::WaitingHuman {
+                run.finished_at = Some(event.occurred_at.clone());
+            }
+        }
+        run.object_version += 1;
+        Ok(())
+    }
+}
+
+fn start_attempt(
+    run: &mut TaskRun,
+    event: &EventEnvelope,
+    id: &str,
+) -> Result<(), StateStoreError> {
+    let invalid = |reason| invalid_field(event, "attempt", reason);
+    let start = AttemptStarted::deserialize(&event.payload)
+        .map_err(|_| invalid("invalid attempt start"))?;
+    if blank(&start.route_decision_id)
+        || blank(&start.resolved_prompt_pack_id)
+        || run
+            .attempts
+            .last()
+            .is_some_and(|last| !last.status.is_terminal())
+    {
+        return Err(invalid("invalid binding or concurrent attempt"));
+    }
+    run.start_attempt(id, start.reason, start.parent_attempt_id)
+        .map_err(|_| invalid("invalid lineage or exhausted attempt budget"))?;
+    // Reuse domain transitions but retain the recorded time, never the replay clock.
+    let attempt = run.attempts.last_mut().expect("new attempt");
+    attempt.started_at = event.occurred_at.clone();
+    attempt.route_decision_id = start.route_decision_id;
+    attempt.resolved_prompt_pack_id = start.resolved_prompt_pack_id;
+    Ok(())
+}
+
+fn blank(value: &Option<String>) -> bool {
+    value.as_ref().is_some_and(|value| value.trim().is_empty())
+}
+
+fn required_id<'a>(
+    event: &EventEnvelope,
+    field: &str,
+    value: Option<&'a str>,
+) -> Result<&'a str, StateStoreError> {
+    value
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| invalid_field(event, field, "missing envelope identity"))
+}

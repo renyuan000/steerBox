@@ -54,7 +54,10 @@ impl BoardProjection {
             "task_verification_passed" => self.apply_verification_passed(event),
             "task_evidence_added" => self.apply_evidence_added(event),
             "task_policy_blocked" => self.apply_policy_blocked(event),
-            "attempt_finished" => self.apply_attempt_finished(event),
+            // A run result is not the board's task-level completion receipt.
+            "attempt_finished" if event.aggregate_type != "task_run" => {
+                self.apply_attempt_finished(event)
+            }
             _ => Ok(()),
         }
     }

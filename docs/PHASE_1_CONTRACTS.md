@@ -344,6 +344,23 @@ evidence_refs
 
 Attempt 结束后不能重新变成运行中。需要继续执行时创建新 Attempt，并通过 `parent_attempt_id` 保留关系。
 
+**生命周期投影 v1**：聚合为 `task_run`，信封必须有 `task_id`、`task_run_id`，
+`aggregate_id = task_run_id`。同一 run 的 Portfolio、Project、Goal 绑定保持一致。
+使用 UTC `occurred_at` 还原时间，按日志顺序重放；每条生命周期事件将 run 版本推进一次，
+创建为 1。以下是 StateStore 接受的事件，不表示控制器已统一发出它们。
+
+| 事件 | 信封 Attempt | payload 和约束 |
+|---|---|---|
+| `task_run_started` | 无 | `budget` 是完整 LoopBudget，`attempts_used=0`，可选 `worker_id`、`workspace_ref` |
+| `attempt_started` | 新 ID | `reason`、可选 `parent_attempt_id`、`route_decision_id`、`resolved_prompt_pack_id`；非初始尝试的父项必须已结束，不允许并行尝试，消耗一次总尝试预算 |
+| `task_run_heartbeat` | 当前运行中 | 空对象；仅更新心跳和版本，不证明当前存活 |
+| `attempt_finished` | 当前运行中 | 终态 `status`、非空 `verification_status`、`artifact_refs`、`evidence_refs`；不替代旧 `task` 聚合的同名看板回执 |
+| `task_run_succeeded`、`task_run_failed`、`task_run_waiting` | 当前已结束 | 空对象；分别要求 `succeeded`、`failed`、`waiting_human`，复制该次验证状态和证据；等待不写终结时间 |
+
+此投影不从 Loop 事件猜测缺失的 Attempt。除尝试次数外的预算计数只保留启动值，不能作剩余额度依据。
+同一 run 有生命周期事实时，私有恢复输入必须与投影完整一致且 Project、Goal 绑定相符；
+记录不全时不推测一致。旧日志无此事实时保留原诊断边界，两种情况均不授予续跑权限。
+
 控制器正常收尾时，`Attempt.status` 表示本次运行是否正常结束，`Attempt.verification_status` 单独说明验证结果。
 只观察或模型仅作总结且本次尝试没有验证证据时记为 `not_run`。同一次尝试中，已记录的动作验证通过或带实际验证序号的
 Markdown 计划完成可记为 `passed`；明确未通过的动作检查记为 `failed`。后续无动作总结保留该结果，

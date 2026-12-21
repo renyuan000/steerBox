@@ -10,6 +10,7 @@
 | 观察来源 | 如何判断 |
 |---|---|
 | `sources`、`loops` | 只从完整、可重建的事件历史投影。序号对应投影最后处理的位置；最近观察到的 Attempt 不保证仍在执行。旧 running 的存活状态未知。状态缺失或冲突不覆盖原件。 |
+| `task_runs` | 仅投影显式生命周期事件，列出脱敏 run 和当前尝试引用、两层状态及已用/最大尝试次数；非成功 run 需复核。空数组不证明没有任务。心跳不授予恢复权限，存活状态仍为 unknown。 |
 | `commands`、`approvals` | 分别保留每个命令和请求的末次记录。已应用的暂停、取消、接管也提示复核，不推断当前控制权。消费不等于动作成功，过期判断不修改审批。 |
 | `agents` | 按委托任务而非 TaskRun 展示阶段、暂停、等待与心跳超时。默认 60 秒，`lost` 不证明已退出。不得据此重新派单。 |
 | `models` | 按 TaskRun 对照调用起止事件及成功、失败日志；缺少记录或终态必须核查。任一模型日志不可读、事件完整时，`status=unavailable` 下的 `started_calls` 仅为启动事件条数，不推算已送达次数、缺失记录或用量。`actual_cost=unknown` 不表示免费。 |
@@ -101,7 +102,7 @@ EventLog 安全 I/O 增量基线 `76f31dc`；
 | ToolCallRecordStore | tool JSONL/真实锁同 parent 安全打开，实际 fd 检查 regular/nlink/UID/mode；持锁至 JSON+LF、文件/parent 同步后 ACK | constructor 预检非 anchored 身份保证；不判重、不防锁替换，无尾修/事务/完整恢复 |
 | RunSummary | R1 限定切片已验收：安全打开并检查 regular/nlink 后原位覆盖，同 fd 文件及 pinned parent 同步 | 不做 UID/owner-only 拒绝；非 atomic，无锁、自动重试或完整恢复；失败可留下空/部分/完整新正文 |
 | UserCommandInbox | I1：安全只读查询；完整 JSON+LF 追加、同 fd 文件同步及 pinned parent 同步后追加 ACK | 无锁；同 intent 公开重试不重新同步；读与追加分别 pin；不保证原子判重、Applied 事务或完整恢复 |
-| StateStore | S1：安全 no-create load；同 pinned parent 的 exclusive temp、实际 FD 完整写/同步、renameat、parent 同步后 ACK | 发布后同步失败可能已发布；无 CAS/fencing/事务/孤儿恢复，不包含 TaskRun/Attempt、模型上下文、预算和租约；非 Unix IO fail-closed |
+| StateStore | S1：安全 no-create load；同 pinned parent 的 exclusive temp、实际 FD 完整写/同步、renameat、parent 同步后 ACK。支持显式 TaskRun/Attempt 事件重建 | 发布后同步失败可能已发布；无 CAS/fencing/事务/孤儿恢复，不恢复模型上下文、完整预算和租约；非 Unix IO fail-closed |
 | workspace editor | W1：同source FD读/权限、同pinned parent的exclusive temp、文件同步、rename和目录同步；保留expected/noop/冲突语义 | 发布后错误可能已改文件；非Unix含approved noop拒绝；无CAS/fencing/孤儿恢复或掉电保证，不代替snapshot持久关联 |
 | checkpoint / side-effect / trace | 共享 JSONL 追加/历史读取逐组件 NOFOLLOW、dirfd-relative 打开，同 fd 验证 regular/nlink=1；目录链屏障、完整追加后文件同步再父目录同步；可查询及标记 `uncertain` | 每次访问独立 pin，不是生命周期身份绑定；无跨 store 事务、并发写者协调或完整恢复，不承诺抗 OS 掉电 |
 | workspace snapshot | 可选单文件原文快照；文件及目录同步；显式授权 restore | controller 的 snapshot binding 仍在内存，重启后不能据此直接 resume |

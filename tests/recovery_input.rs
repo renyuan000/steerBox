@@ -1200,6 +1200,57 @@ fn malformed_saved_state_never_loads_and_errors_do_not_echo_private_content() {
 }
 
 #[test]
+fn lifecycle_facts_must_match_the_recovery_snapshot_without_authorizing_resume() {
+    for (case, expected) in [
+        ("matching", RecoveryVerdict::InputsMatchOnly),
+        ("budget", RecoveryVerdict::InconsistentState),
+        ("worker", RecoveryVerdict::InconsistentState),
+        ("scope", RecoveryVerdict::InconsistentState),
+        ("unfinished_start", RecoveryVerdict::InconsistentState),
+    ] {
+        let dir = private_dir();
+        let (mut c, paths) = controller(dir.path());
+        let run = c.task_run();
+        let mut budget = run.budget.clone();
+        budget.attempts_used = 0;
+        if case == "budget" {
+            budget.max_model_calls += 1;
+        }
+        let mut start = serde_json::json!({"budget": budget});
+        if case == "worker" {
+            start["worker_id"] = "another-worker".into();
+        }
+        let mut log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
+        for (kind, payload, time) in [
+            ("task_run_started", start, &run.started_at),
+            (
+                "attempt_started",
+                serde_json::json!({"reason":"initial"}),
+                &run.attempts[0].started_at,
+            ),
+        ] {
+            let mut event =
+                EventEnvelope::new("task_run", kind, kind, &run.task_run_id, "corr", payload)
+                    .unwrap();
+            event.task_id = Some(run.task_id.clone());
+            event.task_run_id = Some(run.task_run_id.clone());
+            event.project_id = Some(if case == "scope" { "other" } else { "project" }.into());
+            event.goal_id = Some("goal".into());
+            event.occurred_at = time.clone();
+            if kind == "attempt_started" {
+                event.attempt_id = run.current_attempt_id.clone();
+            }
+            log.append(event).unwrap();
+            if case == "unfinished_start" {
+                break;
+            }
+        }
+        let input = c.capture_recovery_input(&paths).unwrap();
+        assert_verdict(case, &input, &paths, expected);
+    }
+}
+
+#[test]
 fn inconsistent_event_identity_is_diagnostic_not_resume_authority() {
     let dir = private_dir();
     let (mut c, paths) = controller(dir.path());
