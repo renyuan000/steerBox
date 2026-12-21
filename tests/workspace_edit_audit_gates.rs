@@ -1,5 +1,4 @@
-//! Workspace edit audit gates: no rollback guarantee, Bash expansion, or second
-//! EventLog append fault injection is claimed by these tests.
+//! Workspace edit audit gates: no rollback guarantee or Bash expansion.
 use std::fs;
 use std::path::Path;
 use steerbox::domain::{GoalContract, HumanSteeringMode, LoopBudget, LoopStatus};
@@ -544,7 +543,7 @@ fn failed_loop_blocks_edit_before_mutation() {
 }
 
 #[test]
-fn first_policy_event_append_failure_prevents_mutation() {
+fn alignment_event_append_failure_prevents_policy_and_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let mut controller = controller(dir.path(), true, true, true);
     let event_path = dir.path().join("events.jsonl");
@@ -554,7 +553,59 @@ fn first_policy_event_append_failure_prevents_mutation() {
     let result = edit(&mut controller, dir.path(), false);
     assert_original(dir.path());
     assert_no_mutation_events(&saved_path, true);
-    assert!(matches!(result, Err(LoopControllerError::PolicyGate(_))));
+    assert_no_workspace_audit_files(dir.path());
+    assert!(matches!(result, Err(LoopControllerError::EventLog(_))));
+}
+
+#[test]
+fn first_policy_event_append_failure_prevents_mutation() {
+    use steerbox::domain::EventEnvelope;
+    use steerbox::event_log::EventLogError;
+    use steerbox::policy_gate::PolicyGateError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    // Allow loop start and alignment, then fail acknowledgement of the policy record.
+    let mut seed = EventEnvelope::new(
+        "fixture",
+        "seed",
+        "seed",
+        "seed",
+        "seed",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    seed.sequence_no = Some(u64::MAX - 3);
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&seed).unwrap()),
+    )
+    .unwrap();
+    let observer = EventLog::open(&path).unwrap();
+    let mut controller = controller(dir.path(), true, true, true);
+    let result = edit(&mut controller, dir.path(), false);
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::PolicyGate(PolicyGateError::EventLog(
+            EventLogError::SequenceOverflow
+        )))
+    ));
+    assert_original(dir.path());
+    assert_no_workspace_audit_files(dir.path());
+    let events = observer.read_all().unwrap();
+    assert_eq!(events.last().unwrap().sequence_no, Some(u64::MAX));
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "seed",
+            "loop_started",
+            "goal_alignment_checked",
+            "policy_decision"
+        ]
+    );
 }
 
 #[test]
