@@ -14,6 +14,13 @@
 按运行展开用 `execution show <config> <loop_run_id>`，见 [命令入口](../src/main.rs#L361)。
 详情查询仍受原有权限和脱敏限制。本文不新增查询、TUI、Web 或后台 worker。
 
+只读供应商运行收到无法映射或不符合决策约束的响应时，若本次启动、失败事件和失败账本
+唯一匹配且投影成功，错误行显示 `read-only response rejected; audit_seq=N`。
+用同一配置执行 `steerbox execution show <config.json> <loop_run_id>`，
+在 `events` 中核对 `sequence_no=N`、`event_type=model_call_failed`；N 不是数组下标。
+历史不连续、证据不全或冲突、审计或投影同时失败时保留原错误，不借用旧序号。
+这不是策略拒绝、传输错误或 Markdown 写入的通用引用，也不表示允许重新发送。
+
 先按命令区分**进度行、固定结果、显式详情**，再按 stdout 选择布局。
 下列 80 列分界、120 列上限和降级顺序是本合同的验收选择，不是已有终端探测结果。
 

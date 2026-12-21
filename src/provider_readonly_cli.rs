@@ -1,4 +1,5 @@
 pub(crate) mod proposal;
+mod refusal;
 
 use crate::CliCredentialResolver;
 use std::{
@@ -195,6 +196,7 @@ fn execute_prepared(
 ) -> Result<String, Box<dyn Error>> {
     let config = RuntimeConfig::load(&args.config_path)?;
     let credentials = args.credentials.clone();
+    let identity = refusal::Identity::new(&args.request, args.run.max_iterations);
     let prepared = args.prepare(&config)?;
     let paths = prepared.validate_runtime_paths(
         &config.events_path(),
@@ -204,9 +206,11 @@ fn execute_prepared(
     let mut events = EventLog::open(config.events_path())?;
     let _writer = events.try_run_writer()?;
     let calls = ModelCallStore::open(config.model_calls_path())?;
+    let prior = events.read_all().ok().map(|history| history.len());
     let result = execute(prepared, credentials, events, calls);
     let outcome =
-        crate::provider_cli::finish_with_projection(&config, result, || paths.revalidate())?;
+        crate::provider_cli::finish_with_projection(&config, result, || paths.revalidate())
+            .map_err(|error| identity.annotate(error, &config, prior))?;
     Ok(format!(
         "decision={:?} stop_reason={:?} iterations={} loop_status={:?}",
         outcome.outcome.decision,
@@ -799,6 +803,197 @@ mod tests {
                     "# Fixture\n"
                 );
             }
+        }
+    }
+
+    fn refused_action(
+        fixture: &Fixture,
+        provider: &str,
+        second: bool,
+        after_run: impl FnOnce(),
+    ) -> Box<dyn Error> {
+        run_with(fixture.args(), |prepared, _, events, calls| {
+            let transport = SyntheticTransport::action(&fixture.workspace);
+            {
+                let mut replies = transport.responses.borrow_mut();
+                let mut rejected = replies[0].clone();
+                rejected["summary"] = json!("private-summary");
+                rejected["action"]["action_id"] = json!("private-action");
+                rejected["action"]["verification"]["parameters"]["path"] = json!("private.md");
+                if second {
+                    rejected["action"]["path_scope"]["allowed_paths"] = json!(["private.md"]);
+                    replies[0]["action"]["tool_id"] = json!("markdown_link_check");
+                    replies[0]["action"]["parameters"] = json!({"path":"README.md"});
+                    replies[1] = rejected;
+                } else {
+                    *replies = VecDeque::from([rejected]);
+                }
+            }
+            let sink = StreamReporter::new(Vec::new());
+            let result = if provider == "anthropic" {
+                prepared.run_with_anthropic_transport(transport, events, calls, sink)
+            } else {
+                prepared.run_with_transport(transport, events, calls, sink)
+            };
+            after_run();
+            result
+        })
+        .unwrap_err()
+    }
+
+    #[test]
+    fn readonly_refusal_is_queryable_only_for_the_current_response_on_both_protocols() {
+        for provider in ["fixture", "anthropic"] {
+            for second in [false, true] {
+                let fixture = Fixture::new(provider);
+                let error = refused_action(&fixture, provider, second, || {});
+                let log = EventLog::open(fixture.config.events_path()).unwrap();
+                let query = ExecutionQuery::from_event_log(&log).unwrap();
+                let page = query.events_page("loop", 0, 100).unwrap();
+                let mut failures = page
+                    .events
+                    .iter()
+                    .filter(|e| e.event_type == "model_call_failed");
+                let seq = failures.next().unwrap().sequence_no.unwrap();
+                assert!(failures.next().is_none());
+                let expected = format!("read-only response rejected; audit_seq={seq}");
+                assert_eq!(error.to_string(), expected);
+                assert_eq!(format!("{error:?}"), expected);
+                assert!(error.source().unwrap().is::<ProviderRunError>());
+                let state = StateStore::load(fixture.config.state_path()).unwrap();
+                let task = state.task_run("task").unwrap();
+                assert_eq!(task.status, TaskRunStatus::Failed);
+                assert_eq!(task.budget.model_calls_used, if second { 2 } else { 1 });
+                assert_eq!(task.budget.tool_calls_used, if second { 2 } else { 0 });
+
+                let before = log.read_all().unwrap();
+                assert!(preflight(fixture.args())
+                    .unwrap()
+                    .ends_with("history=not_checked"));
+                let duplicate = refused_action(&fixture, provider, second, || {});
+                assert!(
+                    matches!(
+                        duplicate.downcast_ref::<ProviderRunError>(),
+                        Some(ProviderRunError::DuplicateRunIdentity)
+                    ),
+                    "{provider} second={second} writer_busy={} projection_failed={} history_unavailable={}",
+                    matches!(
+                        duplicate.downcast_ref::<steerbox::event_log::EventLogError>(),
+                        Some(steerbox::event_log::EventLogError::WriterBusy)
+                    ),
+                    duplicate.is::<ExecutionAndProjectionFailed>(),
+                    matches!(
+                        duplicate.downcast_ref::<ProviderRunError>(),
+                        Some(ProviderRunError::RunHistoryUnavailable)
+                    )
+                );
+                let unsent = run_with(fixture.args(), |_, _, _, _| {
+                    Err(ProviderRunError::Controller(
+                        steerbox::loop_controller::LoopControllerError::ModelAdapter(
+                            steerbox::model_adapter::ModelAdapterError::ProviderTextUnmappable,
+                        ),
+                    ))
+                })
+                .unwrap_err();
+                assert!(unsent.is::<ProviderRunError>());
+                assert!(!unsent.to_string().contains("audit_seq"));
+                assert_eq!(log.read_all().unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn readonly_refusal_requires_consistent_event_and_failure_evidence() {
+        use steerbox::loop_controller::LoopControllerError;
+        use steerbox::model_adapter::ModelAdapterError;
+
+        let fixture = Fixture::new("fixture");
+        let error = refused_action(&fixture, "fixture", true, || {});
+        let source = error.source().unwrap().downcast_ref::<ProviderRunError>();
+        let Some(ProviderRunError::Controller(LoopControllerError::ModelAdapter(cause))) = source
+        else {
+            panic!("expected an annotated response rejection");
+        };
+        let args = parse(fixture.args()).unwrap();
+        let identity = refusal::Identity::new(&args.request, args.run.max_iterations);
+        let path = fixture.config.events_path();
+        let mut history = EventLog::read_existing(&path).unwrap();
+        let start = history
+            .iter()
+            .rposition(|e| e.event_type == "model_call_started")
+            .unwrap();
+        let failed = history
+            .iter()
+            .position(|e| e.event_type == "model_call_failed")
+            .unwrap();
+        for index in [start, failed] {
+            history[index].event_id = format!("@loop:loop:{}", history[index].local_event_id());
+        }
+        // Check annotation directly so a projection error cannot mask a bad reference.
+        let check = |events: &[steerbox::domain::EventEnvelope], case: &str, valid: bool| {
+            let mut bytes = Vec::new();
+            for event in events {
+                serde_json::to_writer(&mut bytes, event).unwrap();
+                bytes.push(b'\n');
+            }
+            fs::write(&path, bytes).unwrap();
+            let rejection = match cause {
+                ModelAdapterError::DecisionOutputRejected { reason } => {
+                    ModelAdapterError::DecisionOutputRejected { reason: *reason }
+                }
+                ModelAdapterError::ProviderTextUnmappable => {
+                    ModelAdapterError::ProviderTextUnmappable
+                }
+                _ => panic!("unexpected rejection"),
+            };
+            let original =
+                ProviderRunError::Controller(LoopControllerError::ModelAdapter(rejection));
+            let result = identity.annotate(Box::new(original), &fixture.config, Some(0));
+            if valid {
+                assert_eq!(result.to_string(), error.to_string(), "{case}");
+            } else {
+                assert!(result.is::<ProviderRunError>(), "{case}");
+                assert!(!result.to_string().contains("audit_seq"), "{case}");
+            }
+        };
+        check(&history, "scoped ids", true);
+        for (index, field, value) in [
+            (failed, "/sequence_no", json!(1)),
+            (failed, "/attempt_id", json!("loop:attempt:2")),
+            (failed, "/payload/model_call_id", json!("call-loop-step-1")),
+            (start, "/event_id", json!("step-1:model_started")),
+            (failed, "/event_id", json!("step-1:model_failed")),
+            (failed, "/step_id", json!("step-1")),
+        ] {
+            let mut events = history.clone();
+            let mut event = serde_json::to_value(&events[index]).unwrap();
+            *event.pointer_mut(field).unwrap() = value;
+            events[index] = serde_json::from_value(event).unwrap();
+            check(&events, field, false);
+        }
+        let mut audit = history.clone();
+        audit[failed].payload["audit_failure"] = json!(true);
+        check(&audit, "audit failure", false);
+
+        let [_, failures, _, _] =
+            ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+        fs::remove_file(failures).unwrap();
+        check(&history, "missing failure ledger", false);
+    }
+
+    #[test]
+    fn readonly_refusal_preserves_projection_failure_on_both_protocols() {
+        for provider in ["fixture", "anthropic"] {
+            let fixture = Fixture::new(provider);
+            let error = refused_action(&fixture, provider, false, || {
+                fs::create_dir(fixture.config.state_path()).unwrap();
+            });
+            let both = error
+                .downcast_ref::<ExecutionAndProjectionFailed>()
+                .unwrap();
+            assert_eq!(both.projection().0, "history path recheck");
+            assert!(both.source().unwrap().is::<ProviderRunError>());
+            assert!(!error.to_string().contains("audit_seq"));
         }
     }
 
