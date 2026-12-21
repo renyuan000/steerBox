@@ -52,7 +52,7 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::RunIdentityConflict);
         }
         let budget = LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1);
-        Self::start_observation(log, goal, loop_id, run_id, None, budget)
+        Self::start_observation(log, goal, loop_id, run_id, None, budget, None)
     }
 
     /// Provider runner has already locked and checked both history stores.
@@ -66,8 +66,29 @@ impl ReadOnlyLoopController {
         sink: impl ProgressSink + 'static,
     ) -> Result<Self, LoopControllerError> {
         let task = pack.metadata().task_id.clone();
-        Self::start_observation(log, goal, loop_id, task, Some((pack, limit)), budget)?
+        Self::start_observation(log, goal, loop_id, task, Some((pack, limit)), budget, None)?
             .begin_reporting(sink)
+    }
+
+    pub(crate) fn start_repair_observation(
+        log: EventLog,
+        goal: GoalContract,
+        loop_id: String,
+        pack: &ResolvedPromptPack,
+        repair: &RepairBudget,
+        budget: LoopBudget,
+        sink: impl ProgressSink + 'static,
+    ) -> Result<Self, LoopControllerError> {
+        Self::start_observation(
+            log,
+            goal,
+            loop_id,
+            pack.metadata().task_id.clone(),
+            Some((pack, None)),
+            budget,
+            Some(repair),
+        )?
+        .begin_reporting(sink)
     }
 
     fn start_observation(
@@ -77,6 +98,7 @@ impl ReadOnlyLoopController {
         run_id: String,
         provider: Option<(&ResolvedPromptPack, Option<u64>)>,
         budget: LoopBudget,
+        repair: Option<&RepairBudget>,
     ) -> Result<Self, LoopControllerError> {
         let mut task = TaskRun::new(&run_id, &run_id, budget)?;
         let mut initial = json!({"budget": task.budget});
@@ -84,7 +106,24 @@ impl ReadOnlyLoopController {
         let attempt = &mut task.attempts[0];
         let mut started = json!({"reason": attempt.reason});
         if let Some((pack, limit)) = provider {
-            if let Some(limit) = limit {
+            if let Some(repair) = repair {
+                let [usage] = repair.tokens.records() else {
+                    return Err(ReportedTokenBudgetError::InvalidState.into());
+                };
+                if usage.model_call_id() != format!("call-{}-step-1", repair.parent_loop) {
+                    return Err(ReportedTokenBudgetError::InvalidState.into());
+                }
+                repair
+                    .tokens
+                    .check_send(&format!("call-{loop_id}-step-1"))?;
+                initial["reported_token_limit"] = json!(repair.tokens.limit());
+                initial["repair"] = json!({
+                    "parent_loop_run_id": repair.parent_loop,
+                    "parent_task_run_id": repair.parent_task,
+                    "usage": usage,
+                });
+                task.reported_token_budget = Some(repair.tokens.clone());
+            } else if let Some(limit) = limit {
                 initial["reported_token_limit"] = json!(limit);
                 task.reported_token_budget = Some(ReportedTokenBudget::new(limit));
             }
@@ -124,8 +163,12 @@ impl ReadOnlyLoopController {
             ),
             None => history.append("task_run_step_consumed", timestamp, json!({})),
         };
-        if call.is_some() {
+        if let Some(id) = call {
             self.observation = Some(if charge.is_ok() {
+                // A repair ledger already contains its parent's usage before this call.
+                self.pending_usage = task
+                    .reported_token_budget()
+                    .map(|tokens| (tokens.records().len(), id.to_owned()));
                 Recording::Active
             } else {
                 Recording::Interrupted
@@ -169,13 +212,6 @@ impl ReadOnlyLoopController {
         Ok(())
     }
 
-    fn at_observation_checkpoint(&self) -> bool {
-        matches!(
-            self.observation,
-            Some(Recording::RetryCheckpoint | Recording::StepCheckpoint { .. })
-        )
-    }
-
     // Each charge has at most one usage record. An interrupted send may have
     // none; never substitute the previous call's usage for it.
     fn record_observation_accounting(&mut self) -> Result<(), LoopControllerError> {
@@ -184,9 +220,11 @@ impl ReadOnlyLoopController {
         };
         let audit_failed = budget.blocked() == Some(ReportedTokenBudgetError::AuditFailure);
         let now = chrono::Utc::now().to_rfc3339();
-        if !self.at_observation_checkpoint() {
-            let calls = self.task_run.budget.model_calls_used as usize;
-            if let Some(usage) = calls.checked_sub(1).and_then(|i| budget.records().get(i)) {
+        if let Some((index, call)) = self.pending_usage.take() {
+            if let Some(usage) = budget.records().get(index) {
+                if usage.model_call_id() != call {
+                    return Err(ReportedTokenBudgetError::InvalidState.into());
+                }
                 self.append_accounting("task_run_model_settled", &now, json!(usage))?;
             }
         }

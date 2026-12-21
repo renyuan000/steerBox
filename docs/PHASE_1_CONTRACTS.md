@@ -362,7 +362,7 @@ Attempt 结束后不能重新变成运行中。需要继续执行时创建新 At
 
 | 事件 | 信封 Attempt | payload 和约束 |
 |---|---|---|
-| `task_run_started` | 无 | `budget` 是完整 LoopBudget，`attempts_used=0`，可选 `worker_id`、`workspace_ref` 和无符号整数 `reported_token_limit`（缺省关闭，0 禁发） |
+| `task_run_started` | 无 | `budget` 是完整 LoopBudget，`attempts_used=0`，可选 `worker_id`、`workspace_ref`、无符号整数 `reported_token_limit`（缺省关闭，0 禁发）和下述写后修正的 `repair` |
 | `attempt_started` | 新 ID | `reason`、可选 `parent_attempt_id`、`route_decision_id`、`resolved_prompt_pack_id`；非初始尝试的父项必须已结束，不允许并行尝试，消耗一次总尝试预算 |
 | `task_run_heartbeat` | 当前运行中 | 空对象；仅更新心跳和版本，不证明当前存活 |
 | `task_run_step_consumed` | 当前运行中 | 空对象；从现有预算扣一步并更新心跳，拒绝超限或外部指定计数；只记录扣账，不证明步骤完成 |
@@ -415,7 +415,15 @@ n 次尝试和可选 Token 总额。启动前只对本次选中的步骤及对�
 在确认第二轮提示包、路由、命令和预算后，以 `markdown_draft_rejected` 结束失败父项，
 创建绑定第二轮路由与提示包的直接 `Retry` 子项。子项启动不代表模型已发送或已扣账。
 写后验证通过才清零连续失败计数。成功查询必须核对两轮各自的调用、扣账和尝试归属，
-以及拒稿、失败扣账、写后验证和清零的顺序。跨运行修正及其他写入入口仍未统一接线。
+以及拒稿、失败扣账、写后验证和清零的顺序。
+
+写后断链的单次修正使用独立 Loop、TaskRun 和 Initial Attempt。领取文件独占创建后，
+子任务的 `task_run_started.repair` 仅含 `parent_loop_run_id`、`parent_task_run_id` 和
+`usage`（父调用 ID、输入及输出 Token）。父用量必须完整、无溢出，低于原上限与当前上限的较小值。
+继承的只是已结算用量，所有本地消耗从零开始。写完运行启动和 `markdown_repair_claimed`
+才允许子调用扣账；按扣账时的调用 ID 和账本位置只结算本地调用，不重复结算父调用。
+子记录可单独重放。交付核验还要求核对父失败、领取、原工作区和内容、子步骤及模型回执；
+旧子日志没有生命周期也不能忽略领取指向的父历史。查询不重新授权，不允许链式修正。
 
 此投影不从 Loop 事件猜测缺失的 Attempt 或扣账。未接线预算只保留启动值，不能作剩余额度依据。
 同一 run 有生命周期事实时，私有恢复输入必须与投影完整一致且 Project、Goal 绑定相符；

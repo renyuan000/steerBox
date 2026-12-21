@@ -528,6 +528,159 @@ fn model_history() -> Vec<EventEnvelope> {
     rows
 }
 
+fn repair_model_history() -> Vec<EventEnvelope> {
+    let mut rows = model_history();
+    for row in &mut rows {
+        row.loop_run_id = Some("child".into());
+    }
+    rows[0].payload["budget"] = json!(LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1));
+    rows[0].payload["repair"] = json!({
+        "parent_loop_run_id": "parent",
+        "parent_task_run_id": "prior-run",
+        "usage": {"model_call_id":"call-parent-step-1", "input_tokens":3, "output_tokens":2}
+    });
+    rows[2].payload["model_call_id"] = json!("call-child-step-1");
+    rows[3].payload =
+        json!({"model_call_id":"call-child-step-1","input_tokens":1,"output_tokens":4});
+    rows
+}
+
+#[test]
+fn repair_start_replays_parent_usage_without_local_consumption() {
+    let mut rows = repair_model_history();
+    let started = StateStore::rebuild(&rows[..1]).unwrap();
+    let run = started.task_run("run").unwrap();
+    assert!(started.task_run("prior-run").is_none());
+    assert_eq!(run.object_version, 1);
+    assert_eq!(run.heartbeat_at, None);
+    assert!(run.attempts.is_empty());
+    assert_eq!(run.budget, LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1));
+    let tokens = run.reported_token_budget().unwrap();
+    assert_eq!(tokens.limit(), 10);
+    assert_eq!(tokens.known_total_tokens(), 5);
+    assert_eq!(tokens.blocked(), None);
+    let parent = &rows[0].payload["repair"]["usage"];
+    assert_eq!(json!(tokens.records()), json!([parent]));
+
+    let charged = StateStore::rebuild(&rows[..3]).unwrap();
+    let child = charged.task_run("run").unwrap();
+    assert_eq!(child.object_version, 3);
+    assert_eq!(child.reported_token_budget(), Some(tokens));
+    assert_eq!(child.attempts[0].reason, AttemptReason::Initial);
+    assert_eq!(child.attempts[0].parent_attempt_id, None);
+    assert_eq!(child.budget.attempts_used, 1);
+    assert_eq!(
+        (child.budget.steps_used, child.budget.model_calls_used),
+        (1, 1)
+    );
+    reject_next(
+        &rows[..2],
+        MODEL_STEP,
+        json!({"model_call_id":"call-parent-step-1"}),
+    );
+    reject_next(&rows[..3], SETTLED, parent.clone());
+    let success = history()[5].payload.clone();
+    reject_next(&rows[..3], "attempt_finished", success.clone());
+    reject_next(&rows, SETTLED, rows[3].payload.clone());
+
+    rows.push(event(5, "attempt_finished", Some("a"), success));
+    rows.push(event(6, "task_run_succeeded", Some("a"), json!({})));
+    let state = StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run("run").unwrap();
+    assert_eq!(run.status, TaskRunStatus::Succeeded);
+    assert_eq!(run.object_version, 6);
+    assert_eq!(run.budget, child.budget);
+    let tokens = run.reported_token_budget().unwrap();
+    assert_eq!(tokens.known_total_tokens(), 10);
+    assert_eq!(
+        json!(tokens.records()),
+        json!([rows[0].payload["repair"]["usage"], rows[3].payload])
+    );
+}
+
+#[track_caller]
+fn reject_repair_start(change: impl FnOnce(&mut EventEnvelope)) {
+    let mut rows = repair_model_history();
+    change(&mut rows[0]);
+    assert!(StateStore::rebuild(&rows[..1]).is_err(), "{:?}", rows[0]);
+}
+
+#[test]
+fn repair_start_requires_distinct_run_identities_and_exact_parent_call() {
+    for child in [None, Some(" "), Some("parent")] {
+        reject_repair_start(|e| e.loop_run_id = child.map(String::from));
+    }
+    for task in ["", " ", "run"] {
+        reject_repair_start(|e| e.payload["repair"]["parent_task_run_id"] = json!(task));
+    }
+    reject_repair_start(|e| {
+        e.payload["repair"]["parent_loop_run_id"] = json!(" ");
+        e.payload["repair"]["usage"]["model_call_id"] = json!("call- -step-1");
+    });
+    for call in [
+        "call-other-step-1",
+        "call-parent-step-2",
+        "call-child-step-1",
+    ] {
+        reject_repair_start(|e| e.payload["repair"]["usage"]["model_call_id"] = json!(call));
+    }
+}
+
+#[test]
+fn repair_start_requires_closed_objects_and_complete_usage_with_headroom() {
+    reject_repair_start(|e| e.payload["repair"] = Value::Null);
+    reject_repair_start(|e| {
+        e.payload["repair"] = json!(["parent", "prior-run", e.payload["repair"]["usage"]]);
+    });
+    reject_repair_start(|e| e.payload["repair"]["usage"] = json!(["call-parent-step-1", 3, 2]));
+    reject_repair_start(|e| e.payload["repair"]["extra"] = json!(true));
+    reject_repair_start(|e| e.payload["repair"]["usage"]["extra"] = json!(true));
+    for field in ["parent_loop_run_id", "parent_task_run_id", "usage"] {
+        reject_repair_start(|e| e.payload["repair"][field] = Value::Null);
+        reject_repair_start(|e| {
+            e.payload["repair"].as_object_mut().unwrap().remove(field);
+        });
+    }
+    for field in ["model_call_id", "input_tokens", "output_tokens"] {
+        reject_repair_start(|e| e.payload["repair"]["usage"][field] = Value::Null);
+        reject_repair_start(|e| {
+            e.payload["repair"]["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        });
+    }
+    reject_repair_start(|e| {
+        e.payload
+            .as_object_mut()
+            .unwrap()
+            .remove("reported_token_limit");
+    });
+    for limit in [Value::Null, json!(0), json!(4), json!(5)] {
+        reject_repair_start(|e| e.payload["reported_token_limit"] = limit);
+    }
+    reject_repair_start(|e| e.payload["repair"]["usage"]["input_tokens"] = json!(u64::MAX));
+    let mut rows = repair_model_history();
+    rows[0].payload["reported_token_limit"] = json!(6);
+    StateStore::rebuild(&rows[..3]).unwrap();
+}
+
+#[test]
+fn repair_start_rejects_any_local_consumption() {
+    for counter in [
+        "steps_used",
+        "tool_calls_used",
+        "model_calls_used",
+        "attempts_used",
+        "goal_revisions_used",
+        "no_progress_steps_used",
+        "same_action_repetitions_used",
+        "consecutive_verification_failures",
+    ] {
+        reject_repair_start(|e| e.payload["budget"][counter] = json!(1));
+    }
+}
+
 #[track_caller]
 fn reject_next(prefix: &[EventEnvelope], kind: &str, payload: Value) {
     let mut rows = prefix.to_vec();

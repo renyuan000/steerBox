@@ -136,6 +136,7 @@ const VERIFY: &str = "markdown_link_check";
 // The non-writing call precedes the edit for correction, but follows it for feedback.
 enum WriteSequence<'a> {
     Single,
+    Repair,
     Feedback(&'a ModelCallRecord),
     Corrected(&'a ModelCallRecord),
 }
@@ -148,8 +149,11 @@ fn recorded_write_matches(
     edit: &ModelCallRecord,
     sequence: WriteSequence<'_>,
 ) -> bool {
+    let inherited = usize::from(matches!(sequence, WriteSequence::Repair));
     let (first, second, step, verification) = match sequence {
-        WriteSequence::Single => (edit, None, "step-1", "step-1:verification"),
+        WriteSequence::Single | WriteSequence::Repair => {
+            (edit, None, "step-1", "step-1:verification")
+        }
         WriteSequence::Feedback(observer) => {
             (edit, Some(observer), "step-1", "step-1:verification")
         }
@@ -189,6 +193,9 @@ fn recorded_write_matches(
         .iter()
         .filter(|e| e.event_type == "model_call_started");
     let tokens = task.reported_token_budget();
+    if tokens.is_some_and(|b| b.records().len() != inherited + count as usize) {
+        return false;
+    }
     for (i, call) in std::iter::once(first).chain(second).enumerate() {
         let attempt = if i == 0 { initial } else { writer };
         let (Some(charge), Some(start)) = (charges.next(), starts.next()) else {
@@ -209,7 +216,7 @@ fn recorded_write_matches(
             || start.payload["reported_token_limit"].as_u64()
                 != tokens.map(ReportedTokenBudget::limit)
             || tokens.is_some_and(|b| {
-                b.records().get(i).is_none_or(|usage| {
+                b.records().get(inherited + i).is_none_or(|usage| {
                     usage.model_call_id() != call.model_call_id
                         || usage.input_tokens() != call.input_tokens
                         || usage.output_tokens() != call.output_tokens
@@ -504,12 +511,65 @@ fn markdown_history(
     loop_run_id: &str,
     task_run_id: &str,
 ) -> Result<Option<MarkdownHistory>, MarkdownSummaryError> {
-    use MarkdownSummaryError::{InconsistentHistory, UnreadableEvidence};
+    use MarkdownSummaryError::UnreadableEvidence;
     if loop_run_id.trim().is_empty() || task_run_id.trim().is_empty() {
         return Err(MarkdownSummaryError::InvalidIdentity);
     }
     let history: Vec<EventEnvelope> =
         read_jsonl(config.events_path()).map_err(|_| UnreadableEvidence)?;
+    // Only the requested run can resolve a parent. Never follow a second link,
+    // inspect live files, or grant a new repair when checking an existing claim.
+    let parent_ids = history.iter().find_map(|e| {
+        if e.event_type != "markdown_repair_claimed"
+            || e.loop_run_id.as_deref() != Some(loop_run_id)
+            || e.task_run_id.as_deref() != Some(task_run_id)
+        {
+            return None;
+        }
+        let run = e.payload["parent_loop_run_id"].as_str()?;
+        let task = e.payload["parent_task_run_id"].as_str()?;
+        (run != loop_run_id && task != task_run_id).then_some((run, task))
+    });
+    let parent = if let Some((run, task)) = parent_ids {
+        match history_for_run(config, &history, run, task, HistoryScope::ClaimedParent) {
+            Ok(parent) => parent,
+            Err(UnreadableEvidence) => return Err(UnreadableEvidence),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    history_for_run(
+        config,
+        &history,
+        loop_run_id,
+        task_run_id,
+        HistoryScope::Query(parent.as_ref()),
+    )
+}
+
+enum HistoryScope<'a> {
+    Query(Option<&'a MarkdownHistory>),
+    ClaimedParent,
+}
+
+fn claims_parent(e: &EventEnvelope, run: &str, task: &str) -> bool {
+    let parent = match e.event_type.as_str() {
+        "markdown_repair_claimed" => &e.payload,
+        "task_run_started" => &e.payload["repair"],
+        _ => return false,
+    };
+    parent["parent_loop_run_id"] == run || parent["parent_task_run_id"] == task
+}
+
+fn history_for_run(
+    config: &RuntimeConfig,
+    history: &[EventEnvelope],
+    loop_run_id: &str,
+    task_run_id: &str,
+    scope: HistoryScope<'_>,
+) -> Result<Option<MarkdownHistory>, MarkdownSummaryError> {
+    use MarkdownSummaryError::{InconsistentHistory, UnreadableEvidence};
     let mut starts = history.iter().filter(|e| {
         e.event_type == "loop_started" && e.loop_run_id.as_deref() == Some(loop_run_id)
     });
@@ -584,7 +644,7 @@ fn markdown_history(
         .filter_map(|e| e.sequence_no.map(|seq| (seq, 0)))
         .collect();
     let mut feedback_events = 0;
-    for e in &history {
+    for e in history {
         if let Some(count) = e.sequence_no.and_then(|seq| sequence_counts.get_mut(&seq)) {
             *count += 1;
         }
@@ -1133,7 +1193,7 @@ fn markdown_history(
     let verification_terminal_kind = "model_call_verification_failed";
     let mut verification_terminals = 0;
     let mut draft_terminals = 0;
-    for e in &history {
+    for e in history {
         let draft = e.event_type == draft_terminal || e.local_event_id() == draft_terminal_id;
         let verification = e.event_type == verification_terminal_kind
             || e.local_event_id().ends_with(":model_verification_failed");
@@ -1447,7 +1507,168 @@ fn markdown_history(
             _ => None,
         }
     };
-    let completed_sequence = if correction {
+    let repair = events
+        .iter()
+        .find(|e| e.event_type == "task_run_started")
+        .and_then(|e| e.payload.get("repair"));
+    let local_claim = |e: &EventEnvelope| {
+        e.event_type == "markdown_repair_claimed"
+            && (e.loop_run_id.as_deref() == Some(loop_run_id)
+                || e.task_run_id.as_deref() == Some(task_run_id)
+                || e.aggregate_id == loop_run_id
+                || e.correlation_id == loop_run_id)
+    };
+    let repair_step_complete = |charged: u64| {
+        let ("step-1", model, call) = bound_call? else {
+            return None;
+        };
+        let (started, began) = event("step_started", "step-1:started")?;
+        let (_, sent) = event("model_call_started", "step-1:model_started")?;
+        let (_, returned) = edit_complete()?;
+        let (completed, finished) = event("step_completed", "step-1:completed")?;
+        let (_, closed) = event("loop_completed", &format!("{loop_run_id}:completed"))?;
+        let steps = history.iter().filter(|e| {
+            matches!(
+                e.event_type.as_str(),
+                "step_started" | "step_completed" | "step_failed"
+            ) && (e.loop_run_id.as_deref() == Some(loop_run_id)
+                || e.task_run_id.as_deref() == Some(task_run_id)
+                || e.correlation_id == loop_run_id)
+        });
+        (steps
+            .map(|e| e.event_type.as_str())
+            .eq(["step_started", "step_completed"])
+            && [started, completed].iter().all(|e| {
+                e.aggregate_type == "loop_step"
+                    && e.aggregate_id == "step-1"
+                    && e.step_id.as_deref() == Some("step-1")
+                    && e.correlation_id == loop_run_id
+                    && e.attempt_id == model.attempt_id
+            })
+            && started.payload == serde_json::json!({"phase": "model_decision", "step_no": 1})
+            && completed.payload
+                == serde_json::json!({"decision": "complete_loop", "model_call_id": call.model_call_id})
+            && charged < began
+            && began < sent
+            && sent < returned
+            && returned < finished
+            && finished < closed)
+            .then_some(())
+    };
+    let repair_complete = || {
+        let HistoryScope::Query(Some(parent)) = scope else {
+            return None;
+        };
+        let (claim, claimed) = event("markdown_repair_claimed", "step-1:repair_claimed")?;
+        let parent_loop = claim.payload["parent_loop_run_id"].as_str()?;
+        let parent_task = claim.payload["parent_task_run_id"].as_str()?;
+        let budget = parent.failed_budget.as_ref()?;
+        let [usage] = budget.records() else {
+            return None;
+        };
+        let (path, hash) = parent.failed_target.as_ref()?;
+        let [intent, _] = checkpoints.as_slice() else {
+            return None;
+        };
+        let ("step-1", model, edit) = bound_call? else {
+            return None;
+        };
+        edit.validate().ok()?;
+        let (write, _) = event("model_action_started", "step-1:action_started")?;
+        let (completed, _) = edit_complete()?;
+        let (closed, ended) = event("loop_completed", &format!("{loop_run_id}:completed"))?;
+        let spent = budget.known_total_tokens();
+        let limit = model.payload["reported_token_limit"].as_u64()?;
+        // Legacy repairs lack a TaskRun, but their claim still binds the failed parent.
+        let began = if let Some(task) = state.task_run(task_run_id) {
+            let ledger = task.reported_token_budget()?;
+            let lifecycle = |kind: &str| event(kind, &format!("{loop_run_id}:{kind}"));
+            let (run, began) = lifecycle("task_run_started")?;
+            let (_, opened) = lifecycle("attempt_started")?;
+            let (_, charged) = lifecycle("task_run_model_step_consumed")?;
+            let (settlement, settled) = lifecycle("task_run_model_settled")?;
+            let (_, finished) = lifecycle("attempt_finished")?;
+            let (_, succeeded) = lifecycle("task_run_succeeded")?;
+            repair_step_complete(charged)?;
+            if ledger.records().first()? != usage
+                || run.payload["repair"]
+                    != serde_json::json!({
+                        "parent_loop_run_id": parent_loop, "parent_task_run_id": parent_task,
+                        "usage": usage,
+                    })
+                || !(began < opened
+                    && opened < start.sequence_no?
+                    && claimed < charged
+                    && ended < settled
+                    && settled < finished
+                    && finished < succeeded)
+                || !task.evidence_refs.contains(&claim.event_id)
+                || !task.evidence_refs.contains(&completed.event_id)
+                || settlement.payload["model_call_id"] != edit.model_call_id
+            {
+                return None;
+            }
+            began
+        } else {
+            repair_step_complete(claimed)?;
+            start.sequence_no?
+        };
+        if correction
+            || feedback
+            || draft_terminals != 0
+            || plan.is_some()
+            || !consistent_calls()
+            || artifact_sequences.is_none()
+            || has("task_run_audit_blocked")
+            || has("task_run_verification_failure_consumed")
+            || parent.owner.0 != project
+            || parent.owner.1 != goal
+            || parent.summary.refs.event_sequences.last()? >= &began
+            || write.payload["workspace_root_hash"] != *parent.failed_root_hash.as_ref()?
+            || intent.checkpoint.files.first()? != path
+            || intent.checkpoint.diff_boundary != format!("before={hash};after=pending")
+            || spent >= limit
+            || limit > budget.limit()
+            || start.sequence_no? >= claimed
+            || claim.payload
+                != serde_json::json!({
+                    "parent_loop_run_id": parent_loop, "parent_task_run_id": parent_task,
+                    "inherited_tokens": spent, "limit": limit,
+                })
+            || history.iter().any(|e| {
+                (local_claim(e) || claims_parent(e, parent_loop, parent_task))
+                    && e.sequence_no != Some(began)
+                    && e.sequence_no != Some(claimed)
+            })
+            || !events
+                .windows(2)
+                .all(|w| w[0].sequence_no < w[1].sequence_no)
+            || [start, claim, model, completed, closed].iter().any(|e| {
+                e.attempt_id != model.attempt_id
+                    || e.aggregate_type != "loop_run"
+                    || e.aggregate_id != loop_run_id
+                    || e.correlation_id != loop_run_id
+            })
+            || closed.payload["status"] != "completed"
+            || completed.payload.get("audit_failure").is_some()
+            || history.iter().any(|e| {
+                e.event_type == "model_call_completed"
+                    && (e.loop_run_id.as_deref() == Some(loop_run_id)
+                        || e.payload["model_call_id"] == edit.model_call_id)
+                    && e.sequence_no != completed.sequence_no
+            })
+            || completed.payload["provider_id"] != edit.provider_id
+            || completed.payload["endpoint_id"] != edit.endpoint_id
+            || completed.payload["model_id"] != edit.model_id
+            || edit.route_decision_id != proposal_route
+        {
+            return None;
+        }
+        Some(WriteSequence::Repair)
+    };
+    let completed_sequence = if repair.is_some() || history.iter().any(local_claim) {
+        repair_complete()
+    } else if correction {
         correction_complete()
     } else if draft_terminals != 0 {
         None
@@ -1896,18 +2117,43 @@ fn markdown_history(
         })
     });
     let failed_budget = failed_call.and_then(|(started, call)| {
-        if lifecycle_mismatch
-            || has("markdown_repair_claimed")
-            || history.iter().any(|e| {
-                e.event_type == "markdown_repair_claimed"
-                    && (e.payload["parent_loop_run_id"] == loop_run_id
-                        || e.payload["parent_task_run_id"] == task_run_id)
-            })
-        {
+        if lifecycle_mismatch || repair.is_some() || history.iter().any(local_claim) {
             return None;
         }
         let original_limit = started.payload["reported_token_limit"].as_u64()?;
-        let mut budget = ReportedTokenBudget::new(original_limit.min(config.reported_token_limit?));
+        let limit = match scope {
+            HistoryScope::ClaimedParent => {
+                // Pre-TaskRun parents may predate the verification terminal.
+                // Keep the original failed-call gate and require a closed loop.
+                if state.task_run(task_run_id).is_some() || verification_terminals != 0 {
+                    summary.failure.as_ref()?;
+                } else {
+                    let (_, recovery) = event(
+                        "workspace_recovery_required",
+                        "step-1:workspace_recovery_required",
+                    )?;
+                    let (closed, failed) = event("loop_failed", &format!("{loop_run_id}:failed"))?;
+                    if execution.status != LoopStatus::Failed
+                        || closed.attempt_id != started.attempt_id
+                        || closed.payload["status"] != "failed"
+                        || recovery >= failed
+                    {
+                        return None;
+                    }
+                }
+                original_limit
+            }
+            HistoryScope::Query(_) => {
+                if history
+                    .iter()
+                    .any(|e| claims_parent(e, loop_run_id, task_run_id))
+                {
+                    return None;
+                }
+                original_limit.min(config.reported_token_limit?)
+            }
+        };
+        let mut budget = ReportedTokenBudget::new(limit);
         budget
             .settle(&call.model_call_id, call.input_tokens, call.output_tokens)
             .ok()?;
@@ -1930,10 +2176,16 @@ fn markdown_history(
                 &format!("{loop_run_id}:attempt_finished"),
             )?;
             let ledger = task.reported_token_budget()?;
+            summary.failure.as_ref()?;
+            let (_, settled) = event(
+                "task_run_model_settled",
+                &format!("{loop_run_id}:task_run_model_settled"),
+            )?;
+            let (_, sealed) = event("task_run_failed", &format!("{loop_run_id}:task_run_failed"))?;
             if verification_terminals != 1
                 || execution.status != LoopStatus::Failed
                 || !(recovery < charged && charged < rejected)
-                || !(ended < failed && failed < finished)
+                || !(ended < failed && failed < settled && settled < finished && finished < sealed)
                 || closed.attempt_id != started.attempt_id
                 || closed.payload["status"] != "failed"
                 || task.status != TaskRunStatus::Failed

@@ -1254,6 +1254,60 @@ fn attempt_matches(event: &EventEnvelope, state: &RecoveryState) -> bool {
         }
 }
 
+// The child can replay its own ledger without its parent. A recovery assessment
+// also has the full history and must reconcile the origin of that prefix.
+fn repair_projection_matches(
+    events: &[EventEnvelope],
+    projected: &StateStore,
+    state: &RecoveryState,
+) -> bool {
+    let run = &state.loop_run.loop_run_id;
+    let Some(start) = events.iter().find(|e| {
+        e.event_type == "task_run_started"
+            && e.task_run_id.as_ref() == Some(&state.task_run.task_run_id)
+    }) else {
+        return false;
+    };
+    let claim = events
+        .iter()
+        .find(|e| e.event_type == "markdown_repair_claimed" && belongs_to_loop(e, run));
+    let Some(repair) = start.payload.get("repair") else {
+        return claim.is_none();
+    };
+    let (Some(claim), Some(owner), Some(ledger)) = (
+        claim,
+        repair["parent_task_run_id"].as_str(),
+        state.task_run.reported_token_budget(),
+    ) else {
+        return false;
+    };
+    if start.sequence_no >= claim.sequence_no
+        || claim.payload["parent_task_run_id"] != owner
+        || claim.payload["parent_loop_run_id"] != repair["parent_loop_run_id"]
+        || claim.attempt_id != state.task_run.current_attempt_id
+    {
+        return false;
+    }
+    // Legacy parents have no TaskRun. Their call and failure evidence is still
+    // required independently by reconcile_budget.
+    projected.task_run(owner).is_none_or(|parent| {
+        parent.status == crate::domain::TaskRunStatus::Failed
+            && parent.verification_status == "failed"
+            && parent.reported_token_budget().is_some_and(|tokens| {
+                tokens.blocked().is_none()
+                    && tokens.limit() >= ledger.limit()
+                    && tokens.records().len() == 1
+                    && tokens.records().first() == ledger.records().first()
+            })
+            && events.iter().any(|e| {
+                e.event_type == "task_run_failed"
+                    && e.task_run_id.as_deref() == Some(owner)
+                    && e.loop_run_id.as_deref() == repair["parent_loop_run_id"].as_str()
+                    && e.sequence_no < start.sequence_no
+            })
+    })
+}
+
 fn projected_state_matches(events: &[EventEnvelope], state: &RecoveryState) -> bool {
     let Ok(projected) = StateStore::rebuild(events) else {
         return false;
@@ -1265,6 +1319,7 @@ fn projected_state_matches(events: &[EventEnvelope], state: &RecoveryState) -> b
     // lineage must not be reported as matching a more advanced private snapshot.
     if let Some(run) = projected.task_run(&state.task_run.task_run_id) {
         if run != &state.task_run
+            || !repair_projection_matches(events, &projected, state)
             || events.iter().any(|event| {
                 event.event_type == "task_run_started"
                     && event.task_run_id.as_ref() == Some(&run.task_run_id)

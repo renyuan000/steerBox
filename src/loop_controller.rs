@@ -291,6 +291,12 @@ impl std::fmt::Debug for ProgressSinkHolder {
     }
 }
 
+pub(crate) struct RepairBudget {
+    pub parent_loop: String,
+    pub parent_task: String,
+    pub tokens: ReportedTokenBudget,
+}
+
 /// Minimal sequential loop that records observations only.
 #[derive(Debug)]
 pub struct ReadOnlyLoopController {
@@ -298,6 +304,7 @@ pub struct ReadOnlyLoopController {
     loop_run: LoopRun,
     task_run: TaskRun,
     observation: Option<observation::Recording>,
+    pending_usage: Option<(usize, String)>,
     budget: LoopBudget,
     event_log: EventLog,
     next_step_no: u32,
@@ -565,6 +572,7 @@ impl ReadOnlyLoopController {
             loop_run,
             task_run,
             observation: None,
+            pending_usage: None,
             budget,
             event_log,
             next_step_no: 1,
@@ -776,18 +784,17 @@ impl ReadOnlyLoopController {
         )
     }
 
-    pub(crate) fn inherit_repair_budget(
+    pub(crate) fn record_repair_claim(
         &mut self,
-        budget: ReportedTokenBudget,
         parent_loop: &str,
         parent_task: &str,
     ) -> Result<(), LoopControllerError> {
-        if self.budget.model_calls_used != 0 || self.task_run.reported_token_budget.is_some() {
-            return Err(ReportedTokenBudgetError::EnableRejected.into());
-        }
+        let budget = self
+            .task_run
+            .reported_token_budget()
+            .ok_or(ReportedTokenBudgetError::InvalidState)?;
         let inherited_tokens = budget.known_total_tokens();
         let limit = budget.limit();
-        self.task_run.reported_token_budget = Some(budget);
         self.append_model_event(
             "markdown_repair_claimed",
             "step-1:repair_claimed",
@@ -5868,6 +5875,7 @@ impl ReadOnlyLoopController {
                     | "markdown_draft_rejected"
                     | "markdown_draft_attempt_switched"
                     | "markdown_draft_correction_authorized"
+                    | "markdown_repair_claimed"
             ) || markdown_verified);
         if workspace_evidence
             || matches!(

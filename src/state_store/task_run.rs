@@ -2,7 +2,9 @@ use super::{check_identity, invalid_field, StateStoreError};
 use crate::domain::{
     AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, TaskRun, TaskRunStatus,
 };
-use crate::reported_token_budget::{ReportedTokenBudget, ReportedTokenBudgetError};
+use crate::reported_token_budget::{
+    ReportedTokenBudget, ReportedTokenBudgetError, ReportedTokenUsage,
+};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +15,15 @@ struct RunStarted {
     reported_token_limit: Option<u64>,
     worker_id: Option<String>,
     workspace_ref: Option<String>,
+    repair: Option<RepairStarted>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepairStarted {
+    parent_loop_run_id: String,
+    parent_task_run_id: String,
+    usage: ReportedTokenUsage,
 }
 
 #[derive(Deserialize)]
@@ -170,6 +181,13 @@ impl<'a> Replay<'a> {
             {
                 return Err(invalid("expected unsigned reported token limit"));
             }
+            if event
+                .payload
+                .get("repair")
+                .is_some_and(|repair| !repair.is_object() || !repair["usage"].is_object())
+            {
+                return Err(invalid("expected repair and usage objects"));
+            }
             // LoopBudget is permissive in older records; this event has a closed schema.
             if serde_json::to_value(&start.budget).as_ref().ok() != event.payload.get("budget") {
                 return Err(invalid("invalid budget fields"));
@@ -186,6 +204,9 @@ impl<'a> Replay<'a> {
             run.reported_token_budget = start.reported_token_limit.map(ReportedTokenBudget::new);
             run.worker_id = start.worker_id;
             run.workspace_ref = start.workspace_ref;
+            if let Some(repair) = start.repair {
+                inherit_repair_usage(&mut run, event, repair)?;
+            }
             runs.insert(id.to_owned(), run);
             self.origins.insert(id, event);
             return Ok(());
@@ -420,6 +441,51 @@ fn start_attempt(
 
 fn blank(value: &Option<String>) -> bool {
     value.as_ref().is_some_and(|value| value.trim().is_empty())
+}
+
+fn inherit_repair_usage(
+    run: &mut TaskRun,
+    event: &EventEnvelope,
+    repair: RepairStarted,
+) -> Result<(), StateStoreError> {
+    let invalid = |reason| invalid_field(event, "repair", reason);
+    let child_loop = required_id(event, "loop_run_id", event.loop_run_id.as_deref())?;
+    let usage = repair.usage;
+    if repair.parent_loop_run_id.trim().is_empty()
+        || repair.parent_task_run_id.trim().is_empty()
+        || child_loop == repair.parent_loop_run_id
+        || run.task_run_id == repair.parent_task_run_id
+        || usage.model_call_id() != format!("call-{}-step-1", repair.parent_loop_run_id)
+    {
+        return Err(invalid("invalid repair identity"));
+    }
+    let budget = &run.budget;
+    if budget.steps_used != 0
+        || budget.tool_calls_used != 0
+        || budget.model_calls_used != 0
+        || budget.goal_revisions_used != 0
+        || budget.no_progress_steps_used != 0
+        || budget.same_action_repetitions_used != 0
+        || budget.consecutive_verification_failures != 0
+    {
+        return Err(invalid("repair cannot inherit local budget consumption"));
+    }
+    // The parent is a settled ledger prefix, never a pending call in this run.
+    let tokens = run
+        .reported_token_budget
+        .as_mut()
+        .ok_or_else(|| invalid("repair requires a reported token limit"))?;
+    tokens
+        .settle(
+            usage.model_call_id(),
+            usage.input_tokens(),
+            usage.output_tokens(),
+        )
+        .map_err(|_| invalid("invalid repair usage"))?;
+    if tokens.known_total_tokens() >= tokens.limit() {
+        return Err(invalid("repair has no remaining tokens"));
+    }
+    Ok(())
 }
 
 fn required_id<'a>(

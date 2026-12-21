@@ -8,7 +8,7 @@ use crate::domain::{GoalContract, HumanSteeringMode, LoopBudget, LoopStatus};
 use crate::event_log::EventLog;
 use crate::http_transport::{CredentialResolver, HttpProviderTransport};
 use crate::loop_controller::{
-    LoopControllerError, ReadOnlyLoopController, WorkspaceEditActionRuntime,
+    LoopControllerError, ReadOnlyLoopController, RepairBudget, WorkspaceEditActionRuntime,
 };
 use crate::model_adapter::{ModelAdapterError, ModelDecision, ModelRequest, ModelResponse};
 use crate::model_call_store::ModelCallStore;
@@ -1564,7 +1564,11 @@ impl BoundedMarkdownProviderRun {
                 &source,
             )
             .ok_or(ProviderRunError::InvalidRequest)?;
-            Some((budget, parent_loop, parent_task))
+            Some(RepairBudget {
+                tokens: budget,
+                parent_loop,
+                parent_task,
+            })
         } else {
             None
         };
@@ -1579,9 +1583,9 @@ impl BoundedMarkdownProviderRun {
             return Err(ProviderRunError::DuplicateRunIdentity);
         }
         let tool_calls = ToolCallRecordStore::open(&tool_calls_path)?;
-        if let Some((_, parent_loop, _)) = &inherited {
+        if let Some(repair) = &inherited {
             paths.revalidate()?;
-            claim_markdown_repair(events.path(), parent_loop, &inner.request)?;
+            claim_markdown_repair(events.path(), &repair.parent_loop, &inner.request)?;
         }
         let request = inner.request;
         let mut goal = GoalContract::new(
@@ -1601,24 +1605,23 @@ impl BoundedMarkdownProviderRun {
         } else {
             LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1)
         };
-        // A post-write repair inherits usage from a different TaskRun.
-        let recorded = inherited.is_none();
-        let mut controller = if recorded {
+        let mut controller = if let Some(repair) = &inherited {
+            ReadOnlyLoopController::start_repair_observation(
+                events,
+                goal,
+                request.loop_run_id.clone(),
+                &inner.prompt,
+                repair,
+                budget,
+                sink,
+            )?
+        } else {
             ReadOnlyLoopController::start_provider_observation(
                 events,
                 goal,
                 request.loop_run_id.clone(),
                 &inner.prompt,
                 inner.reported_token_limit,
-                budget,
-                sink,
-            )?
-        } else {
-            ReadOnlyLoopController::start_with_progress_sink(
-                events,
-                goal,
-                &request.loop_run_id,
-                &request.task_run_id,
                 budget,
                 sink,
             )?
@@ -1633,8 +1636,8 @@ impl BoundedMarkdownProviderRun {
         if snapshot_once {
             controller = controller.with_expected_snapshot_store(snapshot_root);
         }
-        let authorization = if let Some((budget, parent_loop, parent_task)) = inherited {
-            controller.inherit_repair_budget(budget, &parent_loop, &parent_task)
+        let authorization = if let Some(repair) = inherited {
+            controller.record_repair_claim(&repair.parent_loop, &repair.parent_task)
         } else {
             Ok(())
         };
@@ -1780,8 +1783,7 @@ impl BoundedMarkdownProviderRun {
         };
         // fail() itself drains commands. Account for a pause or cancellation
         // that took precedence there, without discarding either earlier error.
-        if recorded
-            && !controller.observation_interrupted()
+        if !controller.observation_interrupted()
             && matches!(
                 controller.status(),
                 LoopStatus::Paused | LoopStatus::Cancelled

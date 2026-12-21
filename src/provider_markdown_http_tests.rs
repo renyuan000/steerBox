@@ -4037,7 +4037,7 @@ fn real_http_failed_markdown_verification_preserves_edit_without_retry_or_false_
 
 mod post_write_repair {
     use super::*;
-    use steerbox::domain::{EventEnvelope, GoalContract, LoopBudget, TaskRun};
+    use steerbox::domain::{EventEnvelope, GoalContract, LoopBudget, TaskRun, TaskRunStatus};
     use steerbox::loop_controller::ReadOnlyLoopController;
     use steerbox::recovery_input::{RecoveryInputPaths, RecoverySource, RecoveryVerdict};
     use steerbox::reported_token_budget::ReportedTokenBudget;
@@ -4316,11 +4316,76 @@ mod post_write_repair {
     fn repair_recovery_with_verified_failure_evidence_still_requires_reconciliation() {
         let fixture = failed_run();
         let child = recovery_child(&fixture, CHILD);
+        // A legacy loop and claim do not imply a persisted child TaskRun.
+        let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+        let state = StateStore::rebuild(&events).unwrap();
+        assert!(state.loop_run(CHILD.0).is_some());
+        assert!(state.task_run(CHILD.1).is_none());
         assert_repair_recovery(
             &fixture,
             child,
             RecoveryVerdict::AuditReconciliationRequired,
         );
+    }
+
+    #[test]
+    fn repair_recovery_cross_checks_the_recorded_parent_before_child_dispatch() {
+        for case in ["intact", "wrong_task", "wrong_split"] {
+            let fixture = failed_run();
+            let child = recovery_child(&fixture, CHILD);
+            let run = child.task_run();
+            let usage = &run.reported_token_budget().unwrap().records()[0];
+            let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+            let at = events
+                .iter()
+                .position(|e| e.loop_run_id.as_deref() == Some(CHILD.0))
+                .unwrap();
+            let mut start = events[at].clone();
+            start.event_type = "task_run_started".into();
+            start.event_id = format!("{}:task_run_started", CHILD.0);
+            start.aggregate_type = "task_run".into();
+            start.aggregate_id = CHILD.1.into();
+            start.task_id = Some(CHILD.1.into());
+            start.attempt_id = None;
+            start.occurred_at = run.started_at.clone();
+            start.payload = json!({
+                "budget": LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1),
+                "reported_token_limit": 10,
+                "repair": {"parent_loop_run_id": ORIGINAL.0, "parent_task_run_id": ORIGINAL.1,
+                    "usage": usage},
+            });
+            let mut attempt = start.clone();
+            attempt.event_type = "attempt_started".into();
+            attempt.event_id = format!("{}:attempt_started", CHILD.0);
+            attempt.attempt_id = run.current_attempt_id.clone();
+            attempt.occurred_at = run.attempts[0].started_at.clone();
+            attempt.payload = json!({"reason":"initial"});
+            if case == "wrong_task" {
+                start.payload["repair"]["parent_task_run_id"] = json!("another-task");
+            } else if case == "wrong_split" {
+                let parent = events
+                    .iter_mut()
+                    .find(|e| e.event_type == "task_run_model_settled")
+                    .unwrap();
+                parent.payload["input_tokens"] = json!(2);
+                parent.payload["output_tokens"] = json!(3);
+            }
+            events.splice(at..at, [start, attempt]);
+            for (i, event) in events.iter_mut().enumerate().skip(at) {
+                event.sequence_no = Some(i as u64 + 1);
+            }
+            assert_eq!(
+                StateStore::rebuild(&events).unwrap().task_run(CHILD.1),
+                Some(run)
+            );
+            write_test_events(&fixture, events);
+            let verdict = if case == "intact" {
+                RecoveryVerdict::AuditReconciliationRequired
+            } else {
+                RecoveryVerdict::InconsistentState
+            };
+            assert_repair_recovery(&fixture, child, verdict);
+        }
     }
 
     #[test]
@@ -4667,6 +4732,7 @@ mod post_write_repair {
         // Replay may refresh only the state projection of the interrupted run.
         let state = StateStore::load(fixture.config.state_path()).unwrap();
         assert_eq!(state, StateStore::rebuild(&events).unwrap());
+        assert_repair_task(&fixture, TaskRunStatus::Running);
         before.remove(&fixture.config.state_path());
         after.remove(&fixture.config.state_path());
         assert!(before == after, "replay changed runtime or workspace files");
@@ -4905,6 +4971,9 @@ mod post_write_repair {
             // Rejected execution still projects the previous process's durable events.
             let state = StateStore::load(fixture.config.state_path()).unwrap();
             assert_eq!(state, StateStore::rebuild(&events).unwrap());
+            if stage != "complete" {
+                assert_repair_task(&fixture, TaskRunStatus::Running);
+            }
             assert_eq!(
                 state.loop_run(ORIGINAL.0).unwrap().status,
                 LoopStatus::Failed
@@ -5013,6 +5082,7 @@ mod post_write_repair {
                     .unwrap();
                 assert_eq!(claim.payload["limit"], 10);
                 assert_eq!(claim.payload["inherited_tokens"], 5);
+                assert_repair_task(&fixture, TaskRunStatus::Succeeded);
                 let requests = primary.finish();
                 assert_request(&requests, first);
                 assert!(user_payload(&requests[0].1, first)["context_package"]
@@ -5059,6 +5129,35 @@ mod post_write_repair {
         );
         assert_eq!(report.repair_slot_occupied, Some(false));
         assert_eq!(report.remaining_reported_tokens, None);
+        assert!(snapshot(&fixture.config.data_root) == before);
+    }
+
+    #[test]
+    fn repair_rejects_denied_parent_write_before_claim_or_send() {
+        let fixture = failed_run();
+        change_parent_event(&fixture, "step-1:policy", |policy| {
+            assert_eq!(policy.event_type, "policy_decision");
+            assert_eq!(policy.aggregate_id, "edit_markdown");
+            assert!(matches!(
+                policy.payload["decision"].as_str(),
+                Some("allow" | "require_human_approval")
+            ));
+            policy.payload["decision"] = json!("deny");
+        });
+        let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+        let state = StateStore::rebuild(&events).unwrap();
+        assert_eq!(
+            state.task_run(ORIGINAL.1).unwrap().status,
+            TaskRunStatus::Failed
+        );
+        state.persist(fixture.config.state_path()).unwrap();
+        let before = snapshot(&fixture.config.data_root);
+        assert_eq!(
+            repair(&fixture, ORIGINAL, CHILD, "fixed\n", 0)
+                .unwrap_err()
+                .to_string(),
+            EXECUTION_FAILED
+        );
         assert!(snapshot(&fixture.config.data_root) == before);
     }
 
@@ -5204,6 +5303,160 @@ mod post_write_repair {
         assert_parent_rejected(&fixture, events);
     }
 
+    fn assert_repair_task(fixture: &Fixture, status: TaskRunStatus) {
+        use steerbox::domain::{AttemptReason, AttemptStatus};
+
+        let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+        let state = StateStore::rebuild(&events).unwrap();
+        assert_eq!(
+            state,
+            StateStore::load(fixture.config.state_path()).unwrap()
+        );
+        assert_eq!(state.task_runs().count(), 2);
+        let parent = state.task_run(ORIGINAL.1).unwrap();
+        assert_eq!(parent.status, TaskRunStatus::Failed);
+        let task = state.task_run(CHILD.1).expect("missing repair TaskRun");
+        assert_eq!(task.status, status);
+        let [attempt] = task.attempts.as_slice() else {
+            panic!("repair must have one independent attempt");
+        };
+        assert_eq!(attempt.reason, AttemptReason::Initial);
+        assert_eq!(attempt.parent_attempt_id, None);
+        assert_ne!(attempt.attempt_id, parent.attempts[0].attempt_id);
+        assert_eq!(task.current_attempt_id.as_ref(), Some(&attempt.attempt_id));
+
+        let child: Vec<_> = events
+            .iter()
+            .filter(|e| e.loop_run_id.as_deref() == Some(CHILD.0))
+            .collect();
+        let rows = |kind: &str| {
+            child
+                .iter()
+                .copied()
+                .filter(|e| e.event_type == kind)
+                .collect::<Vec<_>>()
+        };
+        let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+        let calls = store.read_all().unwrap();
+        let closed = status != TaskRunStatus::Running;
+        let failed = status == TaskRunStatus::Failed;
+        assert!(store.read_failures().unwrap().is_empty());
+        assert_eq!(calls.len(), 1 + usize::from(closed));
+        let call = &calls[0];
+        assert_eq!(call.task_run_id, ORIGINAL.1);
+        let original = parent.reported_token_budget().unwrap();
+        assert_eq!(original.limit(), 10);
+        assert_eq!(original.known_total_tokens(), 5);
+        assert_eq!(original.blocked(), None);
+        let limit = original
+            .limit()
+            .min(fixture.config.reported_token_limit.unwrap());
+        let mut tokens = ReportedTokenBudget::new(limit);
+        tokens
+            .settle(&call.model_call_id, call.input_tokens, call.output_tokens)
+            .unwrap();
+        assert_eq!(original.records(), tokens.records());
+        let mut budget = LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1);
+        assert_eq!(child[0].event_type, "task_run_started");
+        assert_eq!(child[0].attempt_id, None);
+        assert_eq!(child[0].payload["budget"], json!(budget));
+        assert_eq!(child[0].payload["reported_token_limit"], limit);
+        assert_eq!(
+            child[0].payload["repair"],
+            json!({"parent_loop_run_id": ORIGINAL.0, "parent_task_run_id": ORIGINAL.1,
+                "usage": tokens.records()[0]})
+        );
+        assert_eq!(child[1].event_type, "attempt_started");
+        assert_eq!(child[2].event_type, "loop_started");
+        if child.len() > 3 {
+            assert_eq!(rows("markdown_repair_claimed"), [child[3]]);
+            assert_eq!(child[3].aggregate_type, "loop_run");
+            assert_eq!(child[3].attempt_id.as_ref(), Some(&attempt.attempt_id));
+            assert_eq!(
+                child[3].payload,
+                json!({"parent_loop_run_id": ORIGINAL.0, "parent_task_run_id": ORIGINAL.1,
+                    "inherited_tokens": 5, "limit": limit})
+            );
+        }
+
+        let starts = rows("model_call_started");
+        let charges = rows("task_run_model_step_consumed");
+        assert_eq!(charges.len(), starts.len());
+        if let Some(start) = starts.first() {
+            assert_eq!(starts.len(), 1);
+            assert!(charges[0].sequence_no < start.sequence_no);
+            assert_eq!(
+                charges[0].payload["model_call_id"],
+                start.payload["model_call_id"]
+            );
+            assert_eq!(start.payload["reported_token_limit"], limit);
+        }
+        budget.attempts_used = 1;
+        budget.steps_used = starts.len() as u32;
+        budget.model_calls_used = budget.steps_used;
+        budget.tool_calls_used = if closed { 2 } else { 0 };
+        budget.consecutive_verification_failures = u32::from(failed);
+        assert_eq!(task.budget, budget);
+        assert_eq!(
+            rows("task_run_tool_call_consumed").len(),
+            budget.tool_calls_used as usize
+        );
+        assert_eq!(
+            rows("task_run_verification_failure_consumed").len(),
+            usize::from(failed)
+        );
+        let settlements = rows("task_run_model_settled");
+        let finishes = rows("attempt_finished");
+        assert_eq!(settlements.len(), usize::from(closed));
+        assert_eq!(finishes.len(), usize::from(closed));
+        if closed {
+            let call = &calls[1];
+            assert_eq!(call.task_run_id, CHILD.1);
+            assert_eq!(call.model_call_id, starts[0].payload["model_call_id"]);
+            assert_eq!(
+                attempt.route_decision_id.as_ref(),
+                Some(&call.route_decision_id)
+            );
+            assert_eq!(
+                attempt.resolved_prompt_pack_id.as_ref(),
+                Some(&call.resolved_prompt_pack_id)
+            );
+            tokens
+                .settle(&call.model_call_id, call.input_tokens, call.output_tokens)
+                .unwrap();
+            assert_eq!(tokens.known_total_tokens(), 10);
+            assert_eq!(settlements[0].payload, json!(tokens.records()[1]));
+            assert_eq!(
+                settlements[0].attempt_id.as_ref(),
+                Some(&attempt.attempt_id)
+            );
+            let end = if failed {
+                "loop_failed"
+            } else {
+                "loop_completed"
+            };
+            assert!(starts[0].sequence_no < rows(end)[0].sequence_no);
+            assert!(rows(end)[0].sequence_no < settlements[0].sequence_no);
+            assert!(settlements[0].sequence_no < finishes[0].sequence_no);
+            let (terminal, verification, model) = if failed {
+                assert_eq!(attempt.status, AttemptStatus::Failed);
+                ("task_run_failed", "failed", VERIFICATION_TERMINAL)
+            } else {
+                assert_eq!(attempt.status, AttemptStatus::Succeeded);
+                ("task_run_succeeded", "passed", "model_call_completed")
+            };
+            assert_eq!(attempt.verification_status, verification);
+            assert_eq!(task.verification_status, verification);
+            assert_eq!(call.verification_status, verification);
+            assert!(attempt.evidence_refs.contains(&rows(model)[0].event_id));
+            assert_eq!(child[child.len() - 2], finishes[0]);
+            assert_eq!(child.last().unwrap().event_type, terminal);
+        } else {
+            assert_eq!(attempt.status, AttemptStatus::Running);
+        }
+        assert_eq!(task.reported_token_budget(), Some(&tokens));
+    }
+
     #[test]
     fn repair_completes_with_cumulative_usage() {
         let fixture = failed_run();
@@ -5212,6 +5465,7 @@ mod post_write_repair {
             "decision=CompleteLoop loop_status=Completed scope=markdown"
         );
         assert_eq!(fixture.contents("README.md"), "fixed\n");
+        assert_repair_task(&fixture, TaskRunStatus::Succeeded);
         let report = steerbox::execution_query::verify_markdown_artifact(
             &fixture.config,
             CHILD.0,
@@ -5233,6 +5487,178 @@ mod post_write_repair {
     }
 
     #[test]
+    fn repair_requires_reconciled_parent_and_child_history_for_delivery() {
+        use steerbox::execution_query::{
+            provider_markdown_summary, verify_markdown_artifact, MarkdownArtifactStatus,
+            MarkdownResultStatus,
+        };
+
+        let fixture = failed_run();
+        repair(&fixture, ORIGINAL, CHILD, "fixed\n", 1).unwrap();
+        let original = EventLog::read_existing(fixture.config.events_path()).unwrap();
+        let summary = || {
+            provider_markdown_summary(&fixture.config, CHILD.0, CHILD.1)
+                .unwrap()
+                .unwrap()
+        };
+        let verify = || {
+            verify_markdown_artifact(
+                &fixture.config,
+                CHILD.0,
+                CHILD.1,
+                &fixture.workspace,
+                "README.md",
+            )
+            .unwrap()
+        };
+        assert_eq!(summary().status, MarkdownResultStatus::Success);
+        assert!(verify().verified);
+        let check = |case: &str, events: Vec<EventEnvelope>, status| {
+            let state = StateStore::rebuild(&events).unwrap();
+            assert_eq!(
+                state.loop_run(CHILD.0).unwrap().status,
+                LoopStatus::Completed
+            );
+            let task = state.task_run(CHILD.1).unwrap();
+            assert_eq!(task.status, status, "{case}");
+            let tokens = task.reported_token_budget().unwrap();
+            assert_eq!(tokens.known_total_tokens(), 10, "{case}");
+            write_test_events(&fixture, events);
+            let report = summary();
+            assert_eq!(report.status, MarkdownResultStatus::Partial, "{case}");
+            assert!(report.verified_artifact.is_none(), "{case}");
+            let artifact = verify();
+            assert!(!artifact.verified, "{case}");
+            assert_eq!(
+                artifact.history_status,
+                MarkdownResultStatus::Partial,
+                "{case}"
+            );
+            assert_eq!(
+                artifact.artifact_status,
+                MarkdownArtifactStatus::InsufficientEvidence,
+                "{case}"
+            );
+        };
+        let index = |run: &str, kind: &str| {
+            original
+                .iter()
+                .position(|e| e.loop_run_id.as_deref() == Some(run) && e.event_type == kind)
+                .unwrap()
+        };
+        let mut events = original.clone();
+        events[index(CHILD.0, "step_completed")].event_type = "step_failed".into();
+        let state = StateStore::rebuild(&events).unwrap();
+        assert_eq!(
+            state.step(CHILD.0, "step-1").unwrap().status,
+            steerbox::domain::LoopStepStatus::Failed
+        );
+        check("failed child step", events, TaskRunStatus::Succeeded);
+
+        // Keep both calls at five tokens: totals alone cannot certify either split.
+        for (case, run, kind) in [
+            ("child settlement", CHILD.0, "task_run_model_settled"),
+            ("inherited usage", CHILD.0, "task_run_started"),
+            ("parent settlement", ORIGINAL.0, "task_run_model_settled"),
+        ] {
+            let mut events = original.clone();
+            let payload = &mut events[index(run, kind)].payload;
+            let usage = if kind == "task_run_started" {
+                &mut payload["repair"]["usage"]
+            } else {
+                payload
+            };
+            assert_eq!(usage["input_tokens"], 3);
+            assert_eq!(usage["output_tokens"], 2);
+            usage["input_tokens"] = json!(2);
+            usage["output_tokens"] = json!(3);
+            check(case, events, TaskRunStatus::Succeeded);
+        }
+        for (field, value) in [
+            ("parent_task_run_id", json!("other-task")),
+            ("inherited_tokens", json!(4)),
+            ("limit", json!(11)),
+        ] {
+            let mut events = original.clone();
+            events[index(CHILD.0, "markdown_repair_claimed")].payload[field] = value;
+            check(field, events, TaskRunStatus::Succeeded);
+        }
+        for kind in ["task_run_model_settled", "attempt_finished"] {
+            let end = index(CHILD.0, kind);
+            check(kind, original[..=end].to_vec(), TaskRunStatus::Running);
+        }
+    }
+
+    #[test]
+    fn legacy_repair_requires_matching_claim_and_parent_history() {
+        use steerbox::execution_query::{
+            provider_markdown_summary, verify_markdown_artifact, MarkdownArtifactStatus,
+            MarkdownResultStatus,
+        };
+
+        let fixture = failed_run();
+        repair(&fixture, ORIGINAL, CHILD, "fixed\n", 1).unwrap();
+        let mut legacy = EventLog::read_existing(fixture.config.events_path()).unwrap();
+        // Keep the original sequence numbers referenced by tool and verification evidence.
+        legacy.retain(|e| {
+            e.loop_run_id.as_deref() != Some(CHILD.0) || e.aggregate_type != "task_run"
+        });
+        let mut accepted = Vec::new();
+        for case in ["intact", "no parent", "wrong task", "wrong usage"] {
+            let mut events = legacy.clone();
+            if case == "no parent" {
+                events.retain(|e| e.loop_run_id.as_deref() != Some(ORIGINAL.0));
+            }
+            let claim = events
+                .iter_mut()
+                .find(|e| e.event_type == "markdown_repair_claimed")
+                .unwrap();
+            assert_eq!(claim.payload["parent_task_run_id"], ORIGINAL.1);
+            if case == "wrong task" {
+                claim.payload["parent_task_run_id"] = json!("other-task");
+            } else if case == "wrong usage" {
+                assert_eq!(claim.payload["inherited_tokens"], 5);
+                claim.payload["inherited_tokens"] = json!(4);
+            }
+            let state = StateStore::rebuild(&events).unwrap();
+            assert!(state.task_run(CHILD.1).is_none());
+            assert_eq!(state.loop_run(ORIGINAL.0).is_some(), case != "no parent");
+            assert_eq!(
+                state.loop_run(CHILD.0).unwrap().status,
+                LoopStatus::Completed
+            );
+            write_test_events(&fixture, events);
+            let report = provider_markdown_summary(&fixture.config, CHILD.0, CHILD.1)
+                .unwrap()
+                .unwrap();
+            let artifact = verify_markdown_artifact(
+                &fixture.config,
+                CHILD.0,
+                CHILD.1,
+                &fixture.workspace,
+                "README.md",
+            )
+            .unwrap();
+            if case == "intact" {
+                assert_eq!(report.status, MarkdownResultStatus::Success);
+                assert!(report.verified_artifact.is_some());
+                assert!(artifact.verified);
+            } else if report.status != MarkdownResultStatus::Partial
+                || report.verified_artifact.is_some()
+                || artifact.verified
+                || artifact.history_status != MarkdownResultStatus::Partial
+                || artifact.artifact_status != MarkdownArtifactStatus::InsufficientEvidence
+            {
+                accepted.push((case, report.status, artifact.verified));
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "legacy repair mismatches: {accepted:?}"
+        );
+    }
+
+    #[test]
     fn failed_repair_rejects_chaining_and_new_child_replay() {
         let fixture = failed_run();
         let broken_again = "[still broken](absent.md)\n";
@@ -5244,6 +5670,7 @@ mod post_write_repair {
         );
         assert_eq!(fixture.contents("README.md"), broken_again);
         assert_verification_terminal(&fixture, CHILD);
+        assert_repair_task(&fixture, TaskRunStatus::Failed);
         let next = ("next-loop", "next-task");
         assert!(repair(&fixture, CHILD, next, "fixed\n", 0).is_err());
 
@@ -5251,6 +5678,19 @@ mod post_write_repair {
         fs::write(fixture.workspace.join("README.md"), BROKEN).unwrap();
         let replay = ("replay-loop", "replay-task");
         assert!(repair(&fixture, ORIGINAL, replay, "fixed\n", 0).is_err());
+    }
+
+    #[test]
+    fn repair_inherits_usage_under_a_tighter_current_limit() {
+        let mut fixture = failed_run();
+        fixture.config.reported_token_limit = Some(7);
+        fixture
+            .config
+            .write_json(fixture.config.config_path())
+            .unwrap();
+        // Five tokens were spent before dispatch. The final charge can exceed seven.
+        repair(&fixture, ORIGINAL, CHILD, "fixed\n", 1).unwrap();
+        assert_repair_task(&fixture, TaskRunStatus::Succeeded);
     }
 
     #[test]
@@ -5385,7 +5825,11 @@ mod post_write_repair {
             .filter(|event| event.loop_run_id.as_deref() == Some(CHILD.0))
             .map(|event| event.event_type.as_str())
             .collect();
-        assert_eq!(child_events, ["loop_started"]);
+        assert_eq!(
+            child_events,
+            ["task_run_started", "attempt_started", "loop_started"]
+        );
+        assert_repair_task(&fixture, TaskRunStatus::Running);
         let before = snapshot(path.parent().unwrap());
         let report = steerbox::execution_query::diagnose_failed_markdown(
             &fixture.config,
