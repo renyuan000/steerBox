@@ -4766,6 +4766,19 @@ mod post_write_repair {
                 std::process::exit(43);
             }
         }
+        struct ExitAfterWrite(Rc<Cell<usize>>);
+        impl ProgressSink for ExitAfterWrite {
+            fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+                if event.subject == ProgressSubject::Tool
+                    && event.subject_id == "step-1:workspace_write"
+                    && event.status == ProgressStatus::Completed
+                {
+                    assert_eq!(self.0.get(), 1);
+                    std::process::exit(44);
+                }
+                Ok(())
+            }
+        }
         struct ExitBeforeSend(Rc<Cell<usize>>);
         impl ProgressSink for ExitBeforeSend {
             fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
@@ -4797,6 +4810,14 @@ mod post_write_repair {
                         MetadataProgress(StreamReporter::new(Vec::new())),
                     );
                 }
+                if stage == "after_write" {
+                    return prepared.run_with_transport(
+                        transport,
+                        events,
+                        calls,
+                        ExitAfterWrite(sends.clone()),
+                    );
+                }
                 if stage == "interrupt" {
                     return prepared.run_with_transport(
                         transport,
@@ -4824,13 +4845,13 @@ mod post_write_repair {
                     result.unwrap(),
                     "decision=CompleteLoop loop_status=Completed scope=markdown"
                 ),
-                _ => panic!("expected abrupt exit before send"),
+                _ => panic!("expected abrupt exit at {stage}"),
             }
             // A zero-test filter must not look like a successful child.
             std::process::exit(42);
         }
 
-        for stage in ["complete", "interrupt", "response"] {
+        for stage in ["complete", "interrupt", "response", "after_write"] {
             let mut fixture = Fixture::new(false);
             let run = |stage: &str, args: Vec<String>| {
                 let mut process = Command::new(std::env::current_exe().unwrap())
@@ -4848,6 +4869,7 @@ mod post_write_repair {
                     Some(match stage {
                         "interrupt" => 41,
                         "response" => 43,
+                        "after_write" => 44,
                         _ => 42,
                     })
                 );
@@ -4901,7 +4923,72 @@ mod post_write_repair {
             assert_eq!(claim.payload["limit"], 10);
             assert_eq!(claim.payload["parent_loop_run_id"], ORIGINAL.0);
             assert_eq!(claim.payload["parent_task_run_id"], ORIGINAL.1);
-            if stage == "complete" {
+            if stage == "after_write" {
+                use steerbox::execution_query::{
+                    diagnose_failed_markdown, provider_markdown_summary, verify_markdown_artifact,
+                    MarkdownArtifactStatus, MarkdownResultStatus,
+                };
+                assert_eq!(fixture.contents("README.md"), "fixed\n");
+                let count = |kind: &str| child.iter().filter(|e| e.event_type == kind).count();
+                for kind in [
+                    "model_call_started",
+                    "file_change_recorded",
+                    "task_run_tool_call_consumed",
+                ] {
+                    assert_eq!(count(kind), 1, "{kind}");
+                }
+                let charge = child
+                    .iter()
+                    .find(|e| e.event_type == "task_run_tool_call_consumed")
+                    .unwrap();
+                assert_eq!(charge.payload["tool_id"], "edit_markdown");
+                for kind in [
+                    "tool_call_requested",
+                    "model_action_verified",
+                    "model_call_completed",
+                    "model_call_failed",
+                    VERIFICATION_TERMINAL,
+                    "task_run_model_settled",
+                    "attempt_finished",
+                    "task_run_succeeded",
+                    "task_run_failed",
+                ] {
+                    assert_eq!(count(kind), 0, "{kind}");
+                }
+                let totals = coverage(&fixture.config);
+                assert_eq!(totals["started_without_record"], 1);
+                assert_eq!(totals["started_without_model_terminal"], 1);
+                let report = provider_markdown_summary(&fixture.config, CHILD.0, CHILD.1)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(report.status, MarkdownResultStatus::Partial);
+                assert!(report.verified_artifact.is_none());
+                let artifact = verify_markdown_artifact(
+                    &fixture.config,
+                    CHILD.0,
+                    CHILD.1,
+                    &fixture.workspace,
+                    "README.md",
+                )
+                .unwrap();
+                assert_eq!(artifact.history_status, MarkdownResultStatus::Partial);
+                assert_eq!(
+                    artifact.artifact_status,
+                    MarkdownArtifactStatus::InsufficientEvidence
+                );
+                assert!(!artifact.verified);
+                // Make the parent bytes eligible again so drift cannot mask a released claim.
+                fs::write(fixture.workspace.join("README.md"), BROKEN).unwrap();
+                let parent = diagnose_failed_markdown(
+                    &fixture.config,
+                    ORIGINAL.0,
+                    ORIGINAL.1,
+                    &fixture.workspace,
+                    "README.md",
+                )
+                .unwrap();
+                assert_eq!(parent.repair_slot_occupied, Some(true));
+            } else if stage == "complete" {
                 assert_eq!(fixture.contents("README.md"), "fixed\n");
                 assert!(!child.iter().any(|e| e.event_type == VERIFICATION_TERMINAL));
                 assert!(
@@ -4971,7 +5058,9 @@ mod post_write_repair {
             // Rejected execution still projects the previous process's durable events.
             let state = StateStore::load(fixture.config.state_path()).unwrap();
             assert_eq!(state, StateStore::rebuild(&events).unwrap());
-            if stage != "complete" {
+            if stage == "after_write" {
+                assert_repair_budget(&fixture, TaskRunStatus::Running, 1);
+            } else if stage != "complete" {
                 assert_repair_task(&fixture, TaskRunStatus::Running);
             }
             assert_eq!(
@@ -5304,6 +5393,15 @@ mod post_write_repair {
     }
 
     fn assert_repair_task(fixture: &Fixture, status: TaskRunStatus) {
+        let tools = if status == TaskRunStatus::Running {
+            0
+        } else {
+            2
+        };
+        assert_repair_budget(fixture, status, tools);
+    }
+
+    fn assert_repair_budget(fixture: &Fixture, status: TaskRunStatus, tools: u32) {
         use steerbox::domain::{AttemptReason, AttemptStatus};
 
         let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
@@ -5394,7 +5492,7 @@ mod post_write_repair {
         budget.attempts_used = 1;
         budget.steps_used = starts.len() as u32;
         budget.model_calls_used = budget.steps_used;
-        budget.tool_calls_used = if closed { 2 } else { 0 };
+        budget.tool_calls_used = tools;
         budget.consecutive_verification_failures = u32::from(failed);
         assert_eq!(task.budget, budget);
         assert_eq!(
