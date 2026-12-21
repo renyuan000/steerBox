@@ -1,5 +1,13 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 默认安装复验
+
+在 `e3de490` 执行 `bash scripts/verify_local_install.sh --committed`，退出 0，
+`local_install=passed`。临时安装版通过初始化、合成凭据检查、中转 profile 导入与重复导入、
+预检及本地 HTTP 回环验证。OpenAI 兼容 Chat、Responses 和 Anthropic Messages 均覆盖
+Markdown 追加成功及断链失败不重试；凭据禁用时记录一次失败且工作区不变。
+未运行扩展授权配方；不代表真实中转验收或系统级安装。
+
 ## CLI 进度布局验收
 
 2026-12-21：合成只读循环的 [PTY 与管道证据](CLI_OUTPUT_FORMAT.md) 及定向回归 165 项通过。
