@@ -14,7 +14,9 @@ cargo test --locked --offline -j 2 --quiet --no-fail-fast --test empty_sum_repro
 覆盖发布后恢复字节、跨工作区、锁忙、审批历史缺损、硬链接与符号链接，以及
 测试回执内容写完但写入、文件同步或目录同步报错时的待确认保护。
 
-仅在单独批准后执行下列 Linux 原版端到端测试，本次未执行。安装版复验须显式设置
+下列 Linux 原版端到端测试仅在单独批准后执行。本次在 `d93ec29` 上一次通过，
+1 passed、0 failed、9 filtered out，耗时 12.98 秒。未重试，未调用模型，不计为安装态验收。
+安装版复验须显式设置
 `STEERBOX_TEST_INSTALLED_BIN` 为可信安装程序的绝对路径，否则只验证当前构建。
 
 ```bash
@@ -23,7 +25,8 @@ cargo test --locked --offline -j 2 --test empty_sum_reproduce_cli \
   -- --exact --ignored --test-threads=1
 ```
 
-预期：两笔审批分别消费一次，检查器退出 101，空输入探针退出 42，其余四项正常，
+实测：[端到端断言](../tests/empty_sum_reproduce/execution.rs)确认两笔审批分别消费一次，
+检查器退出 101，空输入探针退出 42，其余四项正常，
 测试命令退出 1 且有完整回执。回查退出 0、`defect_reproduced=true`、`status=incomplete`；
 重放、探针或意图错配均拒绝。未取得前述证据不得以非零退出、发布后对照或合成记录替代。
 
