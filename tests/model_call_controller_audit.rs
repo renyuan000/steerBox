@@ -4910,11 +4910,20 @@ mod resolved_action_interruption {
     use steerbox::domain::LoopStatus;
     use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
 
-    struct Interrupt(UserCommandInbox, CommandKind);
+    struct Interrupt {
+        inbox: UserCommandInbox,
+        kind: CommandKind,
+        pause_error: Option<&'static str>,
+    }
 
     impl ProgressSink for Interrupt {
         fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
             assert_ne!(event.subject, ProgressSubject::Tool);
+            if event.subject == ProgressSubject::Loop && event.status == ProgressStatus::Paused {
+                if let Some(message) = self.pause_error {
+                    return Err(std::io::Error::other(message));
+                }
+            }
             if event.subject == ProgressSubject::Action && event.status == ProgressStatus::Started {
                 let command = UserCommand::new(
                     "interrupt-action",
@@ -4923,18 +4932,18 @@ mod resolved_action_interruption {
                     "goal-model-audit",
                     "task-run-model-audit",
                     "loop-model-audit",
-                    self.1,
+                    self.kind,
                     "fixture-correlation",
                     json!({}),
                 )
                 .unwrap();
-                self.0.submit(command).unwrap();
+                self.inbox.submit(command).unwrap();
             }
             Ok(())
         }
     }
 
-    fn check(kind: CommandKind) {
+    fn check(kind: CommandKind, pause_error: Option<&'static str>) {
         let directory = TestDirectory::new();
         let workspace = tempfile::tempdir().unwrap();
         fs::write(workspace.path().join("README.md"), "fixture").unwrap();
@@ -4964,7 +4973,11 @@ mod resolved_action_interruption {
         )
         .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap())
         .with_command_inbox(inbox.clone())
-        .with_progress_sink(Interrupt(inbox, kind));
+        .with_progress_sink(Interrupt {
+            inbox,
+            kind,
+            pause_error,
+        });
         let registry = ToolRegistry::baseline().unwrap();
         let gate = PolicyGate::new();
         let runtime =
@@ -4981,7 +4994,14 @@ mod resolved_action_interruption {
             .unwrap_err();
         match kind {
             CommandKind::Pause => {
-                assert!(matches!(error, LoopControllerError::Paused), "{error:?}");
+                if let Some(expected) = pause_error {
+                    assert!(
+                        matches!(&error, LoopControllerError::ProgressReport(msg) if msg == expected),
+                        "{error:?}"
+                    );
+                } else {
+                    assert!(matches!(error, LoopControllerError::Paused), "{error:?}");
+                }
                 assert_eq!(controller.status(), LoopStatus::Paused);
             }
             CommandKind::Cancel => {
@@ -5010,12 +5030,17 @@ mod resolved_action_interruption {
 
     #[test]
     fn pause_before_first_tool() {
-        check(CommandKind::Pause);
+        check(CommandKind::Pause, None);
+    }
+
+    #[test]
+    fn pause_progress_failure_before_first_tool_preserves_error_and_zero_count() {
+        check(CommandKind::Pause, Some("synthetic loop pause failure"));
     }
 
     #[test]
     fn cancel_before_first_tool() {
-        check(CommandKind::Cancel);
+        check(CommandKind::Cancel, None);
     }
 
     #[test]

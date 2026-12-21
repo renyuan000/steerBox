@@ -1166,6 +1166,8 @@ mod markdown_source {
             assert_eq!(count("task_run_verification_failure_consumed"), 0);
             assert_eq!(count("task_run_model_settled"), 1);
             assert_eq!(count("task_run_audit_blocked"), 1);
+            assert_eq!(count("step_failed"), 1);
+            assert_eq!(count("step_completed"), 0);
             assert_eq!(count("loop_completed"), 0);
             assert!(!serde_json::to_string(&events)
                 .unwrap()

@@ -3886,7 +3886,9 @@ impl ReadOnlyLoopController {
             &format!("{step_id}:model_completed"),
             completed,
         )?;
-        self.finish_action_progress(Ok(()))?;
+        if let Err(error) = self.finish_action_progress(Ok(())) {
+            return Err(self.close_failed_action_report(&step, error));
+        }
         // Pure observation also carries advisory review responses; those have
         // their own handoff policy and must not generate a second notification.
         if tool_run && decision == ModelDecision::RequestHuman {
@@ -4216,17 +4218,7 @@ impl ReadOnlyLoopController {
                     }),
                     "tool_or_verification_result",
                 )?;
-                append_step_event(
-                    &mut self.event_log,
-                    &self.goal,
-                    &self.loop_run,
-                    &step,
-                    "step_failed",
-                    &format!("{step_id}:step_progress_failed"),
-                    json!({"summary": "action completion progress failed"}),
-                    self.task_run.current_attempt_id.clone(),
-                )?;
-                return Err(error);
+                return Err(self.close_failed_action_report(&step, error));
             }
             verification_passed = true;
         }
@@ -5645,11 +5637,9 @@ impl ReadOnlyLoopController {
         ) {
             Ok(output) => output,
             Err(error) => {
-                // A command drained by prepare_step_action stops before registration.
-                let interrupted = matches!(
-                    error,
-                    LoopControllerError::Paused | LoopControllerError::Terminal
-                );
+                // A pause or cancellation precedes registration even if its report fails.
+                let interrupted =
+                    matches!(self.status(), LoopStatus::Paused | LoopStatus::Cancelled);
                 return Err(ModelActionFailure {
                     error,
                     attempted_tool_calls: u32::from(!interrupted),
@@ -5692,10 +5682,8 @@ impl ReadOnlyLoopController {
         ) {
             Ok(output) => output,
             Err(error) => {
-                let interrupted = matches!(
-                    error,
-                    LoopControllerError::Paused | LoopControllerError::Terminal
-                );
+                let interrupted =
+                    matches!(self.status(), LoopStatus::Paused | LoopStatus::Cancelled);
                 return Err(ModelActionFailure {
                     error,
                     attempted_tool_calls: 1 + u32::from(!interrupted),
@@ -6383,6 +6371,29 @@ impl ReadOnlyLoopController {
             holder.action_started = true;
         }
         Ok(())
+    }
+
+    fn close_failed_action_report(
+        &mut self,
+        step: &LoopStep,
+        original_error: LoopControllerError,
+    ) -> LoopControllerError {
+        match append_step_event(
+            &mut self.event_log,
+            &self.goal,
+            &self.loop_run,
+            step,
+            "step_failed",
+            &format!("{}:step_progress_failed", step.step_id),
+            json!({"summary": "action completion progress failed"}),
+            self.task_run.current_attempt_id.clone(),
+        ) {
+            Ok(_) => original_error,
+            Err(close_error) => LoopControllerError::ObservationAndCloseFailed {
+                original_error: Box::new(original_error),
+                close_error: Box::new(close_error),
+            },
+        }
     }
 
     fn finish_failed_action(&mut self, original_error: LoopControllerError) -> LoopControllerError {
