@@ -494,11 +494,14 @@ fn assert_unapproved_route_is_blocked(request: RouteRequest) {
         } => assert_eq!(rejected_route_id, route_decision_id),
         other => panic!("expected ModelApprovalRequired, got {other:?}"),
     }
-    let human_index = events
+    let mut inquiries = events
         .iter()
-        .position(|event| event.event_type == "human_intervention_required")
-        .expect("approval requirement is audited");
+        .enumerate()
+        .filter(|(_, event)| event.event_type == "human_intervention_required");
+    let (human_index, inquiry) = inquiries.next().expect("approval requirement is audited");
+    assert!(inquiries.next().is_none(), "duplicate approval inquiry");
     assert!(route_index < human_index);
+    assert_eq!(inquiry.payload["route_decision_id"], route_decision_id);
     for forbidden in ["step_started", "model_call_started", "loop_completed"] {
         assert!(
             events.iter().all(|event| event.event_type != forbidden),
@@ -625,10 +628,12 @@ fn goal_high_risk_cannot_be_downgraded_by_low_route_request() {
             route_decision_id,
         }) if route_decision_id == route_id
     ));
-    assert!(events.iter().any(|event| {
-        event.event_type == "human_intervention_required"
-            && event.payload["route_decision_id"].as_str() == Some(route_id)
-    }));
+    let mut inquiries = events
+        .iter()
+        .filter(|event| event.event_type == "human_intervention_required");
+    let inquiry = inquiries.next().expect("approval requirement is audited");
+    assert!(inquiries.next().is_none(), "duplicate approval inquiry");
+    assert_eq!(inquiry.payload["route_decision_id"], route_id);
     for forbidden in ["step_started", "model_call_started", "loop_completed"] {
         assert!(events.iter().all(|event| event.event_type != forbidden));
     }
