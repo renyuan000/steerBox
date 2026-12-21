@@ -116,8 +116,8 @@ fn snapshot(root: &Path) -> Snapshot {
     entries
 }
 
-fn invoke(root: &Path, events: &Path, state: Option<&Path>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+fn invoke(binary: &Path, root: &Path, events: &Path, state: Option<&Path>) -> Output {
+    let mut command = Command::new(binary);
     command.args(["recovery", "inspect"]).arg(events);
     if let Some(state) = state {
         command.arg("--state").arg(state);
@@ -139,8 +139,19 @@ fn keys(value: &Value, expected: &[&str]) {
 }
 
 fn inspect(root: &Path, events: &Path, state: Option<&Path>, exit: i32) -> Value {
+    let binary = Path::new(env!("CARGO_BIN_EXE_steerbox"));
+    inspect_with_binary(binary, root, events, state, exit)
+}
+
+fn inspect_with_binary(
+    binary: &Path,
+    root: &Path,
+    events: &Path,
+    state: Option<&Path>,
+    exit: i32,
+) -> Value {
     let before = snapshot(root);
-    let output = invoke(root, events, state);
+    let output = invoke(binary, root, events, state);
     assert_eq!(
         output.status.code(),
         Some(exit),
@@ -734,7 +745,7 @@ impl Drop for ReadonlyCleanup {
 #[test]
 fn diagnostic_succeeds_with_real_readonly_files_and_unwritable_parent() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
-    let _cleanup = ReadonlyCleanup(root.path().join("readonly"));
+    let _cleanup = ReadonlyCleanup(root.path().join("data/readonly"));
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "recovery_readonly_probe", "--nocapture"])
@@ -756,6 +767,20 @@ fn recovery_readonly_probe() {
         return;
     };
     let root = PathBuf::from(root);
+    let mut binary = PathBuf::from(env!("CARGO_BIN_EXE_steerbox"));
+    if unsafe { libc::geteuid() } == 0 {
+        // The unprivileged probe may not traverse the build tree. Keep the
+        // executable outside the data snapshot and owned by the parent.
+        let bin = tempfile::tempdir_in(&root).unwrap();
+        let copy = bin.path().join("steerbox");
+        fs::copy(&binary, &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(bin.path(), fs::Permissions::from_mode(0o711)).unwrap();
+        binary = bin.keep().join("steerbox");
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let root = root.join("data");
+    fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
     let parent = root.join("readonly");
     fs::create_dir(&parent).unwrap();
@@ -794,6 +819,6 @@ fn recovery_readonly_probe() {
             .kind(),
         std::io::ErrorKind::PermissionDenied
     );
-    let report = inspect(&root, &events, Some(&state), 0);
+    let report = inspect_with_binary(&binary, &root, &events, Some(&state), 0);
     assert_eq!(report["state"]["status"], "matches");
 }
