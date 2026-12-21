@@ -3,7 +3,6 @@ use super::*;
 use crate::anthropic_adapter::{AnthropicHeaders, AnthropicTransportError};
 use crate::http_transport::HttpAnthropicTransport;
 use crate::provider_recovery::RecoveryGap;
-use crate::user_command_inbox::UserCommandInbox;
 use serde_json::json;
 use std::time::Instant;
 
@@ -22,7 +21,7 @@ impl ForegroundProviderRun {
         request: ProviderRunRequest,
         total_timeout_ms: u64,
     ) -> Result<ForegroundRecoveryProviderRun, ProviderRunError> {
-        if !(1..=120_000).contains(&total_timeout_ms) {
+        if !(1..=120_000).contains(&total_timeout_ms) || request.loop_run_id == "step-2" {
             return Err(ProviderRunError::InvalidRequest);
         }
         let encoded =
@@ -121,31 +120,10 @@ impl ForegroundRecoveryProviderRun {
         let deadline = Instant::now() + self.total_timeout;
         let Self { inner, config, .. } = self;
         let events = lock_run(events)?;
-        reject_reused_run_identity(&events, &model_calls, &inner.request)?;
-        let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
-        let tool_calls = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;
+        reject_reused_observation_identity(&events, &model_calls, &inner.request, true)?;
         let request = inner.request.clone();
-        let goal = GoalContract::new(
-            &request.goal_id,
-            &request.project_id,
-            &request.objective,
-            Vec::new(),
-            Vec::new(),
-            vec!["model_result_recorded".into()],
-        );
-        let mut controller = ReadOnlyLoopController::start_with_progress_sink(
-            events,
-            goal,
-            &request.loop_run_id,
-            &request.task_run_id,
-            LoopBudget::new(2, 0, 2, 2, 0, 1, 1, 1),
-            sink,
-        )?
-        .with_model_call_store(model_calls)
-        .with_command_inbox(inbox)
-        .with_tool_call_store(tool_calls);
+        let mut controller = inner.start_observation(events, model_calls, sink, true)?;
         let result = (|| {
-            configure_reported_token_budget(&mut controller, inner.reported_token_limit)?;
             let mut bound = inner;
             let mut gap = None;
             for index in 0..2 {
@@ -185,22 +163,8 @@ impl ForegroundRecoveryProviderRun {
                     )
                 };
                 match result {
-                    Ok(decision) => {
-                        return Ok(ProviderRunOutcome {
-                            decision,
-                            loop_status: controller.status(),
-                            reported_token_budget: controller
-                                .task_run()
-                                .reported_token_budget
-                                .clone(),
-                        })
-                    }
+                    Ok(decision) => return Ok(decision),
                     Err(error) => {
-                        if controller.status() == LoopStatus::Cancelled
-                            && matches!(error, LoopControllerError::Terminal)
-                        {
-                            return Err(ProviderRunError::Cancelled);
-                        }
                         let next_gap = match &error {
                             LoopControllerError::ModelAdapter(error) => {
                                 RecoveryGap::from_error(error)
@@ -209,6 +173,16 @@ impl ForegroundRecoveryProviderRun {
                         };
                         if index == 1 || next_gap.is_none() {
                             return Err(error.into());
+                        }
+                        if let Err(checkpoint) = controller.checkpoint_observation_retry() {
+                            if controller.observation_interrupted() {
+                                return Err(LoopControllerError::ObservationAndCloseFailed {
+                                    original_error: Box::new(error),
+                                    close_error: Box::new(checkpoint),
+                                }
+                                .into());
+                            }
+                            return Err(checkpoint.into());
                         }
                         // A strict reported-token ledger may block after unknown usage.
                         // Never reset it, substitute zero, or create a fresh controller.
@@ -246,10 +220,7 @@ impl ForegroundRecoveryProviderRun {
             }
             unreachable!("two attempts either return a result or an error")
         })();
-        if result.is_err() {
-            controller.close_failed_foreground_run()?;
-        }
-        result
+        ForegroundProviderRun::finish_observation(&mut controller, result)
     }
 }
 

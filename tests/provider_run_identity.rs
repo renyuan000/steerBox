@@ -101,15 +101,12 @@ impl Fixture {
         self.run_with_events(provider, markdown, loop_id, task_id, None)
     }
 
-    fn run_with_events(
+    fn inputs(
         &self,
         provider: &str,
-        markdown: bool,
         loop_id: &str,
         task_id: &str,
-        events: Option<EventLog>,
-    ) -> Result<ProviderRunOutcome, ProviderRunError> {
-        let root = self.directory.path();
+    ) -> (RuntimeConfig, ProviderRunRequest) {
         let config = RuntimeConfig::from_json_str(&json!({
             "schema_version":1,"project_ref":"identity-fixture","data_root":"/temp/steerbox/identity-fixture",
             "reported_token_limit":self.limit.get(),
@@ -125,6 +122,43 @@ impl Fixture {
             objective: "Review or edit synthetic Markdown".into(),
             observation: "synthetic observation".into(),
         };
+        (config, request)
+    }
+
+    fn run_recovering(
+        &self,
+        provider: &str,
+        loop_id: &str,
+        task_id: &str,
+    ) -> Result<ProviderRunOutcome, ProviderRunError> {
+        let (config, request) = self.inputs(provider, loop_id, task_id);
+        let prepared = ForegroundProviderRun::prepare_recovering(&config, request, 30_000)?;
+        let root = self.directory.path();
+        let events = EventLog::open(root.join("events.jsonl")).unwrap();
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let transport = CountingTransport {
+            workspace: root,
+            sends: &self.sends,
+            markdown: false,
+        };
+        let sink = StreamReporter::new(Vec::new());
+        if provider == "anthropic" {
+            prepared.run_anthropic_with_transport(&transport, events, calls, sink)
+        } else {
+            prepared.run_with_transport(&transport, events, calls, sink)
+        }
+    }
+
+    fn run_with_events(
+        &self,
+        provider: &str,
+        markdown: bool,
+        loop_id: &str,
+        task_id: &str,
+        events: Option<EventLog>,
+    ) -> Result<ProviderRunOutcome, ProviderRunError> {
+        let root = self.directory.path();
+        let (config, request) = self.inputs(provider, loop_id, task_id);
         let events = events.unwrap_or_else(|| EventLog::open(root.join("events.jsonl")).unwrap());
         let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
         let transport = CountingTransport {
@@ -273,6 +307,46 @@ fn existing_loop_or_task_references_reject_all_four_runners_without_mutation() {
                 assert_eq!(fixture.snapshot(), snapshot);
             }
         }
+    }
+}
+
+#[test]
+fn recover_once_rejects_another_tasks_second_call_id_before_start_or_send() {
+    for provider in ["openai-compatible", "anthropic"] {
+        for failure in [false, true] {
+            let fixture = Fixture::new();
+            seed_audit(&fixture, failure, "call-loop-1-step-2", "different-task");
+            let before = fixture.snapshot();
+            let result = fixture.run_recovering(provider, "loop-1", "task-1");
+            assert!(
+                matches!(result, Err(ProviderRunError::DuplicateRunIdentity)),
+                "{provider}, failure={failure}: {result:?}"
+            );
+            assert_eq!(fixture.sends.get(), 0);
+            assert_eq!(fixture.snapshot(), before);
+
+            // A single observation never claims the second call ID.
+            fixture.run(provider, false, "loop-1", "task-1").unwrap();
+            assert_eq!(fixture.sends.get(), 1);
+        }
+    }
+}
+
+#[test]
+fn only_recover_once_rejects_step_two_as_loop_id_before_start_or_send() {
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let before = fixture.snapshot();
+        let result = fixture.run_recovering(provider, "step-2", "task-1");
+        assert!(
+            matches!(result, Err(ProviderRunError::InvalidRequest)),
+            "{provider}: {result:?}"
+        );
+        assert_eq!(fixture.sends.get(), 0);
+        assert_eq!(fixture.snapshot(), before);
+
+        fixture.run(provider, false, "step-2", "task-1").unwrap();
+        assert_eq!(fixture.sends.get(), 1);
     }
 }
 

@@ -193,6 +193,32 @@ fn all_protocols_default_to_fail_closed_credentials_without_recovery() {
 }
 
 #[test]
+fn preflight_rejects_only_the_step_ids_reserved_by_the_selected_observation() {
+    let fixture = Fixture::new(PROTOCOLS[0]);
+    for (id, retry, allowed) in [
+        ("step-1", false, false),
+        ("step-1", true, false),
+        ("step-2", false, true),
+        ("step-2", true, false),
+        ("step-3", true, true),
+    ] {
+        let mut args = fixture.args("preflight-provider");
+        args[5] = id.into();
+        if retry {
+            args.extend([
+                "--recover-once".into(),
+                "--total-timeout-ms".into(),
+                "1000".into(),
+            ]);
+        }
+        let output = invoke(&args);
+        assert_eq!(output.status.success(), allowed, "{id} retry={retry}");
+        assert!(!fixture.config.events_path().parent().unwrap().exists());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("Synthetic observation"));
+    }
+}
+
+#[test]
 fn invalid_model_preflight_does_not_create_runtime_files_or_echo_observation() {
     let fixture = Fixture::new(PROTOCOLS[0]);
     let mut args = fixture.args("preflight-provider");

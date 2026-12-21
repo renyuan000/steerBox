@@ -232,6 +232,14 @@ impl ModelCallStore {
         task_run_id: &str,
         model_call_id: &str,
     ) -> Result<bool, ModelCallStoreError> {
+        self.contains_run_or_calls(task_run_id, &[model_call_id])
+    }
+
+    pub(crate) fn contains_run_or_calls(
+        &self,
+        task_run_id: &str,
+        model_call_ids: &[&str],
+    ) -> Result<bool, ModelCallStoreError> {
         // Per-file read locks are not an atomic claim across the run history set.
         let mut found = false;
         for failure in [false, true] {
@@ -264,7 +272,8 @@ impl ModelCallStore {
                     record.validate().map_err(invalid_contract)?;
                     (record.task_run_id, record.model_call_id)
                 };
-                found |= record_task == task_run_id || record_call == model_call_id;
+                found |=
+                    record_task == task_run_id || model_call_ids.contains(&record_call.as_str());
             }
         }
         Ok(found)

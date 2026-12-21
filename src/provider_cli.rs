@@ -480,6 +480,7 @@ mod tests {
     struct Transport {
         replies: Rc<RefCell<VecDeque<Result<TransportResponse, TransportError>>>>,
         sends: Rc<Cell<usize>>,
+        on_first_send: Option<Rc<dyn Fn()>>,
     }
 
     impl Transport {
@@ -489,6 +490,7 @@ mod tests {
                 Self {
                     replies: Rc::new(RefCell::new(replies.into())),
                     sends: sends.clone(),
+                    on_first_send: None,
                 },
                 sends,
             )
@@ -507,6 +509,11 @@ mod tests {
             assert!(!streaming);
             assert!(!body.contains("secret-ref:synthetic"));
             self.sends.set(self.sends.get() + 1);
+            if self.sends.get() == 1 {
+                if let Some(callback) = &self.on_first_send {
+                    callback();
+                }
+            }
             self.replies
                 .borrow_mut()
                 .pop_front()
@@ -563,6 +570,10 @@ mod tests {
     fn answer(protocol: &str, decision: &str) -> Result<TransportResponse, TransportError> {
         let text =
             serde_json::json!({"decision":decision,"summary":"Synthetic result"}).to_string();
+        wire_answer(protocol, &text)
+    }
+
+    fn wire_answer(protocol: &str, text: &str) -> Result<TransportResponse, TransportError> {
         let wire = match protocol {
             "anthropic-messages" => {
                 serde_json::json!({"id":"r","type":"message","role":"assistant",
@@ -581,6 +592,269 @@ mod tests {
             }
         };
         Ok(TransportResponse::body(200, wire.to_string()))
+    }
+
+    mod recover_once {
+        use super::*;
+        use steerbox::domain::{
+            AttemptReason, AttemptStatus, LoopBudget, LoopStatus, TaskRunStatus,
+        };
+        use steerbox::reported_token_budget::ReportedTokenBudgetError;
+        use steerbox::user_command_inbox::{
+            CommandKind, CommandStatus, UserCommand, UserCommandInbox,
+        };
+
+        fn metered(protocol: &'static str) -> Fixture {
+            let mut fixture = Fixture::new(protocol);
+            fixture.config.reported_token_limit = Some(10);
+            fixture
+                .config
+                .write_json(fixture.config.config_path())
+                .unwrap();
+            fixture
+        }
+
+        fn reopen(fixture: &Fixture, status: LoopStatus, calls: usize) -> StateStore {
+            let events = fixture.events();
+            let state = StateStore::load(fixture.config.state_path()).unwrap();
+            assert_eq!(state, StateStore::rebuild(&events).unwrap());
+            assert_eq!(state.loop_run("loop").unwrap().status, status);
+            let task = state.task_run("task").unwrap();
+            let (task_status, attempt_status) = match status {
+                LoopStatus::Completed => (TaskRunStatus::Succeeded, AttemptStatus::Succeeded),
+                LoopStatus::Running => (TaskRunStatus::Running, AttemptStatus::Running),
+                LoopStatus::Failed => (TaskRunStatus::Failed, AttemptStatus::Failed),
+                LoopStatus::Cancelled => (TaskRunStatus::Cancelled, AttemptStatus::Cancelled),
+                LoopStatus::Paused => unreachable!(),
+            };
+            assert_eq!(task.status, task_status);
+            assert_eq!(task.finished_at.is_some(), attempt_status.is_terminal());
+            let mut budget = LoopBudget::new(2, 0, 2, 2, 0, 1, 1, 1);
+            budget.attempts_used = calls.max(1) as u32;
+            budget.steps_used = calls as u32;
+            budget.model_calls_used = calls as u32;
+            assert_eq!(task.budget, budget);
+            assert_eq!(task.attempts.len(), calls.max(1));
+            let current = task.attempts.last().unwrap();
+            assert_eq!(current.status, attempt_status);
+            assert_eq!(current.finished_at.is_some(), attempt_status.is_terminal());
+            assert_eq!(task.current_attempt_id.as_ref(), Some(&current.attempt_id));
+            let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
+            assert_eq!(count("task_run_started"), 1);
+            assert_eq!(count("attempt_started"), task.attempts.len());
+            assert_eq!(count("model_recovery_planned"), usize::from(calls == 2));
+            assert_eq!(count("task_run_model_step_consumed"), calls);
+            assert_eq!(count("model_call_started"), calls);
+            assert_eq!(count("task_run_model_settled"), calls);
+            assert_eq!(
+                count("loop_completed"),
+                usize::from(status == LoopStatus::Completed)
+            );
+            assert_eq!(
+                count("loop_failed"),
+                usize::from(status == LoopStatus::Failed)
+            );
+            assert_eq!(
+                count("loop_cancelled"),
+                usize::from(status == LoopStatus::Cancelled)
+            );
+
+            let tokens = task.reported_token_budget().unwrap();
+            assert_eq!(tokens.limit(), 10);
+            assert_eq!(tokens.records().len(), calls);
+            let settlements = events
+                .iter()
+                .filter(|e| e.event_type == "task_run_model_settled");
+            for (i, (event, usage)) in settlements.zip(tokens.records()).enumerate() {
+                assert_eq!(
+                    event.attempt_id.as_ref(),
+                    Some(&task.attempts[i].attempt_id)
+                );
+                assert_eq!(event.payload, serde_json::to_value(usage).unwrap());
+            }
+            state
+        }
+
+        #[test]
+        fn first_response_reopens_completed_or_still_running_without_retry() {
+            for protocol in PROTOCOLS {
+                for (decision, status) in [
+                    ("complete_loop", LoopStatus::Completed),
+                    ("request_human", LoopStatus::Running),
+                    ("continue_observation", LoopStatus::Running),
+                ] {
+                    let fixture = metered(protocol);
+                    let (transport, sends) = Transport::new(vec![answer(protocol, decision)]);
+                    let output = fixture.execute(true, transport).unwrap();
+                    assert!(output.ends_with(&format!("loop_status={status:?}")));
+                    assert_eq!(sends.get(), 1);
+                    assert!(fixture.calls().read_failures().unwrap().is_empty());
+                    let records = fixture.calls().read_all().unwrap();
+                    assert_eq!(records.len(), 1);
+                    let state = reopen(&fixture, status, 1);
+                    let task = state.task_run("task").unwrap();
+                    let tokens = task.reported_token_budget().unwrap();
+                    assert_eq!(tokens.known_total_tokens(), 5);
+                    assert_eq!(tokens.blocked(), None);
+                    assert_eq!(
+                        tokens.records()[0].model_call_id(),
+                        records[0].model_call_id
+                    );
+                    assert_eq!(task.attempts[0].evidence_refs.len(), 3);
+                }
+            }
+        }
+
+        #[test]
+        fn schema_repair_reopens_both_attempts_and_settles_each_call_once() {
+            for protocol in PROTOCOLS {
+                let fixture = metered(protocol);
+                // The protocol response is complete and metered; only the decision is invalid.
+                let (transport, sends) = Transport::new(vec![
+                    wire_answer(protocol, "not-json"),
+                    answer(protocol, "complete_loop"),
+                ]);
+                let output = fixture.execute(true, transport).unwrap();
+                assert_eq!(output, "decision=CompleteLoop loop_status=Completed");
+                assert_eq!(sends.get(), 2);
+                let failures = fixture.calls().read_failures().unwrap();
+                let successes = fixture.calls().read_all().unwrap();
+                assert_eq!((failures.len(), successes.len()), (1, 1));
+                assert_ne!(failures[0].model_call_id, successes[0].model_call_id);
+
+                let state = reopen(&fixture, LoopStatus::Completed, 2);
+                let task = state.task_run("task").unwrap();
+                let parent = &task.attempts[0];
+                let child = &task.attempts[1];
+                assert_eq!(parent.reason, AttemptReason::Initial);
+                assert_eq!(parent.status, AttemptStatus::Failed);
+                assert_eq!(child.reason, AttemptReason::Retry);
+                assert_eq!(child.parent_attempt_id.as_ref(), Some(&parent.attempt_id));
+                let events = fixture.events();
+                let start = events
+                    .iter()
+                    .position(|e| {
+                        e.event_type == "attempt_started"
+                            && e.attempt_id.as_ref() == Some(&child.attempt_id)
+                    })
+                    .unwrap();
+                let prefix = StateStore::rebuild(&events[..start]).unwrap();
+                let prior = prefix.task_run("task").unwrap();
+                assert_eq!(prior.status, TaskRunStatus::Running);
+                assert_eq!(prior.attempts.as_slice(), std::slice::from_ref(parent));
+                assert_eq!(prior.budget.attempts_used, 1);
+                assert_eq!(prior.budget.model_calls_used, 1);
+                let tokens = task.reported_token_budget().unwrap();
+                assert_eq!(
+                    prior.reported_token_budget().unwrap().records(),
+                    &tokens.records()[..1]
+                );
+                assert_eq!(
+                    tokens.records()[0].model_call_id(),
+                    failures[0].model_call_id
+                );
+                assert_eq!(
+                    tokens.records()[1].model_call_id(),
+                    successes[0].model_call_id
+                );
+                assert_eq!(tokens.known_input_tokens(), 6);
+                assert_eq!(tokens.known_output_tokens(), 4);
+                assert_eq!(tokens.known_total_tokens(), 10);
+                assert_eq!(
+                    tokens.check_send("third"),
+                    Err(ReportedTokenBudgetError::Exhausted)
+                );
+            }
+        }
+
+        #[test]
+        fn unknown_usage_reopens_failed_and_prevents_a_second_call() {
+            for protocol in PROTOCOLS {
+                let fixture = metered(protocol);
+                let (transport, sends) = Transport::new(vec![Err(TransportError::Timeout)]);
+                let error = fixture.execute(true, transport).unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<ProviderRunError>(),
+                    Some(ProviderRunError::Controller(
+                        LoopControllerError::ReportedTokenBudget(
+                            ReportedTokenBudgetError::UnknownUsage
+                        )
+                    ))
+                ));
+                assert_eq!(sends.get(), 1);
+                let failures = fixture.calls().read_failures().unwrap();
+                assert_eq!(failures.len(), 1);
+                assert_eq!(failures[0].failure_class, "timeout");
+                assert!(fixture.calls().read_all().unwrap().is_empty());
+                let state = reopen(&fixture, LoopStatus::Failed, 1);
+                let tokens = state
+                    .task_run("task")
+                    .unwrap()
+                    .reported_token_budget()
+                    .unwrap();
+                let record = &tokens.records()[0];
+                assert_eq!(record.model_call_id(), failures[0].model_call_id);
+                assert_eq!(
+                    (record.input_tokens(), record.output_tokens()),
+                    (None, None)
+                );
+                assert_eq!(
+                    tokens.blocked(),
+                    Some(ReportedTokenBudgetError::UnknownUsage)
+                );
+            }
+        }
+
+        #[test]
+        fn cancellation_before_dispatch_or_repair_reopens_only_spent_usage() {
+            for protocol in PROTOCOLS {
+                for during_call in [false, true] {
+                    let fixture = metered(protocol);
+                    let inbox = UserCommandInbox::open(fixture.config.commands_path());
+                    let cancel = move || {
+                        let command = UserCommand::new(
+                            "cancel",
+                            "fixture-user",
+                            "project",
+                            "goal",
+                            "task",
+                            "loop",
+                            CommandKind::Cancel,
+                            "cancel",
+                            serde_json::json!({}),
+                        )
+                        .unwrap();
+                        inbox.submit(command).unwrap();
+                    };
+                    let (mut transport, sends) =
+                        Transport::new(vec![wire_answer(protocol, "not-json")]);
+                    if during_call {
+                        transport.on_first_send = Some(Rc::new(cancel));
+                    } else {
+                        cancel();
+                    }
+                    let error = fixture.execute(true, transport).unwrap_err();
+                    assert!(matches!(
+                        error.downcast_ref::<ProviderRunError>(),
+                        Some(ProviderRunError::Cancelled)
+                    ));
+                    let expected = usize::from(during_call);
+                    assert_eq!(sends.get(), expected);
+                    let inbox = UserCommandInbox::open(fixture.config.commands_path());
+                    assert_eq!(
+                        inbox.latest("cancel").unwrap().status,
+                        CommandStatus::Applied
+                    );
+                    assert!(fixture.calls().read_all().unwrap().is_empty());
+                    assert_eq!(fixture.calls().read_failures().unwrap().len(), expected);
+                    let state = reopen(&fixture, LoopStatus::Cancelled, expected);
+                    let task = state.task_run("task").unwrap();
+                    let tokens = task.reported_token_budget().unwrap();
+                    assert_eq!(tokens.known_total_tokens(), if during_call { 5 } else { 0 });
+                    assert_eq!(tokens.blocked(), None);
+                }
+            }
+        }
     }
 
     #[test]

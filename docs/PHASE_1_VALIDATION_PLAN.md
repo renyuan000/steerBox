@@ -1,5 +1,24 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 显式一次恢复的任务历史
+
+以下 16 个目标单线程 856 项通过，无失败、无忽略。与先前不同范围的专项不累加。
+
+```bash
+cargo test --locked --offline -j 2 --quiet --no-fail-fast --lib --bin steerbox \
+  --test provider_observation_cli --test provider_response_recovery --test provider_run_identity \
+  --test provider_foreground_runner --test provider_interruption --test provider_inflight_cancel \
+  --test provider_fallback_run --test provider_markdown_runner --test model_call_store \
+  --test model_call_store_paths --test task_run_state --test recovery_input \
+  --test model_call_controller_audit --test readonly_provider_loop -- --test-threads=1
+```
+
+三协议合成请求覆盖首次成功、失败转成功、双失败、未完成决策、暂停/取消和未知用量。
+检查子尝试的父链、独立路由与提示包、两笔结算及 CLI 重开投影。第二笔调用 ID
+冲突时无发送、无启动历史。用序号溢出模拟事件落盘后返回错误，分别中断在父结算、
+父证据、父结束、子启动，逐个检查可重放的前缀和实际发送次数。不是断电实测、
+自动续跑或付费模型验收。
+
 ## 2026-12-21 单次 Provider 观察与重放
 
 以下 16 个目标单线程 921 项通过，无失败、无忽略；与历史专项重叠，不累加。

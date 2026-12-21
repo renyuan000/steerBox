@@ -1,16 +1,22 @@
 use serde_json::json;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
-use steerbox::domain::LoopStatus;
+use steerbox::domain::{
+    AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, LoopStatus, TaskRun, TaskRunStatus,
+};
 use steerbox::event_log::EventLog;
+use steerbox::loop_controller::LoopControllerError;
 use steerbox::model_adapter::ModelDecision;
 use steerbox::model_call_store::ModelCallStore;
 use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
 use steerbox::provider_runner::{ForegroundProviderRun, ProviderRunRequest};
+use steerbox::reported_token_budget::ReportedTokenBudgetError;
 use steerbox::runtime_config::RuntimeConfig;
+use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::StreamReporter;
+use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
 
 struct Reply(String);
 
@@ -172,11 +178,209 @@ fn answer(decision: &str) -> Result<TransportResponse, TransportError> {
     ))
 }
 
+fn replay_recovery(
+    events: &[EventEnvelope],
+    status: LoopStatus,
+    sends: usize,
+    limit: Option<u64>,
+) -> TaskRun {
+    let mut ids = HashSet::new();
+    for event in events {
+        assert!(ids.insert(&event.event_id), "duplicate {}", event.event_id);
+    }
+    let kinds: Vec<_> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        kinds[..3],
+        ["task_run_started", "attempt_started", "loop_started"]
+    );
+    let count = |name: &str| kinds.iter().filter(|&&k| k == name).count();
+    assert_eq!(count("task_run_model_step_consumed"), sends);
+    assert_eq!(count("model_call_started"), sends);
+    let settlements = if limit.is_some() { sends } else { 0 };
+    assert_eq!(count("task_run_model_settled"), settlements);
+    let state = StateStore::rebuild(events).unwrap();
+    assert_eq!(state.loop_run("loop").unwrap().status, status);
+    assert_eq!(state.task_runs().count(), 1);
+    let run = state.task_run("task").unwrap();
+    let mut expected = LoopBudget::new(2, 0, 2, 2, 0, 1, 1, 1);
+    expected.steps_used = u32::try_from(sends).unwrap();
+    expected.model_calls_used = expected.steps_used;
+    expected.attempts_used = expected.steps_used.max(1);
+    assert_eq!(run.budget, expected);
+    assert_eq!(run.attempts.len(), sends.max(1));
+    assert_eq!(run.reported_token_budget().map(|b| b.limit()), limit);
+    if let Some(tokens) = run.reported_token_budget() {
+        assert_eq!(tokens.records().len(), sends);
+    }
+    let current = run.attempts.last().unwrap();
+    assert_eq!(run.current_attempt_id.as_ref(), Some(&current.attempt_id));
+    let (task, attempt, terminal) = match status {
+        LoopStatus::Completed => (
+            TaskRunStatus::Succeeded,
+            AttemptStatus::Succeeded,
+            Some("task_run_succeeded"),
+        ),
+        LoopStatus::Failed => (
+            TaskRunStatus::Failed,
+            AttemptStatus::Failed,
+            Some("task_run_failed"),
+        ),
+        LoopStatus::Cancelled => (
+            TaskRunStatus::Cancelled,
+            AttemptStatus::Cancelled,
+            Some("task_run_cancelled"),
+        ),
+        LoopStatus::Paused | LoopStatus::Running => {
+            (TaskRunStatus::Running, AttemptStatus::Running, None)
+        }
+    };
+    assert_eq!(run.status, task);
+    assert_eq!(current.status, attempt);
+    assert_eq!(
+        count("task_run_succeeded") + count("task_run_failed") + count("task_run_cancelled"),
+        usize::from(terminal.is_some())
+    );
+    if let Some(kind) = terminal {
+        assert_eq!(kinds[kinds.len() - 2..], ["attempt_finished", kind]);
+        assert_eq!(run.evidence_refs, current.evidence_refs);
+    } else {
+        assert!(run.finished_at.is_none());
+        assert!(current.finished_at.is_none());
+    }
+    for event in events.iter().filter(|e| {
+        matches!(
+            e.event_type.as_str(),
+            "model_call_failed" | "model_call_completed" | "loop_failed"
+        )
+    }) {
+        let owner = run.attempt(event.attempt_id.as_deref().unwrap()).unwrap();
+        assert!(owner.evidence_refs.contains(&event.event_id));
+    }
+    run.clone()
+}
+
+fn assert_retry_history(
+    events: &[EventEnvelope],
+    calls: &ModelCallStore,
+    status: LoopStatus,
+    limit: Option<u64>,
+) -> TaskRun {
+    let run = replay_recovery(events, status, 2, limit);
+    let parent = &run.attempts[0];
+    let child = &run.attempts[1];
+    assert_eq!(parent.reason, AttemptReason::Initial);
+    assert_eq!(parent.status, AttemptStatus::Failed);
+    assert_eq!(parent.verification_status, "provider_recovery");
+    assert_eq!(child.reason, AttemptReason::Retry);
+    assert_eq!(child.parent_attempt_id.as_ref(), Some(&parent.attempt_id));
+    assert_ne!(parent.route_decision_id, child.route_decision_id);
+    assert_ne!(
+        parent.resolved_prompt_pack_id,
+        child.resolved_prompt_pack_id
+    );
+
+    let first_finish = events
+        .iter()
+        .position(|e| e.event_type == "attempt_finished")
+        .unwrap();
+    let prefix = StateStore::rebuild(&events[..=first_finish]).unwrap();
+    let pending = prefix.task_run("task").unwrap();
+    assert_eq!(pending.status, TaskRunStatus::Running);
+    assert_eq!(pending.attempts.as_slice(), std::slice::from_ref(parent));
+    assert_eq!(pending.budget.steps_used, 1);
+    assert_eq!(pending.budget.model_calls_used, 1);
+    assert_eq!(pending.budget.attempts_used, 1);
+    assert_eq!(
+        pending.reported_token_budget().map(|b| b.records().len()),
+        limit.map(|_| 1)
+    );
+
+    let failures = calls.read_failures().unwrap();
+    let successes = calls.read_all().unwrap();
+    let first = &failures[0];
+    let second = match (failures.as_slice(), successes.as_slice()) {
+        ([_], [r]) => (
+            &r.model_call_id,
+            &r.route_decision_id,
+            &r.resolved_prompt_pack_id,
+        ),
+        ([_, r], []) => (
+            &r.model_call_id,
+            &r.route_decision_id,
+            &r.resolved_prompt_pack_id,
+        ),
+        _ => panic!("expected one failure followed by exactly one retry"),
+    };
+    let records = [
+        (
+            &first.model_call_id,
+            &first.route_decision_id,
+            &first.resolved_prompt_pack_id,
+        ),
+        second,
+    ];
+    assert_ne!(records[0].0, records[1].0);
+    for (i, (id, route, pack)) in records.into_iter().enumerate() {
+        let attempt = &run.attempts[i];
+        assert_eq!(attempt.route_decision_id.as_ref(), Some(route));
+        assert_eq!(attempt.resolved_prompt_pack_id.as_ref(), Some(pack));
+        let mut expected = vec![
+            "attempt_started",
+            "task_run_model_step_consumed",
+            "step_started",
+            "model_call_started",
+        ];
+        let result = if i < failures.len() {
+            "model_call_failed"
+        } else {
+            "model_call_completed"
+        };
+        expected.push(result);
+        if let Some(tokens) = run.reported_token_budget() {
+            expected.push("task_run_model_settled");
+            assert_eq!(tokens.records()[i].model_call_id(), id.as_str());
+        }
+        expected.push("attempt_finished");
+        let mut actual = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            if event.attempt_id.as_ref() != Some(&attempt.attempt_id) {
+                continue;
+            }
+            let kind = event.event_type.as_str();
+            if expected.contains(&kind) {
+                assert_eq!(index > first_finish, i == 1);
+                actual.push(kind);
+            }
+            if matches!(kind, "attempt_started" | "model_call_started") {
+                assert_eq!(event.payload["route_decision_id"], route.as_str());
+                assert_eq!(event.payload["resolved_prompt_pack_id"], pack.as_str());
+            }
+            if matches!(
+                kind,
+                "task_run_model_step_consumed" | "model_call_started" | "task_run_model_settled"
+            ) || kind == result
+            {
+                assert_eq!(event.payload["model_call_id"], id.as_str());
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+    run
+}
+
 #[test]
 fn queued_cancel_prevents_observation_recovery_send() {
+    assert_queued_command(CommandKind::Cancel, "cancel", LoopStatus::Cancelled);
+}
+
+#[test]
+fn queued_pause_prevents_observation_recovery_send() {
+    assert_queued_command(CommandKind::Pause, "pause", LoopStatus::Paused);
+}
+
+fn assert_queued_command(kind: CommandKind, id: &'static str, expected: LoopStatus) {
     use steerbox::execution_query::ExecutionQuery;
     use steerbox::provider_runner::ProviderRunError;
-    use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
 
     for protocol in [
         "openai-compatible-chat",
@@ -184,25 +388,28 @@ fn queued_cancel_prevents_observation_recovery_send() {
         "anthropic-messages",
     ] {
         for (recover, prestart) in [(false, true), (true, true), (true, false)] {
+            if !recover && kind == CommandKind::Pause {
+                continue;
+            }
             let dir = tempfile::tempdir().unwrap();
             let events = dir.path().join("events.jsonl");
             let inbox = UserCommandInbox::open(dir.path().join("commands.jsonl"));
             let submit = {
                 let inbox = inbox.clone();
                 move || {
-                    let cancel = UserCommand::new(
-                        "cancel",
+                    let command = UserCommand::new(
+                        id,
                         "fixture-user",
                         "project",
                         "goal",
                         "task",
                         "loop",
-                        CommandKind::Cancel,
-                        "cancel",
+                        kind,
+                        id,
                         json!({}),
                     )
                     .unwrap();
-                    inbox.submit(cancel).unwrap();
+                    inbox.submit(command).unwrap();
                 }
             };
             let mut transport = sequence(vec![Ok(TransportResponse::body(503, ""))]);
@@ -232,21 +439,43 @@ fn queued_cancel_prevents_observation_recovery_send() {
                     prepared.run_with_transport(transport.clone(), log, calls, sink)
                 }
             };
-            assert!(matches!(result, Err(ProviderRunError::Cancelled)));
+            match kind {
+                CommandKind::Cancel => assert!(matches!(result, Err(ProviderRunError::Cancelled))),
+                CommandKind::Pause => assert!(matches!(
+                    result,
+                    Err(ProviderRunError::Controller(LoopControllerError::Paused))
+                )),
+                _ => unreachable!(),
+            }
             assert_eq!(transport.requests.borrow().len(), usize::from(!prestart));
-            assert_eq!(
-                inbox.latest("cancel").unwrap().status,
-                CommandStatus::Applied
-            );
+            assert_eq!(inbox.latest(id).unwrap().status, CommandStatus::Applied);
             let events = EventLog::open(&events).unwrap();
             let query = ExecutionQuery::from_event_log(&events).unwrap();
-            assert_eq!(query.record("loop").unwrap().status, LoopStatus::Cancelled);
-            assert!(!events.read_all().unwrap().iter().any(|event| {
+            assert_eq!(query.record("loop").unwrap().status, expected);
+            let history = events.read_all().unwrap();
+            assert!(!history.iter().any(|event| {
                 matches!(
                     event.event_type.as_str(),
-                    "model_recovery_planned" | "loop_failed"
+                    "model_recovery_planned" | "loop_failed" | "loop_completed"
                 )
             }));
+            if recover {
+                let sends = usize::from(!prestart);
+                replay_recovery(&history, expected, sends, None);
+                assert_eq!(
+                    history
+                        .iter()
+                        .filter(|e| e.event_type == "model_call_failed")
+                        .count(),
+                    sends
+                );
+                let applied: Vec<_> = history
+                    .iter()
+                    .filter(|e| e.event_type == "user_command_applied")
+                    .collect();
+                assert_eq!(applied.len(), 1);
+                assert_eq!(applied[0].payload["command_id"], id);
+            }
         }
     }
 }
@@ -301,6 +530,9 @@ fn transient_observation_recovers_with_separate_audited_calls_and_child_attempt(
     assert_eq!(repair.payload["attempt_no"], 2);
     assert_eq!(recovered.attempt_id, repair.attempt_id);
     assert_eq!(completed.attempt_id, repair.attempt_id);
+    let run = assert_retry_history(&events, &calls, LoopStatus::Completed, None);
+    assert_eq!(run.verification_status, "not_run");
+    assert_eq!(repair.attempt_id, run.current_attempt_id);
 }
 
 #[test]
@@ -356,11 +588,18 @@ fn repeated_outage_stops_after_two_calls_without_false_completion() {
     );
     assert_eq!(transport.requests.borrow().len(), 2);
     assert_eq!(calls.read_failures().unwrap().len(), 2);
+    assert!(calls.read_all().unwrap().is_empty());
     let events = EventLog::open(events_path).unwrap().read_all().unwrap();
     assert!(events.iter().any(|event| event.event_type == "loop_failed"));
     assert!(!events
         .iter()
         .any(|event| event.event_type == "loop_completed"));
+    let run = assert_retry_history(&events, &calls, LoopStatus::Failed, None);
+    assert_eq!(run.verification_status, "model_step_failed");
+    assert!(run.attempts[0]
+        .evidence_refs
+        .iter()
+        .all(|id| !run.attempts[1].evidence_refs.contains(id)));
 }
 
 #[test]
@@ -384,6 +623,15 @@ fn valid_stop_decisions_never_trigger_recovery_or_get_rewritten() {
         assert_eq!(transport.requests.borrow().len(), 1);
         assert_eq!(outcome.loop_status, expected_status);
         assert_eq!(serde_json::to_value(outcome.decision).unwrap(), decision);
+        let events = EventLog::open(dir.path().join("events.jsonl"))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let run = replay_recovery(&events, expected_status, 1, None);
+        assert_eq!(run.verification_status, "not_run");
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "model_recovery_planned"));
     }
 }
 
@@ -468,9 +716,19 @@ fn definitive_transport_failures_never_authorize_a_second_request() {
 
 #[test]
 fn strict_usage_budget_stops_recovery_without_resetting_known_or_unknown_costs() {
-    for (limit, reply, expected_sends) in [
-        (0, Err(TransportError::Timeout), 0),
-        (100, Err(TransportError::Timeout), 1),
+    for (limit, reply, expected_sends, stop) in [
+        (
+            0,
+            Err(TransportError::Timeout),
+            0,
+            ReportedTokenBudgetError::Exhausted,
+        ),
+        (
+            100,
+            Err(TransportError::Timeout),
+            1,
+            ReportedTokenBudgetError::UnknownUsage,
+        ),
         (
             5,
             Ok(TransportResponse::body(
@@ -478,6 +736,7 @@ fn strict_usage_budget_stops_recovery_without_resetting_known_or_unknown_costs()
                 chat(Some("stop"), "broken decision"),
             )),
             1,
+            ReportedTokenBudgetError::Exhausted,
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -504,6 +763,21 @@ fn strict_usage_budget_stops_recovery_without_resetting_known_or_unknown_costs()
         assert!(!events
             .iter()
             .any(|e| e.event_type == "model_recovery_planned" || e.event_type == "loop_completed"));
+        let run = replay_recovery(&events, LoopStatus::Failed, expected_sends, Some(limit));
+        let budget = run.reported_token_budget().unwrap();
+        let unknown = stop == ReportedTokenBudgetError::UnknownUsage;
+        assert_eq!(
+            budget.blocked(),
+            unknown.then_some(ReportedTokenBudgetError::UnknownUsage)
+        );
+        assert_eq!(budget.check_send("another-call"), Err(stop));
+        if expected_sends == 1 {
+            let usage = &budget.records()[0];
+            let failures = calls.read_failures().unwrap();
+            assert_eq!(usage.model_call_id(), failures[0].model_call_id);
+            assert_eq!(usage.input_tokens(), (!unknown).then_some(3));
+            assert_eq!(usage.output_tokens(), (!unknown).then_some(2));
+        }
     }
 }
 
@@ -559,7 +833,96 @@ fn output_limit_recovers_once_even_without_text_and_accounts_for_both_calls() {
         }
         assert_eq!(
             budget.check_send("third-call"),
-            Err(steerbox::reported_token_budget::ReportedTokenBudgetError::Exhausted)
+            Err(ReportedTokenBudgetError::Exhausted)
+        );
+        let events = EventLog::open(dir.path().join("events.jsonl"))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let run = assert_retry_history(&events, &calls, LoopStatus::Completed, Some(10));
+        assert_eq!(run.reported_token_budget(), Some(budget));
+    }
+}
+
+#[test]
+fn interrupted_retry_boundary_preserves_each_prefix_without_a_resend() {
+    use steerbox::event_log::EventLogError;
+    use steerbox::provider_runner::ProviderRunError;
+
+    // The append at sequence MAX persists the event, then reports overflow.
+    // Leave the original read handle open to inspect this unappendable prefix.
+    for (offset, last, version) in [
+        (10, "task_run_model_settled", 4),
+        (11, "task_run_evidence", 5),
+        (12, "attempt_finished", 6),
+        (13, "attempt_started", 7),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let reader = EventLog::open(&path).unwrap();
+        let mut prior =
+            EventEnvelope::new("fixture", "prior", "fixture", "prior", "prior", json!({})).unwrap();
+        prior.sequence_no = Some(u64::MAX - offset);
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&prior).unwrap()),
+        )
+        .unwrap();
+        let calls = ModelCallStore::open(dir.path().join("calls.jsonl")).unwrap();
+        let mut cfg = config();
+        cfg.reported_token_limit = Some(10);
+        let transport = sequence(vec![Ok(TransportResponse::body(
+            200,
+            chat(Some("stop"), "broken decision"),
+        ))]);
+        let error = ForegroundProviderRun::prepare_recovering(&cfg, request(), 30_000)
+            .unwrap()
+            .run_with_transport(
+                transport.clone(),
+                EventLog::open(&path).unwrap(),
+                calls.clone(),
+                StreamReporter::new(Vec::new()),
+            )
+            .unwrap_err();
+        let ProviderRunError::Controller(error) = error else {
+            panic!("expected controller failure for {last}");
+        };
+        let audit = if offset <= 11 {
+            let LoopControllerError::ObservationAndCloseFailed {
+                original_error,
+                close_error,
+            } = error
+            else {
+                panic!("expected both errors at {last}");
+            };
+            assert!(matches!(
+                *original_error,
+                LoopControllerError::ModelAdapter(_)
+            ));
+            *close_error
+        } else {
+            error
+        };
+        assert!(matches!(
+            audit,
+            LoopControllerError::EventLog(EventLogError::SequenceOverflow)
+        ));
+        assert_eq!(transport.requests.borrow().len(), 1);
+        assert_eq!(calls.read_failures().unwrap().len(), 1);
+        assert!(calls.read_all().unwrap().is_empty());
+        let events = reader.read_all().unwrap();
+        assert_eq!(events.last().unwrap().event_type, last);
+        assert_eq!(events.last().unwrap().sequence_no, Some(u64::MAX));
+        let state = StateStore::rebuild(&events[1..]).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.object_version, version);
+        assert_eq!(task.status, TaskRunStatus::Running);
+        assert_eq!(task.attempts.len(), if offset == 13 { 2 } else { 1 });
+        assert_eq!(task.attempts[0].status.is_terminal(), offset >= 12);
+        assert_eq!(task.budget.model_calls_used, 1);
+        assert_eq!(
+            task.reported_token_budget().unwrap().known_total_tokens(),
+            5
         );
     }
 }
@@ -989,16 +1352,15 @@ fn all_three_protocols_recover_transient_eof_and_output_limit_with_one_shared_au
             assert_eq!(transport.requests.borrow().len(), 2);
             assert_eq!(calls.read_all().unwrap().len(), 1);
             assert_eq!(calls.read_failures().unwrap().len(), 1);
+            let history = EventLog::open(events_path).unwrap().read_all().unwrap();
             assert_eq!(
-                EventLog::open(events_path)
-                    .unwrap()
-                    .read_all()
-                    .unwrap()
+                history
                     .iter()
                     .filter(|e| e.event_type == "model_recovery_planned")
                     .count(),
                 1
             );
+            assert_retry_history(&history, &calls, LoopStatus::Completed, None);
         }
     }
 }

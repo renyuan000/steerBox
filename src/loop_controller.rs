@@ -297,7 +297,7 @@ pub struct ReadOnlyLoopController {
     goal: GoalContract,
     loop_run: LoopRun,
     task_run: TaskRun,
-    record_observation_lifecycle: bool,
+    observation: Option<observation::Recording>,
     budget: LoopBudget,
     event_log: EventLog,
     next_step_no: u32,
@@ -564,7 +564,7 @@ impl ReadOnlyLoopController {
             goal,
             loop_run,
             task_run,
-            record_observation_lifecycle: false,
+            observation: None,
             budget,
             event_log,
             next_step_no: 1,
@@ -1517,7 +1517,7 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::BudgetExhausted(kind));
         }
         self.sync_task_run_budget();
-        if self.record_observation_lifecycle {
+        if self.observation.is_some() {
             self.record_step_charge(None)?;
         }
         let mut step = LoopStep::new(
@@ -1571,7 +1571,7 @@ impl ReadOnlyLoopController {
         })();
         if let Err(error) = result {
             if let Err(close_error) = self.close_failed_observation(&mut step, start_audited) {
-                if self.record_observation_lifecycle {
+                if self.observation.is_some() {
                     return Err(LoopControllerError::ObservationAndCloseFailed {
                         original_error: Box::new(error),
                         close_error: Box::new(close_error),
@@ -1685,8 +1685,8 @@ impl ReadOnlyLoopController {
         // A failed final report blocks token accounting. Persist that fact
         // before closing the attempt, while keeping loop_completed durable.
         let settle_after_report =
-            self.record_observation_lifecycle && self.task_run.reported_token_budget.is_some();
-        if self.record_observation_lifecycle && !settle_after_report {
+            self.observation.is_some() && self.task_run.reported_token_budget.is_some();
+        if self.observation.is_some() && !settle_after_report {
             self.record_observation_result(None)?;
         }
         let report = self.report_progress(
@@ -1856,29 +1856,11 @@ impl ReadOnlyLoopController {
             .current_attempt_id
             .clone()
             .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?;
-        let evidence = self
-            .task_run
-            .attempt(&parent)
-            .map(|attempt| attempt.evidence_refs.clone())
-            .unwrap_or_default();
-        self.task_run.finish_attempt(
-            &parent,
-            AttemptStatus::Failed,
-            "provider_recovery",
-            Vec::new(),
-            evidence,
-        )?;
-        let child = self.task_run.start_attempt(
-            format!("{}:attempt:recovery:1", self.loop_run.loop_run_id),
-            AttemptReason::Retry,
-            Some(parent.clone()),
-        )?;
-        self.budget = self.task_run.budget.clone();
-        self.bind_attempt_route(&child.attempt_id, route)?;
+        let attempt_no = self.start_observation_retry(&parent, pack, route)?;
         self.append_model_event(
             "model_recovery_planned",
             &format!("{step_id}:recovery"),
-            json!({"gap":gap.code(),"parent_attempt_id":parent,"attempt_no":child.attempt_no,
+            json!({"gap":gap.code(),"parent_attempt_id":parent,"attempt_no":attempt_no,
                 "route_decision_id":route.route_decision_id}),
         )?;
         self.run_resolved_model_step_internal(adapter, request, pack, route, step_id, None, false)
@@ -3195,7 +3177,7 @@ impl ReadOnlyLoopController {
         self.no_progress = next_progress;
         self.budget = next_budget;
         self.sync_task_run_budget();
-        if self.record_observation_lifecycle {
+        if self.observation.is_some() {
             self.record_step_charge(Some(&model_call_id))?;
         }
         let mut step = LoopStep::new(
@@ -3866,7 +3848,7 @@ impl ReadOnlyLoopController {
             } else {
                 self.complete()?;
             }
-        } else if self.record_observation_lifecycle {
+        } else if self.observation.is_some() {
             // A single-call runner has no next iteration to drain the inbox.
             self.prepare_action()?;
         }
@@ -4512,7 +4494,7 @@ impl ReadOnlyLoopController {
         let finished_at = chrono::Utc::now().to_rfc3339();
         self.task_run.status = TaskRunStatus::Failed;
         self.task_run.finished_at = Some(finished_at.clone());
-        if self.record_observation_lifecycle {
+        if self.observation.is_some() {
             self.task_run.object_version += 1;
         } else {
             self.sync_task_run_budget();
@@ -5748,7 +5730,7 @@ impl ReadOnlyLoopController {
             })
             .flatten();
         let sequence = self.event_log.append(event)?;
-        if self.record_observation_lifecycle && event_type == "loop_failed" {
+        if self.observation.is_some() && event_type == "loop_failed" {
             // Use the actual persisted ID, including any cross-loop qualification.
             self.record_observation_result(Some(stored_id.clone()))?;
             return Ok((stored_id, sequence));
@@ -5788,9 +5770,9 @@ impl ReadOnlyLoopController {
                 {
                     attempt.evidence_refs.push(event_id.to_owned());
                 }
-                // Single-observation evidence is committed together at the
+                // Observation evidence is committed together at the
                 // attempt boundary, not once per intermediate loop event.
-                if !self.record_observation_lifecycle {
+                if self.observation.is_none() {
                     self.task_run.object_version += 1;
                 }
             }
@@ -6243,7 +6225,7 @@ impl ReadOnlyLoopController {
         self.task_run.finished_at = Some(chrono::Utc::now().to_rfc3339());
         self.task_run.object_version += 1;
         // Only a recorded charge advances the observation heartbeat and budget.
-        if !self.record_observation_lifecycle {
+        if self.observation.is_none() {
             self.sync_task_run_budget();
         }
         Ok(())
@@ -6521,7 +6503,7 @@ impl ReadOnlyLoopController {
                     cancelled.status = TaskRunStatus::Cancelled;
                     cancelled.finished_at = self.loop_run.finished_at.clone();
                     self.task_run = cancelled;
-                    if self.record_observation_lifecycle {
+                    if self.observation.is_some() {
                         self.task_run.object_version += 1;
                     } else {
                         self.sync_task_run_budget();

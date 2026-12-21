@@ -127,7 +127,7 @@ pub struct ProviderRunOutcome {
 
 impl ProviderRunOutcome {
     /// Read-only private clone of the successful run's task-local ledger.
-    /// Single observations also emit lifecycle facts. This snapshot alone
+    /// Single and recover-once observations emit lifecycle facts. This snapshot alone
     /// cannot resume a budget across runs or processes.
     pub fn reported_token_budget(&self) -> Option<&ReportedTokenBudget> {
         self.reported_token_budget.as_ref()
@@ -222,6 +222,9 @@ impl ForegroundProviderRun {
         config: &RuntimeConfig,
         request: ProviderRunRequest,
     ) -> Result<Self, ProviderRunError> {
+        if request.loop_run_id == "step-1" {
+            return Err(ProviderRunError::InvalidRequest);
+        }
         Self::prepare_internal(config, request, None, None, None)
     }
 
@@ -689,16 +692,15 @@ impl ForegroundProviderRun {
         self.run_single_observation(adapter, events, model_calls, sink)
     }
 
-    fn run_single_observation(
-        self,
-        adapter: impl ResolvedModelAdapter,
+    fn start_observation(
+        &self,
         events: EventLog,
         model_calls: ModelCallStore,
         sink: impl ProgressSink + 'static,
-    ) -> Result<ProviderRunOutcome, ProviderRunError> {
-        let request = self.request;
-        if request.loop_run_id == "step-1" || request.task_run_id != self.prompt.metadata().task_id
-        {
+        allow_retry: bool,
+    ) -> Result<ReadOnlyLoopController, ProviderRunError> {
+        let request = &self.request;
+        if request.task_run_id != self.prompt.metadata().task_id {
             return Err(ProviderRunError::InvalidRequest);
         }
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
@@ -711,17 +713,29 @@ impl ForegroundProviderRun {
             Vec::new(),
             vec!["model_result_recorded".into()],
         );
-        let mut controller = ReadOnlyLoopController::start_provider_observation(
+        Ok(ReadOnlyLoopController::start_provider_observation(
             events,
             goal,
             request.loop_run_id.clone(),
             &self.prompt,
             self.reported_token_limit,
+            allow_retry,
             sink,
         )?
         .with_model_call_store(model_calls)
         .with_command_inbox(inbox)
-        .with_tool_call_store(tool_calls);
+        .with_tool_call_store(tool_calls))
+    }
+
+    fn run_single_observation(
+        self,
+        adapter: impl ResolvedModelAdapter,
+        events: EventLog,
+        model_calls: ModelCallStore,
+        sink: impl ProgressSink + 'static,
+    ) -> Result<ProviderRunOutcome, ProviderRunError> {
+        let mut controller = self.start_observation(events, model_calls, sink, false)?;
+        let request = self.request;
         let result = controller.run_resolved_model_step(
             &adapter,
             ModelRequest {
@@ -736,10 +750,18 @@ impl ForegroundProviderRun {
             &self.route,
             "step-1",
         );
+        Self::finish_observation(&mut controller, result.map_err(ProviderRunError::from))
+    }
+
+    fn finish_observation(
+        controller: &mut ReadOnlyLoopController,
+        result: Result<ModelDecision, ProviderRunError>,
+    ) -> Result<ProviderRunOutcome, ProviderRunError> {
         // Choose one close path before writing: a failed append may already
         // have persisted the settlement. Never retry it as an open observation.
         let status_before_close = controller.status();
         let close = match status_before_close {
+            _ if controller.observation_interrupted() => Ok(()),
             LoopStatus::Running if result.is_err() => controller.close_failed_foreground_run(),
             LoopStatus::Running | LoopStatus::Paused | LoopStatus::Cancelled => {
                 controller.record_open_observation()
@@ -747,7 +769,7 @@ impl ForegroundProviderRun {
             LoopStatus::Completed | LoopStatus::Failed => Ok(()),
         };
         let decision = match (result, close) {
-            (Err(original_error), Err(close_error)) => {
+            (Err(ProviderRunError::Controller(original_error)), Err(close_error)) => {
                 // Ordinary foreground failures still give the close error precedence.
                 // Preserve existing error chains and failures of open-state accounting.
                 if status_before_close == LoopStatus::Running
@@ -767,12 +789,13 @@ impl ForegroundProviderRun {
                 }
                 .into());
             }
-            (Err(LoopControllerError::Terminal), Ok(()))
+            (Err(ProviderRunError::Controller(LoopControllerError::Terminal)), Ok(()))
                 if controller.status() == LoopStatus::Cancelled =>
             {
                 return Err(ProviderRunError::Cancelled);
             }
-            (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
+            (Err(error), Ok(())) => return Err(error),
+            (_, Err(error)) => return Err(error.into()),
             (Ok(decision), Ok(())) => decision,
         };
         Ok(ProviderRunOutcome {
@@ -1909,14 +1932,27 @@ fn reject_reused_run_identity(
     model_calls: &ModelCallStore,
     request: &ProviderRunRequest,
 ) -> Result<(), ProviderRunError> {
+    reject_reused_observation_identity(events, model_calls, request, false)
+}
+
+fn reject_reused_observation_identity(
+    events: &EventLog,
+    model_calls: &ModelCallStore,
+    request: &ProviderRunRequest,
+    allow_retry: bool,
+) -> Result<(), ProviderRunError> {
     // Preliminary checks are repeated under the writer lock before startup.
     let event_match = events
         .contains_run_identity(&request.loop_run_id, &request.task_run_id)
         .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
-    let next_call_id = format!("call-{}-step-1", request.loop_run_id);
-    let call_match = model_calls
-        .contains_run_identity(&request.task_run_id, &next_call_id)
-        .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
+    let first = format!("call-{}-step-1", request.loop_run_id);
+    let call_match = if allow_retry {
+        let second = format!("call-{}-step-2", request.loop_run_id);
+        model_calls.contains_run_or_calls(&request.task_run_id, &[&first, &second])
+    } else {
+        model_calls.contains_run_identity(&request.task_run_id, &first)
+    }
+    .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
     if event_match || call_match {
         return Err(ProviderRunError::DuplicateRunIdentity);
     }
