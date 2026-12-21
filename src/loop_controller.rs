@@ -1856,7 +1856,9 @@ impl ReadOnlyLoopController {
             .current_attempt_id
             .clone()
             .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?;
-        let attempt_no = self.start_observation_retry(&parent, pack, route)?;
+        let attempt_no = self
+            .start_observation_child(&parent, AttemptReason::Retry, pack, route)?
+            .attempt_no;
         self.append_model_event(
             "model_recovery_planned",
             &format!("{step_id}:recovery"),
@@ -2199,7 +2201,9 @@ impl ReadOnlyLoopController {
             self.close_failed_routed_run()?;
             return Err(ModelAdapterError::ResolvedBindingMismatch { field: "route" }.into());
         }
-        self.bind_current_attempt_route(&primary.route)?;
+        if self.observation.is_none() {
+            self.bind_current_attempt_route(&primary.route)?;
+        }
         let mut route_ids = vec![primary.route.route_decision_id.clone()];
         let mut result = self
             .run_resolved_model_step_internal(
@@ -2299,6 +2303,17 @@ impl ReadOnlyLoopController {
             }
             let fallback_index = attempted_models.len();
             let fallback_step_id = format!("{step_id}:fallback:{fallback_index}");
+            if self.observation.is_some() {
+                if let Err(checkpoint) = self.checkpoint_observation_retry() {
+                    if self.observation_interrupted() {
+                        return Err(LoopControllerError::ObservationAndCloseFailed {
+                            original_error: Box::new(error),
+                            close_error: Box::new(checkpoint),
+                        });
+                    }
+                    return Err(checkpoint);
+                }
+            }
             // Probe on a copy. Only the actual model step charges the shared budget.
             let mut remaining = self.budget.clone();
             if let Err(kind) = remaining
@@ -2352,29 +2367,40 @@ impl ReadOnlyLoopController {
                 self.task_run.current_attempt_id.clone().ok_or_else(|| {
                     AttemptLineageError::AttemptNotFound("current_attempt_id".into())
                 })?;
-            let parent_evidence_refs = self
-                .task_run
-                .attempt(&parent_attempt_id)
-                .map(|attempt| attempt.evidence_refs.clone())
-                .unwrap_or_default();
-            self.task_run.finish_attempt(
-                &parent_attempt_id,
-                AttemptStatus::Failed,
-                "model_retryable_failure",
-                Vec::new(),
-                parent_evidence_refs,
-            )?;
-            let child_attempt = self.task_run.start_attempt(
-                format!(
-                    "{}:attempt:fallback:{}",
-                    self.loop_run.loop_run_id,
-                    self.task_run.attempts.len()
-                ),
-                AttemptReason::Fallback,
-                Some(parent_attempt_id),
-            )?;
-            self.budget = self.task_run.budget.clone();
-            self.bind_attempt_route(&child_attempt.attempt_id, &candidate.route)?;
+            let child_attempt = if self.observation.is_some() {
+                self.prepare_action()?;
+                self.start_observation_child(
+                    &parent_attempt_id,
+                    AttemptReason::Fallback,
+                    &candidate.pack,
+                    &candidate.route,
+                )?
+            } else {
+                let parent_evidence_refs = self
+                    .task_run
+                    .attempt(&parent_attempt_id)
+                    .map(|attempt| attempt.evidence_refs.clone())
+                    .unwrap_or_default();
+                self.task_run.finish_attempt(
+                    &parent_attempt_id,
+                    AttemptStatus::Failed,
+                    "model_retryable_failure",
+                    Vec::new(),
+                    parent_evidence_refs,
+                )?;
+                let child = self.task_run.start_attempt(
+                    format!(
+                        "{}:attempt:fallback:{}",
+                        self.loop_run.loop_run_id,
+                        self.task_run.attempts.len()
+                    ),
+                    AttemptReason::Fallback,
+                    Some(parent_attempt_id),
+                )?;
+                self.budget = self.task_run.budget.clone();
+                self.bind_attempt_route(&child.attempt_id, &candidate.route)?;
+                child
+            };
             if let Err(audit_error) = self.append_model_event(
                 "model_route_fallback",
                 &format!("{}:route_fallback", child_attempt.attempt_id),

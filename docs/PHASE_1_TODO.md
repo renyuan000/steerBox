@@ -222,7 +222,9 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
 - [x] 实现 StateStore JSON 持久化与 reopen 恢复测试
 - [x] 从 EventLog 重建 BoardProjection 的最小 fixture（只读 CLI 输出；完整依赖/Attempt 投影仍待实现）
 - [x] 显式 TaskRun/Attempt 生命周期事件重放、State 持久化、严格前缀重建及只读冷启动诊断（见核心合同第四节）。生产者统一接入、完整预算和续跑仍按原任务验收。
-  2026-12-21 增量：本地单步、普通单次 Provider 观察及显式一次恢复已接入；覆盖模型步扣账、可选 Token 结算、暂停、取消和重试父链。工具、多轮自主执行、切换模型、修订和受控续跑仍未覆盖。
+  2026-12-21 增量：本地单步、普通单次 Provider 观察、显式一次恢复及纯观察备用链已接入；
+  覆盖模型步扣账、可选 Token 结算、暂停、取消及重试和跨模型切换的直接父链。
+  工具、多轮自主执行、其他切换路径、修订和受控续跑仍未统一覆盖。
 
 - [ ] 初始化 `events.sqlite`（与当前 `EventLog` JSONL 事实源的正式合同尚未对齐；实现范围和 Contracts 使用可重建 JSONL，TODO 仍要求 SQLite。先裁定该文件是否为硬验收要求，再决定迁移；当前未实现 `events.sqlite`）
 - [ ] 初始化 `state.sqlite`（与当前 JSON `StateStore` 可重建投影的正式合同尚未对齐；TODO 仍要求 SQLite。先裁定是否为硬验收要求；当前未实现 `state.sqlite`）

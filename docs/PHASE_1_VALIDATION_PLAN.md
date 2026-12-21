@@ -1,5 +1,23 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 纯观察备用模型链
+
+```bash
+cargo test --locked --offline -j 2 --test provider_fallback_run --test provider_fallback_cli \
+  --test provider_run_identity --test provider_response_recovery --test provider_foreground_runner
+cargo test --locked --offline -j 2 --bin steerbox fallback_http
+```
+
+检查候选调用 ID 在成功与失败账本中的冲突、未选候选放行、两级切换直接父链、
+证据归属、失败费用对账、未知用量阻断、暂停和取消、CLI 本机 HTTP 回环重开投影。
+对两次切换分别在父证据、父结束、子启动和切换事件落盘后注入序号溢出，
+验证事件前缀、任务版本和实际发送次数。父证据失败返回复合错误；父结束或子启动
+失败直接返回审计错误，原调用失败另查失败账本。非真实掉电、非付费请求。
+
+扩大回归复用下文“显式一次恢复的任务历史”的命令，在 `-- --test-threads=1`
+之前追加 `--test provider_fallback_cli`。17 个目标 871 项通过，零失败、零忽略，
+与上述专项重叠，不累加。全目标全特性严格 Clippy、格式及 diff 检查通过。
+
 ## 2026-12-21 ModelCallStore 尾行保护
 
 ```bash

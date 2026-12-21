@@ -461,6 +461,12 @@ mod tests {
                 .unwrap()
         }
 
+        fn reopen_projection(&self, events: &[steerbox::domain::EventEnvelope]) -> StateStore {
+            let state = StateStore::load(self.config.state_path()).unwrap();
+            assert_eq!(state, StateStore::rebuild(events).unwrap());
+            state
+        }
+
         fn execute(
             &self,
             recovering: bool,
@@ -616,8 +622,7 @@ mod tests {
 
         fn reopen(fixture: &Fixture, status: LoopStatus, calls: usize) -> StateStore {
             let events = fixture.events();
-            let state = StateStore::load(fixture.config.state_path()).unwrap();
-            assert_eq!(state, StateStore::rebuild(&events).unwrap());
+            let state = fixture.reopen_projection(&events);
             assert_eq!(state.loop_run("loop").unwrap().status, status);
             let task = state.task_run("task").unwrap();
             let (task_status, attempt_status) = match status {
@@ -854,6 +859,176 @@ mod tests {
                     assert_eq!(tokens.blocked(), None);
                 }
             }
+        }
+    }
+
+    mod fallback_http {
+        use super::*;
+        use std::{
+            io::{BufRead, BufReader, ErrorKind, Read, Write},
+            net::TcpListener,
+            thread,
+            time::Instant,
+        };
+        use steerbox::domain::{AttemptReason, AttemptStatus, LoopStatus, TaskRunStatus};
+        use steerbox::http_transport::{
+            CredentialError, CredentialResolver, HttpAnthropicTransport, HttpProviderTransport,
+            ResolvedCredential,
+        };
+
+        struct SyntheticResolver;
+
+        impl CredentialResolver for SyntheticResolver {
+            fn resolve(&self, reference: &str) -> Result<ResolvedCredential, CredentialError> {
+                assert_eq!(reference, "secret-ref:synthetic");
+                ResolvedCredential::bearer("synthetic-loopback-only")
+            }
+        }
+
+        fn serve(listener: &TcpListener) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let success = answer(PROTOCOLS[2], "complete_loop").unwrap();
+            for (path, model, status, body) in [
+                (
+                    "chat/completions",
+                    "primary-wire",
+                    "503 Service Unavailable",
+                    "{}",
+                ),
+                ("messages", "fixture-model", "200 OK", success.body.as_str()),
+            ] {
+                let mut stream = loop {
+                    assert!(Instant::now() < deadline, "missing request for {path}");
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(e) => panic!("loopback accept failed: {e}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut lines = reader.by_ref().take(32 * 1024).lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    format!("POST /v1/{path} HTTP/1.1")
+                );
+                let mut length = None;
+                for line in lines {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let length = length.unwrap();
+                assert!(length <= 256 * 1024);
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(request["model"], model);
+                assert_eq!(request["stream"], false);
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+
+        #[test]
+        fn explicit_fallback_model_reopens_direct_child_after_primary_503() {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            // A 503 has no reported usage, so a strict token limit would block fallback.
+            let mut fixture = Fixture::new(PROTOCOLS[0]);
+            let primary = &mut fixture.config.model_profiles[0];
+            primary.endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+            primary.wire_model = Some("primary-wire".into());
+            let mut backup = primary.clone();
+            backup.model_id = "second".into();
+            backup.endpoint_protocol = PROTOCOLS[2].into();
+            backup.wire_model = Some("fixture-model".into());
+            fixture.config.model_profiles.push(backup);
+            fixture
+                .config
+                .write_json(fixture.config.config_path())
+                .unwrap();
+            let args = fixture.args(false).chain(
+                ["--fallback-model", "second", "--total-timeout-ms", "5000"].map(String::from),
+            );
+            let output = thread::scope(|scope| {
+                let server = scope.spawn(|| serve(&listener));
+                let result = run_with(args, |prepared, credentials, events, calls| {
+                    assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
+                    let Prepared::Routed(run) = prepared else {
+                        panic!("expected explicit fallback");
+                    };
+                    let sink = ProviderProgress::observation(
+                        StreamReporter::new(Vec::new()),
+                        Vec::new(),
+                        &events,
+                    );
+                    let chat = HttpProviderTransport::new(SyntheticResolver)
+                        .unwrap()
+                        .allow_loopback_http_for_tests();
+                    let messages = HttpAnthropicTransport::new(SyntheticResolver)
+                        .unwrap()
+                        .allow_loopback_http_for_tests();
+                    run.run_with_transports(chat, messages, events, calls, sink)
+                });
+                server.join().unwrap();
+                result.unwrap()
+            });
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            assert_eq!(output, "decision=CompleteLoop loop_status=Completed");
+
+            let failures = fixture.calls().read_failures().unwrap();
+            let successes = fixture.calls().read_all().unwrap();
+            assert_eq!((failures.len(), successes.len()), (1, 1));
+            assert_eq!(failures[0].model_id, "fixture-model");
+            assert_eq!(failures[0].failure_class, "upstream");
+            assert_eq!(failures[0].model_call_id, "call-loop-step-1");
+            assert_eq!(successes[0].model_id, "second");
+            assert_eq!(successes[0].model_call_id, "call-loop-step-1:fallback:1");
+
+            let events = fixture.events();
+            let state = fixture.reopen_projection(&events);
+            assert_eq!(
+                state.loop_run("loop").unwrap().status,
+                LoopStatus::Completed
+            );
+            let task = state.task_run("task").unwrap();
+            assert_eq!(task.status, TaskRunStatus::Succeeded);
+            assert_eq!(task.budget.attempts_used, 2);
+            assert_eq!(task.budget.steps_used, 2);
+            assert_eq!(task.budget.model_calls_used, 2);
+            let [parent, child] = task.attempts.as_slice() else {
+                panic!("expected exactly two attempts");
+            };
+            assert_eq!(parent.reason, AttemptReason::Initial);
+            assert_eq!(parent.parent_attempt_id, None);
+            assert_eq!(parent.status, AttemptStatus::Failed);
+            assert_eq!(child.reason, AttemptReason::Fallback);
+            assert_eq!(child.parent_attempt_id.as_ref(), Some(&parent.attempt_id));
+            assert_eq!(child.status, AttemptStatus::Succeeded);
+            assert_eq!(task.current_attempt_id.as_ref(), Some(&child.attempt_id));
+            assert!(!events
+                .iter()
+                .any(|e| e.event_type == "model_recovery_planned"));
+            let mut hops = events
+                .iter()
+                .filter(|e| e.event_type == "model_route_fallback");
+            let hop = hops.next().unwrap();
+            assert!(hops.next().is_none());
+            assert_eq!(hop.attempt_id.as_ref(), Some(&child.attempt_id));
+            assert_eq!(hop.payload["parent_attempt_id"], parent.attempt_id);
+            assert_eq!(hop.payload["from_model"], failures[0].model_id);
+            assert_eq!(hop.payload["to_model"], successes[0].model_id);
         }
     }
 

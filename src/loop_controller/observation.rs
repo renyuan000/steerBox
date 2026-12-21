@@ -44,7 +44,8 @@ impl ReadOnlyLoopController {
         if log.contains_run_identity(&loop_id, &run_id)? {
             return Err(LoopControllerError::RunIdentityConflict);
         }
-        Self::start_observation(log, goal, loop_id, run_id, None, false)
+        let budget = LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1);
+        Self::start_observation(log, goal, loop_id, run_id, None, budget)
     }
 
     /// Provider runner has already locked and checked both history stores.
@@ -54,11 +55,11 @@ impl ReadOnlyLoopController {
         loop_id: String,
         pack: &ResolvedPromptPack,
         limit: Option<u64>,
-        allow_retry: bool,
+        budget: LoopBudget,
         sink: impl ProgressSink + 'static,
     ) -> Result<Self, LoopControllerError> {
         let task = pack.metadata().task_id.clone();
-        Self::start_observation(log, goal, loop_id, task, Some((pack, limit)), allow_retry)?
+        Self::start_observation(log, goal, loop_id, task, Some((pack, limit)), budget)?
             .begin_reporting(sink)
     }
 
@@ -68,11 +69,8 @@ impl ReadOnlyLoopController {
         loop_id: String,
         run_id: String,
         provider: Option<(&ResolvedPromptPack, Option<u64>)>,
-        allow_retry: bool,
+        budget: LoopBudget,
     ) -> Result<Self, LoopControllerError> {
-        let attempts = if allow_retry { 2 } else { 1 };
-        let calls = if provider.is_some() { attempts } else { 0 };
-        let budget = LoopBudget::new(attempts, 0, calls, attempts, 0, 1, 1, 1);
         let mut task = TaskRun::new(&run_id, &run_id, budget)?;
         let mut initial = json!({"budget": task.budget});
         task.start_attempt(format!("{loop_id}:attempt:1"), AttemptReason::Initial, None)?;
@@ -196,38 +194,50 @@ impl ReadOnlyLoopController {
         self.prepare_action()
     }
 
-    pub(super) fn start_observation_retry(
+    pub(super) fn start_observation_child(
         &mut self,
         parent: &str,
+        reason: AttemptReason,
         pack: &ResolvedPromptPack,
         route: &RouteDecision,
-    ) -> Result<u32, LoopControllerError> {
+    ) -> Result<crate::domain::Attempt, LoopControllerError> {
         if self.observation != Some(Recording::RetryCheckpoint) {
             return Err(LoopControllerError::InvalidObservationIdentity);
         }
+        let (suffix, verification) = match reason {
+            AttemptReason::Retry => ("recovery:1".to_owned(), "provider_recovery"),
+            AttemptReason::Fallback => (
+                format!("fallback:{}", self.task_run.attempts.len()),
+                "model_retryable_failure",
+            ),
+            _ => return Err(LoopControllerError::InvalidObservationIdentity),
+        };
         self.observation = Some(Recording::Interrupted);
         let task = &mut self.task_run;
         let loop_id = &self.loop_run.loop_run_id;
-        let evidence = task.attempts[0].evidence_refs.clone();
+        let evidence = task
+            .attempt(parent)
+            .ok_or_else(|| AttemptLineageError::AttemptNotFound(parent.into()))?
+            .evidence_refs
+            .clone();
         task.finish_attempt(
             parent,
             AttemptStatus::Failed,
-            "provider_recovery",
+            verification,
             Vec::new(),
             evidence,
         )?;
         ObservationHistory::new(&mut self.event_log, &self.goal, loop_id, task).finish_attempt()?;
 
         task.start_attempt(
-            format!("{loop_id}:attempt:recovery:1"),
-            AttemptReason::Retry,
+            format!("{loop_id}:attempt:{suffix}"),
+            reason,
             Some(parent.into()),
         )?;
-        let child = task.attempts.last_mut().expect("new retry");
+        let child = task.attempts.last_mut().expect("new attempt");
         child.route_decision_id = Some(route.route_decision_id.clone());
         child.resolved_prompt_pack_id = Some(pack.metadata().prompt_pack_id.clone());
-        let number = child.attempt_no;
-        let child = task.attempts.last().expect("new retry");
+        let child = child.clone();
         ObservationHistory::new(&mut self.event_log, &self.goal, loop_id, task).append(
             "attempt_started",
             &child.started_at,
@@ -239,7 +249,7 @@ impl ReadOnlyLoopController {
         )?;
         self.budget = task.budget.clone();
         self.observation = Some(Recording::Active);
-        Ok(number)
+        Ok(child)
     }
 
     pub(super) fn record_observation_result(

@@ -713,13 +713,14 @@ impl ForegroundProviderRun {
             Vec::new(),
             vec!["model_result_recorded".into()],
         );
+        let attempts = if allow_retry { 2 } else { 1 };
         Ok(ReadOnlyLoopController::start_provider_observation(
             events,
             goal,
             request.loop_run_id.clone(),
             &self.prompt,
             self.reported_token_limit,
-            allow_retry,
+            LoopBudget::new(attempts, 0, attempts, attempts, 0, 1, 1, 1),
             sink,
         )?
         .with_model_call_store(model_calls)
@@ -1977,23 +1978,6 @@ fn configure_reported_token_budget(
         controller.enable_reported_token_budget(limit)?;
     }
     Ok(())
-}
-
-fn close_observation_error(
-    controller: &mut ReadOnlyLoopController,
-    error: LoopControllerError,
-) -> ProviderRunError {
-    // Routed runs retain their existing close-error precedence.
-    if controller.status() == LoopStatus::Cancelled
-        && matches!(error, LoopControllerError::Terminal)
-    {
-        return ProviderRunError::Cancelled;
-    }
-    controller
-        .close_failed_foreground_run()
-        .err()
-        .unwrap_or(error)
-        .into()
 }
 
 #[cfg(all(test, unix))]

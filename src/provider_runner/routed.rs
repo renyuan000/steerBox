@@ -194,21 +194,18 @@ impl ForegroundRoutedProviderRun {
             });
         }
         let request = &candidates[0].request;
-        let mut controller = ReadOnlyLoopController::start_with_progress_sink(
+        let mut controller = ReadOnlyLoopController::start_provider_observation(
             events,
             goal,
-            &request.loop_run_id,
-            &entry.task_id,
+            request.loop_run_id.clone(),
+            &candidates[0].pack,
+            limit,
             LoopBudget::new(n, 0, n, n, 0, n, n, n),
             sink,
         )?
         .with_model_call_store(calls)
         .with_command_inbox(inbox)
         .with_tool_call_store(tools);
-        configure_reported_token_budget(&mut controller, limit).or_else(|error| {
-            controller.close_failed_foreground_run()?;
-            Err(error)
-        })?;
         let mut candidates = candidates.into_iter();
         let decision = controller
             .run_resolved_routed_model_step(&entry, "step-1", |_, model| {
@@ -224,11 +221,7 @@ impl ForegroundRoutedProviderRun {
                     .filter(|candidate| candidate.route.selected_model == model)
                     .ok_or_else(|| LoopControllerError::ModelAdapterNotFound(model.to_owned()))
             })
-            .map_err(|error| close_observation_error(&mut controller, error))?;
-        Ok(ProviderRunOutcome {
-            decision,
-            loop_status: controller.status(),
-            reported_token_budget: controller.task_run().reported_token_budget.clone(),
-        })
+            .map_err(ProviderRunError::from);
+        ForegroundProviderRun::finish_observation(&mut controller, decision)
     }
 }
