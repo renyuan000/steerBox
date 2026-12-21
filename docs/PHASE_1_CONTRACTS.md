@@ -156,6 +156,7 @@ plan_created
 file_change_recorded
 verification_started
 verification_completed
+goal_alignment_checked
 policy_decision
 side_effect_recorded
 checkpoint_created
@@ -180,6 +181,14 @@ attempt_finished
 loop_completed
 loop_failed
 ~~~
+
+受控 Markdown 编辑在动作结构与步骤身份校验后、策略评估及审批消费前写入
+`goal_alignment_checked`。信封绑定当前任务、运行、Attempt 和步骤；payload 含
+`step_id`、`decision`、`reason`、`human_intervention_required`、`missing_stage_goal`、
+`outside_scope_count` 和 `plan_target_mismatch`，不记录目标正文、文件路径或替换内容。
+范围外或与宿主绑定的工作区/文件不符时 block，需人工调整目标，不能用审批覆盖；
+无阶段目标时 warn，匹配时 allow。后两种仍须通过原策略和写入门禁。
+检查事件不是授权或生命周期转换；审计失败不写入工作区。
 
 `side_effect_recorded` 使用 [SideEffectEvent](../src/domain/side_effect.rs) 作为版本 1 的 payload。
 信封的 `aggregate_type=side_effect`、`aggregate_id=side_effect_id`、`redaction_class=metadata_only`，

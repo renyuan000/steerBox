@@ -356,8 +356,8 @@ Memory 最小实现：
 
 - [x] 实现 root/stage goal 对齐检查报告
 - [x] 检查 scope / out_of_scope
-- [ ] 检查是否需要 human intervention
-- [ ] 将检查结果写入 event log
+- [x] 检查是否需要 human intervention（受控 Markdown 写前检查范围与宿主绑定的阶段目标；不做自然语言语义推断）
+- [x] 将检查结果写入 event log（`goal_alignment_checked` 关联步骤，见 [V9](PHASE_1_VALIDATION_PLAN.md#v9-goalalignmentcheck)）
 
 验收：
 

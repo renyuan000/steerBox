@@ -3137,6 +3137,9 @@ impl ReadOnlyLoopController {
                 action_runtime,
                 Some(ResolvedModelActionRuntime::WorkspaceEdit(_))
             );
+        if can_edit {
+            validate_workspace_step_id(&step_id)?;
+        }
         if (failures > 0 || can_edit)
             && failures >= self.budget.max_consecutive_verification_failures
         {
@@ -4870,6 +4873,55 @@ impl ReadOnlyLoopController {
         )
     }
 
+    fn check_workspace_alignment(
+        &mut self,
+        workspace: &std::path::Path,
+        relative_path: &str,
+        step_id: &str,
+    ) -> Result<(), LoopControllerError> {
+        // Only the host-bound plan target is stage evidence, never the model summary.
+        validate_workspace_step_id(step_id)?;
+        let target = self.markdown_plan_target.as_ref();
+        let report = crate::drift_guard::check_goal_alignment(
+            &self.goal,
+            target.map(|(_, path)| path.as_str()),
+            &[relative_path.to_owned()],
+        );
+        let mismatch = target.is_some_and(|(root, path)| {
+            root != workspace || std::path::Path::new(path) != std::path::Path::new(relative_path)
+        });
+        let (decision, reason) = if !report.out_of_scope_files.is_empty() {
+            ("block", "outside_goal_scope")
+        } else if mismatch {
+            ("block", "plan_target_mismatch")
+        } else if report.missing_stage_goal {
+            ("warn", "missing_stage_goal")
+        } else {
+            ("allow", "within_goal_and_plan")
+        };
+        let blocked = decision == "block";
+        self.append_model_event(
+            "goal_alignment_checked",
+            &format!("{step_id}:goal_alignment"),
+            json!({
+                "step_id": step_id,
+                "decision": decision,
+                "reason": reason,
+                "human_intervention_required": blocked,
+                "missing_stage_goal": report.missing_stage_goal,
+                "outside_scope_count": report.out_of_scope_files.len(),
+                "plan_target_mismatch": mismatch,
+            }),
+        )?;
+        if blocked {
+            return Err(LoopControllerError::PolicyDenied {
+                decision: PolicyDecision::Block,
+                reason: reason.into(),
+            });
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_workspace_edit_action_recorded(
         &mut self,
@@ -4902,6 +4954,10 @@ impl ReadOnlyLoopController {
         }
         let step_id = step_id.into();
         validate_tool_call_identity_inputs(&self.loop_run.loop_run_id, &step_id, &action.tool_id)?;
+        let relative_path = action.parameters["path"].as_str().ok_or_else(|| {
+            LoopControllerError::WorkspaceToolExecution("missing edit path".into())
+        })?;
+        self.check_workspace_alignment(workspace, relative_path, &step_id)?;
         let request = PolicyRequest {
             policy_event_id: self
                 .event_log
@@ -4974,13 +5030,6 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::BudgetExhausted(BudgetKind::ToolCalls));
         }
         let execution_approved = permitted;
-        let relative_path = action
-            .parameters
-            .get("path")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| {
-                LoopControllerError::WorkspaceToolExecution("missing edit path".into())
-            })?;
         let replacement = action.parameters["replacement"].as_str().ok_or_else(|| {
             LoopControllerError::WorkspaceToolExecution("missing edit replacement".into())
         })?;
@@ -5839,7 +5888,8 @@ impl ReadOnlyLoopController {
         payload: serde_json::Value,
     ) -> Result<(String, u64), LoopControllerError> {
         let stored_id = match event_type {
-            "tool_call_requested"
+            "goal_alignment_checked"
+            | "tool_call_requested"
             | "tool_call_completed"
             | "tool_call_failed"
             | "model_action_failed" => self
@@ -6429,7 +6479,13 @@ impl ReadOnlyLoopController {
         event.task_run_id = Some(self.loop_run.task_run_id.clone());
         event.attempt_id = self.task_run.current_attempt_id.clone();
         event.loop_run_id = Some(self.loop_run.loop_run_id.clone());
-        if matches!(event_type, "tool_call_requested" | "tool_call_failed") {
+        if event_type == "goal_alignment_checked" {
+            event.step_id = event.payload["step_id"].as_str().map(str::to_owned);
+        }
+        if matches!(
+            event_type,
+            "tool_call_requested" | "tool_call_failed" | "goal_alignment_checked"
+        ) {
             event.task_id = Some(self.task_run.task_id.clone());
         }
         Ok(event)
@@ -7362,6 +7418,14 @@ pub(crate) fn tool_call_identity(
         });
     }
     Ok(identity)
+}
+
+fn validate_workspace_step_id(step_id: &str) -> Result<(), LoopControllerError> {
+    validate_model_context_identifier(step_id, "step_id")?;
+    if redact_audit_text(step_id) != step_id {
+        return Err(LoopControllerError::ModelToolContextIdentifierInvalid { field: "step_id" });
+    }
+    Ok(())
 }
 
 fn validate_tool_call_identity_inputs(

@@ -1519,6 +1519,175 @@ fn workspace_edit_action(workspace: &std::path::Path) -> ModelActionEnvelope {
 }
 
 #[test]
+fn workspace_alignment_blocks_scope_and_plan_drift_before_approval() {
+    for (excluded, planned, other_root, reason) in [
+        (true, "README.md", false, "outside_goal_scope"),
+        (false, "other.md", false, "plan_target_mismatch"),
+        (false, "README.md", true, "plan_target_mismatch"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), "before").unwrap();
+        let mut goal = GoalContract::new(
+            "goal",
+            "project",
+            "private objective",
+            vec![".".into()],
+            Vec::new(),
+            vec!["completed".into()],
+        );
+        if excluded {
+            goal.out_of_scope.push("README.md".into());
+        }
+        let log = root.join("events.jsonl");
+        let mut controller = ReadOnlyLoopController::start(
+            EventLog::open(&log).unwrap(),
+            goal,
+            "loop",
+            "run",
+            LoopBudget::new(3, 0, 0, 1, 0, 4, 1, 1),
+        )
+        .unwrap()
+        .with_checkpoint_store(root.join("checkpoints.jsonl"))
+        .with_audit_stores(root.join("trace.jsonl"), root.join("effects.jsonl"));
+        let other = tempfile::tempdir().unwrap();
+        let planned_root = if other_root { other.path() } else { root };
+        controller
+            .begin_markdown_plan(
+                PlanRevision::initial("plan", "goal", 1),
+                planned_root,
+                planned,
+            )
+            .unwrap();
+        controller
+            .advance_plan_execution(PlanExecutionStage::Executing)
+            .unwrap();
+        for _ in 0..2 {
+            let result = controller.execute_workspace_edit_action(
+                &ToolRegistry::baseline().unwrap(),
+                &PolicyGate::new(),
+                &WorkspaceToolExecutor,
+                &ReadOnlyToolExecutor,
+                root,
+                &workspace_edit_action(root),
+                "edit",
+                true,
+            );
+            assert!(matches!(
+                result,
+                Err(LoopControllerError::PolicyDenied {
+                    decision: PolicyDecision::Block,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(controller.budget().tool_calls_used, 0);
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "before"
+        );
+        let events = EventLog::open(log).unwrap().read_all().unwrap();
+        assert!(!events.iter().any(|e| matches!(
+            e.event_type.as_str(),
+            "policy_decision" | "model_action_started" | "tool_call_requested"
+        )));
+        let checks: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "goal_alignment_checked")
+            .collect();
+        assert_eq!(checks.len(), 2);
+        assert_ne!(checks[0].event_id, checks[1].event_id);
+        use steerbox::state_store::StateStore;
+        assert_eq!(
+            StateStore::rebuild(&events).unwrap(),
+            StateStore::rebuild(&events[..events.len() - 2]).unwrap()
+        );
+        for check in checks {
+            assert_eq!(check.step_id.as_deref(), Some("edit"));
+            assert_eq!(check.task_run_id.as_deref(), Some("run"));
+            assert_eq!(check.payload["decision"], "block");
+            assert_eq!(check.payload["reason"], reason);
+            assert_eq!(check.payload["human_intervention_required"], true);
+            let payload = check.payload.to_string();
+            for private in [
+                "README.md",
+                "other.md",
+                "private objective",
+                "before",
+                "after",
+            ] {
+                assert!(!payload.contains(private));
+            }
+        }
+    }
+}
+
+#[test]
+fn workspace_alignment_rejects_redacted_identity_and_accepts_bound_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::write(root.join("README.md"), "before").unwrap();
+    let log = root.join("events.jsonl");
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&log).unwrap(),
+        GoalContract::new(
+            "goal",
+            "project",
+            "edit",
+            vec![".".into()],
+            vec![],
+            vec!["done".into()],
+        ),
+        "loop",
+        "run",
+        LoopBudget::new(3, 0, 0, 1, 0, 4, 1, 1),
+    )
+    .unwrap()
+    .with_checkpoint_store(root.join("checkpoints.jsonl"))
+    .with_audit_stores(root.join("trace.jsonl"), root.join("effects.jsonl"));
+    controller
+        .begin_markdown_plan(PlanRevision::initial("plan", "goal", 1), root, "README.md")
+        .unwrap();
+    controller
+        .advance_plan_execution(PlanExecutionStage::Executing)
+        .unwrap();
+    let mut edit = |step: &str| {
+        controller.execute_workspace_edit_action(
+            &ToolRegistry::baseline().unwrap(),
+            &PolicyGate::new(),
+            &WorkspaceToolExecutor,
+            &ReadOnlyToolExecutor,
+            root,
+            &workspace_edit_action(root),
+            step,
+            true,
+        )
+    };
+    let before = fs::read(&log).unwrap();
+    assert!(matches!(
+        edit("token:fixture"),
+        Err(LoopControllerError::ModelToolContextIdentifierInvalid { field: "step_id" })
+    ));
+    assert_eq!(fs::read(&log).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(root.join("README.md")).unwrap(),
+        "before"
+    );
+    edit("step-1:loop:2").unwrap();
+    let check = EventLog::open(log)
+        .unwrap()
+        .read_all()
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_type == "goal_alignment_checked")
+        .unwrap();
+    assert_eq!(check.step_id.as_deref(), Some("step-1:loop:2"));
+    assert_eq!(check.payload["decision"], "allow");
+    assert_eq!(check.payload["human_intervention_required"], false);
+    assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), "after");
+}
+
+#[test]
 fn controller_executes_approved_workspace_edit_and_verifies_it() {
     let directory = test_data_dir();
     fs::create_dir_all(&directory).expect("test directory creates");
@@ -1572,6 +1741,19 @@ fn controller_executes_approved_workspace_edit_and_verifies_it() {
         .expect("event log reopens")
         .read_all()
         .expect("events read");
+    let check = events
+        .iter()
+        .find(|e| e.event_type == "goal_alignment_checked")
+        .unwrap();
+    assert_eq!(check.step_id.as_deref(), Some("step-write"));
+    assert_eq!(check.payload["decision"], "warn");
+    assert_eq!(check.payload["reason"], "missing_stage_goal");
+    assert_eq!(check.payload["human_intervention_required"], false);
+    let policy = events
+        .iter()
+        .find(|e| e.event_type == "policy_decision")
+        .unwrap();
+    assert!(check.sequence_no.unwrap() < policy.sequence_no.unwrap());
     assert!(events
         .iter()
         .any(|event| event.event_type == "model_action_started"));

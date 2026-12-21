@@ -1419,7 +1419,7 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 | V7.1 单文件 snapshot/显式恢复 | 已验证独立 primitive 与当前回归 | `tests/workspace_snapshot.rs`、`tests/workspace_edit.rs`；focused 42 + 11 = 53 passed，覆盖私有正文/metadata 分离、binding/scope/hash/foreign-owner 拒绝、restore 错误分类、hardlink/store 祖先替换与 exact-byte restore；master 全量 563 passed/0 failed/0 ignored，strict clippy/lib-bin build/fmt/diff 通过；V7.1 仍不代表 task/process 恢复 |
 | V7.2 controller opt-in snapshot 接线 | 已验证 bounded Markdown controller 的 opt-in capture/显式 restore 边界 | `tests/controller_snapshot_integration.rs` 16 passed；另有 `workspace_snapshot` 42 项、`loop_controller` 37 项与 `workspace_edit_audit_gates` 14 项 focused 回归；覆盖 capture 前失败、公开 snapshot root、未配置 snapshot store 的兼容行为、非法 hash 不落事件、pre-mutation audit 失败不注册 binding、verification failure 不自动 restore、Paused/terminal restore 拒绝、authorized restore 的 PolicyGate/ApprovalStore/SideEffectLedger 链、snapshot preflight failure 不消费 Once approval、以及 post-restore audit failure 的 typed `WorkspaceSnapshotAuditUncertain` 语义；默认路径不自动 capture，controller 不再暴露 `approved: bool` restore API，restore 不构成 rollback 或完整恢复 |
 | V8 SideEffectLedger | 已验证记录与基础派生解释切片 | `tests/loop_controller.rs`、`tests/dev_vertical_slice.rs`、`tests/audit_store.rs`、`tests/workspace_edit_audit_gates.rs`；ledger 缺失或 mutation 前 append 故障阻止 controller Markdown 写入。disposition/status 是 metadata 派生解释，不改变 JSONL schema、不构成执行授权或完整恢复/补偿状态机 |
-| V9 GoalAlignmentCheck | 已验证切片 | `tests/drift_guard.rs`；结果写入完整 loop 仍待接线 |
+| V9 GoalAlignmentCheck | 已验证受控 Markdown 写入口 | `tests/drift_guard.rs`、`tests/loop_controller.rs`；范围、目标绑定、介入判断与步骤审计 |
 | V10 DriftGuard | 已验证静态检测 | `tests/drift_guard.rs`，结构变更要求调用方提供完整明细，非自动 Git 采集 |
 | V11 Human Steering Mode | 已验证最小运行时切片 | `tests/user_command_inbox.rs`、`tests/loop_controller.rs`、`tests/state_store.rs`；已覆盖 Inbox 幂等、pause/resume/cancel 安全边界和状态重建，takeover、后台 worker、控制面仍未实现 |
 | V12 Baseline Tool Recipes | 部分验证 | registry/recipe 边界已有；只读工具以 `tool_call_requested`、bounded workspace-edit 以 `model_action_started` 的 EventLog sequence 派生运行内 `tool_call_id`，同一请求生命周期复用同一 ID，mutation 与 verification identity 分离，同一 step 重复调用产生不同 ID；identity 字段非法或超长时在 policy/checkpoint/request 事件前 fail-closed；`tool_call_failed` 已记录该 ID、failure category 和最小 LessonCandidate；CLI 已通过 `tool-call page` 验证 metadata-only 分页、脱敏字段边界和 1024 limit 上限；Markdown link-check recipe 已注册并接入受控执行（`tests/tool_policy.rs`、`tests/tool_executor.rs`）；摘要绑定源码搜索新增单文件固定字符串执行路径及有界结果，provider 接入仅限独立源码提案入口并由 `tests/readonly_provider_loop.rs` 覆盖合成动作；不代表普通 provider allowlist、递归搜索或真实模型验收。shell 引用指南及示例回读见 V12，失败工具候选已覆盖只读生成，尚未验证晋升流程 |
@@ -1692,6 +1692,11 @@ CARGO_TARGET_DIR=/tmp/steerbox-phase1-target CARGO_BUILD_JOBS=2 \
 - 即使自主模式 policy Allow 或人工 approved，controller Markdown 写入缺 checkpoint/ledger 仍拒绝；前置审计失败不执行 mutation，不声称后置故障自动 rollback
 
 ### V9. GoalAlignmentCheck
+
+2026-12-21：`cargo test --locked --offline -j 2 --test loop_controller --test loop_approval --test provider_markdown_runner --test execution_query --bin steerbox`
+共 329 项通过。两项 `workspace_alignment_` 回归覆盖显式排除、计划文件不符、工作区不符、
+已批准仍阻断、重复步骤唯一事件、回放投影不变、敏感步骤名拒绝和目标匹配写入。
+`controller_executes_approved_workspace_edit_and_verifies_it` 另验证未绑定阶段目标只告警且早于策略事件。
 
 步骤：
 
