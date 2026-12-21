@@ -5,6 +5,8 @@ use crate::http_transport::HttpAnthropicTransport;
 use crate::loop_controller::ResolvedProviderCandidate;
 use std::time::Instant;
 
+const ROUTED_STEPS: [&str; 3] = ["step-1", "step-1:fallback:1", "step-1:fallback:2"];
+
 pub struct ForegroundRoutedProviderRun {
     candidates: Vec<ForegroundProviderRun>,
     timeout: Duration,
@@ -19,6 +21,9 @@ impl ForegroundProviderRun {
         total_timeout_ms: u64,
     ) -> Result<ForegroundRoutedProviderRun, ProviderRunError> {
         if !(1..=2).contains(&fallback_models.len()) || !(1..=120_000).contains(&total_timeout_ms) {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        if ROUTED_STEPS[..=fallback_models.len()].contains(&request.loop_run_id.as_str()) {
             return Err(ProviderRunError::InvalidRequest);
         }
         let mut models = vec![request.model_id.clone()];
@@ -124,7 +129,12 @@ impl ForegroundRoutedProviderRun {
         let limit = primary.reported_token_limit;
         let request = &primary.request;
         let events = lock_run(events)?;
-        reject_reused_run_identity(&events, &calls, request)?;
+        reject_reused_observation_identity(
+            &events,
+            &calls,
+            request,
+            &ROUTED_STEPS[..self.candidates.len()],
+        )?;
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         let tools = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;
         let mut goal = GoalContract::new(
@@ -175,11 +185,7 @@ impl ForegroundRoutedProviderRun {
                     model_id: req.model_id,
                     goal_id: req.goal_id,
                     loop_run_id: req.loop_run_id,
-                    step_id: if index == 0 {
-                        "step-1".into()
-                    } else {
-                        format!("step-1:fallback:{index}")
-                    },
+                    step_id: ROUTED_STEPS[index].into(),
                     objective: req.objective,
                     observation: req.observation,
                 },

@@ -1932,27 +1932,27 @@ fn reject_reused_run_identity(
     model_calls: &ModelCallStore,
     request: &ProviderRunRequest,
 ) -> Result<(), ProviderRunError> {
-    reject_reused_observation_identity(events, model_calls, request, false)
+    reject_reused_observation_identity(events, model_calls, request, &["step-1"])
 }
 
 fn reject_reused_observation_identity(
     events: &EventLog,
     model_calls: &ModelCallStore,
     request: &ProviderRunRequest,
-    allow_retry: bool,
+    steps: &[&str],
 ) -> Result<(), ProviderRunError> {
     // Preliminary checks are repeated under the writer lock before startup.
     let event_match = events
         .contains_run_identity(&request.loop_run_id, &request.task_run_id)
         .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
-    let first = format!("call-{}-step-1", request.loop_run_id);
-    let call_match = if allow_retry {
-        let second = format!("call-{}-step-2", request.loop_run_id);
-        model_calls.contains_run_or_calls(&request.task_run_id, &[&first, &second])
-    } else {
-        model_calls.contains_run_identity(&request.task_run_id, &first)
-    }
-    .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
+    let ids = steps
+        .iter()
+        .map(|step| format!("call-{}-{step}", request.loop_run_id))
+        .collect::<Vec<_>>();
+    let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+    let call_match = model_calls
+        .contains_run_or_calls(&request.task_run_id, &ids)
+        .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
     if event_match || call_match {
         return Err(ProviderRunError::DuplicateRunIdentity);
     }

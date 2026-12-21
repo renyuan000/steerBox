@@ -1,5 +1,5 @@
 use serde_json::json;
-use std::{cell::Cell, fs, path::Path, time::Duration};
+use std::{cell::Cell, fs, path::PathBuf, rc::Rc, time::Duration};
 use steerbox::anthropic_adapter::{AnthropicHeaders, AnthropicTransport, AnthropicTransportError};
 use steerbox::domain::{EventEnvelope, HumanSteeringMode};
 use steerbox::event_log::EventLog;
@@ -16,13 +16,13 @@ use steerbox::provider_runner::{
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::stream_reporter::StreamReporter;
 
-struct CountingTransport<'a> {
-    workspace: &'a Path,
-    sends: &'a Cell<usize>,
+struct CountingTransport {
+    workspace: PathBuf,
+    sends: Rc<Cell<usize>>,
     markdown: bool,
 }
 
-impl CountingTransport<'_> {
+impl CountingTransport {
     fn response(&self, anthropic: bool) -> TransportResponse {
         self.sends.set(self.sends.get() + 1);
         let mut decision = json!({"decision":"complete_loop","summary":"synthetic result"});
@@ -47,7 +47,7 @@ impl CountingTransport<'_> {
     }
 }
 
-impl ProviderTransport for &CountingTransport<'_> {
+impl ProviderTransport for CountingTransport {
     fn send(
         &self,
         _: &str,
@@ -60,7 +60,7 @@ impl ProviderTransport for &CountingTransport<'_> {
     }
 }
 
-impl AnthropicTransport for &CountingTransport<'_> {
+impl AnthropicTransport for CountingTransport {
     fn send(
         &self,
         _: &str,
@@ -75,7 +75,7 @@ impl AnthropicTransport for &CountingTransport<'_> {
 
 struct Fixture {
     directory: tempfile::TempDir,
-    sends: Cell<usize>,
+    sends: Rc<Cell<usize>>,
     limit: Cell<Option<u64>>,
 }
 
@@ -86,8 +86,16 @@ impl Fixture {
         EventLog::open(directory.path().join("events.jsonl")).unwrap();
         Self {
             directory,
-            sends: Cell::new(0),
+            sends: Rc::new(Cell::new(0)),
             limit: Cell::new(None),
+        }
+    }
+
+    fn transport(&self, markdown: bool) -> CountingTransport {
+        CountingTransport {
+            workspace: self.directory.path().to_owned(),
+            sends: Rc::clone(&self.sends),
+            markdown,
         }
     }
 
@@ -136,17 +144,43 @@ impl Fixture {
         let root = self.directory.path();
         let events = EventLog::open(root.join("events.jsonl")).unwrap();
         let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
-        let transport = CountingTransport {
-            workspace: root,
-            sends: &self.sends,
-            markdown: false,
-        };
+        let transport = self.transport(false);
         let sink = StreamReporter::new(Vec::new());
         if provider == "anthropic" {
-            prepared.run_anthropic_with_transport(&transport, events, calls, sink)
+            prepared.run_anthropic_with_transport(transport, events, calls, sink)
         } else {
-            prepared.run_with_transport(&transport, events, calls, sink)
+            prepared.run_with_transport(transport, events, calls, sink)
         }
+    }
+
+    fn run_routed(
+        &self,
+        provider: &str,
+        loop_id: &str,
+        fallback_count: usize,
+    ) -> Result<ProviderRunOutcome, ProviderRunError> {
+        let (mut config, request) = self.inputs(provider, loop_id, "task-1");
+        // Available profiles are not necessarily selected fallback candidates.
+        let models = ["backup-1".to_owned(), "backup-2".to_owned()];
+        for model in &models {
+            let mut profile = config.model_profiles[0].clone();
+            profile.model_id = model.clone();
+            config.model_profiles.push(profile);
+        }
+        let prepared = ForegroundProviderRun::prepare_routed(
+            &config,
+            request,
+            models[..fallback_count].to_vec(),
+            30_000,
+        )?;
+        let root = self.directory.path();
+        prepared.run_with_transports(
+            self.transport(false),
+            self.transport(false),
+            EventLog::open(root.join("events.jsonl")).unwrap(),
+            ModelCallStore::open(root.join("calls.jsonl")).unwrap(),
+            StreamReporter::new(Vec::new()),
+        )
     }
 
     fn run_with_events(
@@ -161,11 +195,7 @@ impl Fixture {
         let (config, request) = self.inputs(provider, loop_id, task_id);
         let events = events.unwrap_or_else(|| EventLog::open(root.join("events.jsonl")).unwrap());
         let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
-        let transport = CountingTransport {
-            workspace: root,
-            sends: &self.sends,
-            markdown,
-        };
+        let transport = self.transport(markdown);
         let sink = StreamReporter::new(Vec::new());
         if markdown {
             let run = BoundedMarkdownRunConfig {
@@ -179,16 +209,16 @@ impl Fixture {
             };
             let prepared = ForegroundProviderRun::prepare_markdown(&config, request, run).unwrap();
             if provider == "anthropic" {
-                prepared.run_with_anthropic_transport(&transport, events, calls, sink)
+                prepared.run_with_anthropic_transport(transport, events, calls, sink)
             } else {
-                prepared.run_with_transport(&transport, events, calls, sink)
+                prepared.run_with_transport(transport, events, calls, sink)
             }
         } else {
             let prepared = ForegroundProviderRun::prepare(&config, request).unwrap();
             if provider == "anthropic" {
-                prepared.run_anthropic_with_transport(&transport, events, calls, sink)
+                prepared.run_anthropic_with_transport(transport, events, calls, sink)
             } else {
-                prepared.run_with_transport(&transport, events, calls, sink)
+                prepared.run_with_transport(transport, events, calls, sink)
             }
         }
     }
@@ -347,6 +377,72 @@ fn only_recover_once_rejects_step_two_as_loop_id_before_start_or_send() {
 
         fixture.run(provider, false, "step-2", "task-1").unwrap();
         assert_eq!(fixture.sends.get(), 1);
+    }
+}
+
+#[test]
+fn fallback_rejects_another_tasks_selected_call_ids_before_start_or_send() {
+    for provider in ["openai-compatible", "anthropic"] {
+        for failure in [false, true] {
+            for (count, occupied) in [(0, 1), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2), (2, 3)] {
+                let fixture = Fixture::new();
+                let call_id = format!("call-loop-1-step-1:fallback:{occupied}");
+                seed_audit(&fixture, failure, &call_id, "different-task");
+                let before = fixture.snapshot();
+                let result = if count == 0 {
+                    fixture.run(provider, false, "loop-1", "task-1")
+                } else {
+                    fixture.run_routed(provider, "loop-1", count)
+                };
+                let case = format!("{provider}, failure={failure}, fallbacks={count}, {call_id}");
+                if occupied <= count {
+                    assert!(
+                        matches!(result, Err(ProviderRunError::DuplicateRunIdentity)),
+                        "{case}: {result:?}"
+                    );
+                    assert_eq!(fixture.sends.get(), 0, "{case}");
+                    assert_eq!(fixture.snapshot(), before, "{case}");
+                } else {
+                    assert!(result.is_ok(), "{case}: {result:?}");
+                    assert_eq!(fixture.sends.get(), 1, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fallback_rejects_only_selected_step_ids_as_loop_ids_before_start_or_send() {
+    for provider in ["openai-compatible", "anthropic"] {
+        for (index, loop_id) in [
+            (0, "step-1"),
+            (1, "step-1:fallback:1"),
+            (2, "step-1:fallback:2"),
+            (3, "step-1:fallback:3"),
+        ] {
+            for count in 1..=2 {
+                let fixture = Fixture::new();
+                let before = fixture.snapshot();
+                let result = fixture.run_routed(provider, loop_id, count);
+                let case = format!("{provider}, fallbacks={count}, loop_id={loop_id}");
+                if index <= count {
+                    assert!(
+                        matches!(result, Err(ProviderRunError::InvalidRequest)),
+                        "{case}: {result:?}"
+                    );
+                    assert_eq!(fixture.sends.get(), 0, "{case}");
+                    assert_eq!(fixture.snapshot(), before, "{case}");
+                } else {
+                    assert!(result.is_ok(), "{case}: {result:?}");
+                    assert_eq!(fixture.sends.get(), 1, "{case}");
+                }
+            }
+            if index > 0 {
+                let fixture = Fixture::new();
+                fixture.run(provider, false, loop_id, "task-1").unwrap();
+                assert_eq!(fixture.sends.get(), 1);
+            }
+        }
     }
 }
 

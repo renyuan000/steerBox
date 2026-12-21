@@ -120,7 +120,12 @@ impl ForegroundRecoveryProviderRun {
         let deadline = Instant::now() + self.total_timeout;
         let Self { inner, config, .. } = self;
         let events = lock_run(events)?;
-        reject_reused_observation_identity(&events, &model_calls, &inner.request, true)?;
+        reject_reused_observation_identity(
+            &events,
+            &model_calls,
+            &inner.request,
+            &["step-1", "step-2"],
+        )?;
         let request = inner.request.clone();
         let mut controller = inner.start_observation(events, model_calls, sink, true)?;
         let result = (|| {
