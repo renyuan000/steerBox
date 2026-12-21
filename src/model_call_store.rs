@@ -12,6 +12,8 @@ pub enum ModelCallStoreError {
     Io(#[from] std::io::Error),
     #[error("model call line {line} is invalid JSON: {source}")]
     InvalidJson { line: usize, source: JsonError },
+    #[error("model call history is not newline-terminated at line {line}")]
+    UnterminatedRecord { line: usize },
     #[error("invalid model call contract: {0}")]
     InvalidContract(#[from] ModelContractError),
     #[error("invalid model call contract at line {line}: {source}")]
@@ -80,17 +82,9 @@ impl ModelCallStore {
         io.after_lock()
             .map_err(|error| model_io_error("locked operation", error))?;
         let history = parent.open_read()?;
-        let mut identical_match = false;
-        for existing in Self::read_all_unlocked(history.as_ref())? {
-            if existing.model_call_id == record.model_call_id {
-                if existing == *record {
-                    identical_match = true;
-                    continue;
-                }
-                return Err(ModelCallStoreError::DuplicateModelCallId);
-            }
-        }
-        if identical_match {
+        if matching_history(history.as_ref(), parse_success, |existing| {
+            (existing.model_call_id == record.model_call_id).then(|| existing == record)
+        })? {
             // Sync the exact history fd that was validated, including on a
             // retry after readable bytes were left by an uncertain append.
             return confirm_durable(
@@ -110,7 +104,12 @@ impl ModelCallStore {
     pub fn read_all(&self) -> Result<Vec<ModelCallRecord>, ModelCallStoreError> {
         let (parent, _lock) = self.acquire_lock(false)?;
         let file = parent.open_read()?;
-        Self::read_all_unlocked(file.as_ref())
+        let mut records = Vec::new();
+        scan_history(file.as_ref(), |line, text| {
+            records.push(parse_success(line, text)?);
+            Ok(())
+        })?;
+        Ok(records)
     }
 
     /// Append a provider invocation failure without inventing unavailable
@@ -132,17 +131,9 @@ impl ModelCallStore {
         io.after_lock()
             .map_err(|error| model_io_error("locked operation", error))?;
         let history = parent.open_read()?;
-        let mut identical_match = false;
-        for existing in Self::read_failures_unlocked(history.as_ref())? {
-            if existing.model_call_id == record.model_call_id {
-                if existing == *record {
-                    identical_match = true;
-                    continue;
-                }
-                return Err(ModelCallStoreError::DuplicateModelCallId);
-            }
-        }
-        if identical_match {
+        if matching_history(history.as_ref(), parse_failure, |existing| {
+            (existing.model_call_id == record.model_call_id).then(|| existing == record)
+        })? {
             return confirm_durable(
                 history.as_ref().expect("matching history was opened"),
                 &parent,
@@ -160,71 +151,12 @@ impl ModelCallStore {
     pub fn read_failures(&self) -> Result<Vec<ModelCallFailureRecord>, ModelCallStoreError> {
         let (parent, _lock) = self.acquire_lock(true)?;
         let file = parent.open_read()?;
-        Self::read_failures_unlocked(file.as_ref())
-    }
-
-    fn read_failures_unlocked(
-        file: Option<&File>,
-    ) -> Result<Vec<ModelCallFailureRecord>, ModelCallStoreError> {
-        let Some(file) = file else {
-            return Ok(Vec::new());
-        };
-        let reader = BufReader::new(file);
-        reader
-            .lines()
-            .enumerate()
-            .filter_map(|(index, line)| match line {
-                Ok(line) if line.trim().is_empty() => None,
-                Ok(line) => Some(
-                    serde_json::from_str::<ModelCallFailureRecord>(&line)
-                        .map_err(|source| ModelCallStoreError::InvalidJson {
-                            line: index + 1,
-                            source,
-                        })
-                        .and_then(|record| {
-                            record.validate().map_err(|source| {
-                                ModelCallStoreError::InvalidContractAtLine {
-                                    line: index + 1,
-                                    source,
-                                }
-                            })?;
-                            Ok(record)
-                        }),
-                ),
-                Err(error) => Some(Err(model_io_error("history read", error).into())),
-            })
-            .collect()
-    }
-
-    fn read_all_unlocked(file: Option<&File>) -> Result<Vec<ModelCallRecord>, ModelCallStoreError> {
-        let Some(file) = file else {
-            return Ok(Vec::new());
-        };
-        let reader = BufReader::new(file);
-        reader
-            .lines()
-            .enumerate()
-            .filter_map(|(index, line)| match line {
-                Ok(line) if line.trim().is_empty() => None,
-                Ok(line) => Some(
-                    serde_json::from_str::<ModelCallRecord>(&line)
-                        .map_err(|source| ModelCallStoreError::InvalidJson {
-                            line: index + 1,
-                            source,
-                        })
-                        .and_then(|record| {
-                            record.validate().map_err(|source| {
-                                ModelCallStoreError::InvalidContractAtLine {
-                                    line: index + 1,
-                                    source,
-                                }
-                            })?;
-                            Ok(record)
-                        }),
-                ),
-                Err(error) => Some(Err(model_io_error("history read", error).into())),
-            })
-            .collect()
+        let mut records = Vec::new();
+        scan_history(file.as_ref(), |line, text| {
+            records.push(parse_failure(line, text)?);
+            Ok(())
+        })?;
+        Ok(records)
     }
 
     pub(crate) fn contains_run_identity(
@@ -242,38 +174,29 @@ impl ModelCallStore {
     ) -> Result<bool, ModelCallStoreError> {
         // Per-file read locks are not an atomic claim across the run history set.
         let mut found = false;
+        let mut unsealed = None;
         for failure in [false, true] {
             let (parent, _lock) = self.acquire_lock(failure)?;
-            let file = match parent.open_read()? {
-                Some(file) => file,
-                None => continue,
-            };
-            for (index, line) in BufReader::new(file).lines().enumerate() {
-                let line = line.map_err(|error| model_io_error("history read", error))?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let invalid_json = |source| ModelCallStoreError::InvalidJson {
-                    line: index + 1,
-                    source,
-                };
-                let invalid_contract = |source| ModelCallStoreError::InvalidContractAtLine {
-                    line: index + 1,
-                    source,
-                };
+            let file = parent.open_read()?;
+            let tail = scan_history(file.as_ref(), |line, text| {
                 let (record_task, record_call) = if failure {
-                    let record: ModelCallFailureRecord =
-                        serde_json::from_str(&line).map_err(invalid_json)?;
-                    record.validate().map_err(invalid_contract)?;
+                    let record = parse_failure(line, text)?;
                     (record.task_run_id, record.model_call_id)
                 } else {
-                    let record: ModelCallRecord =
-                        serde_json::from_str(&line).map_err(invalid_json)?;
-                    record.validate().map_err(invalid_contract)?;
+                    let record = parse_success(line, text)?;
                     (record.task_run_id, record.model_call_id)
                 };
                 found |=
                     record_task == task_run_id || model_call_ids.contains(&record_call.as_str());
+                Ok(())
+            })?;
+            unsealed = unsealed.or(tail);
+        }
+        // Existing identities still reject reuse. Never admit a new send if
+        // either possible outcome would append to an unterminated history.
+        if !found {
+            if let Some(line) = unsealed {
+                return Err(ModelCallStoreError::UnterminatedRecord { line });
             }
         }
         Ok(found)
@@ -351,6 +274,83 @@ impl ModelCallStore {
             .map_err(|error| model_io_error("lock acquire", error))?;
         Ok((parent, lock))
     }
+}
+
+// Keep the delimiter until after validation. A complete JSON value at EOF
+// may be read for diagnostics, but is not a safe boundary for another record.
+fn scan_history(
+    file: Option<&File>,
+    mut visit: impl FnMut(usize, &str) -> Result<(), ModelCallStoreError>,
+) -> Result<Option<usize>, ModelCallStoreError> {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let mut reader = BufReader::new(file);
+    let mut text = String::new();
+    let mut line = 0;
+    loop {
+        text.clear();
+        if reader
+            .read_line(&mut text)
+            .map_err(|error| model_io_error("history read", error))?
+            == 0
+        {
+            return Ok(None);
+        }
+        line += 1;
+        if !text.trim().is_empty() {
+            visit(line, &text)?;
+        }
+        if !text.ends_with('\n') {
+            return Ok(Some(line));
+        }
+    }
+}
+
+fn parse_success(line: usize, text: &str) -> Result<ModelCallRecord, ModelCallStoreError> {
+    let record: ModelCallRecord = serde_json::from_str(text)
+        .map_err(|source| ModelCallStoreError::InvalidJson { line, source })?;
+    record
+        .validate()
+        .map_err(|source| ModelCallStoreError::InvalidContractAtLine { line, source })?;
+    Ok(record)
+}
+
+fn parse_failure(line: usize, text: &str) -> Result<ModelCallFailureRecord, ModelCallStoreError> {
+    let record: ModelCallFailureRecord = serde_json::from_str(text)
+        .map_err(|source| ModelCallStoreError::InvalidJson { line, source })?;
+    record
+        .validate()
+        .map_err(|source| ModelCallStoreError::InvalidContractAtLine { line, source })?;
+    Ok(record)
+}
+
+fn matching_history<T>(
+    file: Option<&File>,
+    parse: impl Fn(usize, &str) -> Result<T, ModelCallStoreError>,
+    same_id: impl Fn(&T) -> Option<bool>,
+) -> Result<bool, ModelCallStoreError> {
+    // Validate the entire history even after an ID match. A malformed later
+    // row must still take precedence over an idempotent retry or conflict.
+    let mut identical = false;
+    let mut conflict = false;
+    let tail = scan_history(file, |line, text| {
+        match same_id(&parse(line, text)?) {
+            Some(true) => identical = true,
+            Some(false) => conflict = true,
+            None => {}
+        }
+        Ok(())
+    })?;
+    if conflict {
+        return Err(ModelCallStoreError::DuplicateModelCallId);
+    }
+    if !identical {
+        if let Some(line) = tail {
+            return Err(ModelCallStoreError::UnterminatedRecord { line });
+        }
+    }
+    Ok(identical)
 }
 
 fn confirm_durable(

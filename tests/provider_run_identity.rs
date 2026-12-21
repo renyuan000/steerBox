@@ -378,6 +378,47 @@ fn different_identities_and_non_identity_aggregate_names_do_not_block_a_fresh_ru
 }
 
 #[test]
+fn valid_audit_json_without_final_newline_rejects_single_and_recovery_before_start_or_send() {
+    for provider in ["openai-compatible", "anthropic"] {
+        for name in ["calls.jsonl", "calls.failures.jsonl"] {
+            for recovering in [false, true] {
+                let fixture = Fixture::new();
+                seed_audit(
+                    &fixture,
+                    name == "calls.failures.jsonl",
+                    "call-old-loop-step-1",
+                    "old-task",
+                );
+                let path = fixture.directory.path().join(name);
+                let line = fs::read_to_string(&path).unwrap();
+                let record = line.strip_suffix('\n').unwrap();
+                assert!(!record.ends_with('\n'));
+                let parsed: serde_json::Value = serde_json::from_str(record).unwrap();
+                assert_eq!(parsed["task_run_id"], "old-task");
+                fs::write(&path, record).unwrap();
+
+                let before = fixture.snapshot();
+                let result = if recovering {
+                    fixture.run_recovering(provider, "loop-1", "task-1")
+                } else {
+                    fixture.run(provider, false, "loop-1", "task-1")
+                };
+                assert_eq!(
+                    fixture.sends.get(),
+                    0,
+                    "{provider}, {name}, recovering={recovering}: {result:?}"
+                );
+                assert!(
+                    matches!(result, Err(ProviderRunError::RunHistoryUnavailable)),
+                    "{provider}, {name}, recovering={recovering}: {result:?}"
+                );
+                assert_eq!(fixture.snapshot(), before);
+            }
+        }
+    }
+}
+
+#[test]
 fn corrupt_or_unreadable_history_fails_closed_without_reflecting_bad_lines() {
     const MARKER: &str = "UNTRUSTED_HISTORY_MARKER";
     for provider in ["openai-compatible", "anthropic"] {

@@ -354,50 +354,102 @@ fn real_lock_is_held_through_new_and_retry_barriers_and_released_after_errors() 
     }
 }
 
+fn first_record_bytes(failure: bool) -> Vec<u8> {
+    if failure {
+        serde_json::to_vec(&failure_record()).unwrap()
+    } else {
+        serde_json::to_vec(&success_record()).unwrap()
+    }
+}
+
+fn append_second(store: &ModelCallStore, failure: bool) -> Result<(), ModelCallStoreError> {
+    if failure {
+        let mut next = failure_record();
+        next.model_call_id = "call-2".into();
+        store.append_failure(&next)
+    } else {
+        let mut next = success_record();
+        next.model_call_id = "call-2".into();
+        store.append(&next)
+    }
+}
+
+fn assert_unsealed_history(failure: bool, bytes: &[u8], expected_line: usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+    let path = store.storage_paths()[usize::from(failure)].clone();
+    fs::write(&path, bytes).unwrap();
+    if failure {
+        assert_eq!(store.read_failures().unwrap(), [failure_record()]);
+    } else {
+        assert_eq!(store.read_all().unwrap(), [success_record()]);
+    }
+    let metadata = fs::metadata(&path).unwrap();
+    let mut retry = FaultIo {
+        expected_file: Some((metadata.dev(), metadata.ino())),
+        ..FaultIo::default()
+    };
+    append(&store, failure, &mut retry).unwrap();
+    assert_eq!(retry.events, ["locked", "file", "directory"]);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(store.contains_run_identity("run-1", "call-1").unwrap());
+    assert!(store.contains_run_identity("run-2", "call-1").unwrap());
+    assert!(matches!(
+        store.contains_run_identity("run-2", "call-2"),
+        Err(ModelCallStoreError::UnterminatedRecord { line }) if line == expected_line
+    ));
+    assert!(matches!(
+        append_second(&store, failure),
+        Err(ModelCallStoreError::UnterminatedRecord { line }) if line == expected_line
+    ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
 #[test]
 fn complete_unsealed_history_remains_readable_and_retry_does_not_repair_it() {
+    for failure in [false, true] {
+        let record = first_record_bytes(failure);
+        assert_unsealed_history(failure, &record, 1);
+        let mut prefixed = b"\n \t\r\n".to_vec();
+        prefixed.extend_from_slice(&record);
+        assert_unsealed_history(failure, &prefixed, 3);
+    }
+}
+
+#[test]
+fn unterminated_whitespace_tail_blocks_append_at_its_physical_line() {
+    for failure in [false, true] {
+        let mut bytes = first_record_bytes(failure);
+        bytes.extend_from_slice(b"\r\n\n \t");
+        assert_unsealed_history(failure, &bytes, 3);
+    }
+}
+
+#[test]
+fn crlf_terminated_history_accepts_a_new_record_without_rewriting_the_prefix() {
     for failure in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
         let path = store.storage_paths()[usize::from(failure)].clone();
-        let bytes = if failure {
-            serde_json::to_vec(&failure_record()).unwrap()
-        } else {
-            serde_json::to_vec(&success_record()).unwrap()
-        };
+        let mut bytes = first_record_bytes(failure);
+        bytes.extend_from_slice(b"\r\n");
         fs::write(&path, &bytes).unwrap();
-        append(
-            &store,
-            failure,
-            &mut FaultIo {
-                expected_file: {
-                    let metadata = fs::metadata(&path).unwrap();
-                    Some((metadata.dev(), metadata.ino()))
-                },
-                ..FaultIo::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert!(store.contains_run_identity("run-1", "call-1").unwrap());
-        // Characterize, do not silently fix: a different append after an
-        // unsealed complete value still concatenates JSON and damages history.
+        assert!(!store.contains_run_identity("run-2", "call-2").unwrap());
+        append_second(&store, failure).unwrap();
+        let after = fs::read(&path).unwrap();
+        assert!(after.starts_with(&bytes));
+        assert!(after.ends_with(b"\n"));
+        assert!(store.contains_run_identity("run-2", "call-2").unwrap());
         if failure {
-            let mut next = failure_record();
-            next.model_call_id = "call-2".into();
-            store.append_failure(&next).unwrap();
-            assert!(matches!(
-                store.read_failures(),
-                Err(ModelCallStoreError::InvalidJson { line: 1, .. })
-            ));
+            let records = store.read_failures().unwrap();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0], failure_record());
+            assert_eq!(records[1].model_call_id, "call-2");
         } else {
-            let mut next = success_record();
-            next.model_call_id = "call-2".into();
-            store.append(&next).unwrap();
-            assert!(matches!(
-                store.read_all(),
-                Err(ModelCallStoreError::InvalidJson { line: 1, .. })
-            ));
+            let records = store.read_all().unwrap();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0], success_record());
+            assert_eq!(records[1].model_call_id, "call-2");
         }
     }
 }

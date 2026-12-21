@@ -1,5 +1,18 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 ModelCallStore 尾行保护
+
+```bash
+cargo test --offline --locked -j 2 --lib --test model_call_store --test model_call_store_paths \
+  --test provider_run_identity --test provider_response_recovery --test recovery_inspector_audits \
+  --quiet --no-fail-fast -- --test-threads=1
+cargo test --offline --locked -j 2 --lib --quiet
+```
+
+单线程 430 项、默认并发库测试 334 项分别通过，零失败、零忽略，不累加。成功和失败文件
+覆盖缺 LF 的完整 JSON、未封口空白尾行、物理行号、原始字节与同记录同步确认、CRLF 正例。
+普通和显式一次恢复在旧身份不同且任一账本未封口时均无启动事件、无发送。
+
 ## 2026-12-21 显式一次恢复的任务历史
 
 以下 16 个目标单线程 856 项通过，无失败、无忽略。与先前不同范围的专项不累加。
