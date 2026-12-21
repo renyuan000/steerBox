@@ -2,6 +2,7 @@ use super::{check_identity, invalid_field, StateStoreError};
 use crate::domain::{
     AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, TaskRun, TaskRunStatus,
 };
+use crate::reported_token_budget::{ReportedTokenBudget, ReportedTokenBudgetError};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,8 +10,32 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields)]
 struct RunStarted {
     budget: LoopBudget,
+    reported_token_limit: Option<u64>,
     worker_id: Option<String>,
     workspace_ref: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelStep<'a> {
+    model_call_id: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelSettled<'a> {
+    model_call_id: &'a str,
+    // Explicit null means unknown usage; a missing field is malformed.
+    #[serde(deserialize_with = "Option::deserialize")]
+    input_tokens: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    output_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunEvidence {
+    evidence_refs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +60,8 @@ struct AttemptFinished {
 pub(super) struct Replay<'a> {
     origins: BTreeMap<&'a str, &'a EventEnvelope>,
     loop_bindings: BTreeMap<&'a str, &'a EventEnvelope>,
+    // Run -> pending call -> owning attempt. Settled IDs are guarded by check_send.
+    pending_calls: BTreeMap<&'a str, BTreeMap<&'a str, &'a str>>,
     seen: BTreeSet<&'a str>,
     last_sequence: Option<u64>,
 }
@@ -46,6 +73,11 @@ pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
         "task_run_started"
         | "task_run_heartbeat"
         | "task_run_step_consumed"
+        | "task_run_model_step_consumed"
+        | "task_run_model_settled"
+        | "task_run_audit_blocked"
+        | "task_run_evidence"
+        | "task_run_cancelled"
         | "attempt_started"
         | "task_run_succeeded"
         | "task_run_failed"
@@ -121,6 +153,11 @@ impl<'a> Replay<'a> {
             }
             let start = RunStarted::deserialize(&event.payload)
                 .map_err(|_| invalid("invalid start payload"))?;
+            if event.payload.get("reported_token_limit").is_some()
+                && start.reported_token_limit.is_none()
+            {
+                return Err(invalid("expected unsigned reported token limit"));
+            }
             // LoopBudget is permissive in older records; this event has a closed schema.
             if serde_json::to_value(&start.budget).as_ref().ok() != event.payload.get("budget") {
                 return Err(invalid("invalid budget fields"));
@@ -134,6 +171,7 @@ impl<'a> Replay<'a> {
             let mut run = TaskRun::new(id, task, start.budget)
                 .map_err(|_| invalid("invalid run identity"))?;
             run.started_at = event.occurred_at.clone();
+            run.reported_token_budget = start.reported_token_limit.map(ReportedTokenBudget::new);
             run.worker_id = start.worker_id;
             run.workspace_ref = start.workspace_ref;
             runs.insert(id.to_owned(), run);
@@ -156,18 +194,35 @@ impl<'a> Replay<'a> {
             return Err(invalid("run already closed"));
         }
         let attempt = required_id(event, "attempt_id", event.attempt_id.as_deref())?;
-        if !event.payload.is_object() {
-            return Err(invalid("expected lifecycle object"));
-        }
+        let payload = event
+            .payload
+            .as_object()
+            .ok_or_else(|| invalid("expected lifecycle object"))?;
         if kind == "attempt_started" {
             return start_attempt(run, event, attempt);
         }
         if run.current_attempt_id.as_deref() != Some(attempt) {
             return Err(invalid("not the current attempt"));
         }
+        let current = run
+            .attempts
+            .last_mut()
+            .ok_or_else(|| invalid("no attempt"))?;
         if kind == "attempt_finished" {
             let finish = AttemptFinished::deserialize(&event.payload)
                 .map_err(|_| invalid("invalid attempt result"))?;
+            if !finish.evidence_refs.starts_with(&current.evidence_refs) {
+                return Err(invalid("attempt finish changed prior evidence"));
+            }
+            if finish.status == AttemptStatus::Succeeded
+                && run.reported_token_budget.is_some()
+                && self
+                    .pending_calls
+                    .get(id)
+                    .is_some_and(|calls| !calls.is_empty())
+            {
+                return Err(invalid("successful attempt has unsettled model calls"));
+            }
             if finish.verification_status.trim().is_empty()
                 || finish
                     .artifact_refs
@@ -191,36 +246,103 @@ impl<'a> Replay<'a> {
                 .finished_at = Some(event.occurred_at.clone());
             return Ok(());
         }
-        if !event
-            .payload
-            .as_object()
-            .is_some_and(|payload| payload.is_empty())
-        {
-            return Err(invalid("expected empty lifecycle payload"));
-        }
-        let current = run.attempts.last().ok_or_else(|| invalid("no attempt"))?;
-        if matches!(kind, "task_run_heartbeat" | "task_run_step_consumed")
-            && current.status == AttemptStatus::Running
-        {
-            if kind == "task_run_step_consumed" {
-                run.budget
-                    .consume_step()
+        match (kind, current.status) {
+            ("task_run_model_step_consumed", AttemptStatus::Running) => {
+                let step = ModelStep::deserialize(&event.payload)
+                    .map_err(|_| invalid("invalid model step payload"))?;
+                if step.model_call_id.trim().is_empty()
+                    || current.route_decision_id.is_none()
+                    || current.resolved_prompt_pack_id.is_none()
+                {
+                    return Err(invalid("missing model call ID or attempt binding"));
+                }
+                if let Some(tokens) = &run.reported_token_budget {
+                    tokens
+                        .check_send(step.model_call_id)
+                        .map_err(|_| invalid("reported token budget rejects send"))?;
+                }
+                let calls = self.pending_calls.entry(id).or_default();
+                if calls.contains_key(step.model_call_id) {
+                    return Err(invalid("duplicate model step"));
+                }
+                let mut next = run.budget.clone();
+                next.consume_step()
                     .map_err(|_| invalid("step budget exhausted"))?;
+                next.consume_model_call()
+                    .map_err(|_| invalid("model call budget exhausted"))?;
+                calls.insert(step.model_call_id, attempt);
+                run.budget = next;
+                run.heartbeat_at = Some(event.occurred_at.clone());
             }
-            run.heartbeat_at = Some(event.occurred_at.clone());
-        } else {
-            run.status = match (kind, current.status) {
-                ("task_run_succeeded", AttemptStatus::Succeeded) => TaskRunStatus::Succeeded,
-                ("task_run_failed", AttemptStatus::Failed) => TaskRunStatus::Failed,
-                ("task_run_waiting", AttemptStatus::WaitingHuman) => TaskRunStatus::WaitingHuman,
-                _ => return Err(invalid("run event conflicts with current attempt status")),
-            };
-            run.verification_status
-                .clone_from(&current.verification_status);
-            run.artifact_refs.clone_from(&current.artifact_refs);
-            run.evidence_refs.clone_from(&current.evidence_refs);
-            if run.status != TaskRunStatus::WaitingHuman {
-                run.finished_at = Some(event.occurred_at.clone());
+            ("task_run_model_settled", AttemptStatus::Running) => {
+                let usage = ModelSettled::deserialize(&event.payload)
+                    .map_err(|_| invalid("invalid model settlement payload"))?;
+                let tokens = run
+                    .reported_token_budget
+                    .as_mut()
+                    .ok_or_else(|| invalid("reported token budget disabled"))?;
+                let calls = self
+                    .pending_calls
+                    .get_mut(id)
+                    .ok_or_else(|| invalid("no model steps for this run"))?;
+                if calls.get(usage.model_call_id) != Some(&attempt) {
+                    return Err(invalid("no pending model step for this attempt"));
+                }
+                match tokens.settle(usage.model_call_id, usage.input_tokens, usage.output_tokens) {
+                    // Both errors record the usage and block future sends.
+                    Ok(())
+                    | Err(ReportedTokenBudgetError::UnknownUsage)
+                    | Err(ReportedTokenBudgetError::Overflow) => {}
+                    Err(_) => return Err(invalid("invalid model settlement")),
+                }
+                calls.remove(usage.model_call_id);
+            }
+            ("task_run_evidence", AttemptStatus::Running) => {
+                let RunEvidence { evidence_refs } = RunEvidence::deserialize(&event.payload)
+                    .map_err(|_| invalid("invalid evidence payload"))?;
+                let mut seen = BTreeSet::new();
+                if evidence_refs.is_empty()
+                    || !evidence_refs.starts_with(&current.evidence_refs)
+                    || evidence_refs
+                        .iter()
+                        .any(|value| value.trim().is_empty() || !seen.insert(value))
+                {
+                    return Err(invalid("invalid attempt evidence or changed prefix"));
+                }
+                current.evidence_refs = evidence_refs;
+            }
+            _ if !payload.is_empty() => return Err(invalid("expected empty lifecycle payload")),
+            ("task_run_audit_blocked", AttemptStatus::Running) => {
+                run.reported_token_budget
+                    .as_mut()
+                    .ok_or_else(|| invalid("reported token budget disabled"))?
+                    .block_audit_failure();
+            }
+            ("task_run_heartbeat" | "task_run_step_consumed", AttemptStatus::Running) => {
+                if kind == "task_run_step_consumed" {
+                    run.budget
+                        .consume_step()
+                        .map_err(|_| invalid("step budget exhausted"))?;
+                }
+                run.heartbeat_at = Some(event.occurred_at.clone());
+            }
+            _ => {
+                run.status = match (kind, current.status) {
+                    ("task_run_succeeded", AttemptStatus::Succeeded) => TaskRunStatus::Succeeded,
+                    ("task_run_failed", AttemptStatus::Failed) => TaskRunStatus::Failed,
+                    ("task_run_waiting", AttemptStatus::WaitingHuman) => {
+                        TaskRunStatus::WaitingHuman
+                    }
+                    ("task_run_cancelled", AttemptStatus::Cancelled) => TaskRunStatus::Cancelled,
+                    _ => return Err(invalid("run event conflicts with current attempt status")),
+                };
+                run.verification_status
+                    .clone_from(&current.verification_status);
+                run.artifact_refs.clone_from(&current.artifact_refs);
+                run.evidence_refs.clone_from(&current.evidence_refs);
+                if run.status != TaskRunStatus::WaitingHuman {
+                    run.finished_at = Some(event.occurred_at.clone());
+                }
             }
         }
         run.object_version += 1;

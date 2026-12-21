@@ -1,5 +1,25 @@
 # Phase 1 Validation Plan
 
+## 2026-12-21 单次 Provider 观察与重放
+
+以下 16 个目标单线程 921 项通过，无失败、无忽略；与历史专项重叠，不累加。
+
+```bash
+cargo test --locked --offline -j 2 --quiet --no-fail-fast --lib --bin steerbox \
+  --test task_run_state --test state_store --test state_store_io --test task_attempt_lineage \
+  --test recovery_input --test recovery_inspect_cli --test recovery_report_cli --test recovery_rebuild_cli \
+  --test provider_foreground_runner --test provider_run_identity --test loop_controller \
+  --test execution_query --test readonly_provider_loop --test model_call_controller_audit -- --test-threads=1
+```
+
+进程内 CLI 用合成凭据向 127.0.0.1 分别发出一次 Chat、Responses、Messages 请求；
+核对响应前 Running 投影、成功的 13 条事件、分页、模型账本与重开 State。
+注入式测试另覆盖初始及调用期间的暂停/取消、非完成决策、审计阻断、普通与复合错误收尾。
+修正测试中多余的 clone 后，三项回环用例复跑通过，全目标严格 Clippy 和格式检查通过。
+此前并发库测试中 `real_lock_is_held_through_new_and_retry_barriers_and_released_after_errors`
+在操作前报 `WouldBlock`，单独及上述单线程复跑通过，原因未确认。不是全量并发稳定性、
+实际断电恢复或真实供应商验收。
+
 ## 2026-12-21 本地单步观察生产与恢复对账
 
 默认仓库构建目录，以下 16 个测试目标共 682 通过、零失败、零忽略。

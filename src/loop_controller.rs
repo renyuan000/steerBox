@@ -1518,7 +1518,7 @@ impl ReadOnlyLoopController {
         }
         self.sync_task_run_budget();
         if self.record_observation_lifecycle {
-            self.record_step_charge()?;
+            self.record_step_charge(None)?;
         }
         let mut step = LoopStep::new(
             step_id,
@@ -1682,16 +1682,32 @@ impl ReadOnlyLoopController {
             json!({"status": "completed"}),
             self.task_run.current_attempt_id.clone(),
         )?;
-        if self.record_observation_lifecycle {
+        // A failed final report blocks token accounting. Persist that fact
+        // before closing the attempt, while keeping loop_completed durable.
+        let settle_after_report =
+            self.record_observation_lifecycle && self.task_run.reported_token_budget.is_some();
+        if self.record_observation_lifecycle && !settle_after_report {
             self.record_observation_result(None)?;
         }
-        self.report_progress(
+        let report = self.report_progress(
             ProgressSubject::Loop,
             self.loop_run.loop_run_id.clone(),
             ProgressStatus::Completed,
             Some("loop completed"),
             None,
-        )?;
+        );
+        if settle_after_report {
+            if let Err(close_error) = self.record_observation_result(None) {
+                return Err(match report {
+                    Ok(()) => close_error,
+                    Err(original_error) => LoopControllerError::ObservationAndCloseFailed {
+                        original_error: Box::new(original_error),
+                        close_error: Box::new(close_error),
+                    },
+                });
+            }
+        }
+        report?;
         Ok(self.loop_run.clone())
     }
 
@@ -3179,6 +3195,9 @@ impl ReadOnlyLoopController {
         self.no_progress = next_progress;
         self.budget = next_budget;
         self.sync_task_run_budget();
+        if self.record_observation_lifecycle {
+            self.record_step_charge(Some(&model_call_id))?;
+        }
         let mut step = LoopStep::new(
             step_id.clone(),
             self.loop_run.loop_run_id.clone(),
@@ -3847,6 +3866,9 @@ impl ReadOnlyLoopController {
             } else {
                 self.complete()?;
             }
+        } else if self.record_observation_lifecycle {
+            // A single-call runner has no next iteration to drain the inbox.
+            self.prepare_action()?;
         }
         Ok(ResolvedStepOutcome {
             decision,
@@ -5766,7 +5788,11 @@ impl ReadOnlyLoopController {
                 {
                     attempt.evidence_refs.push(event_id.to_owned());
                 }
-                self.task_run.object_version += 1;
+                // Single-observation evidence is committed together at the
+                // attempt boundary, not once per intermediate loop event.
+                if !self.record_observation_lifecycle {
+                    self.task_run.object_version += 1;
+                }
             }
         }
         Ok((stored_id, sequence))
@@ -6495,7 +6521,11 @@ impl ReadOnlyLoopController {
                     cancelled.status = TaskRunStatus::Cancelled;
                     cancelled.finished_at = self.loop_run.finished_at.clone();
                     self.task_run = cancelled;
-                    self.sync_task_run_budget();
+                    if self.record_observation_lifecycle {
+                        self.task_run.object_version += 1;
+                    } else {
+                        self.sync_task_run_budget();
+                    }
                     Some((ProgressStatus::Cancelled, "loop cancelled"))
                 }
                 _ => None,

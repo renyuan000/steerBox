@@ -8,7 +8,9 @@ use std::sync::{
 };
 use std::time::Duration;
 use steerbox::anthropic_adapter::{AnthropicHeaders, AnthropicTransport, AnthropicTransportError};
-use steerbox::domain::LoopStatus;
+use steerbox::domain::{
+    AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, LoopStatus, TaskRun, TaskRunStatus,
+};
 use steerbox::event_log::EventLog;
 use steerbox::http_transport::{
     CredentialError, CredentialResolver, HttpAnthropicTransport, ResolvedCredential,
@@ -21,11 +23,13 @@ use steerbox::provider_adapter::{
 };
 use steerbox::provider_runner::{ForegroundProviderRun, ProviderRunError, ProviderRunRequest};
 use steerbox::reported_token_budget::ReportedTokenBudgetError;
-use steerbox::runtime_config::{ConfigError, RuntimeConfig};
+use steerbox::runtime_config::{ConfigError, RuntimeConfig, OPENAI_RESPONSES_PROTOCOL};
+use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::{
     ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject, StreamReporter,
 };
 use steerbox::tool_call_store::ToolCallRecordStore;
+use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
 
 struct TestTransport {
     calls: Cell<usize>,
@@ -70,8 +74,43 @@ impl ProviderTransport for &TestTransport {
     }
 }
 
+struct ResponsesTransport {
+    calls: Cell<usize>,
+}
+
+impl ProviderTransport for &ResponsesTransport {
+    fn send(
+        &self,
+        endpoint: &str,
+        _: Option<&str>,
+        body: &str,
+        _: Duration,
+        streaming: bool,
+    ) -> Result<TransportResponse, TransportError> {
+        self.calls.set(self.calls.get() + 1);
+        assert_eq!(endpoint, "https://provider.example.test/v1/responses");
+        assert!(!streaming);
+        let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(payload["model"], "test-model");
+        assert_eq!(payload["input"][0]["role"], "system");
+        assert!(payload.get("messages").is_none());
+        Ok(TransportResponse::body(
+            200,
+            json!({
+                "object": "response", "id": "resp-1", "model": "test-model", "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": json!({
+                        "decision": "complete_loop", "summary": "review complete"
+                    }).to_string()}]}],
+                "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}
+            })
+            .to_string(),
+        ))
+    }
+}
+
 fn config(auth_ref: Option<&str>, provider: &str) -> RuntimeConfig {
-    RuntimeConfig::from_json_str(
+    let mut config = RuntimeConfig::from_json_str(
         &json!({
             "schema_version": 1, "project_ref": "provider-runner-test",
             "data_root": "/temp/steerbox/provider-runner-test",
@@ -81,7 +120,11 @@ fn config(auth_ref: Option<&str>, provider: &str) -> RuntimeConfig {
         })
         .to_string(),
     )
-    .unwrap()
+    .unwrap();
+    if provider == OPENAI_RESPONSES_PROTOCOL {
+        config.model_profiles[0].endpoint_protocol = OPENAI_RESPONSES_PROTOCOL.into();
+    }
+    config
 }
 
 fn request() -> ProviderRunRequest {
@@ -397,7 +440,7 @@ fn invalid_effect_is_rejected_during_prepare_before_missing_auth() {
 
 #[test]
 fn zero_reported_token_limit_stops_both_foreground_transports_before_any_call() {
-    for provider in ["openai-compatible", "anthropic"] {
+    for provider in ["openai-compatible", OPENAI_RESPONSES_PROTOCOL, "anthropic"] {
         let directory = tempfile::tempdir().unwrap();
         let calls = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
         let mut config = config(Some("secret-ref:provider-fixture"), provider);
@@ -411,7 +454,8 @@ fn zero_reported_token_limit_stops_both_foreground_transports_before_any_call() 
         let anthropic = AnthropicTestTransport {
             calls: Cell::new(0),
         };
-        let events = EventLog::open(directory.path().join("events.jsonl")).unwrap();
+        let events_path = directory.path().join("events.jsonl");
+        let events = EventLog::open(&events_path).unwrap();
         let result = if provider == "anthropic" {
             prepared.run_anthropic_with_transport(
                 &anthropic,
@@ -439,7 +483,7 @@ fn zero_reported_token_limit_stops_both_foreground_transports_before_any_call() 
         );
         assert!(calls.read_all().unwrap().is_empty());
         assert!(calls.read_failures().unwrap().is_empty());
-        assert_failed_loop(&directory.path().join("events.jsonl"));
+        assert_task_run(&events_path, &calls, Some(0), false, None);
         assert!(
             ToolCallRecordStore::open(directory.path().join("tool-calls.jsonl"))
                 .unwrap()
@@ -461,14 +505,15 @@ impl CredentialResolver for UnavailableCountingResolver {
 
 #[test]
 fn zero_reported_token_limit_stops_both_http_protocols_before_credential_resolution() {
-    for provider in ["openai-compatible", "anthropic"] {
+    for provider in ["openai-compatible", OPENAI_RESPONSES_PROTOCOL, "anthropic"] {
         let directory = tempfile::tempdir().unwrap();
         let resolutions = Arc::new(AtomicUsize::new(0));
         let resolver = UnavailableCountingResolver(resolutions.clone());
         let mut config = config(Some("secret-ref:provider-fixture"), provider);
         config.reported_token_limit = Some(0);
         let prepared = ForegroundProviderRun::prepare(&config, request()).unwrap();
-        let events = EventLog::open(directory.path().join("events.jsonl")).unwrap();
+        let events_path = directory.path().join("events.jsonl");
+        let events = EventLog::open(&events_path).unwrap();
         let calls = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
         let result = if provider == "anthropic" {
             prepared.run_anthropic_with_transport(
@@ -497,20 +542,19 @@ fn zero_reported_token_limit_stops_both_http_protocols_before_credential_resolut
         );
         assert!(calls.read_all().unwrap().is_empty());
         assert!(calls.read_failures().unwrap().is_empty());
-        assert_failed_loop(&directory.path().join("events.jsonl"));
+        assert_task_run(&events_path, &calls, Some(0), false, None);
     }
 }
 
-fn assert_failed_loop(path: &std::path::Path) {
-    let events = EventLog::open(path).unwrap().read_all().unwrap();
-    assert_eq!(events.first().unwrap().event_type, "loop_started");
+fn assert_failed_loop(events: &[EventEnvelope]) {
     let failures: Vec<_> = events
         .iter()
         .filter(|event| event.event_type == "loop_failed")
         .collect();
     assert_eq!(failures.len(), 1);
     let failed = failures[0];
-    let started = &events[0];
+    let started = &events[2];
+    assert_eq!(started.event_type, "loop_started");
     assert_eq!(started.project_id.as_deref(), Some("project-provider"));
     assert_eq!(started.goal_id.as_deref(), Some("goal-provider"));
     assert_eq!(started.task_run_id.as_deref(), Some("task-run-provider"));
@@ -530,22 +574,171 @@ fn assert_failed_loop(path: &std::path::Path) {
         .any(|event| event.event_type == "loop_completed"));
 }
 
+fn assert_task_run(
+    path: &std::path::Path,
+    calls: &ModelCallStore,
+    limit: Option<u64>,
+    completed: bool,
+    blocked: Option<ReportedTokenBudgetError>,
+) -> TaskRun {
+    let events = EventLog::open(path).unwrap().read_all().unwrap();
+    let kinds: Vec<_> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        kinds[..3],
+        ["task_run_started", "attempt_started", "loop_started"]
+    );
+    assert_eq!(
+        events[0].payload.get("reported_token_limit"),
+        limit.map(|value| json!(value)).as_ref()
+    );
+    let (loop_end, task_end, loop_status, task_status, attempt_status, check) = if completed {
+        assert!(!kinds.contains(&"loop_failed"));
+        (
+            "loop_completed",
+            "task_run_succeeded",
+            LoopStatus::Completed,
+            TaskRunStatus::Succeeded,
+            AttemptStatus::Succeeded,
+            "not_run",
+        )
+    } else {
+        assert_failed_loop(&events);
+        (
+            "loop_failed",
+            "task_run_failed",
+            LoopStatus::Failed,
+            TaskRunStatus::Failed,
+            AttemptStatus::Failed,
+            "model_step_failed",
+        )
+    };
+    let finish = events.len() - 2;
+    assert_eq!(kinds[finish..], ["attempt_finished", task_end]);
+    let count = |kind: &str| kinds.iter().filter(|&&name| name == kind).count();
+    assert_eq!(count(loop_end), 1);
+    let index = |kind: &str| kinds.iter().position(|&name| name == kind).unwrap();
+    let terminal = index(loop_end);
+    assert!(terminal < finish);
+
+    let state = StateStore::rebuild(&events).unwrap();
+    assert_eq!(state.loop_run("loop-provider").unwrap().status, loop_status);
+    assert_eq!(state.task_runs().count(), 1);
+    let run = state.task_run("task-run-provider").unwrap();
+    assert_eq!(run.task_id, "task-run-provider");
+    assert_eq!(run.status, task_status);
+    assert_eq!(run.verification_status, check);
+    assert_eq!(run.attempts.len(), 1);
+    let attempt = &run.attempts[0];
+    assert_eq!(attempt.attempt_no, 1);
+    assert_eq!(attempt.reason, AttemptReason::Initial);
+    assert_eq!(attempt.parent_attempt_id, None);
+    assert_eq!(attempt.status, attempt_status);
+    assert_eq!(attempt.verification_status, check);
+    assert_eq!(run.current_attempt_id.as_ref(), Some(&attempt.attempt_id));
+    assert_eq!(events[2].attempt_id, run.current_attempt_id);
+    assert_eq!(events[terminal].attempt_id, run.current_attempt_id);
+    assert_eq!(attempt.evidence_refs, run.evidence_refs);
+    if !completed {
+        assert!(attempt.evidence_refs.contains(&events[terminal].event_id));
+    }
+    let route = attempt.route_decision_id.as_deref().unwrap();
+    let prompt = attempt.resolved_prompt_pack_id.as_deref().unwrap();
+    assert_eq!(route, "loop-provider:route:step-1");
+    assert!(prompt.starts_with("prompt-pack:"));
+    assert_eq!(events[1].payload["route_decision_id"], route);
+    assert_eq!(events[1].payload["resolved_prompt_pack_id"], prompt);
+
+    let records = calls.read_all().unwrap();
+    let failures = calls.read_failures().unwrap();
+    let sent = records.len() + failures.len();
+    assert_eq!(count("task_run_model_step_consumed"), sent);
+    assert_eq!(count("step_started"), sent);
+    assert_eq!(count("model_call_started"), sent);
+    assert_eq!(count("model_call_completed"), records.len());
+    assert_eq!(count("model_call_failed"), failures.len());
+    let mut budget = LoopBudget::new(1, 0, 1, 1, 0, 1, 1, 1);
+    budget.attempts_used = 1;
+    if sent != 0 {
+        let charge = index("task_run_model_step_consumed");
+        let step = index("step_started");
+        let start = index("model_call_started");
+        let end = if failures.is_empty() {
+            index("model_call_completed")
+        } else {
+            index("model_call_failed")
+        };
+        assert!(charge < step && step < start && start < end && end < terminal);
+        // The persisted prefix must already charge both counters before step_started.
+        budget.steps_used = 1;
+        budget.model_calls_used = 1;
+        let prefix = StateStore::rebuild(&events[..=charge]).unwrap();
+        assert_eq!(prefix.task_run(&run.task_run_id).unwrap().budget, budget);
+        let call = &events[start];
+        let call_id = call.payload["model_call_id"].as_str().unwrap();
+        assert_eq!(events[charge].payload["model_call_id"], call_id);
+        assert_eq!(call.payload["route_decision_id"], route);
+        assert_eq!(call.payload["resolved_prompt_pack_id"], prompt);
+        assert!(attempt.evidence_refs.contains(&call.event_id));
+        assert!(attempt.evidence_refs.contains(&events[end].event_id));
+        assert_eq!(events[end].payload["model_call_id"], call_id);
+        let (input, output) = match (records.as_slice(), failures.as_slice()) {
+            ([r], []) => {
+                assert_eq!(r.model_call_id, call_id);
+                assert_eq!(r.route_decision_id, route);
+                assert_eq!(r.resolved_prompt_pack_id, prompt);
+                (r.input_tokens, r.output_tokens)
+            }
+            ([], [r]) => {
+                assert_eq!(r.model_call_id, call_id);
+                assert_eq!(r.route_decision_id, route);
+                assert_eq!(r.resolved_prompt_pack_id, prompt);
+                (r.input_tokens, r.output_tokens)
+            }
+            _ => panic!("expected exactly one foreground model call"),
+        };
+        if let Some(tokens) = run.reported_token_budget() {
+            let usage = &tokens.records()[0];
+            assert_eq!(usage.model_call_id(), call_id);
+            assert_eq!(usage.input_tokens(), input);
+            assert_eq!(usage.output_tokens(), output);
+        }
+    }
+    assert_eq!(run.budget, budget);
+    let settlements = if limit.is_some() { sent } else { 0 };
+    assert_eq!(count("task_run_model_settled"), settlements);
+    assert_eq!(
+        count("task_run_audit_blocked"),
+        usize::from(blocked == Some(ReportedTokenBudgetError::AuditFailure))
+    );
+    assert_eq!(run.reported_token_budget().map(|b| b.limit()), limit);
+    if let Some(tokens) = run.reported_token_budget() {
+        assert_eq!(tokens.records().len(), sent);
+        assert_eq!(tokens.blocked(), blocked);
+    }
+    run.clone()
+}
+
 struct FailureFixtureTransport {
     calls: Cell<usize>,
     status: u16,
 }
 
 impl FailureFixtureTransport {
-    fn response(&self, anthropic: bool) -> TransportResponse {
+    fn response(&self, endpoint: &str) -> TransportResponse {
         self.calls.set(self.calls.get() + 1);
         if self.status != 200 {
             return TransportResponse::body(self.status, "RAW_UPSTREAM_BODY");
         }
         let invalid = "RAW_INVALID_DECISION";
-        let body = if anthropic {
+        let body = if endpoint.ends_with("/messages") {
             json!({"id": "invalid-message", "type": "message", "role": "assistant", "model": "test-model",
                 "content": [{"type": "text", "text": invalid}], "stop_reason": "end_turn",
                 "usage": {"input_tokens": 3, "output_tokens": 2}})
+        } else if endpoint.ends_with("/responses") {
+            json!({"object": "response", "id": "invalid-response", "status": "completed",
+                "model": "test-model", "output": [{"type": "message", "role": "assistant",
+                    "status": "completed", "content": [{"type": "output_text", "text": invalid}]}],
+                "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}})
         } else {
             json!({"id": "invalid-request", "model": "test-model",
                 "choices": [{"message": {"content": invalid}, "finish_reason": "stop"}],
@@ -558,30 +751,36 @@ impl FailureFixtureTransport {
 impl ProviderTransport for &FailureFixtureTransport {
     fn send(
         &self,
-        _: &str,
+        endpoint: &str,
         _: Option<&str>,
         _: &str,
         _: Duration,
         _: bool,
     ) -> Result<TransportResponse, TransportError> {
-        Ok(self.response(false))
+        Ok(self.response(endpoint))
     }
 }
 
 impl AnthropicTransport for &FailureFixtureTransport {
     fn send(
         &self,
-        _: &str,
+        endpoint: &str,
         _: &AnthropicHeaders,
         _: &str,
         _: Duration,
         _: bool,
     ) -> Result<TransportResponse, AnthropicTransportError> {
-        Ok(self.response(true))
+        Ok(self.response(endpoint))
     }
 }
 
 fn assert_foreground_failure(provider: &str, status: u16) {
+    for limit in [None, Some(100)] {
+        assert_failed_call(provider, status, limit);
+    }
+}
+
+fn assert_failed_call(provider: &str, status: u16, limit: Option<u64>) {
     let directory = tempfile::tempdir().unwrap();
     let events_path = directory.path().join("events.jsonl");
     let calls = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
@@ -589,11 +788,9 @@ fn assert_foreground_failure(provider: &str, status: u16) {
         calls: Cell::new(0),
         status,
     };
-    let prepared = ForegroundProviderRun::prepare(
-        &config(Some("secret-ref:provider-fixture"), provider),
-        request(),
-    )
-    .unwrap();
+    let mut config = config(Some("secret-ref:provider-fixture"), provider);
+    config.reported_token_limit = limit;
+    let prepared = ForegroundProviderRun::prepare(&config, request()).unwrap();
     let events = EventLog::open(&events_path).unwrap();
     let result = if provider == "anthropic" {
         prepared.run_anthropic_with_transport(
@@ -637,7 +834,13 @@ fn assert_foreground_failure(provider: &str, status: u16) {
             .unwrap()
             .is_empty()
     );
-    assert_failed_loop(&events_path);
+    let blocked =
+        (limit.is_some() && status != 200).then_some(ReportedTokenBudgetError::UnknownUsage);
+    let run = assert_task_run(&events_path, &calls, limit, false, blocked);
+    if let Some(tokens) = run.reported_token_budget() {
+        let expected_total = if status == 200 { 5 } else { 0 };
+        assert_eq!(tokens.known_total_tokens(), expected_total);
+    }
     let audit = format!(
         "{}{}",
         std::fs::read_to_string(events_path).unwrap(),
@@ -677,6 +880,168 @@ fn anthropic_invalid_decision_closes_foreground_loop() {
     assert_foreground_failure("anthropic", 200);
 }
 
+#[test]
+fn responses_failures_close_foreground_loop() {
+    for status in [401, 429, 200] {
+        assert_foreground_failure(OPENAI_RESPONSES_PROTOCOL, status);
+    }
+}
+
+struct InflightCommandTransport {
+    sends: Cell<usize>,
+    inbox: UserCommandInbox,
+    command: UserCommand,
+    decision: ModelDecision,
+}
+
+impl ProviderTransport for &InflightCommandTransport {
+    fn send(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+        _: Duration,
+        _: bool,
+    ) -> Result<TransportResponse, TransportError> {
+        self.sends.set(self.sends.get() + 1);
+        assert_eq!(self.sends.get(), 1, "unexpected resend");
+        // Submit after dispatch but before the controller can see the decision.
+        let entry = self.inbox.submit(self.command.clone()).unwrap();
+        assert_eq!(entry.status, CommandStatus::Pending);
+        let reply = json!({"decision": self.decision, "summary": "more input needed"});
+        Ok(TransportResponse::body(
+            200,
+            json!({
+                "id": "inflight-reply", "model": "test-model",
+                "choices": [{"message": {"content": reply.to_string()}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+            })
+            .to_string(),
+        ))
+    }
+}
+
+fn assert_inflight_command(decision: ModelDecision, kind: CommandKind) {
+    let directory = tempfile::tempdir().unwrap();
+    let events_path = directory.path().join("events.jsonl");
+    let calls = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+    let mut config = config(Some("secret-ref:provider-fixture"), "openai-compatible");
+    config.reported_token_limit = Some(100);
+    let input = request();
+    let transport = InflightCommandTransport {
+        sends: Cell::new(0),
+        inbox: UserCommandInbox::open(directory.path().join("commands.jsonl")),
+        command: UserCommand::new(
+            "inflight",
+            "operator",
+            &input.project_id,
+            &input.goal_id,
+            &input.task_run_id,
+            &input.loop_run_id,
+            kind,
+            "inflight",
+            json!({}),
+        )
+        .unwrap(),
+        decision,
+    };
+    let result = ForegroundProviderRun::prepare(&config, input)
+        .unwrap()
+        .run_with_transport(
+            &transport,
+            EventLog::open(&events_path).unwrap(),
+            calls.clone(),
+            StreamReporter::new(Vec::new()),
+        );
+    assert_eq!(transport.sends.get(), 1);
+    assert_eq!(
+        transport.inbox.latest("inflight").unwrap().status,
+        CommandStatus::Applied,
+        "{decision:?} / {kind:?}: {result:?}"
+    );
+    let records = calls.read_all().unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(calls.read_failures().unwrap().is_empty());
+    let events = EventLog::open(events_path).unwrap().read_all().unwrap();
+    let kinds: Vec<_> = events.iter().map(|e| e.event_type.as_str()).collect();
+    let count = |name: &str| kinds.iter().filter(|&&k| k == name).count();
+    let index = |name: &str| kinds.iter().position(|&k| k == name).unwrap();
+    assert_eq!(count("model_call_completed"), 1);
+    assert_eq!(count("user_command_applied"), 1);
+    assert_eq!(count("task_run_model_settled"), 1);
+    assert_eq!(count("loop_completed") + count("loop_failed"), 0);
+    assert_eq!(count("task_run_succeeded") + count("task_run_failed"), 0);
+    let completed = &events[index("model_call_completed")];
+    assert_eq!(completed.payload["decision"], json!(decision));
+    assert_eq!(completed.payload["model_call_id"], records[0].model_call_id);
+    let applied = index("user_command_applied");
+    assert_eq!(events[applied].payload["command_id"], "inflight");
+    assert_eq!(events[applied].payload["command_kind"], json!(kind));
+    assert!(index("model_call_completed") < applied);
+
+    let state = StateStore::rebuild(&events).unwrap();
+    let loop_run = state.loop_run("loop-provider").unwrap();
+    let run = state.task_run("task-run-provider").unwrap();
+    assert_eq!(run.budget.steps_used, 1);
+    assert_eq!(run.budget.model_calls_used, 1);
+    assert_eq!(run.attempts.len(), 1);
+    let attempt = &run.attempts[0];
+    assert!(attempt.evidence_refs.contains(&completed.event_id));
+    let tokens = run.reported_token_budget().unwrap();
+    assert_eq!(tokens.records().len(), 1);
+    assert_eq!(
+        tokens.records()[0].model_call_id(),
+        records[0].model_call_id
+    );
+    assert_eq!(tokens.known_total_tokens(), 5);
+    assert_eq!(tokens.blocked(), None);
+    match kind {
+        CommandKind::Cancel => {
+            assert!(matches!(result, Err(ProviderRunError::Cancelled)));
+            assert_eq!(loop_run.status, LoopStatus::Cancelled);
+            assert_eq!(run.status, TaskRunStatus::Cancelled);
+            assert_eq!(attempt.status, AttemptStatus::Cancelled);
+            assert_eq!(run.evidence_refs, attempt.evidence_refs);
+            assert!(index("loop_cancelled") < applied);
+            assert!(applied < index("attempt_finished"));
+            assert_eq!(kinds.last(), Some(&"task_run_cancelled"));
+        }
+        CommandKind::Pause => {
+            assert!(matches!(
+                result,
+                Err(ProviderRunError::Controller(LoopControllerError::Paused))
+            ));
+            assert_eq!(loop_run.status, LoopStatus::Paused);
+            assert_eq!(run.status, TaskRunStatus::Running);
+            assert_eq!(attempt.status, AttemptStatus::Running);
+            assert_eq!(count("attempt_finished") + count("task_run_cancelled"), 0);
+            assert!(index("loop_paused") < applied);
+            assert!(applied < index("task_run_evidence"));
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn inflight_cancel_closes_non_completing_observations_without_resend() {
+    for decision in [
+        ModelDecision::RequestHuman,
+        ModelDecision::ContinueObservation,
+    ] {
+        assert_inflight_command(decision, CommandKind::Cancel);
+    }
+}
+
+#[test]
+fn inflight_pause_preserves_non_completing_observation_evidence_without_resend() {
+    for decision in [
+        ModelDecision::RequestHuman,
+        ModelDecision::ContinueObservation,
+    ] {
+        assert_inflight_command(decision, CommandKind::Pause);
+    }
+}
+
 struct FailingProgressSink {
     subject: ProgressSubject,
     status: ProgressStatus,
@@ -698,15 +1063,25 @@ fn assert_progress_failure(
     expected_sends: usize,
     completed: bool,
 ) {
-    for provider in ["openai-compatible", "anthropic"] {
+    for limit in [None, Some(100)] {
+        assert_progress_boundary(subject, status, expected_sends, completed, limit);
+    }
+}
+
+fn assert_progress_boundary(
+    subject: ProgressSubject,
+    status: ProgressStatus,
+    expected_sends: usize,
+    completed: bool,
+    limit: Option<u64>,
+) {
+    for provider in ["openai-compatible", OPENAI_RESPONSES_PROTOCOL, "anthropic"] {
         let directory = tempfile::tempdir().unwrap();
         let events_path = directory.path().join("events.jsonl");
         let calls = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
-        let prepared = ForegroundProviderRun::prepare(
-            &config(Some("secret-ref:provider-fixture"), provider),
-            request(),
-        )
-        .unwrap();
+        let mut config = config(Some("secret-ref:provider-fixture"), provider);
+        config.reported_token_limit = limit;
+        let prepared = ForegroundProviderRun::prepare(&config, request()).unwrap();
         let openai = TestTransport {
             calls: Cell::new(0),
             status: 200,
@@ -714,26 +1089,31 @@ fn assert_progress_failure(
         let anthropic = AnthropicTestTransport {
             calls: Cell::new(0),
         };
+        let responses = ResponsesTransport {
+            calls: Cell::new(0),
+        };
         let sink = FailingProgressSink { subject, status };
         let events = EventLog::open(&events_path).unwrap();
         let result = if provider == "anthropic" {
             prepared.run_anthropic_with_transport(&anthropic, events, calls.clone(), sink)
+        } else if provider == OPENAI_RESPONSES_PROTOCOL {
+            prepared.run_with_transport(&responses, events, calls.clone(), sink)
         } else {
             prepared.run_with_transport(&openai, events, calls.clone(), sink)
         };
         assert!(
             matches!(result, Err(ProviderRunError::Controller(LoopControllerError::ProgressReport(ref message))) if message == "fixture progress failure")
         );
-        assert_eq!(openai.calls.get() + anthropic.calls.get(), expected_sends);
+        assert_eq!(
+            openai.calls.get() + responses.calls.get() + anthropic.calls.get(),
+            expected_sends
+        );
         assert_eq!(calls.read_all().unwrap().len(), expected_sends);
         assert!(calls.read_failures().unwrap().is_empty());
-        if completed {
-            let events = EventLog::open(events_path).unwrap().read_all().unwrap();
-            assert_eq!(events.last().unwrap().event_type, "loop_completed");
-            assert!(!events.iter().any(|event| event.event_type == "loop_failed"));
-        } else {
-            assert_failed_loop(&events_path);
-        }
+        let blocked = limit
+            .is_some()
+            .then_some(ReportedTokenBudgetError::AuditFailure);
+        assert_task_run(&events_path, &calls, limit, completed, blocked);
     }
 }
 
@@ -808,12 +1188,22 @@ fn foreground_closure_audit_error_takes_precedence_over_original_error() {
         assert!(!saved_events
             .iter()
             .any(|event| event.event_type == "loop_failed"));
+        let state = StateStore::rebuild(&saved_events).unwrap();
+        let run = state.task_run("task-run-provider").unwrap();
+        assert_eq!(run.status, TaskRunStatus::Running);
+        assert_eq!(run.attempts[0].status, AttemptStatus::Running);
+        assert_eq!(run.budget.steps_used, 1);
+        assert_eq!(run.budget.model_calls_used, 1);
     }
 }
 
 #[test]
 fn foreground_outcomes_snapshot_frozen_task_local_usage_or_disabled_budget() {
-    for provider in ["openai-compatible", "anthropic"] {
+    for (provider, input, output) in [
+        ("openai-compatible", 21, 8),
+        (OPENAI_RESPONSES_PROTOCOL, 11, 7),
+        ("anthropic", 17, 5),
+    ] {
         for limit in [None, Some(1)] {
             for _ in 0..2 {
                 let directory = tempfile::tempdir().unwrap();
@@ -829,10 +1219,21 @@ fn foreground_outcomes_snapshot_frozen_task_local_usage_or_disabled_budget() {
                 let anthropic = AnthropicTestTransport {
                     calls: Cell::new(0),
                 };
-                let events = EventLog::open(directory.path().join("events.jsonl")).unwrap();
+                let responses = ResponsesTransport {
+                    calls: Cell::new(0),
+                };
+                let events_path = directory.path().join("events.jsonl");
+                let events = EventLog::open(&events_path).unwrap();
                 let outcome = if provider == "anthropic" {
                     prepared.run_anthropic_with_transport(
                         &anthropic,
+                        events,
+                        calls.clone(),
+                        StreamReporter::new(Vec::new()),
+                    )
+                } else if provider == OPENAI_RESPONSES_PROTOCOL {
+                    prepared.run_with_transport(
+                        &responses,
                         events,
                         calls.clone(),
                         StreamReporter::new(Vec::new()),
@@ -846,17 +1247,22 @@ fn foreground_outcomes_snapshot_frozen_task_local_usage_or_disabled_budget() {
                     )
                 }
                 .unwrap();
-                assert_eq!(openai.calls.get() + anthropic.calls.get(), 1);
+                assert_eq!(
+                    openai.calls.get() + responses.calls.get() + anthropic.calls.get(),
+                    1
+                );
                 assert_eq!(outcome.loop_status, LoopStatus::Completed);
                 let records = calls.read_all().unwrap();
                 assert_eq!(records.len(), 1);
+                assert!(calls.read_failures().unwrap().is_empty());
+                assert_eq!(records[0].provider_id, provider);
+                assert_eq!(records[0].verification_status, "not_run");
+                assert_eq!(records[0].input_tokens, Some(input));
+                assert_eq!(records[0].output_tokens, Some(output));
+                let run = assert_task_run(&events_path, &calls, limit, true, None);
+                assert_eq!(run.reported_token_budget(), outcome.reported_token_budget());
                 if let Some(limit) = limit {
                     let budget = outcome.reported_token_budget().unwrap();
-                    let (input, output) = if provider == "anthropic" {
-                        (17, 5)
-                    } else {
-                        (21, 8)
-                    };
                     assert_eq!(budget.limit(), limit);
                     assert_eq!(budget.known_input_tokens(), input);
                     assert_eq!(budget.known_output_tokens(), output);

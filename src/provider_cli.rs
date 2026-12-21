@@ -361,6 +361,9 @@ pub(super) fn finish_with_projection<T>(
 }
 
 #[cfg(test)]
+mod observation_http_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
@@ -729,6 +732,46 @@ mod tests {
     }
 
     #[test]
+    fn single_observation_keeps_open_decisions_and_usage_after_reopen() {
+        use steerbox::domain::{AttemptStatus, TaskRunStatus};
+        for protocol in PROTOCOLS {
+            for decision in ["request_human", "continue_observation"] {
+                let mut fixture = Fixture::new(protocol);
+                fixture.config.reported_token_limit = Some(5);
+                fixture
+                    .config
+                    .write_json(fixture.config.config_path())
+                    .unwrap();
+                let (transport, sends) = Transport::new(vec![answer(protocol, decision)]);
+                let output = fixture.execute(false, transport).unwrap();
+                assert!(output.ends_with("loop_status=Running"));
+                assert_eq!(sends.get(), 1);
+                let events = fixture.events();
+                let state = StateStore::load(fixture.config.state_path()).unwrap();
+                assert_eq!(state, StateStore::rebuild(&events).unwrap());
+                let task = state.task_run("task").unwrap();
+                assert_eq!(task.status, TaskRunStatus::Running);
+                assert_eq!(task.attempts[0].status, AttemptStatus::Running);
+                assert_eq!(task.attempts[0].evidence_refs.len(), 3);
+                assert_eq!(task.object_version, 5);
+                assert_eq!(task.budget.model_calls_used, 1);
+                assert_eq!(
+                    task.reported_token_budget().unwrap().known_total_tokens(),
+                    5
+                );
+                assert!(task.finished_at.is_none());
+                assert!(!events.iter().any(|e| matches!(
+                    e.event_type.as_str(),
+                    "loop_completed"
+                        | "attempt_finished"
+                        | "task_run_succeeded"
+                        | "task_run_failed"
+                )));
+            }
+        }
+    }
+
+    #[test]
     fn reused_run_identity_cannot_start_another_call() {
         for recovering in [false, true] {
             let fixture = Fixture::new(PROTOCOLS[0]);
@@ -781,6 +824,10 @@ mod tests {
                     .expect("state must be visible before the first response");
                 let active = running.loop_run("loop").unwrap();
                 assert_eq!(active.status, LoopStatus::Running);
+                let task = running.task_run("task").unwrap();
+                assert_eq!(task.object_version, 2);
+                assert_eq!(task.budget.attempts_used, 1);
+                assert_eq!(task.budget.model_calls_used, 0);
                 assert!(active.current_step_id.is_none());
                 assert!(running.step("loop", "step-1").is_none());
                 answer(PROTOCOLS[0], "complete_loop")
@@ -878,6 +925,53 @@ mod tests {
             state.loop_run("loop").unwrap().status,
             LoopStatus::Cancelled
         );
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, steerbox::domain::TaskRunStatus::Cancelled);
+        assert_eq!(
+            task.attempts[0].status,
+            steerbox::domain::AttemptStatus::Cancelled
+        );
+        assert_eq!(task.object_version, 4);
+        assert_eq!(task.budget.steps_used, 0);
+        assert_eq!(task.budget.model_calls_used, 0);
+        assert!(task.heartbeat_at.is_none());
+    }
+
+    #[test]
+    fn pause_before_single_observation_stays_open_without_spending_budget() {
+        use steerbox::domain::{LoopStatus, TaskRunStatus};
+        use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
+        let fixture = Fixture::new(PROTOCOLS[0]);
+        let pause = UserCommand::new(
+            "pause",
+            "operator",
+            "project",
+            "goal",
+            "task",
+            "loop",
+            CommandKind::Pause,
+            "pause",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        UserCommandInbox::open(fixture.config.commands_path())
+            .submit(pause)
+            .unwrap();
+        let (transport, sends) = Transport::new(vec![]);
+        let error = fixture.execute(false, transport).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ProviderRunError>(),
+            Some(ProviderRunError::Controller(LoopControllerError::Paused))
+        ));
+        assert_eq!(sends.get(), 0);
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        assert_eq!(state, StateStore::rebuild(&fixture.events()).unwrap());
+        assert_eq!(state.loop_run("loop").unwrap().status, LoopStatus::Paused);
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, TaskRunStatus::Running);
+        assert_eq!(task.budget.steps_used, 0);
+        assert_eq!(task.budget.model_calls_used, 0);
+        assert!(task.finished_at.is_none());
     }
 
     #[test]

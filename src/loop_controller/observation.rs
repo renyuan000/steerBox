@@ -36,47 +36,154 @@ impl ReadOnlyLoopController {
         if log.contains_run_identity(&loop_id, &run_id)? {
             return Err(LoopControllerError::RunIdentityConflict);
         }
-        let budget = LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1);
+        Self::start_single_observation(log, goal, loop_id, run_id, None)
+    }
+
+    /// Provider runner has already locked and checked both history stores.
+    pub(crate) fn start_provider_observation(
+        log: EventLog,
+        goal: GoalContract,
+        loop_id: String,
+        pack: &ResolvedPromptPack,
+        limit: Option<u64>,
+        sink: impl ProgressSink + 'static,
+    ) -> Result<Self, LoopControllerError> {
+        let task = pack.metadata().task_id.clone();
+        Self::start_single_observation(log, goal, loop_id, task, Some((pack, limit)))?
+            .begin_reporting(sink)
+    }
+
+    fn start_single_observation(
+        mut log: EventLog,
+        goal: GoalContract,
+        loop_id: String,
+        run_id: String,
+        provider: Option<(&ResolvedPromptPack, Option<u64>)>,
+    ) -> Result<Self, LoopControllerError> {
+        let budget = LoopBudget::new(1, 0, u32::from(provider.is_some()), 1, 0, 1, 1, 1);
         let mut task = TaskRun::new(&run_id, &run_id, budget)?;
-        let initial = json!({"budget": task.budget});
-        let attempt =
-            task.start_attempt(format!("{loop_id}:attempt:1"), AttemptReason::Initial, None)?;
+        let mut initial = json!({"budget": task.budget});
+        task.start_attempt(format!("{loop_id}:attempt:1"), AttemptReason::Initial, None)?;
+        let attempt = &mut task.attempts[0];
+        let mut started = json!({"reason": attempt.reason});
+        if let Some((pack, limit)) = provider {
+            if let Some(limit) = limit {
+                initial["reported_token_limit"] = json!(limit);
+                task.reported_token_budget = Some(ReportedTokenBudget::new(limit));
+            }
+            attempt.route_decision_id = Some(pack.metadata().route_decision_id.clone());
+            attempt.resolved_prompt_pack_id = Some(pack.metadata().prompt_pack_id.clone());
+            started["route_decision_id"] = json!(attempt.route_decision_id);
+            started["resolved_prompt_pack_id"] = json!(attempt.resolved_prompt_pack_id);
+        }
         let mut history = ObservationHistory::new(&mut log, &goal, &loop_id, &task);
         history.append("task_run_started", &task.started_at, initial)?;
-        history.append(
-            "attempt_started",
-            &attempt.started_at,
-            json!({"reason": attempt.reason}),
-        )?;
+        history.append("attempt_started", &task.attempts[0].started_at, started)?;
         let mut controller = Self::start_with_task_run(log, goal, loop_id, task)?;
         controller.record_observation_lifecycle = true;
         Ok(controller)
     }
 
-    pub(super) fn record_step_charge(&mut self) -> Result<(), LoopControllerError> {
+    pub(super) fn record_step_charge(
+        &mut self,
+        call: Option<&str>,
+    ) -> Result<(), LoopControllerError> {
         let task = &self.task_run;
         let timestamp = task
             .heartbeat_at
             .as_deref()
             .expect("just synchronized budget");
-        ObservationHistory::new(
+        let mut history = ObservationHistory::new(
             &mut self.event_log,
             &self.goal,
             &self.loop_run.loop_run_id,
             task,
+        );
+        match call {
+            Some(id) => history.append(
+                "task_run_model_step_consumed",
+                timestamp,
+                json!({"model_call_id": id}),
+            ),
+            None => history.append("task_run_step_consumed", timestamp, json!({})),
+        }
+    }
+
+    // Called once per single-call boundary. Never infer usage from the response
+    // text or repeat a request to fill in missing accounting.
+    fn record_observation_accounting(&mut self) -> Result<(), LoopControllerError> {
+        let Some(budget) = self.task_run.reported_token_budget() else {
+            return Ok(());
+        };
+        let audit_failed = budget.blocked() == Some(ReportedTokenBudgetError::AuditFailure);
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Some(usage) = budget.records().first() {
+            self.append_accounting("task_run_model_settled", &now, json!(usage))?;
+        }
+        if audit_failed {
+            self.append_accounting("task_run_audit_blocked", &now, json!({}))?;
+        }
+        Ok(())
+    }
+
+    fn append_accounting(
+        &mut self,
+        kind: &str,
+        at: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), LoopControllerError> {
+        ObservationHistory::new(
+            &mut self.event_log,
+            &self.goal,
+            &self.loop_run.loop_run_id,
+            &self.task_run,
         )
-        .append("task_run_step_consumed", timestamp, json!({}))
+        .append(kind, at, payload)?;
+        self.task_run.object_version += 1;
+        Ok(())
+    }
+
+    pub(crate) fn record_open_observation(&mut self) -> Result<(), LoopControllerError> {
+        if self.task_run.status == TaskRunStatus::Cancelled {
+            return self.record_observation_result(None);
+        }
+        self.record_observation_accounting()?;
+        let refs = &self.task_run.attempts[0].evidence_refs;
+        if !refs.is_empty() {
+            ObservationHistory::new(
+                &mut self.event_log,
+                &self.goal,
+                &self.loop_run.loop_run_id,
+                &self.task_run,
+            )
+            .append(
+                "task_run_evidence",
+                &chrono::Utc::now().to_rfc3339(),
+                json!({"evidence_refs": refs}),
+            )?;
+            self.task_run.object_version += 1;
+        }
+        Ok(())
     }
 
     pub(super) fn record_observation_result(
         &mut self,
         failure_id: Option<String>,
     ) -> Result<(), LoopControllerError> {
+        self.record_observation_accounting()?;
         let task = &mut self.task_run;
         let attempt = task.attempts.last_mut().expect("single initial attempt");
         let kind = if let Some(id) = failure_id {
-            attempt.evidence_refs = vec![id];
+            // The explicit fail() path may have staged the local failure ID.
+            if attempt.evidence_refs.last()
+                == Some(&format!("{}:failed", self.loop_run.loop_run_id))
+            {
+                attempt.evidence_refs.pop();
+            }
+            attempt.evidence_refs.push(id);
             "task_run_failed"
+        } else if task.status == TaskRunStatus::Cancelled {
+            "task_run_cancelled"
         } else {
             "task_run_succeeded"
         };

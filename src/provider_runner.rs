@@ -127,8 +127,8 @@ pub struct ProviderRunOutcome {
 
 impl ProviderRunOutcome {
     /// Read-only private clone of the successful run's task-local ledger.
-    /// This snapshot is not persisted TaskRun state and cannot resume a budget
-    /// across runs or processes; each runner creates a fresh TaskRun.
+    /// Single observations also emit lifecycle facts. This snapshot alone
+    /// cannot resume a budget across runs or processes.
     pub fn reported_token_budget(&self) -> Option<&ReportedTokenBudget> {
         self.reported_token_budget.as_ref()
     }
@@ -686,7 +686,21 @@ impl ForegroundProviderRun {
         let events = lock_run(events)?;
         reject_reused_run_identity(&events, &model_calls, &self.request)?;
         let adapter = self.profile.build_openai_adapter(transport)?;
+        self.run_single_observation(adapter, events, model_calls, sink)
+    }
+
+    fn run_single_observation(
+        self,
+        adapter: impl ResolvedModelAdapter,
+        events: EventLog,
+        model_calls: ModelCallStore,
+        sink: impl ProgressSink + 'static,
+    ) -> Result<ProviderRunOutcome, ProviderRunError> {
         let request = self.request;
+        if request.loop_run_id == "step-1" || request.task_run_id != self.prompt.metadata().task_id
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         let tool_calls = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;
         let goal = GoalContract::new(
@@ -697,39 +711,70 @@ impl ForegroundProviderRun {
             Vec::new(),
             vec!["model_result_recorded".into()],
         );
-        let mut controller = ReadOnlyLoopController::start_with_progress_sink(
+        let mut controller = ReadOnlyLoopController::start_provider_observation(
             events,
             goal,
-            &request.loop_run_id,
-            &request.task_run_id,
-            LoopBudget::new(1, 0, 1, 1, 0, 1, 1, 1),
+            request.loop_run_id.clone(),
+            &self.prompt,
+            self.reported_token_limit,
             sink,
         )?
         .with_model_call_store(model_calls)
         .with_command_inbox(inbox)
         .with_tool_call_store(tool_calls);
-        configure_reported_token_budget(&mut controller, self.reported_token_limit).or_else(
-            |error| {
-                controller.close_failed_foreground_run()?;
-                Err(error)
+        let result = controller.run_resolved_model_step(
+            &adapter,
+            ModelRequest {
+                model_id: request.model_id,
+                goal_id: request.goal_id,
+                loop_run_id: request.loop_run_id,
+                step_id: "step-1".into(),
+                objective: request.objective,
+                observation: request.observation,
             },
-        )?;
-        let decision = controller
-            .run_resolved_model_step(
-                &adapter,
-                ModelRequest {
-                    model_id: request.model_id,
-                    goal_id: request.goal_id,
-                    loop_run_id: request.loop_run_id,
-                    step_id: "step-1".into(),
-                    objective: request.objective,
-                    observation: request.observation,
-                },
-                &self.prompt,
-                &self.route,
-                "step-1",
-            )
-            .map_err(|error| close_observation_error(&mut controller, error))?;
+            &self.prompt,
+            &self.route,
+            "step-1",
+        );
+        // Choose one close path before writing: a failed append may already
+        // have persisted the settlement. Never retry it as an open observation.
+        let status_before_close = controller.status();
+        let close = match status_before_close {
+            LoopStatus::Running if result.is_err() => controller.close_failed_foreground_run(),
+            LoopStatus::Running | LoopStatus::Paused | LoopStatus::Cancelled => {
+                controller.record_open_observation()
+            }
+            LoopStatus::Completed | LoopStatus::Failed => Ok(()),
+        };
+        let decision = match (result, close) {
+            (Err(original_error), Err(close_error)) => {
+                // Ordinary foreground failures still give the close error precedence.
+                // Preserve existing error chains and failures of open-state accounting.
+                if status_before_close == LoopStatus::Running
+                    && !matches!(
+                        original_error,
+                        LoopControllerError::StopConditionAuditFailed { .. }
+                            | LoopControllerError::ModelCallAndProgressFailed { .. }
+                            | LoopControllerError::ObservationAndCloseFailed { .. }
+                            | LoopControllerError::InitialProgressAndCloseFailed { .. }
+                    )
+                {
+                    return Err(close_error.into());
+                }
+                return Err(LoopControllerError::ObservationAndCloseFailed {
+                    original_error: Box::new(original_error),
+                    close_error: Box::new(close_error),
+                }
+                .into());
+            }
+            (Err(LoopControllerError::Terminal), Ok(()))
+                if controller.status() == LoopStatus::Cancelled =>
+            {
+                return Err(ProviderRunError::Cancelled);
+            }
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
+            (Ok(decision), Ok(())) => decision,
+        };
         Ok(ProviderRunOutcome {
             decision,
             loop_status: controller.status(),
@@ -752,63 +797,15 @@ impl ForegroundProviderRun {
         }
         let events = lock_run(events)?;
         reject_reused_run_identity(&events, &model_calls, &self.request)?;
-        let request = self.request;
-        let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
-        let tool_calls = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;
-        let goal = GoalContract::new(
-            &request.goal_id,
-            &request.project_id,
-            &request.objective,
-            Vec::new(),
-            Vec::new(),
-            vec!["model_result_recorded".into()],
-        );
-        let mut controller = ReadOnlyLoopController::start_with_progress_sink(
-            events,
-            goal,
-            &request.loop_run_id,
-            &request.task_run_id,
-            LoopBudget::new(1, 0, 1, 1, 0, 1, 1, 1),
-            sink,
-        )?
-        .with_model_call_store(model_calls)
-        .with_command_inbox(inbox)
-        .with_tool_call_store(tool_calls);
-        configure_reported_token_budget(&mut controller, self.reported_token_limit).or_else(
-            |error| {
-                controller.close_failed_foreground_run()?;
-                Err(error)
-            },
-        )?;
         let adapter = AnthropicAdapter::new(
-            self.profile.provider,
-            self.profile.endpoint,
+            self.profile.provider.clone(),
+            self.profile.endpoint.clone(),
             transport,
-            self.profile.auth_ref,
+            self.profile.auth_ref.clone(),
         )
         .with_endpoint_mode(self.profile.endpoint_mode)
-        .with_model_id(&request.model_id);
-        let decision = controller
-            .run_resolved_model_step(
-                &adapter,
-                ModelRequest {
-                    model_id: request.model_id,
-                    goal_id: request.goal_id,
-                    loop_run_id: request.loop_run_id,
-                    step_id: "step-1".into(),
-                    objective: request.objective,
-                    observation: request.observation,
-                },
-                &self.prompt,
-                &self.route,
-                "step-1",
-            )
-            .map_err(|error| close_observation_error(&mut controller, error))?;
-        Ok(ProviderRunOutcome {
-            decision,
-            loop_status: controller.status(),
-            reported_token_budget: controller.task_run().reported_token_budget.clone(),
-        })
+        .with_model_id(&self.request.model_id);
+        self.run_single_observation(adapter, events, model_calls, sink)
     }
 }
 
@@ -1950,6 +1947,7 @@ fn close_observation_error(
     controller: &mut ReadOnlyLoopController,
     error: LoopControllerError,
 ) -> ProviderRunError {
+    // Routed runs retain their existing close-error precedence.
     if controller.status() == LoopStatus::Cancelled
         && matches!(error, LoopControllerError::Terminal)
     {
@@ -1960,6 +1958,134 @@ fn close_observation_error(
         .err()
         .unwrap_or(error)
         .into()
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn single_observation_close_precedence_depends_on_status_and_error_chain() {
+    use crate::stream_reporter::{ProgressEvent, ProgressStatus, ProgressSubject};
+    use crate::user_command_inbox::{CommandKind, UserCommand};
+
+    struct TimeoutFixture(ProgressStatus);
+    impl ProviderTransport for TimeoutFixture {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: Duration,
+            _: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert_eq!(
+                self.0,
+                ProgressStatus::Failed,
+                "unexpected provider dispatch"
+            );
+            Err(TransportError::Timeout)
+        }
+    }
+
+    struct RejectProgress(PathBuf, ProgressSubject, ProgressStatus);
+    impl ProgressSink for RejectProgress {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == self.1 && event.status == self.2 {
+                fs::rename(&self.0, self.0.with_extension("saved"))?;
+                fs::create_dir(&self.0)?;
+                return Err(std::io::Error::other("private progress detail"));
+            }
+            Ok(())
+        }
+    }
+
+    let config = RuntimeConfig::from_json_str(
+        r#"{"schema_version":1,"project_ref":"fixture","data_root":"/temp/steerbox/fixture",
+            "reported_token_limit":10,"model_profiles":[{"model_id":"model",
+            "provider":"openai-compatible","endpoint":"https://provider.example.test/v1",
+            "auth_ref":"secret-ref:provider-fixture","capabilities":["text"]}]}"#,
+    )
+    .unwrap();
+    for (command, subject, status) in [
+        (None, ProgressSubject::Model, ProgressStatus::Started),
+        (None, ProgressSubject::Model, ProgressStatus::Failed),
+        (
+            Some(CommandKind::Pause),
+            ProgressSubject::Loop,
+            ProgressStatus::Paused,
+        ),
+        (
+            Some(CommandKind::Cancel),
+            ProgressSubject::Loop,
+            ProgressStatus::Cancelled,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        if let Some(kind) = command {
+            let entry = UserCommand::new(
+                "cmd",
+                "actor",
+                "project",
+                "goal",
+                "task",
+                "loop",
+                kind,
+                "cmd",
+                serde_json::json!({}),
+            )
+            .unwrap();
+            UserCommandInbox::open(dir.path().join("commands.jsonl"))
+                .submit(entry)
+                .unwrap();
+        }
+        let request = ProviderRunRequest {
+            project_id: "project".into(),
+            goal_id: "goal".into(),
+            loop_run_id: "loop".into(),
+            task_run_id: "task".into(),
+            model_id: "model".into(),
+            objective: "inspect".into(),
+            observation: "fixture".into(),
+        };
+        let error = ForegroundProviderRun::prepare(&config, request)
+            .unwrap()
+            .run_with_transport(
+                TimeoutFixture(status),
+                EventLog::open(&path).unwrap(),
+                ModelCallStore::open(dir.path().join("calls.jsonl")).unwrap(),
+                RejectProgress(path, subject, status),
+            )
+            .unwrap_err();
+        assert!(!error.to_string().contains("private progress detail"));
+        if status == ProgressStatus::Started {
+            assert!(matches!(
+                error,
+                ProviderRunError::Controller(LoopControllerError::EventLog(_))
+            ));
+            continue;
+        }
+        let ProviderRunError::Controller(LoopControllerError::ObservationAndCloseFailed {
+            original_error,
+            close_error,
+        }) = error
+        else {
+            panic!("expected both errors for {status:?}");
+        };
+        let progress = if status == ProgressStatus::Failed {
+            let LoopControllerError::ModelCallAndProgressFailed { progress_error, .. } =
+                *original_error
+            else {
+                panic!("expected model and progress failures");
+            };
+            progress_error
+        } else {
+            original_error
+        };
+        assert!(
+            matches!(*progress, LoopControllerError::ProgressReport(ref msg)
+            if msg == "private progress detail")
+        );
+        assert!(matches!(*close_error, LoopControllerError::EventLog(_)));
+    }
 }
 
 fn tool_call_store_path(events_path: &std::path::Path) -> PathBuf {

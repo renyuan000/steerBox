@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 use steerbox::domain::{AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, TaskRunStatus};
 use steerbox::event_log::EventLog;
+use steerbox::reported_token_budget::ReportedTokenBudgetError;
 use steerbox::state_store::StateStore;
 
 fn event(seq: u64, kind: &str, attempt: Option<&str>, payload: Value) -> EventEnvelope {
@@ -188,6 +189,283 @@ fn steps_require_task_run_current_running_attempt_and_empty_object() {
     reject_at(5, |e| *e = event(6, step, Some("a"), json!({})));
     rows.push(event(8, step, Some("b"), json!({})));
     assert!(StateStore::rebuild(&rows).is_err());
+}
+
+#[test]
+fn model_step_and_settlement_advance_once_and_only_the_step_refreshes_heartbeat() {
+    let mut rows = model_history();
+    rows[0].payload["reported_token_limit"] = json!(5);
+    let before = StateStore::rebuild(&rows[..2]).unwrap();
+    let mut expected = before.task_run("run").unwrap().clone();
+    assert_eq!(expected.object_version, 2);
+    assert_eq!(expected.reported_token_budget().unwrap().limit(), 5);
+    expected.budget.steps_used += 1;
+    expected.budget.model_calls_used += 1;
+    expected.heartbeat_at = Some(rows[2].occurred_at.clone());
+    expected.object_version += 1;
+    let charged = StateStore::rebuild(&rows[..3]).unwrap();
+    assert_eq!(charged.task_run("run"), Some(&expected));
+
+    let state = StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run("run").unwrap();
+    assert_eq!(run.object_version, 4);
+    assert_eq!(run.budget, expected.budget);
+    assert_eq!(run.heartbeat_at, expected.heartbeat_at);
+    let tokens = run.reported_token_budget().unwrap();
+    assert_eq!(tokens.known_input_tokens(), 3);
+    assert_eq!(tokens.known_output_tokens(), 2);
+    assert_eq!(tokens.known_total_tokens(), 5);
+    assert_eq!(tokens.records().len(), 1);
+    assert_eq!(tokens.records()[0].model_call_id(), "call");
+    assert_eq!(tokens.blocked(), None);
+    reject_next(&rows, MODEL_STEP, json!({"model_call_id":"next"}));
+}
+
+const MODEL_STEP: &str = "task_run_model_step_consumed";
+const SETTLED: &str = "task_run_model_settled";
+const AUDIT_BLOCKED: &str = "task_run_audit_blocked";
+
+fn model_history() -> Vec<EventEnvelope> {
+    let mut rows = history();
+    rows.truncate(4);
+    rows[0].payload["reported_token_limit"] = json!(10);
+    rows[1].payload["route_decision_id"] = json!("route");
+    rows[1].payload["resolved_prompt_pack_id"] = json!("pack");
+    rows[2] = event(3, MODEL_STEP, Some("a"), json!({"model_call_id":"call"}));
+    rows[2].occurred_at = "2026-01-01T00:00:03Z".into();
+    rows[3] = event(
+        4,
+        SETTLED,
+        Some("a"),
+        json!({"model_call_id":"call","input_tokens":3,"output_tokens":2}),
+    );
+    rows[3].occurred_at = "2026-01-01T00:00:04Z".into();
+    rows
+}
+
+#[track_caller]
+fn reject_next(prefix: &[EventEnvelope], kind: &str, payload: Value) {
+    let mut rows = prefix.to_vec();
+    rows.push(event(rows.len() as u64 + 1, kind, Some("a"), payload));
+    assert!(StateStore::rebuild(&rows).is_err(), "accepted {kind}");
+}
+
+#[test]
+fn model_step_requires_bindings_and_available_budgets_but_token_limit_is_optional() {
+    let mut rows = model_history();
+    rows[0]
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("reported_token_limit");
+    let legacy = StateStore::rebuild(&rows[..3]).unwrap();
+    let run = legacy.task_run("run").unwrap();
+    assert!(run.reported_token_budget().is_none());
+    assert_eq!((run.budget.steps_used, run.budget.model_calls_used), (4, 1));
+    assert!(StateStore::rebuild(&rows).is_err());
+    reject_next(&rows[..3], AUDIT_BLOCKED, json!({}));
+    for invalid in [Value::Null, json!(-1), json!(1.5), json!("5"), json!(true)] {
+        reject_at(0, |e| e.payload["reported_token_limit"] = invalid);
+    }
+    rows[0].payload["reported_token_limit"] = json!(0);
+    let state = StateStore::rebuild(&rows[..2]).unwrap();
+    let tokens = state
+        .task_run("run")
+        .unwrap()
+        .reported_token_budget()
+        .unwrap();
+    assert_eq!(tokens.limit(), 0);
+    assert!(StateStore::rebuild(&rows[..3]).is_err());
+
+    for binding in ["route_decision_id", "resolved_prompt_pack_id"] {
+        let mut rows = model_history();
+        rows[1].payload.as_object_mut().unwrap().remove(binding);
+        assert!(StateStore::rebuild(&rows[..3]).is_err());
+    }
+    for (field, limit) in [("max_steps", 3), ("max_model_calls", 0)] {
+        let mut rows = model_history();
+        rows[0].payload["budget"][field] = json!(limit);
+        assert!(StateStore::rebuild(&rows[..3]).is_err());
+    }
+}
+
+#[test]
+fn model_payloads_are_closed_and_settlement_requires_one_pending_call() {
+    let rows = model_history();
+    for payload in [
+        json!({}),
+        json!({"model_call_id":" "}),
+        json!({"model_call_id":1}),
+        json!({"model_call_id":"call","steps_used":1}),
+        json!(["call"]),
+    ] {
+        reject_next(&rows[..2], MODEL_STEP, payload);
+    }
+    for payload in [
+        json!({"model_call_id":"call","output_tokens":2}),
+        json!({"model_call_id":"call","input_tokens":3}),
+        json!({"model_call_id":"call","input_tokens":-1,"output_tokens":2}),
+        json!({"model_call_id":"call","input_tokens":3,"output_tokens":"2"}),
+        json!({"model_call_id":"call","input_tokens":3,"output_tokens":2,"extra":0}),
+        json!({"model_call_id":"other","input_tokens":3,"output_tokens":2}),
+        json!(["call", 3, 2]),
+    ] {
+        reject_next(&rows[..3], SETTLED, payload);
+    }
+    reject_next(&rows[..2], SETTLED, rows[3].payload.clone());
+    reject_next(&rows[..3], MODEL_STEP, rows[2].payload.clone());
+    reject_next(&rows, MODEL_STEP, rows[2].payload.clone());
+    reject_next(&rows, SETTLED, rows[3].payload.clone());
+}
+
+#[test]
+fn pending_model_calls_cannot_be_settled_by_another_attempt_or_run() {
+    let mut rows = model_history();
+    let usage = rows.pop().unwrap().payload;
+    let mut retry = rows.clone();
+    retry.extend_from_slice(&history()[3..5]);
+    StateStore::rebuild(&retry).unwrap();
+    retry.push(event(6, SETTLED, Some("b"), usage));
+    assert!(StateStore::rebuild(&retry).is_err());
+
+    let mut other = model_history();
+    other.remove(2);
+    for (seq, row) in (4..).zip(&mut other) {
+        row.task_run_id = Some("other".into());
+        row.aggregate_id = "other".into();
+        row.event_id = format!("e-{seq}");
+        row.sequence_no = Some(seq);
+    }
+    rows.extend(other);
+    StateStore::rebuild(&rows[..5]).unwrap();
+    assert!(StateStore::rebuild(&rows).is_err());
+}
+
+#[test]
+fn incomplete_or_overflowing_usage_is_recorded_and_blocks_further_sends() {
+    use ReportedTokenBudgetError::{Overflow, UnknownUsage};
+    for (input, output, error) in [
+        (None, Some(2), UnknownUsage),
+        (Some(3), None, UnknownUsage),
+        (None, None, UnknownUsage),
+        (Some(u64::MAX), Some(1), Overflow),
+    ] {
+        let mut rows = model_history();
+        rows[3].payload["input_tokens"] = json!(input);
+        rows[3].payload["output_tokens"] = json!(output);
+        let state = StateStore::rebuild(&rows).unwrap();
+        let run = state.task_run("run").unwrap();
+        assert_eq!(run.object_version, 4);
+        let tokens = run.reported_token_budget().unwrap();
+        assert_eq!(tokens.blocked(), Some(error));
+        assert_eq!(tokens.records().len(), 1);
+        assert_eq!(tokens.records()[0].input_tokens(), input);
+        assert_eq!(tokens.records()[0].output_tokens(), output);
+        reject_next(&rows, MODEL_STEP, json!({"model_call_id":"next"}));
+    }
+}
+
+#[test]
+fn unsettled_charges_allow_interruption_and_failure_but_not_success() {
+    let mut rows = model_history();
+    let success = history()[5].payload.clone();
+    let failure = history()[3].payload.clone();
+    let interrupted = StateStore::rebuild(&rows[..3]).unwrap();
+    let charged = interrupted.task_run("run").unwrap();
+    assert_eq!(charged.status, TaskRunStatus::Running);
+    reject_next(&rows[..3], "attempt_finished", success.clone());
+    reject_next(&rows[..3], AUDIT_BLOCKED, json!({"reason":"audit"}));
+    rows.push(event(5, "attempt_finished", Some("a"), success.clone()));
+    rows.push(event(6, "task_run_succeeded", Some("a"), json!({})));
+    StateStore::rebuild(&rows).unwrap();
+
+    rows.truncate(3);
+    rows.push(event(4, AUDIT_BLOCKED, Some("a"), json!({})));
+    let blocked = StateStore::rebuild(&rows).unwrap();
+    let run = blocked.task_run("run").unwrap();
+    assert_eq!(run.object_version, charged.object_version + 1);
+    assert_eq!(run.budget, charged.budget);
+    assert_eq!(run.heartbeat_at, charged.heartbeat_at);
+    assert_eq!(
+        run.reported_token_budget().unwrap().blocked(),
+        Some(ReportedTokenBudgetError::AuditFailure)
+    );
+    reject_next(&rows, "attempt_finished", success);
+    reject_next(&rows, MODEL_STEP, json!({"model_call_id":"next"}));
+    rows.push(event(5, "attempt_finished", Some("a"), failure));
+    reject_next(&rows, AUDIT_BLOCKED, json!({}));
+    reject_next(&rows, MODEL_STEP, json!({"model_call_id":"next"}));
+    rows.push(event(6, "task_run_failed", Some("a"), json!({})));
+    let failed = StateStore::rebuild(&rows).unwrap();
+    assert_eq!(
+        failed.task_run("run").unwrap().status,
+        TaskRunStatus::Failed
+    );
+}
+
+#[test]
+fn running_evidence_only_extends_attempt_refs_and_finish_preserves_the_prefix() {
+    let kind = "task_run_evidence";
+    let mut rows = model_history();
+    let state = StateStore::rebuild(&rows).unwrap();
+    let mut expected = state.task_run("run").unwrap().clone();
+    for (seq, reference) in [(5, "model"), (6, "audit")] {
+        expected.attempts[0].evidence_refs.push(reference.into());
+        expected.object_version += 1;
+        let payload = json!({"evidence_refs":expected.attempts[0].evidence_refs});
+        rows.push(event(seq, kind, Some("a"), payload));
+        let state = StateStore::rebuild(&rows).unwrap();
+        assert_eq!(state.task_run("run"), Some(&expected));
+    }
+    for refs in [
+        json!([]),
+        json!([" "]),
+        json!(["model", "model"]),
+        json!([1]),
+        Value::Null,
+    ] {
+        reject_next(&rows[..4], kind, json!({"evidence_refs":refs}));
+    }
+    reject_next(
+        &rows[..4],
+        kind,
+        json!({"evidence_refs":["model"],"extra":0}),
+    );
+    let mut finish = history()[5].payload.clone();
+    for refs in [json!(["model"]), json!(["other", "audit"])] {
+        reject_next(&rows, kind, json!({"evidence_refs":refs}));
+        finish["evidence_refs"] = refs;
+        reject_next(&rows, "attempt_finished", finish.clone());
+    }
+    finish["evidence_refs"] = json!(["model", "audit", "check"]);
+    rows.push(event(7, "attempt_finished", Some("a"), finish));
+    StateStore::rebuild(&rows).unwrap();
+    reject_next(
+        &rows,
+        kind,
+        json!({"evidence_refs":["model","audit","check","late"]}),
+    );
+}
+
+#[test]
+fn cancellation_requires_cancelled_attempt_and_copies_its_summary() {
+    let mut rows = history();
+    rows.truncate(4);
+    let kind = "task_run_cancelled";
+    reject_next(&rows[..3], kind, json!({}));
+    reject_next(&rows, kind, json!({}));
+    rows[3].payload["status"] = json!("cancelled");
+    rows[3].payload["artifact_refs"] = json!(["partial"]);
+    reject_next(&rows, kind, json!({"status":"cancelled"}));
+    rows.push(event(5, kind, Some("a"), json!({})));
+    let state = StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run("run").unwrap();
+    assert_eq!(run.object_version, 5);
+    assert_eq!(run.status, TaskRunStatus::Cancelled);
+    assert_eq!(run.finished_at.as_ref(), Some(&rows[4].occurred_at));
+    assert_eq!(run.verification_status, "failed");
+    assert_eq!(run.artifact_refs, ["partial"]);
+    assert_eq!(run.evidence_refs, ["first"]);
 }
 
 #[test]

@@ -577,8 +577,13 @@ fn ordinary_provider_writer_refreshes_stale_event_sequence_after_release() {
         assert_eq!(fixture.sends.get(), 1);
         let rows = EventLog::open(&path).unwrap().read_all().unwrap();
         assert_eq!(rows[0].event_id, "prior:started");
-        assert_eq!(rows[1].event_type, "loop_started");
-        assert_eq!(rows[1].loop_run_id.as_deref(), Some("loop"));
+        assert_eq!(rows[1].event_type, "task_run_started");
+        assert_eq!(rows[2].event_type, "attempt_started");
+        assert_eq!(rows[3].event_type, "loop_started");
+        for row in &rows[1..=3] {
+            assert_eq!(row.loop_run_id.as_deref(), Some("loop"));
+            assert_eq!(row.task_run_id.as_deref(), Some("task"));
+        }
         for (index, row) in rows.iter().enumerate() {
             assert_eq!(row.sequence_no, Some(index as u64 + 1), "{provider}");
         }
@@ -608,6 +613,24 @@ fn distinct_foreground_runs_share_history_and_rebuild_loop_scoped_steps() {
         let query = steerbox::execution_query::ExecutionQuery::from_events(&events).unwrap();
         assert_eq!(query.list().len(), 2);
         for (loop_id, task_id) in [("loop-1", "task-1"), ("loop-2", "task-2")] {
+            let task = state.task_run(task_id).unwrap();
+            assert_eq!(task.budget.model_calls_used, 1);
+            let refs = &task.attempts[0].evidence_refs;
+            let own: Vec<_> = events
+                .iter()
+                .filter(|e| {
+                    e.loop_run_id.as_deref() == Some(loop_id)
+                        && matches!(
+                            e.event_type.as_str(),
+                            "model_call_started"
+                                | "model_quality_assessed"
+                                | "model_call_completed"
+                        )
+                })
+                .map(|e| e.event_id.clone())
+                .collect();
+            assert_eq!(own.len(), 3);
+            assert_eq!(refs, &own);
             let step = state.step(loop_id, "step-1").unwrap();
             assert_eq!(step.loop_run_id, loop_id);
             assert_eq!(step.status, steerbox::domain::LoopStepStatus::Completed);

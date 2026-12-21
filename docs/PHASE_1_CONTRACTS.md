@@ -134,6 +134,10 @@ task_queued
 task_run_started
 task_run_heartbeat
 task_run_step_consumed
+task_run_model_step_consumed
+task_run_model_settled
+task_run_audit_blocked
+task_run_evidence
 attempt_started
 loop_started
 step_started
@@ -166,6 +170,7 @@ human_takeover_requested
 task_run_waiting
 task_run_succeeded
 task_run_failed
+task_run_cancelled
 task_blocked
 task_canceled
 attempt_finished
@@ -354,19 +359,25 @@ Attempt 结束后不能重新变成运行中。需要继续执行时创建新 At
 
 | 事件 | 信封 Attempt | payload 和约束 |
 |---|---|---|
-| `task_run_started` | 无 | `budget` 是完整 LoopBudget，`attempts_used=0`，可选 `worker_id`、`workspace_ref` |
+| `task_run_started` | 无 | `budget` 是完整 LoopBudget，`attempts_used=0`，可选 `worker_id`、`workspace_ref` 和无符号整数 `reported_token_limit`（缺省关闭，0 禁发） |
 | `attempt_started` | 新 ID | `reason`、可选 `parent_attempt_id`、`route_decision_id`、`resolved_prompt_pack_id`；非初始尝试的父项必须已结束，不允许并行尝试，消耗一次总尝试预算 |
 | `task_run_heartbeat` | 当前运行中 | 空对象；仅更新心跳和版本，不证明当前存活 |
 | `task_run_step_consumed` | 当前运行中 | 空对象；从现有预算扣一步并更新心跳，拒绝超限或外部指定计数；只记录扣账，不证明步骤完成 |
-| `attempt_finished` | 当前运行中 | 终态 `status`、非空 `verification_status`、`artifact_refs`、`evidence_refs`；不替代旧 `task` 聚合的同名看板回执 |
-| `task_run_succeeded`、`task_run_failed`、`task_run_waiting` | 当前已结束 | 空对象；分别要求 `succeeded`、`failed`、`waiting_human`，复制该次验证状态和证据；等待不写终结时间 |
+| `task_run_model_step_consumed` | 当前运行中 | `model_call_id`，要求 Attempt 已绑定路由与提示包；同时消耗一步和一次模型额度并刷新心跳，不证明网络已发送 |
+| `task_run_model_settled` | 当前运行中 | 只为已启用 Token 预算且同一 Attempt 尚未结算的 `model_call_id` 记录 `input_tokens` 和 `output_tokens`；未知显式写 null，未知或溢出阻止后续发送 |
+| `task_run_audit_blocked` | 当前运行中 | 空对象，标记已启用的 Token 账本审计失败，不等同于模型调用失败 |
+| `task_run_evidence` | 当前运行中 | 非空、不重复的 `evidence_refs` 列表，保留已有前缀；供尚未结束的尝试记录证据 |
+| `attempt_finished` | 当前运行中 | 终态 `status`、非空 `verification_status`、`artifact_refs`、保留已有前缀的 `evidence_refs`；启用 Token 预算后仍有未结算调用则拒绝成功；不替代旧 `task` 聚合的同名看板回执 |
+| `task_run_succeeded`、`task_run_failed`、`task_run_waiting`、`task_run_cancelled` | 当前已结束 | 空对象；分别要求 `succeeded`、`failed`、`waiting_human`、`cancelled`，复制该次验证状态和证据；等待不写终结时间 |
 
 本地 `loop readonly` 在 writer 锁内拒绝重复 Loop 或 TaskRun，初始 Task ID 沿用 TaskRun ID。
 先写 run 和 attempt 启动，再写 Loop 启动；扣步在步骤开始前落盘。Loop 终态在 Attempt 和
 TaskRun 终态之前，后两者未落盘时不得根据 Loop 补造。终态复制本次尝试的验证结果和证据，
-不刷新预算心跳。只有本地单步入口启用此生产序列，模型和工具预算仍未统一接线。
-此投影不从 Loop 事件猜测缺失的 Attempt 或扣账。除显式尝试和步数消费外的预算只保留启动值，
-不能作剩余额度依据。
+不刷新预算心跳。单次 Provider 观察也启用此序列，以模型步事件代替普通扣步；
+调用返回后在最终边界检查待处理命令，暂停保留运行中的尝试，取消关闭尝试和任务。
+无命令时 `RequestHuman` 与 `ContinueObservation` 保留运行中证据，不自动续跑或转为
+`WaitingHuman`。工具、多次调用和切换模型等入口仍未统一接线。
+此投影不从 Loop 事件猜测缺失的 Attempt 或扣账。未接线预算只保留启动值，不能作剩余额度依据。
 同一 run 有生命周期事实时，私有恢复输入必须与投影完整一致且 Project、Goal 绑定相符；
 记录不全时不推测一致。旧日志无此事实时保留原诊断边界，两种情况均不授予续跑权限。
 
