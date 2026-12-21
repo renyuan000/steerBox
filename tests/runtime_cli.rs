@@ -443,6 +443,27 @@ fn event_list_cli_reads_a_bounded_page() {
 }
 
 #[test]
+fn top_level_help_is_explicit_and_does_not_consume_extra_arguments() {
+    let bin = env!("CARGO_BIN_EXE_steerbox");
+    for flag in ["--help", "-h"] {
+        let help = Command::new(bin).arg(flag).output().unwrap();
+        assert!(help.status.success());
+        let usage = String::from_utf8(help.stderr).unwrap();
+        assert!(usage.starts_with("Usage:"));
+        assert!(usage.contains("steerbox loop provider-markdown"));
+        assert!(usage.contains("steerbox recovery report"));
+    }
+    for args in [&[][..], &["--help", "private-extra"][..]] {
+        let invalid = Command::new(bin).args(args).output().unwrap();
+        assert_eq!(invalid.status.code(), Some(1));
+        let stderr = String::from_utf8(invalid.stderr).unwrap();
+        assert!(stderr.contains("steerbox --help"));
+        assert!(!stderr.contains("private-extra"));
+        assert!(!stderr.contains("Usage:"));
+    }
+}
+
+#[test]
 fn readonly_cli_reopens_event_state_and_trace_artifacts() {
     let project_ref = project_ref();
     let config = RuntimeConfig::default_for_project(project_ref.clone()).expect("config builds");
@@ -1651,6 +1672,7 @@ fn check_missing_links_close_failure(stage: &str, fault: fn(&RuntimeConfig) -> P
     let expected =
         format!("steerbox: markdown verification failed (missing_links); {stage} also failed");
     assert_eq!(stderr.lines().next(), Some(expected.as_str()));
+    assert_eq!(stderr.lines().count(), 1);
     assert!(!stderr.contains("notes.md"));
     assert!(output.stdout.is_empty());
     assert_eq!(

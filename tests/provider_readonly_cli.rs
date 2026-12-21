@@ -240,6 +240,7 @@ fn readonly_cli_applies_prestart_cancel_before_any_model_or_tool_call() {
     let snapshot = query(["execution", "show"], "loop");
     assert!(!run.status.success());
     assert!(String::from_utf8_lossy(&run.stderr).contains("cancelled at a safe boundary"));
+    assert_eq!(String::from_utf8_lossy(&run.stderr).lines().count(), 1);
     assert_eq!(shown["command_id"], "cancel-1");
     assert_eq!(shown["status"], "applied");
     assert_eq!(snapshot["execution"]["loop_run_id"], "loop");

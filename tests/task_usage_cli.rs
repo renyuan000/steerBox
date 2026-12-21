@@ -1600,12 +1600,10 @@ mod reconcile {
             let output = query(fixture, args);
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
-            let error = String::from_utf8_lossy(&output.stderr);
-            // The static usage footer itself lists the unrelated 'loop fixture' command.
-            let (diagnostic, help) = error.split_once("\n\n").unwrap();
-            let reference = invoke(fixture, "usage", &["--reconcile"]);
-            let reference = String::from_utf8_lossy(&reference.stderr);
-            assert_eq!(help, reference.split_once("\n\n").unwrap().1);
+            let diagnostic = std::str::from_utf8(&output.stderr).unwrap();
+            assert!(diagnostic.starts_with("steerbox: "));
+            assert!(diagnostic.ends_with('\n'));
+            assert_eq!(diagnostic.lines().count(), 1);
             for value in [
                 "run-a",
                 "run-b",

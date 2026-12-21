@@ -831,6 +831,7 @@ fn markdown_append_zero_budget_fails_before_model_or_workspace_activity() {
     };
     let before = workspace();
     let output = reject_append(&args, "steerbox: provider-markdown execution failed;");
+    assert_eq!(String::from_utf8_lossy(&output.stderr).lines().count(), 1);
     assert!(!String::from_utf8_lossy(&output.stdout).contains("decision="));
     assert!(workspace() == before, "zero budget changed the workspace");
 

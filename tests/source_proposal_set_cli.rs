@@ -134,17 +134,9 @@ fn assert_rejected(args: &[&str], input: &str, first_line: &str) {
     let output = run(args, input);
     assert_eq!(output.status.code(), Some(1), "{args:?}");
     assert!(output.stdout.is_empty(), "{args:?}");
-    let help = Command::new(env!("CARGO_BIN_EXE_steerbox"))
-        .env_clear()
-        .output()
-        .unwrap();
-    let (_, usage) = std::str::from_utf8(&help.stderr)
-        .unwrap()
-        .split_once("\n\n")
-        .unwrap();
     assert_eq!(
         std::str::from_utf8(&output.stderr).unwrap(),
-        format!("{first_line}\n\n{usage}")
+        format!("{first_line}\n")
     );
 }
 

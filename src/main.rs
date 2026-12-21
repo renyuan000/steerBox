@@ -55,8 +55,6 @@ fn main() {
             process::exit(1);
         }
         eprintln!("steerbox: {error}");
-        eprintln!();
-        print_usage();
         process::exit(1);
     }
 }
@@ -115,8 +113,17 @@ fn proposal_source_selector<I: Iterator<Item = String>>(
     ))
 }
 
+const INIT_USAGE: &str = concat!(
+    "  steerbox init <project_ref> [--template <config.json>]\n",
+    "  steerbox setup <project_ref> [--template <config.json>] (alias for init)\n",
+    "  steerbox runtime init <project_ref>",
+);
+
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let missing_project = || format!("missing project_ref\n{INIT_USAGE}");
     match (args.next().as_deref(), args.next().as_deref()) {
+        (Some("--help" | "-h"), None) => print_usage(),
+        (None, None) => return Err("missing command; see steerbox --help".into()),
         (Some("recovery"), Some("inspect")) => recovery_inspect_cli::run(args)?,
         (Some("recovery"), Some("report")) => recovery_report_cli::run(args)?,
         (Some("recovery"), Some("compare-proposal")) => {
@@ -137,14 +144,14 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             recovery_inspect_cli::compare_markdown(args)?
         }
         (Some("runtime"), Some("init")) => {
-            let project_ref = args.next().ok_or("missing project_ref")?;
+            let project_ref = args.next().ok_or_else(missing_project)?;
             if args.next().is_some() || project_ref.starts_with('-') {
                 return Err("unexpected init argument".into());
             }
             init_project(project_ref, None)?
         }
         (Some("init" | "setup"), project) => {
-            let project_ref = project.ok_or("missing project_ref")?;
+            let project_ref = project.ok_or_else(missing_project)?;
             let template = match args.next().as_deref() {
                 None => None,
                 Some("--template") => Some(args.next().ok_or("missing template path")?),
@@ -1608,7 +1615,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             }
         }
         _ => {
-            return Err("unsupported command".into());
+            return Err("unsupported command; see steerbox --help".into());
         }
     }
     Ok(())
@@ -1754,12 +1761,10 @@ fn print_usage() {
     eprintln!("  steerbox recovery compare-proposal <events.jsonl> <loop_run_id> <task_run_id> <proposal-dir> [authorization_sha256]");
     eprintln!("  steerbox recovery inspect <events.jsonl> [--state <state.json>] [--tools <tools.jsonl>] [--side-effects <side-effects.jsonl>]");
     eprintln!("  steerbox recovery compare-markdown <checkpoints.jsonl> <loop_run_id> <step_id> <absolute-workspace> <relative-path> [--snapshot-root <absolute-directory> --project-id <id>]");
-    eprintln!("  steerbox init <project_ref> [--template <config.json>]");
+    eprintln!("{INIT_USAGE}");
     eprintln!(
         "  steerbox config import-profile <config.json> --template <template.json> --model <id>"
     );
-    eprintln!("  steerbox setup <project_ref> [--template <config.json>] (alias for init)");
-    eprintln!("  steerbox runtime init <project_ref>");
     eprintln!("  steerbox config validate <config.json>");
     eprintln!("  steerbox config check-credential <config.json> <model_id> [--explain]");
     eprintln!("  steerbox config token-limit <config.json> [--expect <unset|N> --set <N>]");
