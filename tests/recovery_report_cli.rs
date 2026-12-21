@@ -622,6 +622,64 @@ fn cold_start_matches_settlement_to_model_journal() {
 }
 
 #[test]
+fn cold_start_detects_model_start_limit_mismatch_after_rebuild() {
+    let project = completed_retry_with_journal(3, 2, true);
+    let path = project.config.events_path();
+    let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
+    let start = events
+        .iter_mut()
+        .find(|event| event.event_type == "model_call_started")
+        .unwrap();
+    assert_eq!(start.payload["model_call_id"], CALL);
+    assert_eq!(start.payload["reported_token_limit"], 20);
+    start.payload["reported_token_limit"] = json!(1);
+    StateStore::rebuild(&events).unwrap();
+    let mut bytes = Vec::new();
+    for event in &events {
+        serde_json::to_writer(&mut bytes, event).unwrap();
+        bytes.push(b'\n');
+    }
+    fs::write(path, bytes).unwrap();
+
+    let report = project.report_with_stores(&[], 2);
+    assert_eq!(report["sources"]["state"], "matches");
+    let run = &report["task_runs"][0];
+    assert_eq!(run["reported_token_budget"]["limit"], 20);
+    assert_eq!(run["model_accounting"]["conflict"], true);
+    assert_eq!(run["model_accounting"]["review_required"], true);
+}
+
+#[test]
+fn cold_start_does_not_infer_usage_conflict_from_an_invalid_success() {
+    use steerbox::model_contracts::ModelCallRecord;
+
+    let project = completed_retry_with_journal(3, 2, true);
+    let path = project.config.model_calls_path();
+    let mut record: ModelCallRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record.validate().unwrap();
+    assert_eq!(record.model_call_id, CALL);
+    assert_eq!(
+        (record.input_tokens, record.output_tokens),
+        (Some(3), Some(2))
+    );
+    record.model_id.clear();
+    record.input_tokens = Some(2);
+    record.output_tokens = Some(3);
+    assert!(record.validate().is_err());
+    let mut bytes = serde_json::to_vec(&record).unwrap();
+    bytes.push(b'\n');
+    fs::write(path, bytes).unwrap();
+
+    let report = project.report_with_stores(&[], 2);
+    assert_eq!(report["sources"]["model_calls"], "complete");
+    assert_eq!(report["models"]["status"], "invalid");
+    let accounting = settled_accounting(&report);
+    assert_eq!(accounting.get("without_evidence"), Some(&Value::Null));
+    assert_eq!(accounting["conflict"], false);
+    assert_eq!(accounting["review_required"], true);
+}
+
+#[test]
 fn cold_start_requires_task_review_when_only_model_terminal_is_missing() {
     let project = completed_retry_with_journal(3, 2, false);
     let report = project.report_with_stores(&[], 2);

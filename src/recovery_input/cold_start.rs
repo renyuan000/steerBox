@@ -115,7 +115,13 @@ impl Sources {
             .flatten()
             .filter_map(|row| Some((row["task_run_ref"].as_str()?, row["unresolved"].as_bool()?)))
             .collect();
-        let accounting = accounting::index(events, calls, failures);
+        let accounting = if evidence_available {
+            accounting::index(events, calls, failures)
+        } else {
+            // Invalid journals cannot establish a token mismatch. Event-only
+            // conflicts are still independently observable.
+            accounting::index(events, None, None)
+        };
         let runs = state
             .task_runs()
             .map(|run| {
