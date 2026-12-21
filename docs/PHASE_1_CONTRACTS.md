@@ -137,6 +137,7 @@ task_run_step_consumed
 task_run_model_step_consumed
 task_run_tool_call_consumed
 task_run_verification_failure_consumed
+task_run_verification_failures_reset
 task_run_model_settled
 task_run_audit_blocked
 task_run_evidence
@@ -368,6 +369,7 @@ Attempt 结束后不能重新变成运行中。需要继续执行时创建新 At
 | `task_run_model_step_consumed` | 当前运行中 | `model_call_id`，要求 Attempt 已绑定路由与提示包；同时消耗一步和一次模型额度并刷新心跳，不证明网络已发送 |
 | `task_run_tool_call_consumed` | 当前运行中 | 仅含非空 `step_id`、`tool_id`；同一 TaskRun 内按工具步骤 ID 跨尝试去重，扣一次工具额度并刷新心跳。拒绝超额，不代表已请求、执行或通过 |
 | `task_run_verification_failure_consumed` | 当前运行中 | 空对象；消耗一次连续验证失败额度并刷新心跳，拒绝超限。验证结论和恢复指令仍需另查 |
+| `task_run_verification_failures_reset` | 当前运行中 | 空对象；仅当连续失败计数非零时归零并刷新心跳。不能替代实际验证证据，也不退还模型、工具或 Token 用量 |
 | `task_run_model_settled` | 当前运行中 | 只为已启用 Token 预算且同一 Attempt 尚未结算的 `model_call_id` 记录 `input_tokens` 和 `output_tokens`；未知显式写 null，未知或溢出阻止后续发送 |
 | `task_run_audit_blocked` | 当前运行中 | 空对象，标记已启用的 Token 账本审计失败，不等同于模型调用失败 |
 | `task_run_evidence` | 当前运行中 | 非空、不重复的 `evidence_refs` 列表，保留已有前缀；供尚未结束的尝试记录证据 |
@@ -406,7 +408,14 @@ n 次尝试和可选 Token 总额。启动前只对本次选中的步骤及对�
 修改前扣账；链接检查单独扣账。断链先记录失败检查点与恢复指令，再记验证失败扣账。
 启用反馈时，首轮验证通过后先保存证据和可选 Token 结算，再尝试第二次模型调用。
 额度耗尽不会重做写入；任务可失败而文件验证仍为 `passed`。收尾时新到的暂停保留开放尝试，
-取消则终结尝试，均不得重复结算。草稿纠正、跨运行修正及其他写入入口仍未统一接线。
+取消则终结尝试，均不得重复结算。
+
+写前草稿纠正最多两轮。断链先记 `markdown_draft_rejected` 和一次验证失败扣账，不写文件。
+首稿拒绝后先保存可选 Token 结算和尝试证据。同模型沿用原尝试；显式指定另一模型时，
+在确认第二轮提示包、路由、命令和预算后，以 `markdown_draft_rejected` 结束失败父项，
+创建绑定第二轮路由与提示包的直接 `Retry` 子项。子项启动不代表模型已发送或已扣账。
+写后验证通过才清零连续失败计数。成功查询必须核对两轮各自的调用、扣账和尝试归属，
+以及拒稿、失败扣账、写后验证和清零的顺序。跨运行修正及其他写入入口仍未统一接线。
 
 此投影不从 Loop 事件猜测缺失的 Attempt 或扣账。未接线预算只保留启动值，不能作剩余额度依据。
 同一 run 有生命周期事实时，私有恢复输入必须与投影完整一致且 Project、Goal 绑定相符；

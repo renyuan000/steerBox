@@ -625,6 +625,7 @@ mod markdown_source {
     enum Scenario {
         Success,
         BrokenLink,
+        CorrectedDraft,
         Feedback,
         WrongDigest,
         BeforeSend,
@@ -679,7 +680,9 @@ mod markdown_source {
             } else {
                 SOURCE
             };
-            let replacement = if self.scenario == Scenario::BrokenLink {
+            let replacement = if self.scenario == Scenario::BrokenLink
+                || (self.scenario == Scenario::CorrectedDraft && self.sends.get() == 1)
+            {
                 "[missing](missing.md)\n"
             } else {
                 REPLACEMENT
@@ -692,7 +695,7 @@ mod markdown_source {
                     "verification":{"verifier_tool_id":"markdown_link_check","parameters":{"path":"README.md"}}}
             });
             let envelope = json!({
-                "id":"fixture-source","model":"test-model",
+                "id":"fixture-source","model":wire["model"],
                 "choices":[{"message":{"content":reply.to_string()},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":1,"completion_tokens":2}
             });
@@ -872,6 +875,192 @@ mod markdown_source {
     }
 
     const RECORDED_LIMIT: Option<u64> = Some(100);
+
+    fn run_draft_switch(
+        root: &Path,
+        sink: impl ProgressSink + 'static,
+    ) -> (Result<ProviderRunOutcome, ProviderRunError>, usize) {
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let (mut config, request, run) = inputs(root);
+        config.reported_token_limit = RECORDED_LIMIT;
+        let mut alternate = config.model_profiles[0].clone();
+        alternate.model_id = "draft-alternate".into();
+        config.model_profiles.push(alternate);
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let transport = SourceTransport {
+            root,
+            scenario: Scenario::CorrectedDraft,
+            sends: Cell::new(0),
+        };
+        let unused = CountingBlockedTransport(Cell::new(0));
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let result =
+            ForegroundProviderRun::prepare_markdown_with_source(&config, request, run, &digest)
+                .unwrap()
+                .with_draft_correction_model(&config, "draft-alternate")
+                .unwrap()
+                .run_with_draft_transports(
+                    &transport,
+                    &unused,
+                    EventLog::open(root.join("events.jsonl")).unwrap(),
+                    calls.clone(),
+                    sink,
+                );
+        assert_eq!(unused.0.get(), 0);
+        assert_eq!(calls.read_all().unwrap().len(), transport.sends.get());
+        (result, transport.sends.get())
+    }
+
+    #[test]
+    fn draft_switch_stop_before_child_send_does_not_resettle_parent() {
+        for kind in [CommandKind::Pause, CommandKind::Cancel] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let sink = CommandOnProgress {
+                inbox: UserCommandInbox::open(root.join("commands.jsonl")),
+                kind,
+                when: |e| {
+                    e.subject == ProgressSubject::Step
+                        && e.subject_id == "step-2"
+                        && e.status == ProgressStatus::Started
+                },
+            };
+            let (result, sends) = run_draft_switch(root, sink);
+            let cancelled = kind == CommandKind::Cancel;
+            if cancelled {
+                assert!(matches!(result, Err(ProviderRunError::Cancelled)));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ProviderRunError::Controller(LoopControllerError::Paused))
+                ));
+            }
+            assert_eq!(sends, 1);
+            assert_eq!(fs::read(root.join("README.md")).unwrap(), SOURCE.as_bytes());
+            let events = EventLog::read_existing(root.join("events.jsonl")).unwrap();
+            let state = StateStore::rebuild(&events).unwrap();
+            let task = state.task_run("task").unwrap();
+            let [parent, child] = task.attempts.as_slice() else {
+                panic!("expected draft switch");
+            };
+            assert_eq!(parent.status, AttemptStatus::Failed);
+            assert_eq!(
+                child.status,
+                if cancelled {
+                    AttemptStatus::Cancelled
+                } else {
+                    AttemptStatus::Running
+                }
+            );
+            assert_eq!(task.budget.model_calls_used, 1);
+            assert_eq!(task.budget.tool_calls_used, 0);
+            assert_eq!(task.budget.consecutive_verification_failures, 1);
+            let tokens = task.reported_token_budget().unwrap();
+            assert_eq!(tokens.known_total_tokens(), 3);
+            assert_eq!(tokens.records().len(), 1);
+            let switched = events
+                .iter()
+                .find(|e| e.event_type == "markdown_draft_attempt_switched")
+                .unwrap();
+            assert!(child.evidence_refs.contains(&switched.event_id));
+        }
+    }
+
+    #[test]
+    fn draft_switch_interrupted_history_never_dispatches_the_next_action() {
+        use steerbox::event_log::EventLogError;
+        let baseline = tempfile::tempdir().unwrap();
+        let (result, sends) = run_draft_switch(baseline.path(), StreamReporter::new(Vec::new()));
+        result.unwrap();
+        assert_eq!(sends, 2);
+        let history = EventLog::read_existing(baseline.path().join("events.jsonl")).unwrap();
+        for (kind, nth, sends, attempts) in [
+            ("task_run_verification_failure_consumed", 0, 1, 1),
+            ("task_run_model_settled", 0, 1, 1),
+            ("task_run_evidence", 0, 1, 1),
+            ("attempt_finished", 0, 1, 1),
+            ("attempt_started", 1, 1, 2),
+            ("task_run_model_step_consumed", 1, 1, 2),
+            ("task_run_tool_call_consumed", 0, 2, 2),
+            ("task_run_verification_failures_reset", 0, 2, 2),
+        ] {
+            let offset = history
+                .iter()
+                .filter(|e| e.event_type == kind)
+                .nth(nth)
+                .unwrap()
+                .sequence_no
+                .unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let path = root.join("events.jsonl");
+            let reader = EventLog::open(&path).unwrap();
+            let mut prior =
+                EventEnvelope::new("fixture", "prior", "fixture", "prior", "prior", json!({}))
+                    .unwrap();
+            prior.sequence_no = Some(u64::MAX - offset);
+            fs::write(
+                &path,
+                format!("{}\n", serde_json::to_string(&prior).unwrap()),
+            )
+            .unwrap();
+            let (result, actual) = run_draft_switch(root, StreamReporter::new(Vec::new()));
+            let ProviderRunError::Controller(error) = result.unwrap_err() else {
+                panic!("unexpected close at {kind}");
+            };
+            let error = if kind == "task_run_verification_failure_consumed" {
+                let LoopControllerError::ObservationAndCloseFailed {
+                    original_error,
+                    close_error,
+                } = error
+                else {
+                    panic!("lost rejection: {error:?}");
+                };
+                assert!(matches!(
+                    *original_error,
+                    LoopControllerError::MarkdownDraftRejected { .. }
+                ));
+                let receipts = ModelCallStore::open(root.join("calls.jsonl"))
+                    .unwrap()
+                    .read_all()
+                    .unwrap();
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(
+                    receipts[0].error_class.as_deref(),
+                    Some("markdown_draft_rejected")
+                );
+                assert_eq!(receipts[0].verification_status, "not_run");
+                assert_eq!(receipts[0].tool_call_count, 0);
+                *close_error
+            } else {
+                error
+            };
+            assert!(
+                matches!(
+                    error,
+                    LoopControllerError::EventLog(EventLogError::SequenceOverflow)
+                ),
+                "{kind}: {error:?}"
+            );
+            assert_eq!(actual, sends, "{kind}");
+            let written = kind == "task_run_verification_failures_reset";
+            assert_eq!(
+                fs::read_to_string(root.join("README.md")).unwrap(),
+                if written { REPLACEMENT } else { SOURCE }
+            );
+            let events = reader.read_all().unwrap();
+            assert_eq!(events.last().unwrap().event_type, kind);
+            assert_eq!(events.last().unwrap().sequence_no, Some(u64::MAX));
+            let state = StateStore::rebuild(&events[1..]).unwrap();
+            let task = state.task_run("task").unwrap();
+            assert_eq!(task.status, TaskRunStatus::Running);
+            assert_eq!(task.attempts.len(), attempts);
+            assert_eq!(
+                task.budget.consecutive_verification_failures,
+                u32::from(!written)
+            );
+        }
+    }
 
     fn run_recorded_source(
         root: &Path,

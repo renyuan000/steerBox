@@ -308,6 +308,7 @@ fn tool_steps_are_unique_per_run_even_across_tools_and_attempts() {
 }
 
 const VERIFICATION_FAILURE: &str = "task_run_verification_failure_consumed";
+const VERIFICATION_RESET: &str = "task_run_verification_failures_reset";
 
 #[test]
 fn interrupted_markdown_verification_failure_charges_only_the_failure_budget() {
@@ -385,6 +386,94 @@ fn verification_failure_rejects_reused_event_id_even_with_budget_remaining() {
     assert_eq!(run.budget.consecutive_verification_failures, 2);
     rows[5].event_id = rows[2].event_id.clone();
     assert!(StateStore::rebuild(&rows).is_err());
+}
+
+#[test]
+fn verification_reset_clears_only_the_streak_and_requires_a_new_failure_before_reuse() {
+    let mut rows = model_history();
+    reject_next(&rows, VERIFICATION_RESET, json!({}));
+    rows.push(event(5, VERIFICATION_FAILURE, Some("a"), json!({})));
+    rows.push(event(6, VERIFICATION_FAILURE, Some("a"), json!({})));
+    let before = StateStore::rebuild(&rows).unwrap();
+    let mut expected = before.task_run("run").unwrap().clone();
+    assert_eq!(expected.budget.consecutive_verification_failures, 2);
+
+    let mut reset = event(7, VERIFICATION_RESET, Some("a"), json!({}));
+    reset.occurred_at = "2026-01-01T00:00:07Z".into();
+    expected.budget.consecutive_verification_failures = 0;
+    expected.heartbeat_at = Some(reset.occurred_at.clone());
+    expected.object_version += 1;
+    rows.push(reset);
+    let interrupted = StateStore::rebuild(&rows).unwrap();
+    assert_eq!(interrupted.task_run("run"), Some(&expected));
+    reject_next(&rows, VERIFICATION_RESET, json!({}));
+
+    rows.push(event(8, VERIFICATION_FAILURE, Some("a"), json!({})));
+    rows.push(event(9, VERIFICATION_RESET, Some("a"), json!({})));
+    let next = StateStore::rebuild(&rows).unwrap();
+    assert_eq!(next.task_run("run").unwrap().budget, expected.budget);
+    rows[8].event_id = rows[6].event_id.clone();
+    assert!(StateStore::rebuild(&rows).is_err());
+}
+
+#[test]
+fn verification_reset_on_retry_preserves_the_failed_parent_and_survives_completion() {
+    let mut rows = history();
+    rows[2] = event(3, VERIFICATION_FAILURE, Some("a"), json!({}));
+    let legacy = StateStore::rebuild(&rows).unwrap();
+    let original = legacy.task_run("run").unwrap();
+    assert_eq!(original.budget.consecutive_verification_failures, 1);
+
+    // Neither finishing the parent nor starting the child clears the shared streak.
+    let retry = StateStore::rebuild(&rows[..5]).unwrap();
+    let mut expected = retry.task_run("run").unwrap().clone();
+    assert_eq!(expected.budget.consecutive_verification_failures, 1);
+    assert_eq!(expected.current_attempt_id.as_deref(), Some("b"));
+    let reset = event(6, VERIFICATION_RESET, Some("b"), json!({}));
+    expected.budget.consecutive_verification_failures = 0;
+    expected.heartbeat_at = Some(reset.occurred_at.clone());
+    expected.object_version += 1;
+    rows.insert(5, reset);
+    let interrupted = StateStore::rebuild(&rows[..6]).unwrap();
+    assert_eq!(interrupted.task_run("run"), Some(&expected));
+
+    rows[6] = event(7, "attempt_finished", Some("b"), rows[6].payload.clone());
+    rows[7] = event(8, "task_run_succeeded", Some("b"), json!({}));
+    let completed = StateStore::rebuild(&rows).unwrap();
+    let run = completed.task_run("run").unwrap();
+    assert_eq!(run.status, TaskRunStatus::Succeeded);
+    assert_eq!(run.attempts[0], original.attempts[0]);
+    assert_eq!(run.budget, expected.budget);
+    assert_eq!(run.heartbeat_at, expected.heartbeat_at);
+    assert_eq!(run.object_version, expected.object_version + 2);
+}
+
+#[test]
+fn verification_reset_requires_empty_object_and_current_running_attempt() {
+    let mut rows = history();
+    rows[2] = event(3, VERIFICATION_FAILURE, Some("a"), json!({}));
+    for payload in [
+        json!({"count": 0}),
+        json!({"consecutive_verification_failures": 0}),
+        json!({"verification_status": "passed"}),
+        json!([]),
+        Value::Null,
+    ] {
+        reject_next(&rows[..3], VERIFICATION_RESET, payload);
+    }
+    for (len, attempt) in [
+        (1, Some("a")),
+        (3, None),
+        (4, Some("a")),
+        (5, Some("a")),
+        (6, Some("b")),
+        (7, Some("b")),
+    ] {
+        let mut prefix = rows[..len].to_vec();
+        let seq = len as u64 + 1;
+        prefix.push(event(seq, VERIFICATION_RESET, attempt, json!({})));
+        assert!(StateStore::rebuild(&prefix).is_err(), "{len} {attempt:?}");
+    }
 }
 
 #[test]

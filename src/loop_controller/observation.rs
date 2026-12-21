@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) enum ChildRun {
+    Recovery,
+    Fallback,
+    DraftCorrection,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Recording {
     Active,
@@ -265,20 +271,29 @@ impl ReadOnlyLoopController {
     pub(super) fn start_observation_child(
         &mut self,
         parent: &str,
-        reason: AttemptReason,
+        kind: ChildRun,
         pack: &ResolvedPromptPack,
         route: &RouteDecision,
     ) -> Result<crate::domain::Attempt, LoopControllerError> {
         if self.observation != Some(Recording::RetryCheckpoint) {
             return Err(LoopControllerError::InvalidObservationIdentity);
         }
-        let (suffix, verification) = match reason {
-            AttemptReason::Retry => ("recovery:1".to_owned(), "provider_recovery"),
-            AttemptReason::Fallback => (
+        let (reason, suffix, verification) = match kind {
+            ChildRun::Recovery => (
+                AttemptReason::Retry,
+                "recovery:1".to_owned(),
+                "provider_recovery",
+            ),
+            ChildRun::Fallback => (
+                AttemptReason::Fallback,
                 format!("fallback:{}", self.task_run.attempts.len()),
                 "model_retryable_failure",
             ),
-            _ => return Err(LoopControllerError::InvalidObservationIdentity),
+            ChildRun::DraftCorrection => (
+                AttemptReason::Retry,
+                format!("retry:{}", self.task_run.attempts.len()),
+                "markdown_draft_rejected",
+            ),
         };
         self.observation = Some(Recording::Interrupted);
         let task = &mut self.task_run;
@@ -316,7 +331,8 @@ impl ReadOnlyLoopController {
             }),
         )?;
         self.budget = task.budget.clone();
-        self.observation = Some(Recording::Active);
+        // Until the child is charged, the last usage belongs to the parent.
+        self.observation = Some(Recording::StepCheckpoint { evidence_count: 0 });
         Ok(child)
     }
 
@@ -403,11 +419,14 @@ impl<'a> ObservationHistory<'a> {
         payload: serde_json::Value,
     ) -> Result<(), LoopControllerError> {
         let local = match self.task.attempts.len() {
-            1 if kind == "task_run_evidence" && self.task.budget.tool_calls_used > 0 => {
+            1 if kind == "task_run_evidence"
+                && (self.task.budget.tool_calls_used > 0
+                    || self.task.budget.model_calls_used > 1) =>
+            {
                 let count = self.task.attempts[0].evidence_refs.len();
                 format!("{}:refs:{count}:{kind}", self.loop_id)
             }
-            1 if kind == "task_run_tool_call_consumed" => {
+            _ if kind == "task_run_tool_call_consumed" => {
                 format!(
                     "{}:tool:{}:{kind}",
                     self.loop_id, self.task.budget.tool_calls_used
@@ -416,7 +435,9 @@ impl<'a> ObservationHistory<'a> {
             1 if self.task.budget.model_calls_used > 1
                 && matches!(
                     kind,
-                    "task_run_model_step_consumed" | "task_run_model_settled"
+                    "task_run_model_step_consumed"
+                        | "task_run_model_settled"
+                        | "task_run_verification_failure_consumed"
                 ) =>
             {
                 format!(

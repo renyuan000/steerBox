@@ -1695,6 +1695,377 @@ fn real_http_markdown_append_only_broken_links_fail_after_write_without_retry() 
     }
 }
 
+fn assert_draft_projection(
+    fixture: &Fixture,
+    events: &[steerbox::domain::EventEnvelope],
+    status: LoopStatus,
+    rejected: usize,
+    switched: bool,
+) {
+    use steerbox::domain::{AttemptReason, AttemptStatus, LoopBudget, TaskRunStatus};
+    use steerbox::reported_token_budget::{ReportedTokenBudget, ReportedTokenBudgetError};
+
+    let state = StateStore::load(fixture.config.state_path()).unwrap();
+    assert_eq!(state, StateStore::rebuild(events).unwrap());
+    assert_eq!(state.loop_run("loop").unwrap().status, status);
+    assert_eq!(state.task_runs().count(), 1);
+    let task = state.task_run("task").expect("missing draft TaskRun");
+    let rows = |kind: &str| {
+        events
+            .iter()
+            .filter(|e| e.event_type == kind)
+            .collect::<Vec<_>>()
+    };
+    let mut ids = std::collections::HashSet::new();
+    assert!(events.iter().all(|e| ids.insert(&e.event_id)));
+    let writes = usize::from(status == LoopStatus::Completed);
+    let attempts = 1 + usize::from(switched);
+    let starts = rows("attempt_started");
+    let finishes = rows("attempt_finished");
+    assert_eq!(starts.len(), attempts);
+    assert_eq!(
+        finishes.len(),
+        attempts - usize::from(status == LoopStatus::Paused)
+    );
+    assert_eq!(task.attempts.len(), attempts);
+    let initial = &task.attempts[0];
+    let last = task.attempts.last().unwrap();
+    assert_eq!(initial.reason, AttemptReason::Initial);
+    assert_eq!(initial.parent_attempt_id, None);
+    assert_eq!(task.current_attempt_id.as_ref(), Some(&last.attempt_id));
+    let (task_status, attempt_status) = match status {
+        LoopStatus::Completed => (TaskRunStatus::Succeeded, AttemptStatus::Succeeded),
+        LoopStatus::Failed => (TaskRunStatus::Failed, AttemptStatus::Failed),
+        LoopStatus::Paused => (TaskRunStatus::Running, AttemptStatus::Running),
+        LoopStatus::Cancelled => (TaskRunStatus::Cancelled, AttemptStatus::Cancelled),
+        _ => panic!("unexpected draft status"),
+    };
+    assert_eq!(task.status, task_status);
+    assert_eq!(last.status, attempt_status);
+    let switches = rows("markdown_draft_attempt_switched");
+    assert_eq!(switches.len(), usize::from(switched));
+    if switched {
+        assert_eq!(initial.status, AttemptStatus::Failed);
+        assert_eq!(initial.verification_status, "markdown_draft_rejected");
+        assert_eq!(last.reason, AttemptReason::Retry);
+        assert_eq!(last.parent_attempt_id.as_ref(), Some(&initial.attempt_id));
+        assert_eq!(switches[0].attempt_id.as_ref(), Some(&last.attempt_id));
+        assert_eq!(switches[0].payload["parent_attempt_id"], initial.attempt_id);
+        assert!(finishes[0].sequence_no < starts[1].sequence_no);
+        assert!(starts[1].sequence_no < switches[0].sequence_no);
+    }
+
+    let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+    let calls = store.read_all().unwrap();
+    let failures = store.read_failures().unwrap();
+    let ledger = calls
+        .iter()
+        .map(|c| {
+            (
+                &c.model_call_id,
+                &c.route_decision_id,
+                &c.resolved_prompt_pack_id,
+                c.input_tokens,
+                c.output_tokens,
+            )
+        })
+        .chain(failures.iter().map(|f| {
+            (
+                &f.model_call_id,
+                &f.route_decision_id,
+                &f.resolved_prompt_pack_id,
+                f.input_tokens,
+                f.output_tokens,
+            )
+        }));
+    let limit = fixture.config.reported_token_limit;
+    let mut tokens = limit.map(ReportedTokenBudget::new);
+    let charges = rows("task_run_model_step_consumed");
+    let models = rows("model_call_started");
+    let settlements = rows("task_run_model_settled");
+    assert_eq!(charges.len(), calls.len() + failures.len());
+    assert_eq!(models.len(), charges.len());
+    assert_eq!(settlements.len(), limit.map_or(0, |_| charges.len()));
+    if charges.len() == 2 {
+        let end = events.iter().position(|e| e == charges[1]).unwrap();
+        let prefix = StateStore::rebuild(&events[..end]).unwrap();
+        let before = prefix.task_run("task").unwrap();
+        assert_eq!(before.status, TaskRunStatus::Running);
+        assert_eq!(before.budget.consecutive_verification_failures, 1);
+        assert_eq!(before.budget.model_calls_used, 1);
+        assert_eq!(before.budget.tool_calls_used, 0);
+        if let Some(tokens) = before.reported_token_budget() {
+            assert_eq!(tokens.known_total_tokens(), 5);
+        }
+    }
+    for (i, (id, route, pack, input, output)) in ledger.enumerate() {
+        let attempt = if switched && i == 1 { last } else { initial };
+        if i == 0 || switched {
+            assert_eq!(attempt.route_decision_id.as_ref(), Some(route));
+            assert_eq!(attempt.resolved_prompt_pack_id.as_ref(), Some(pack));
+        }
+        assert_eq!(charges[i].attempt_id.as_ref(), Some(&attempt.attempt_id));
+        assert_eq!(charges[i].payload["model_call_id"], *id);
+        assert!(charges[i].sequence_no < models[i].sequence_no);
+        assert_eq!(models[i].attempt_id.as_ref(), Some(&attempt.attempt_id));
+        assert_eq!(models[i].payload["model_call_id"], *id);
+        assert_eq!(models[i].payload["route_decision_id"], *route);
+        assert_eq!(models[i].payload["resolved_prompt_pack_id"], *pack);
+        assert!(attempt.evidence_refs.contains(&models[i].event_id));
+        if let Some(budget) = &mut tokens {
+            let result = budget.settle(id, input, output);
+            if input.is_none() || output.is_none() {
+                assert_eq!(result, Err(ReportedTokenBudgetError::UnknownUsage));
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(settlements[i].payload, json!(budget.records()[i]));
+            assert_eq!(
+                settlements[i].attempt_id.as_ref(),
+                Some(&attempt.attempt_id)
+            );
+            assert!(models[i].sequence_no < settlements[i].sequence_no);
+            if i + 1 < charges.len() {
+                assert!(settlements[i].sequence_no < charges[i + 1].sequence_no);
+            }
+            if switched && i == 0 {
+                assert!(settlements[i].sequence_no < finishes[0].sequence_no);
+            }
+        }
+    }
+    assert_eq!(task.reported_token_budget(), tokens.as_ref());
+    let alternate = fixture.config.model_profiles.len() == 2;
+    let mut budget = LoopBudget::new(2, 2, 2, 1 + u32::from(alternate), 0, 2, 2, 2);
+    assert_eq!(events[0].event_type, "task_run_started");
+    assert_eq!(events[0].attempt_id, None);
+    assert_eq!(events[0].payload["budget"], json!(budget));
+    budget.attempts_used = attempts as u32;
+    budget.steps_used = charges.len() as u32;
+    budget.model_calls_used = budget.steps_used;
+    budget.tool_calls_used = (writes * 2) as u32;
+    budget.consecutive_verification_failures = if writes == 1 { 0 } else { rejected as u32 };
+    assert_eq!(task.budget, budget);
+    let debits = rows("task_run_verification_failure_consumed");
+    let resets = rows("task_run_verification_failures_reset");
+    let rejections = rows("model_call_draft_rejected");
+    assert_eq!(debits.len(), rejected);
+    assert_eq!(rejections.len(), rejected);
+    assert_eq!(resets.len(), usize::from(rejected > 0 && writes == 1));
+    for i in 0..rejected {
+        assert_eq!(debits[i].attempt_id, models[i].attempt_id);
+        assert_eq!(rejections[i].attempt_id, models[i].attempt_id);
+        assert_eq!(
+            rejections[i].payload["model_call_id"],
+            calls[i].model_call_id
+        );
+        let draft = rows("markdown_draft_rejected")[i];
+        assert!(models[i].sequence_no < draft.sequence_no);
+        assert!(draft.sequence_no < debits[i].sequence_no);
+        assert!(debits[i].sequence_no < rejections[i].sequence_no);
+        let owner = if switched && i == 1 { last } else { initial };
+        assert!(owner.evidence_refs.contains(&rejections[i].event_id));
+        assert_eq!(calls[i].tool_call_count, 0);
+        assert_eq!(
+            calls[i].error_class.as_deref(),
+            Some("markdown_draft_rejected")
+        );
+    }
+    for kind in [
+        "model_action_started",
+        "file_change_recorded",
+        "model_action_verified",
+    ] {
+        assert_eq!(rows(kind).len(), writes, "{kind}");
+    }
+    let tools = rows("task_run_tool_call_consumed");
+    assert_eq!(tools.len(), writes * 2);
+    if writes == 1 {
+        assert_eq!(task.verification_status, "passed");
+        assert_eq!(last.verification_status, "passed");
+        let step = format!("step-{}", calls.len());
+        assert_eq!(calls.last().unwrap().tool_call_count, 2);
+        assert_eq!(
+            tools[0].payload,
+            json!({"step_id":step,"tool_id":"edit_markdown"})
+        );
+        assert_eq!(
+            tools[1].payload,
+            json!({"step_id":format!("{step}:verification"),"tool_id":"markdown_link_check"})
+        );
+        assert!(tools[0].sequence_no < rows("file_change_recorded")[0].sequence_no);
+        assert!(tools[1].sequence_no < rows("tool_call_requested")[0].sequence_no);
+        if rejected > 0 {
+            assert_eq!(resets[0].attempt_id.as_ref(), Some(&last.attempt_id));
+            assert!(rows("model_action_verified")[0].sequence_no < resets[0].sequence_no);
+            assert!(resets[0].sequence_no < finishes.last().unwrap().sequence_no);
+        }
+    }
+}
+
+// Called only after the intact two-call fixture passed both delivery queries.
+fn assert_draft_history_required(
+    fixture: &Fixture,
+    original: &[steerbox::domain::EventEnvelope],
+    switched: bool,
+) {
+    use steerbox::domain::{EventEnvelope, TaskRunStatus};
+    use steerbox::execution_query::{
+        provider_markdown_summary, verify_markdown_artifact, MarkdownArtifactStatus,
+        MarkdownResultStatus,
+    };
+
+    let check = |case: &str, events: &[EventEnvelope], status| {
+        let state = StateStore::rebuild(events).unwrap();
+        assert_eq!(
+            state.loop_run("loop").unwrap().status,
+            LoopStatus::Completed
+        );
+        assert_eq!(state.task_run("task").unwrap().status, status, "{case}");
+        let mut bytes = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut bytes, event).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(fixture.config.events_path(), bytes).unwrap();
+        let report = provider_markdown_summary(&fixture.config, "loop", "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.status, MarkdownResultStatus::Partial, "{case}");
+        assert!(report.verified_artifact.is_none(), "{case}");
+        let artifact = verify_markdown_artifact(
+            &fixture.config,
+            "loop",
+            "task",
+            &fixture.workspace,
+            "README.md",
+        )
+        .unwrap();
+        assert!(!artifact.verified, "{case}");
+        assert_eq!(
+            artifact.history_status,
+            MarkdownResultStatus::Partial,
+            "{case}"
+        );
+        assert_eq!(
+            artifact.artifact_status,
+            MarkdownArtifactStatus::InsufficientEvidence,
+            "{case}"
+        );
+    };
+    for kind in [
+        "loop_completed",
+        "task_run_model_settled",
+        "attempt_finished",
+    ] {
+        let end = original.iter().rposition(|e| e.event_type == kind).unwrap();
+        check(kind, &original[..=end], TaskRunStatus::Running);
+    }
+    // These mutations still replay as Succeeded. The independent call and
+    // verification evidence must agree even when the final totals match.
+    let second = |kind: &str| {
+        original
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.event_type == kind)
+            .nth(1)
+            .unwrap()
+            .0
+    };
+    let after_charge = second("task_run_model_step_consumed") + 1;
+    let start = second("model_call_started");
+    let settlement = second("task_run_model_settled");
+    assert!(after_charge <= start && start < settlement);
+    let mut early = original.to_vec();
+    early[after_charge..=settlement].rotate_right(1);
+    for i in after_charge..=settlement {
+        early[i].sequence_no = original[i].sequence_no;
+    }
+    // Keep the verification link valid when its tool receipt moves one slot.
+    let tool = early
+        .iter()
+        .position(|e| e.event_type == "tool_call_completed")
+        .unwrap();
+    let verified = early
+        .iter()
+        .position(|e| e.event_type == "model_action_verified")
+        .unwrap();
+    early[verified].payload["verification_sequence"] = json!(early[tool].sequence_no.unwrap());
+    check(
+        "premature second settlement",
+        &early,
+        TaskRunStatus::Succeeded,
+    );
+
+    let mut events = original.to_vec();
+    let evidence = events
+        .iter_mut()
+        .find(|e| e.event_type == "task_run_evidence")
+        .unwrap();
+    evidence.event_type = "task_run_heartbeat".into();
+    evidence.payload = json!({});
+    check(
+        "missing first draft evidence",
+        &events,
+        TaskRunStatus::Succeeded,
+    );
+
+    for i in 0..2 {
+        let mut events = original.to_vec();
+        let usage = events
+            .iter_mut()
+            .filter(|e| e.event_type == "task_run_model_settled")
+            .nth(i)
+            .unwrap();
+        assert_eq!(usage.payload["input_tokens"], 3);
+        assert_eq!(usage.payload["output_tokens"], 2);
+        usage.payload["input_tokens"] = json!(2);
+        usage.payload["output_tokens"] = json!(3);
+        check(
+            &format!("usage split {i}"),
+            &events,
+            TaskRunStatus::Succeeded,
+        );
+    }
+    let mut events = original.to_vec();
+    for kind in [
+        "task_run_verification_failure_consumed",
+        "task_run_verification_failures_reset",
+    ] {
+        let row = events.iter_mut().find(|e| e.event_type == kind).unwrap();
+        row.event_type = "task_run_heartbeat".into();
+    }
+    check(
+        "missing rejection accounting",
+        &events,
+        TaskRunStatus::Succeeded,
+    );
+    if switched {
+        let mut events = original.to_vec();
+        let switch = events
+            .iter_mut()
+            .find(|e| e.event_type == "markdown_draft_attempt_switched")
+            .unwrap();
+        switch.payload["parent_attempt_id"] = json!("foreign-parent");
+        check("wrong switch parent", &events, TaskRunStatus::Succeeded);
+
+        for (kind, field, value) in [
+            ("attempt_finished", "verification_status", "not_run"),
+            ("attempt_started", "reason", "fallback"),
+            ("attempt_started", "resolved_prompt_pack_id", "other-pack"),
+        ] {
+            let mut events = original.to_vec();
+            let index = usize::from(kind == "attempt_started");
+            let row = events
+                .iter_mut()
+                .filter(|e| e.event_type == kind)
+                .nth(index)
+                .unwrap();
+            row.payload[field] = json!(value);
+            check(field, &events, TaskRunStatus::Succeeded);
+        }
+    }
+}
+
 #[test]
 fn draft_correction_with_budget_stops_on_incomplete_usage() {
     for protocol in PROTOCOLS {
@@ -1756,7 +2127,15 @@ fn draft_correction_with_budget_stops_on_incomplete_usage() {
             let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
             let calls = store.read_all().unwrap();
             let failures = store.read_failures().unwrap();
-            if protocol == OPENAI_RESPONSES_PROTOCOL && omitted.is_some() {
+            let parse_failed = protocol == OPENAI_RESPONSES_PROTOCOL && omitted.is_some();
+            assert_draft_projection(
+                &fixture,
+                &events,
+                LoopStatus::Failed,
+                usize::from(!parse_failed),
+                false,
+            );
+            if parse_failed {
                 // Actions require both counters even when the total is known.
                 assert!(!rejected);
                 assert!(calls.is_empty());
@@ -1792,52 +2171,100 @@ fn draft_correction_with_budget_stops_on_incomplete_usage() {
 
 #[test]
 fn cross_protocol_draft_correction_writes_once_and_preserves_attempts() {
-    check_cross_protocol_drafts(BROKEN_DRAFT, 10, true);
+    run_cross_protocol_drafts(CrossDraft::Corrected);
 }
 
 #[test]
 fn cross_protocol_draft_correction_exhausted_budget_skips_alternate() {
-    check_cross_protocol_drafts(BROKEN_DRAFT, 5, false);
+    run_cross_protocol_drafts(CrossDraft::Exhausted);
+}
+
+#[test]
+fn cross_protocol_draft_unknown_usage_skips_alternate() {
+    run_cross_protocol_drafts(CrossDraft::UnknownUsage);
+}
+
+#[test]
+fn cross_protocol_draft_second_rejection_never_writes() {
+    run_cross_protocol_drafts(CrossDraft::RejectedTwice);
 }
 
 #[test]
 fn cross_protocol_draft_correction_valid_first_draft_skips_alternate() {
-    check_cross_protocol_drafts(VALID_DRAFT, 10, false);
+    run_cross_protocol_drafts(CrossDraft::FirstAccepted);
 }
 
 #[test]
 fn cross_protocol_draft_intervention_before_alternate_response() {
     for kind in [CommandKind::Pause, CommandKind::Cancel] {
-        run_cross_protocol_drafts(BROKEN_DRAFT, 10, true, Some(kind));
+        run_cross_protocol_drafts(CrossDraft::Interrupted(kind));
     }
 }
 
-fn check_cross_protocol_drafts(first_draft: &str, limit: u64, corrected: bool) {
-    run_cross_protocol_drafts(first_draft, limit, corrected, None);
+enum CrossDraft {
+    Corrected,
+    FirstAccepted,
+    Exhausted,
+    UnknownUsage,
+    RejectedTwice,
+    Interrupted(CommandKind),
 }
 
-fn run_cross_protocol_drafts(
-    first_draft: &str,
-    limit: u64,
-    corrected: bool,
-    stop: Option<CommandKind>,
-) {
+fn run_cross_protocol_drafts(case: CrossDraft) {
     use steerbox::execution_query::{
         provider_markdown_summary, verify_markdown_artifact, MarkdownResultStatus,
     };
 
     const ALTERNATE: &str = "draft-alternate";
-    let accepted_first = first_draft == VALID_DRAFT;
+    let accepted_first = matches!(case, CrossDraft::FirstAccepted);
+    let first_draft = if accepted_first {
+        VALID_DRAFT
+    } else {
+        BROKEN_DRAFT
+    };
+    let second_draft = if matches!(case, CrossDraft::RejectedTwice) {
+        BROKEN_DRAFT
+    } else {
+        VALID_DRAFT
+    };
+    let limit = if matches!(case, CrossDraft::Exhausted) {
+        5
+    } else {
+        10
+    };
+    let stop = match case {
+        CrossDraft::Interrupted(kind) => Some(kind),
+        _ => None,
+    };
+    let switched = matches!(
+        case,
+        CrossDraft::Corrected | CrossDraft::RejectedTwice | CrossDraft::Interrupted(_)
+    );
+    let rejected =
+        usize::from(!accepted_first) + usize::from(matches!(case, CrossDraft::RejectedTwice));
+    let status = match case {
+        CrossDraft::Interrupted(CommandKind::Pause) => LoopStatus::Paused,
+        CrossDraft::Interrupted(CommandKind::Cancel) => LoopStatus::Cancelled,
+        CrossDraft::Interrupted(_) => unreachable!(),
+        CrossDraft::FirstAccepted | CrossDraft::Corrected => LoopStatus::Completed,
+        _ => LoopStatus::Failed,
+    };
     for first in PROTOCOLS {
         for second in PROTOCOLS.into_iter().filter(|p| *p != first) {
             let mut fixture = prepare_fixture(first);
             let source = fixture.contents("README.md");
-            let primary = LocalServer::new(response(&fixture, first, first_draft, false), false);
+            let mut body = response(&fixture, first, first_draft, false);
+            if matches!(case, CrossDraft::UnknownUsage) {
+                let mut wire: Value = serde_json::from_str(&body).unwrap();
+                assert!(wire.as_object_mut().unwrap().remove("usage").is_some());
+                body = wire.to_string();
+            }
+            let primary = LocalServer::new(body, false);
             let path = fixture.workspace.join("README.md");
             let expected = source.clone();
             let commands = fixture.config.commands_path();
             let alternate = LocalServer::scripted_with_check(
-                vec![response(&fixture, second, VALID_DRAFT, false)],
+                vec![response(&fixture, second, second_draft, false)],
                 false,
                 move || {
                     assert_eq!(fs::read_to_string(&path).unwrap(), expected);
@@ -1903,7 +2330,7 @@ fn run_cross_protocol_drafts(
             let corrections = alternate.finish();
             assert_eq!(requests.len(), 1, "{first} -> {second}: {result:?}");
             assert_wire_request(&requests[0], first);
-            assert_eq!(corrections.len(), usize::from(corrected), "{result:?}");
+            assert_eq!(corrections.len(), usize::from(switched), "{result:?}");
             let events = EventLog::open(fixture.config.events_path())
                 .unwrap()
                 .read_all()
@@ -1917,38 +2344,28 @@ fn run_cross_protocol_drafts(
             assert!(authorization.payload.get("switched_model").is_none());
             assert_eq!(
                 count("markdown_draft_attempt_switched"),
-                usize::from(corrected)
+                usize::from(switched)
             );
             assert_eq!(
                 authorization.payload["correction_route"],
                 json!({"route_decision_id":"loop:route:step-2","provider_id":"relay-second",
                     "endpoint_id":format!("foreground:{ALTERNATE}"),"model_id":ALTERNATE})
             );
-            assert_eq!(
-                count("markdown_draft_rejected"),
-                usize::from(!accepted_first)
-            );
-            for kind in [
-                "model_action_started",
-                "file_change_recorded",
-                "model_action_verified",
-            ] {
-                assert_eq!(
-                    count(kind),
-                    usize::from(accepted_first || (corrected && stop.is_none())),
-                    "{kind}"
-                );
-            }
+            assert_eq!(count("markdown_draft_rejected"), rejected);
+            assert_draft_projection(&fixture, &events, status, rejected, switched);
             let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
             let calls = store.read_all().unwrap();
-            assert_eq!(calls.len(), 1 + usize::from(corrected));
+            assert_eq!(calls.len(), 1 + usize::from(switched));
             assert!(store.read_failures().unwrap().is_empty());
             assert_eq!(calls[0].model_id, LOCAL_MODEL_ID);
             assert_eq!(calls[0].provider_id, "relay-first");
-            assert_eq!(
-                count("model_call_draft_rejected"),
-                usize::from(!accepted_first)
-            );
+            let expected_usage = if matches!(case, CrossDraft::UnknownUsage) {
+                (None, None)
+            } else {
+                (Some(3), Some(2))
+            };
+            let usage = (calls[0].input_tokens, calls[0].output_tokens);
+            assert_eq!(usage, expected_usage);
             if !accepted_first {
                 let terminal = events
                     .iter()
@@ -2008,7 +2425,7 @@ fn run_cross_protocol_drafts(
                 continue;
             }
             assert_eq!(calls[0].tool_call_count, 0);
-            if !corrected {
+            if status == LoopStatus::Failed {
                 assert!(result.is_err());
                 assert_eq!(fixture.contents("README.md"), source);
                 assert_eq!(count("loop_failed"), 1);
@@ -2060,6 +2477,9 @@ fn run_cross_protocol_drafts(
                     artifact.verification_sequence.unwrap(),
                 );
                 println!("installed_draft_delivery=passed");
+            }
+            if first == OPENAI_COMPATIBLE_CHAT_PROTOCOL && second == ANTHROPIC_MESSAGES_PROTOCOL {
+                assert_draft_history_required(&fixture, &events, true);
             }
         }
     }
@@ -2350,6 +2770,12 @@ fn real_http_draft_correction_accepts_first_valid_draft_without_retry() {
 }
 
 fn check_drafts(drafts: &[&str], accepted: Option<&str>) {
+    for limit in [None, Some(10)] {
+        check_drafts_with_limit(drafts, accepted, limit);
+    }
+}
+
+fn check_drafts_with_limit(drafts: &[&str], accepted: Option<&str>, limit: Option<u64>) {
     use sha2::{Digest, Sha256};
     use steerbox::execution_query::{
         provider_markdown_summary, verify_markdown_artifact, MarkdownResultStatus,
@@ -2359,6 +2785,7 @@ fn check_drafts(drafts: &[&str], accepted: Option<&str>) {
     const GUIDANCE: &str = "The prior draft had broken local links and was not written. Propose a corrected edit against the original source. Do not invent link targets.";
     for protocol in PROTOCOLS {
         let mut fixture = prepare_fixture(protocol);
+        fixture.config.reported_token_limit = limit;
         let path = fixture.workspace.join("README.md");
         fs::write(&path, SOURCE).unwrap();
         // Both edit responses must match the original bytes, even after rejection.
@@ -2437,6 +2864,12 @@ fn check_drafts(drafts: &[&str], accepted: Option<&str>) {
         }
         assert_eq!(fixture.contents("README.md"), accepted.unwrap_or(SOURCE));
         assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+        let status = if accepted.is_some() {
+            LoopStatus::Completed
+        } else {
+            LoopStatus::Failed
+        };
+        assert_draft_projection(&fixture, &events, status, drafts.len() - writes, false);
         for kind in ["file_change_recorded", "model_action_verified"] {
             assert_eq!(
                 events.iter().filter(|e| e.event_type == kind).count(),
@@ -2492,6 +2925,9 @@ fn check_drafts(drafts: &[&str], accepted: Option<&str>) {
         .unwrap();
         assert!(artifact.verified, "{protocol}: {artifact:?}");
         assert_eq!(artifact.verification_sequence, checks[0].sequence_no);
+        if protocol == OPENAI_COMPATIBLE_CHAT_PROTOCOL && limit.is_some() && drafts.len() == 2 {
+            assert_draft_history_required(&fixture, &events, false);
+        }
     }
 }
 

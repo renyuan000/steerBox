@@ -3,7 +3,8 @@ use crate::audit_store::{
     SideEffectRecord, TraceStore,
 };
 use crate::domain::{
-    EventEnvelope, LoopStatus, PlanExecutionStage, TaskRun, TaskRunStatus, ToolCallRecord,
+    AttemptReason, AttemptStatus, EventEnvelope, LoopStatus, PlanExecutionStage, TaskRun,
+    TaskRunStatus, ToolCallRecord,
 };
 use crate::model_call_store::ModelCallStore;
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
@@ -132,22 +133,55 @@ pub enum MarkdownSummaryError {
 const EDIT: &str = "edit_markdown";
 const VERIFY: &str = "markdown_link_check";
 
+// The non-writing call precedes the edit for correction, but follows it for feedback.
+enum WriteSequence<'a> {
+    Single,
+    Feedback(&'a ModelCallRecord),
+    Corrected(&'a ModelCallRecord),
+}
+
 // A replayable budget can start with nonzero counters. Check the actual
 // charges against the independent call journal, not just the final totals.
 fn recorded_write_matches(
     task: &TaskRun,
     events: &[EventEnvelope],
     edit: &ModelCallRecord,
-    feedback: Option<&ModelCallRecord>,
+    sequence: WriteSequence<'_>,
 ) -> bool {
-    let [attempt] = task.attempts.as_slice() else {
-        return false;
+    let (first, second, step, verification) = match sequence {
+        WriteSequence::Single => (edit, None, "step-1", "step-1:verification"),
+        WriteSequence::Feedback(observer) => {
+            (edit, Some(observer), "step-1", "step-1:verification")
+        }
+        WriteSequence::Corrected(proposal) => {
+            (proposal, Some(edit), "step-2", "step-2:verification")
+        }
     };
-    let count = 1 + u32::from(feedback.is_some());
+    let switched = first.model_id != edit.model_id;
+    let (initial, writer) = match task.attempts.as_slice() {
+        [only] if !switched => (only, only),
+        [parent, child]
+            if switched
+                && parent.status == AttemptStatus::Failed
+                && parent.verification_status == "markdown_draft_rejected"
+                && child.reason == AttemptReason::Retry
+                && child.parent_attempt_id.as_ref() == Some(&parent.attempt_id) =>
+        {
+            (parent, child)
+        }
+        _ => return false,
+    };
+    let count = 1 + u32::from(second.is_some());
     let tools = events
         .iter()
         .filter(|e| e.event_type == "task_run_tool_call_consumed")
-        .map(|e| (e.payload["step_id"].as_str(), e.payload["tool_id"].as_str()));
+        .map(|e| {
+            (
+                e.attempt_id.as_ref(),
+                e.payload["step_id"].as_str(),
+                e.payload["tool_id"].as_str(),
+            )
+        });
     let mut charges = events
         .iter()
         .filter(|e| e.event_type == "task_run_model_step_consumed");
@@ -155,11 +189,20 @@ fn recorded_write_matches(
         .iter()
         .filter(|e| e.event_type == "model_call_started");
     let tokens = task.reported_token_budget();
-    for (i, call) in std::iter::once(edit).chain(feedback).enumerate() {
+    for (i, call) in std::iter::once(first).chain(second).enumerate() {
+        let attempt = if i == 0 { initial } else { writer };
         let (Some(charge), Some(start)) = (charges.next(), starts.next()) else {
             return false;
         };
-        if start.attempt_id.as_ref() != Some(&attempt.attempt_id)
+        // A continuing attempt keeps the route and pack of its first call.
+        if (i == 0 || switched)
+            && (attempt.route_decision_id.as_ref() != Some(&call.route_decision_id)
+                || attempt.resolved_prompt_pack_id.as_ref() != Some(&call.resolved_prompt_pack_id))
+        {
+            return false;
+        }
+        if charge.attempt_id.as_ref() != Some(&attempt.attempt_id)
+            || start.attempt_id.as_ref() != Some(&attempt.attempt_id)
             || charge.sequence_no >= start.sequence_no
             || charge.payload["model_call_id"] != call.model_call_id
             || start.payload["model_call_id"] != call.model_call_id
@@ -180,14 +223,13 @@ fn recorded_write_matches(
         && charges.next().is_none()
         && task.task_id == edit.task_id
         && task.verification_status == edit.verification_status
-        && attempt.route_decision_id.as_ref() == Some(&edit.route_decision_id)
-        && attempt.resolved_prompt_pack_id.as_ref() == Some(&edit.resolved_prompt_pack_id)
+        && initial.reason == AttemptReason::Initial
         && task.budget.steps_used == count
         && task.budget.model_calls_used == count
         && task.budget.tool_calls_used == edit.tool_call_count
         && tools.eq([
-            (Some("step-1"), Some(EDIT)),
-            (Some("step-1:verification"), Some(VERIFY)),
+            (Some(&writer.attempt_id), Some(step), Some(EDIT)),
+            (Some(&writer.attempt_id), Some(verification), Some(VERIFY)),
         ])
 }
 
@@ -1015,7 +1057,7 @@ fn markdown_history(
                             .get("output_artifact_ref")
                             .is_none_or(|artifact| artifact == &call.output_artifact_ref)
                 }))
-        .then_some(())
+        .then_some(WriteSequence::Feedback(observer))
     };
     let verification_status = if verification_failed {
         MarkdownVerificationStatus::Failed
@@ -1133,6 +1175,22 @@ fn markdown_history(
             (Some(_), Some(_)) => return None,
         };
         let used_alternate = alternate_authorized && step == "step-2";
+        let recorded = state.task_run(task_run_id);
+        let debit = "task_run_verification_failure_consumed";
+        let reset = "task_run_verification_failures_reset";
+        if recorded.is_some() {
+            let (run, _) = event(
+                "task_run_started",
+                &format!("{loop_run_id}:task_run_started"),
+            )?;
+            let rejections = usize::from(step == "step-2");
+            if run.payload["budget"]["consecutive_verification_failures"] != 0
+                || count(debit) != rejections
+                || count(reset) != rejections
+            {
+                return None;
+            }
+        }
         // Legacy histories can omit step boundaries. Bind any that exist to
         // the original attempt or, after a switch, the editing attempt.
         let initial = start.attempt_id.as_deref();
@@ -1212,7 +1270,7 @@ fn markdown_history(
                 && authorized < edited_start.sequence_no?
                 && feedback_calls.is_empty()
                 && count("step_failed") == 0)
-                .then_some(()),
+                .then_some(WriteSequence::Single),
             "step-2" => {
                 let (draft, rejected) = event("markdown_draft_rejected", "step-1:draft_rejected")?;
                 let (failed, failed_seq) = event("step_failed", "step-1:action_failed")?;
@@ -1225,6 +1283,63 @@ fn markdown_history(
                 {
                     return None;
                 }
+                let (checkpoint, second_boundary) = if let Some(task) = recorded {
+                    // A zero final counter alone cannot distinguish a genuine reset
+                    // from a history missing both the rejection debit and its reset.
+                    let (charged, charge_seq) = event(debit, &format!("{loop_run_id}:{debit}"))?;
+                    let (terminal, terminal_seq) = event(draft_terminal, draft_terminal_id)?;
+                    let (_, verified_seq) =
+                        event("model_action_verified", "step-2:action_verified")?;
+                    let writer = if used_alternate { ":attempt:2" } else { "" };
+                    let (cleared, clear_seq) =
+                        event(reset, &format!("{loop_run_id}{writer}:{reset}"))?;
+                    if charged.attempt_id != first.attempt_id
+                        || cleared.attempt_id != edited_start.attempt_id
+                        || !(rejected < charge_seq && charge_seq < terminal_seq)
+                        || !(verified_seq < clear_seq && clear_seq < edit_end)
+                    {
+                        return None;
+                    }
+                    let second_charge = events
+                        .iter()
+                        .filter(|e| e.event_type == "task_run_model_step_consumed")
+                        .nth(1)?
+                        .sequence_no?;
+                    let (evidence, checkpoint) = event(
+                        "task_run_evidence",
+                        &format!("{loop_run_id}:task_run_evidence"),
+                    )?;
+                    if evidence.attempt_id != first.attempt_id
+                        || !(failed_seq < checkpoint && checkpoint < second_charge)
+                        || !evidence.payload["evidence_refs"]
+                            .as_array()?
+                            .iter()
+                            .any(|id| id == &terminal.event_id)
+                    {
+                        return None;
+                    }
+                    if task.reported_token_budget().is_some() {
+                        let kind = "task_run_model_settled";
+                        let call = if used_alternate { writer } else { ":call:2" };
+                        let (first_usage, settled) = event(kind, &format!("{loop_run_id}:{kind}"))?;
+                        let (last_usage, paid) =
+                            event(kind, &format!("{loop_run_id}{call}:{kind}"))?;
+                        let (_, finished) = event(
+                            "attempt_finished",
+                            &format!("{loop_run_id}{writer}:attempt_finished"),
+                        )?;
+                        if first_usage.payload["model_call_id"] != proposal.model_call_id
+                            || last_usage.payload["model_call_id"] != edited.model_call_id
+                            || !(failed_seq < settled && settled < checkpoint)
+                            || !(edit_end < paid && paid < finished)
+                        {
+                            return None;
+                        }
+                    }
+                    (checkpoint, second_charge)
+                } else {
+                    (failed_seq, edited_start.sequence_no?)
+                };
                 if draft_terminals != 0 {
                     let (terminal, seq) = event(draft_terminal, draft_terminal_id)?;
                     let (_, started) = event("model_call_started", "step-1:model_started")?;
@@ -1274,10 +1389,25 @@ fn markdown_history(
                     )?;
                     let parent = initial?;
                     let child = edited_start.attempt_id.as_deref()?;
+                    if recorded.is_some() {
+                        let (_, closed) = event(
+                            "attempt_finished",
+                            &format!("{loop_run_id}:attempt_finished"),
+                        )?;
+                        let (_, opened) = event(
+                            "attempt_started",
+                            &format!("{loop_run_id}:attempt:2:attempt_started"),
+                        )?;
+                        if child != format!("{loop_run_id}:attempt:retry:1")
+                            || !(checkpoint < closed && closed < opened && opened < seq)
+                        {
+                            return None;
+                        }
+                    }
                     if child.trim().is_empty()
                         || parent == child
                         || proposal.model_id == edited.model_id
-                        || !(failed_seq < seq && seq < edited_start.sequence_no?)
+                        || !(failed_seq < seq && seq < second_boundary)
                         || switch.payload["parent_attempt_id"] != parent
                         || switch.payload["route_decision_id"] != feedback_route
                         || switch.attempt_id.as_deref() != Some(child)
@@ -1312,25 +1442,26 @@ fn markdown_history(
                             && proposal.endpoint_id == edited.endpoint_id
                             && proposal.model_id == edited.model_id))
                     && proposal.resolved_prompt_pack_id != edited.resolved_prompt_pack_id)
-                    .then_some(())
+                    .then_some(WriteSequence::Corrected(proposal))
             }
             _ => None,
         }
     };
-    let complete_evidence = if correction {
-        correction_complete().is_some()
+    let completed_sequence = if correction {
+        correction_complete()
     } else if draft_terminals != 0 {
-        false
+        None
     } else if feedback {
-        plan.is_none() && feedback_complete().is_some() && consistent_calls()
+        feedback_complete().filter(|_| plan.is_none() && consistent_calls())
     } else if plan.is_some() {
-        plan_stage == Some(PlanExecutionStage::Completed)
+        (plan_stage == Some(PlanExecutionStage::Completed)
             && explicit_verification.is_some()
             && write_evidence(None)
             && tool_evidence(EDIT, None)
-            && tool_evidence(VERIFY, None)
+            && tool_evidence(VERIFY, None))
+        .then_some(WriteSequence::Single)
     } else {
-        edit_complete().is_some() && consistent_calls()
+        (edit_complete().is_some() && consistent_calls()).then_some(WriteSequence::Single)
     };
     let uncertain_cancel = execution.status == LoopStatus::Cancelled
         && cancellation_effect_uncertain(&events, &effects);
@@ -1346,16 +1477,17 @@ fn markdown_history(
         MarkdownResultStatus::Failed
     } else if execution.status == LoopStatus::Completed
         && !lifecycle_mismatch
-        && state.task_run(task_run_id).is_none_or(|task| {
-            task.status == TaskRunStatus::Succeeded
-                && task.verification_status == "passed"
-                && task.budget.consecutive_verification_failures == 0
-                && bound_call.is_some_and(|(_, _, edit)| {
-                    recorded_write_matches(task, &events, edit, feedback_calls.first().copied())
-                })
-        })
         && verification_terminals == 0
-        && complete_evidence
+        && completed_sequence.is_some_and(|sequence| {
+            state.task_run(task_run_id).is_none_or(|task| {
+                task.status == TaskRunStatus::Succeeded
+                    && task.verification_status == "passed"
+                    && task.budget.consecutive_verification_failures == 0
+                    && bound_call.is_some_and(|(_, _, edit)| {
+                        recorded_write_matches(task, &events, edit, sequence)
+                    })
+            })
+        })
         && verified
         && routes == 1
         && !has("workspace_recovery_required")
@@ -1806,7 +1938,7 @@ fn markdown_history(
                 || closed.payload["status"] != "failed"
                 || task.status != TaskRunStatus::Failed
                 || task.evidence_refs.last() != Some(&closed.event_id)
-                || !recorded_write_matches(task, &events, call, None)
+                || !recorded_write_matches(task, &events, call, WriteSequence::Single)
                 || task.budget.consecutive_verification_failures != 1
                 || ledger.blocked().is_some()
             {

@@ -1877,7 +1877,7 @@ impl ReadOnlyLoopController {
             .clone()
             .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?;
         let attempt_no = self
-            .start_observation_child(&parent, AttemptReason::Retry, pack, route)?
+            .start_observation_child(&parent, observation::ChildRun::Recovery, pack, route)?
             .attempt_no;
         self.append_model_event(
             "model_recovery_planned",
@@ -2391,7 +2391,7 @@ impl ReadOnlyLoopController {
                 self.prepare_action()?;
                 self.start_observation_child(
                     &parent_attempt_id,
-                    AttemptReason::Fallback,
+                    observation::ChildRun::Fallback,
                     &candidate.pack,
                     &candidate.route,
                 )?
@@ -2842,10 +2842,16 @@ impl ReadOnlyLoopController {
     pub(crate) fn switch_markdown_draft_attempt(
         &mut self,
         route: &RouteDecision,
+        pack: &ResolvedPromptPack,
     ) -> Result<(), LoopControllerError> {
         self.prepare_step_action()?;
         if !matches!(&self.draft_switch, Some((authorized, true)) if authorized == route)
             || route.task_id != self.loop_run.task_run_id
+            || route.route_decision_id != pack.metadata().route_decision_id
+            || route.task_id != pack.metadata().task_id
+            || route.selected_model != pack.model_id()
+            || route.selected_endpoint != pack.endpoint_id()
+            || route.selected_provider != pack.provider_id()
             || (!self.goal.allowed_models.is_empty()
                 && !self.goal.allowed_models.contains(&route.selected_model))
         {
@@ -2880,32 +2886,7 @@ impl ReadOnlyLoopController {
             .current_attempt_id()
             .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?
             .to_owned();
-        let mut next = self.task_run.clone();
-        let previous = next
-            .attempt(&parent)
-            .ok_or_else(|| AttemptLineageError::AttemptNotFound(parent.clone()))?;
-        next.finish_attempt(
-            &parent,
-            AttemptStatus::Failed,
-            "markdown_draft_rejected",
-            previous.artifact_refs.clone(),
-            previous.evidence_refs.clone(),
-        )?;
-        let child = next.start_attempt(
-            format!(
-                "{}:attempt:retry:{}",
-                self.loop_run.loop_run_id,
-                next.attempts.len()
-            ),
-            AttemptReason::Retry,
-            Some(parent.clone()),
-        )?;
-        self.task_run = next;
-        self.budget = self.task_run.budget.clone();
-        if let Some((_, rejected)) = &mut self.draft_switch {
-            *rejected = false;
-        }
-        self.bind_attempt_route(&child.attempt_id, route)?;
+        self.start_observation_child(&parent, observation::ChildRun::DraftCorrection, pack, route)?;
         self.append_model_event(
             "markdown_draft_attempt_switched",
             "step-2:draft_attempt_switched",
@@ -2943,12 +2924,19 @@ impl ReadOnlyLoopController {
             // Draft correction is bounded by the shared step, model and verification budgets.
             false,
         );
-        if let Some((_, rejected)) = &mut self.draft_switch {
-            *rejected = step_id == "step-1"
-                && matches!(
-                    result,
-                    Err(LoopControllerError::MarkdownDraftRejected { .. })
-                );
+        if step_id == "step-1"
+            && matches!(
+                result,
+                Err(LoopControllerError::MarkdownDraftRejected { .. })
+            )
+        {
+            // Only a fully recorded rejection can authorize the next proposal.
+            if let Some((_, rejected)) = &mut self.draft_switch {
+                *rejected = true;
+                self.checkpoint_observation_retry()?;
+            } else {
+                self.checkpoint_observation_step()?;
+            }
         }
         result.map(|outcome| outcome.decision)
     }
@@ -3851,7 +3839,9 @@ impl ReadOnlyLoopController {
                 if let Err(close_error) =
                     self.report_progress(subject, id, ProgressStatus::Failed, Some(summary), None)
                 {
-                    if self.observation.is_some() && missing_links_failure_sequence.is_some() {
+                    if self.observation.is_some()
+                        && (missing_links_failure_sequence.is_some() || draft_rejected)
+                    {
                         return Err(LoopControllerError::ObservationAndCloseFailed {
                             original_error: Box::new(error),
                             close_error: Box::new(close_error),
@@ -5026,16 +5016,27 @@ impl ReadOnlyLoopController {
                     .missing_links
                     .len();
             if missing != 0 {
-                self.budget
+                let mut budget = self.budget.clone();
+                budget
                     .consume_verification_failure()
                     .map_err(LoopControllerError::BudgetExhausted)?;
-                self.sync_task_run_budget();
                 let sequence = self.append_model_event(
                     "markdown_draft_rejected",
                     &format!("{step_id}:draft_rejected"),
                     json!({"missing_local_links": missing}),
                 )?;
-                return Err(LoopControllerError::MarkdownDraftRejected { missing, sequence });
+                self.budget = budget;
+                self.sync_task_run_budget();
+                let rejection = LoopControllerError::MarkdownDraftRejected { missing, sequence };
+                if let Err(close_error) =
+                    self.record_budget_charge("task_run_verification_failure_consumed", json!({}))
+                {
+                    return Err(LoopControllerError::ObservationAndCloseFailed {
+                        original_error: Box::new(rejection),
+                        close_error: Box::new(close_error),
+                    });
+                }
+                return Err(rejection);
             }
         }
         let snapshot = if let Some(snapshot_store) = self.snapshot_store.clone() {
@@ -5429,7 +5430,10 @@ impl ReadOnlyLoopController {
             return Err(error);
         }
         progress.verification_passed = true;
-        if enforce_budget && self.budget.consecutive_verification_failures != 0 {
+        if enforce_budget
+            && self.observation.is_none()
+            && self.budget.consecutive_verification_failures != 0
+        {
             self.budget.record_verification_passed();
             self.sync_task_run_budget();
         }
@@ -5458,6 +5462,14 @@ impl ReadOnlyLoopController {
             }),
         )?;
         self.record_attempt_verification("passed");
+        if enforce_budget
+            && self.observation.is_some()
+            && self.budget.consecutive_verification_failures != 0
+        {
+            self.budget.record_verification_passed();
+            self.sync_task_run_budget();
+            self.record_budget_charge("task_run_verification_failures_reset", json!({}))?;
+        }
         Ok(ToolCallOutput {
             summary: format!(
                 "workspace edit completed; verification: {}",
@@ -5850,7 +5862,12 @@ impl ReadOnlyLoopController {
         let workspace_evidence = self.observation.is_some()
             && (matches!(
                 event_type,
-                "file_change_recorded" | "workspace_recovery_required" | "markdown_feedback_ready"
+                "file_change_recorded"
+                    | "workspace_recovery_required"
+                    | "markdown_feedback_ready"
+                    | "markdown_draft_rejected"
+                    | "markdown_draft_attempt_switched"
+                    | "markdown_draft_correction_authorized"
             ) || markdown_verified);
         if workspace_evidence
             || matches!(
@@ -7120,6 +7137,15 @@ fn model_decision_progress_summary(decision: ModelDecision) -> &'static str {
 fn model_action_error_class(error: &LoopControllerError) -> String {
     match error {
         LoopControllerError::MarkdownDraftRejected { .. } => "markdown_draft_rejected".into(),
+        // A failed rejection debit interrupts the run, not the independent draft receipt.
+        LoopControllerError::ObservationAndCloseFailed { original_error, .. }
+            if matches!(
+                original_error.as_ref(),
+                LoopControllerError::MarkdownDraftRejected { .. }
+            ) =>
+        {
+            "markdown_draft_rejected".into()
+        }
         LoopControllerError::PolicyDenied { .. } => "policy_denied".into(),
         LoopControllerError::ToolExecution(_) => "tool_execution".into(),
         LoopControllerError::ModelContract(_) => "model_contract".into(),

@@ -1601,9 +1601,8 @@ impl BoundedMarkdownProviderRun {
         } else {
             LoopBudget::new(1, 2, 1, 1, 0, 1, 1, 1)
         };
-        // Draft switches and post-write repairs have their own parent lineage
-        // and inherited usage. Never replay them as a fresh single attempt.
-        let recorded = correction.is_none() && inherited.is_none();
+        // A post-write repair inherits usage from a different TaskRun.
+        let recorded = inherited.is_none();
         let mut controller = if recorded {
             ReadOnlyLoopController::start_provider_observation(
                 events,
@@ -1637,9 +1636,6 @@ impl BoundedMarkdownProviderRun {
         let authorization = if let Some((budget, parent_loop, parent_task)) = inherited {
             controller.inherit_repair_budget(budget, &parent_loop, &parent_task)
         } else {
-            if !recorded {
-                configure_reported_token_budget(&mut controller, inner.reported_token_limit)?;
-            }
             Ok(())
         };
         let adapter = MarkdownBoundAdapter {
@@ -1674,9 +1670,6 @@ impl BoundedMarkdownProviderRun {
                     &adapter, edit_request, &inner.prompt, &inner.route, &runtime, "step-1",
                 ) {
                     Err(LoopControllerError::MarkdownDraftRejected { missing, sequence }) => {
-                        if switched {
-                            controller.switch_markdown_draft_attempt(&correction.route)?;
-                        }
                         let observation = serde_json::json!({
                             "guidance":"The prior draft had broken local links and was not written. Propose a corrected edit against the original source. Do not invent link targets.",
                             "missing_local_links":missing,
@@ -1686,6 +1679,9 @@ impl BoundedMarkdownProviderRun {
                             .map_err(|_| ModelAdapterError::ResolvedBindingMismatch { field:"markdown_correction" })?;
                         if pack.messages().iter().map(|m| m.content.len()).sum::<usize>() > 64 * 1024 {
                             return Err(ModelAdapterError::ResolvedBindingMismatch { field:"markdown_correction_size" }.into());
+                        }
+                        if switched {
+                            controller.switch_markdown_draft_attempt(&correction.route, &pack)?;
                         }
                         controller.run_markdown_draft(
                             &adapter, ModelRequest {
