@@ -715,7 +715,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 task_run_id,
                 step_id,
                 observation,
-                StreamReporter::new(std::io::stdout()),
+                StreamReporter::stdout(),
             );
             // An identity rejection precedes any append. Do not turn it into
             // an implicit repair of a potentially inconsistent state file.
@@ -831,7 +831,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     loop_run_id,
                     task_run_id,
                     budget,
-                    StreamReporter::new(std::io::stdout()),
+                    StreamReporter::stdout(),
                 )?;
                 let adapter = LocalFixtureModelAdapter::new(decision, summary);
                 let actual =

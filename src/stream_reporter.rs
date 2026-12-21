@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 use crate::provider_adapter::ProviderStreamEvent;
 
@@ -50,8 +50,8 @@ impl ProgressStatus {
     }
 }
 
-/// A compact event for progress sinks. Summary is expected to be a human-facing status,
-/// not a model response or a tool payload; StreamReporter sanitizes it before output.
+/// A compact event for progress sinks. IDs and summaries are untrusted;
+/// StreamReporter only displays public lifecycle labels and structured counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressEvent {
     pub subject: ProgressSubject,
@@ -316,11 +316,65 @@ fn stream_contract_error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// A deliberately small, synchronous reporter. It does not own a global stdout/stderr handle
-/// and does not attempt to make output thread-safe; callers choose the writer and lifecycle.
+/// Optional facts supplied by the caller for this event only.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProgressDetails {
+    pub elapsed_ms: Option<u64>,
+    pub steps: Option<(u32, u32)>,
+    pub next: Option<NextAction>,
+    /// Number of an existing public reference, rendered as rN.
+    pub reference: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum NextAction {
+    Verify,
+}
+
+#[derive(Clone, Copy)]
+enum Layout {
+    NonInteractive,
+    Terminal,
+    Fixed(usize),
+}
+
+impl Layout {
+    fn width(self) -> Option<usize> {
+        match self {
+            Self::NonInteractive => None,
+            Self::Terminal => Some(columns(std::env::var("COLUMNS").ok().as_deref())),
+            Self::Fixed(width) => Some(width),
+        }
+    }
+}
+
+fn columns(hint: Option<&str>) -> usize {
+    hint.filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(40)
+        .min(120) as usize
+}
+
+/// A synchronous, single-line reporter. Generic writers default to the
+/// noninteractive format, independent of the host process's terminal.
 pub struct StreamReporter<W: Write> {
     writer: W,
     enabled: bool,
+    layout: Layout,
+}
+
+impl StreamReporter<io::Stdout> {
+    /// Only terminal stdout consults COLUMNS, once per visible event.
+    pub fn stdout() -> Self {
+        let stdout = io::stdout();
+        let terminal = stdout.is_terminal();
+        let mut reporter = Self::new(stdout);
+        if terminal {
+            reporter.layout = Layout::Terminal;
+        }
+        reporter
+    }
 }
 
 impl<W: Write> StreamReporter<W> {
@@ -328,7 +382,17 @@ impl<W: Write> StreamReporter<W> {
         Self {
             writer,
             enabled: true,
+            layout: Layout::NonInteractive,
         }
+    }
+
+    /// Override the output target for subsequent events without changing the environment.
+    pub fn set_layout(&mut self, is_terminal: bool, columns_hint: Option<&str>) {
+        self.layout = if is_terminal {
+            Layout::Fixed(columns(columns_hint))
+        } else {
+            Layout::NonInteractive
+        };
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
@@ -471,145 +535,227 @@ impl<W: Write> StreamReporter<W> {
             progress,
         })
     }
-}
 
-impl<W: Write> ProgressSink for StreamReporter<W> {
-    fn report(&mut self, event: ProgressEvent) -> io::Result<()> {
+    /// Render only facts from this event. Extra projection fields are wide-TTY only.
+    pub fn report_with_details(
+        &mut self,
+        event: ProgressEvent,
+        details: ProgressDetails,
+    ) -> io::Result<()> {
         if !self.enabled {
             return Ok(());
         }
-
-        let subject_id = sanitize_field(&event.subject_id, 96);
-        let mut line = format!(
-            "{} {} {}",
-            event.subject.label(),
-            subject_id,
-            event.status.label()
-        );
-
-        if let Some((current, total)) = event.progress {
+        for (current, total) in event.progress.into_iter().chain(details.steps) {
             if current > total {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "progress current value must not exceed total",
                 ));
             }
-            line.push_str(&format!(" [{current}/{total}]"));
         }
-        if let Some(summary) = event.summary.as_deref().and_then(sanitize_summary) {
-            line.push_str(" - ");
-            line.push_str(&summary);
-        }
+        let mut line = progress_line(&event, details, self.layout.width());
         line.push('\n');
         self.writer.write_all(line.as_bytes())?;
         self.writer.flush()
     }
 }
 
-fn sanitize_summary(summary: &str) -> Option<String> {
-    let normalized = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return None;
+impl<W: Write> ProgressSink for StreamReporter<W> {
+    fn report(&mut self, event: ProgressEvent) -> io::Result<()> {
+        self.report_with_details(event, ProgressDetails::default())
+    }
+}
+
+fn progress_line(event: &ProgressEvent, details: ProgressDetails, width: Option<usize>) -> String {
+    let subject = event.subject.label();
+    let id = public_id(event.subject, &event.subject_id);
+    let status = event.status.label();
+    let mut line = format!("{subject} {id} {status}");
+    if id == "bounded-markdown" {
+        return line;
     }
 
-    let lower = normalized.to_ascii_lowercase();
-    let reasoning_start = [
-        "chain-of-thought",
-        "chain of thought",
-        "reasoning",
-        "internal analysis",
-        "scratchpad",
-    ]
-    .iter()
-    .filter_map(|marker| lower.find(marker))
-    .min();
-    let normalized = if let Some(index) = reasoning_start {
-        normalized[..index].trim_end().to_owned()
-    } else {
-        normalized
-    };
-    if normalized.is_empty() {
-        return None;
-    }
-
-    let tokens = normalized.split(' ').collect::<Vec<_>>();
-    let mut redacted = String::with_capacity(normalized.len());
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index];
-        if !redacted.is_empty() {
-            redacted.push(' ');
-        }
-        if let Some(key) = sensitive_key(token) {
-            redacted.push_str(&format!("{key}=[REDACTED]"));
-            if token.ends_with(['=', ':']) {
-                index += if key.eq_ignore_ascii_case("authorization")
-                    && tokens
-                        .get(index + 1)
-                        .is_some_and(|value| value.eq_ignore_ascii_case("bearer"))
-                {
-                    2
-                } else {
-                    1
-                };
-            }
-        } else if index + 2 < tokens.len()
-            && tokens[index + 1].len() == 1
-            && tokens[index + 1].starts_with(['=', ':'])
-            && sensitive_key(&format!("{}=", token)).is_some()
-        {
-            redacted.push_str(&format!("{}=[REDACTED]", token));
-            index += 2;
+    // All public fields are printable ASCII after filtering, so bytes equal
+    // display columns. Drop whole fields, never truncate a label or count.
+    let limit = width.unwrap_or(usize::MAX);
+    if line.len() > limit {
+        let short = format!("{subject} {status}");
+        return if short.len() <= limit {
+            short
         } else {
-            redacted.push_str(token);
+            status.to_owned()
+        };
+    }
+    let mut append = |field: &str| {
+        if line.len() + 1 + field.len() > limit {
+            return false;
         }
-        index += 1;
+        line.push(' ');
+        line.push_str(field);
+        true
+    };
+    if let Some((current, total)) = event.progress {
+        if !append(&format!("[{current}/{total}]")) {
+            return line;
+        }
     }
-    Some(truncate(&redacted, 240))
+    if let Some(width) = width {
+        if width < 80 {
+            return line;
+        }
+        if let Some(ms) = details.elapsed_ms {
+            if !append(&format!("elapsed_ms={ms}")) {
+                return line;
+            }
+        }
+        if let Some((used, max)) = details.steps {
+            if !append(&format!("steps={used}/{max}")) {
+                return line;
+            }
+        }
+        if let Some(NextAction::Verify) = details.next {
+            if !append("next=verify") {
+                return line;
+            }
+        }
+        if let Some(reference) = details.reference {
+            if !append(&format!("ref=r{reference}")) {
+                return line;
+            }
+        }
+    }
+    if let Some(summary) = event.summary.as_deref().and_then(sanitize_summary) {
+        append(&format!("- {summary}"));
+    }
+    line
 }
 
-fn sensitive_key(token: &str) -> Option<&str> {
-    let separator = token.find(['=', ':'])?;
-    let key = &token[..separator];
-    let normalized_key = key
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if [
-        "token",
-        "bearertoken",
-        "accesstoken",
-        "refreshtoken",
-        "sessiontoken",
-        "apikey",
-        "api_key",
-        "authorization",
-        "password",
-        "secret",
-        "clientsecret",
-        "cookie",
-        "privatekey",
-        "sshkey",
-    ]
-    .contains(&normalized_key.as_str())
-    {
-        Some(key)
+const REDACTED: &str = "[REDACTED]";
+
+// A well-formed opaque ID can itself be a credential. Only render public
+// aliases, numbered subjects and built-in tool labels, never arbitrary slugs.
+fn public_id(subject: ProgressSubject, id: &str) -> &str {
+    use ProgressSubject::*;
+    let public = match (subject, id) {
+        (_, "bounded-markdown") | (Model, "local-fixture" | "provider-model") => true,
+        (Loop, "loop-cli" | "loop-fixture" | "loop-fixture-decision" | "loop-readonly") => true,
+        (Step, _) => public_step(id),
+        (Tool, _) if id.contains(':') => id.rsplit_once(':').is_some_and(|(step, tool)| {
+            public_step(step.strip_suffix(":verification").unwrap_or(step))
+                && matches!(
+                    tool,
+                    "read_file"
+                        | "git_status"
+                        | "git_diff"
+                        | "rg_fixed"
+                        | "markdown_link_check"
+                        | "file_write_verification"
+                        | "workspace_write"
+                )
+        }),
+        _ => id
+            .split_once('-')
+            .is_some_and(|(label, n)| label == subject.label() && ordinal(n)),
+    };
+    if public {
+        id
     } else {
-        None
+        REDACTED
     }
 }
 
-fn sanitize_field(value: &str, max_len: usize) -> String {
-    truncate(
-        &value
-            .chars()
-            .filter(|character| !character.is_control() || *character == '\t')
-            .collect::<String>(),
-        max_len,
-    )
+fn public_step(id: &str) -> bool {
+    let Some(step) = id.strip_prefix("step-") else {
+        return false;
+    };
+    match step.split_once(":loop:") {
+        Some((first, next)) => ordinal(first) && ordinal(next),
+        None => ordinal(step),
+    }
 }
 
-fn truncate(value: &str, max_len: usize) -> String {
-    value.chars().take(max_len).collect()
+fn ordinal(value: &str) -> bool {
+    value
+        .parse::<u16>()
+        .is_ok_and(|n| n > 0 && n.to_string() == value)
+}
+
+fn sanitize_summary(summary: &str) -> Option<&str> {
+    if summary.trim().is_empty() {
+        return None;
+    }
+    // Never copy free text, even after a recognized label or a redacted key.
+    // Provider character counts are the only variable part of a public summary.
+    let count = summary
+        .strip_prefix("model stream received ")
+        .and_then(|s| s.strip_suffix(" characters"))
+        .or_else(|| {
+            summary
+                .strip_prefix("model stream completed (")
+                .and_then(|s| s.strip_suffix(" characters)"))
+        });
+    if count.is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n.to_string() == s)) {
+        return Some(summary);
+    }
+    match summary {
+        "starting"
+        | "running"
+        | "continuing"
+        | "done"
+        | "visible"
+        | "response ready"
+        | "permission denied"
+        | "waiting for approval"
+        | "cancelled by user"
+        | "read-only check"
+        | "loop started"
+        | "loop completed"
+        | "loop failed"
+        | "loop paused"
+        | "loop resumed"
+        | "loop cancelled"
+        | "step started"
+        | "step running"
+        | "step completed"
+        | "step failed"
+        | "model started"
+        | "model call started"
+        | "model call failed"
+        | "model audit failed"
+        | "model stream started"
+        | "model action failed"
+        | "action started"
+        | "action completed"
+        | "action execution failed"
+        | "verification failed"
+        | "tool started"
+        | "tool completed"
+        | "tool call started"
+        | "tool call completed"
+        | "tool call failed"
+        | "tool call denied by policy"
+        | "workspace mutation started"
+        | "workspace mutation failed"
+        | "workspace mutation completed"
+        | "fixture decision: complete loop"
+        | "continue observation; loop remains running"
+        | "human intervention required; loop remains running"
+        | "bounded resolved loop stopped: request human"
+        | "bounded resolved loop stopped: no verified action" => Some(summary),
+        _ => {
+            // Preserve legacy redaction markers without echoing any supplied key or value.
+            let has_key = |key: &str| {
+                summary.split_whitespace().any(|word| {
+                    word.strip_prefix(key)
+                        .is_some_and(|s| s.starts_with(['=', ':']))
+                })
+            };
+            Some(match (has_key("token"), has_key("password")) {
+                (true, true) => "token=[REDACTED] password=[REDACTED]",
+                (true, false) => "token=[REDACTED]",
+                (false, true) => "password=[REDACTED]",
+                _ => REDACTED,
+            })
+        }
+    }
 }

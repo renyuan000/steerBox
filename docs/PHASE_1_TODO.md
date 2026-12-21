@@ -427,7 +427,7 @@ Memory 最小实现：
 - [ ] 将 CLI 默认输出收敛为短状态、当前动作、耗时/预算和结果摘要；长参数、trace 和历史改为详情查询
 - [ ] 验证 progress/action 生命周期逐事件 flush，且不输出 API key、endpoint、auth_ref、凭据响应或未授权正文
 - [ ] 验证低风险只读动作、路由建议和性能档位升级不触发重复人工询问；安全边界触发时输出短拒绝原因和可查询审计引用
-- [ ] 定义窄屏、宽屏和非交互 stdout 的稳定格式，避免大段竖向输出和无意义横向空白
+- [x] 定义[窄屏、宽屏和非交互 stdout 的稳定格式](CLI_OUTPUT_FORMAT.md)，避免大段竖向输出和无意义横向空白（进度已接线，使用 TTY 的 COLUMNS 提示，不代表系统窗口实时缩放）
 
 本项不提前实现完整 TUI/Web control plane；OpenCode 的鼠标交互、DeepSeek Harness 的历史时间线和 Codex 的 TUI 可达性作为后续 adapter 设计参考。
 

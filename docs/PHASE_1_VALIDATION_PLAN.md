@@ -1,5 +1,18 @@
 # Phase 1 Validation Plan
 
+## CLI 进度布局验收
+
+2026-12-21：合成只读循环的 [PTY 与管道证据](CLI_OUTPUT_FORMAT.md) 及定向回归 165 项通过。
+
+```bash
+cargo test --locked --offline -j 2 --test cli_stdout_contract --test cli_output_format \
+  --test stream_reporter --test progress_lifecycle --test runtime_cli --test provider_markdown_cli \
+  --test provider_foreground_runner --test readonly_provider_loop --test ui_responsiveness_test
+```
+
+已验证五类主体七种状态的逐事件刷新、结构化流身份与显示脱敏隔离。生产动作仍通过工具和步骤报告，
+尚不据此关闭独立 Action 进度、全链路脱敏或宽屏真实预算投影验收。
+
 ## 离线质量矩阵
 
 2026-12-21 在工作区运行：

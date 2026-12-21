@@ -292,7 +292,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>>
             events,
             calls,
             crate::provider_cli::ProviderProgress::new(
-                MetadataProgress(StreamReporter::new(std::io::stdout())),
+                MetadataProgress(StreamReporter::stdout()),
                 std::io::stderr(),
             ),
         )

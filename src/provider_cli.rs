@@ -206,11 +206,8 @@ pub fn preflight(args: impl Iterator<Item = String>) -> Result<String, Box<dyn E
 
 pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>> {
     run_with(args, |prepared, credentials, events, calls| {
-        let sink = ProviderProgress::observation(
-            StreamReporter::new(std::io::stdout()),
-            std::io::stderr(),
-            &events,
-        );
+        let sink =
+            ProviderProgress::observation(StreamReporter::stdout(), std::io::stderr(), &events);
         match prepared {
             Prepared::Single(run) => run.run_with_resolver(credentials, events, calls, sink),
             Prepared::Recovering(run) => run.run_with_resolver(credentials, events, calls, sink),
