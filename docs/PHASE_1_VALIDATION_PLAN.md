@@ -30,6 +30,11 @@ cargo test --locked --offline -j 2 --test progress_lifecycle --test model_call_c
 检查成功、断链、策略拒绝、暂停、取消、写入后中断和刷新故障；完成通知失败不把已通过的验证改为失败。
 进度输出脱敏不代表所有持久化和网络边界均已通过凭据验收。
 
+2026-12-21：`cargo test --locked --offline -j 2 --bin steerbox provider_markdown_cli::tests::http_tests --quiet -- --test-threads=1`
+通过 67 项。其中三协议回环的成功写入、请求期间暂停、不完整动作拒绝三个场景，
+核对唯一认证头、原始和解码后的请求正文、各自必需的非空产物、临时项目文件原始字节及 JSON/JSONL 解码结果。
+成功分支另查公开摘要。仅用合成认证标记，未向真实中转发请求，不能证明中转后端行为。
+
 同日接入耗时和步数预算后，`progress_lifecycle` 10 项通过。两个独立合成项目执行
 `init` 和 `loop readonly`，真实 PTY 40 列仅显示四条核心进度，160 列依次观察到
 `elapsed_ms=0/2/4/9`（四次采样，不作为时延门槛），步数从 `0/1` 变为 `1/1`。

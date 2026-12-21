@@ -153,10 +153,9 @@ fn read_request(stream: &mut TcpStream) -> (String, Value) {
         bytes.extend_from_slice(&chunk[..size]);
         assert!(bytes.len() <= header_end + length);
     }
-    (
-        headers,
-        serde_json::from_slice(&bytes[header_end..]).unwrap(),
-    )
+    let body = &bytes[header_end..];
+    assert!(!body.windows(AUTH.len()).any(|part| part == AUTH.as_bytes()));
+    (headers, serde_json::from_slice(body).unwrap())
 }
 
 fn response(fixture: &Fixture, protocol: &str, replacement: &str, incomplete: bool) -> String {
@@ -988,20 +987,72 @@ fn assert_wire_request(request: &(String, Value), protocol: &str) {
         _ => "chat/completions",
     };
     assert!(headers.starts_with(&format!("POST /v1/{suffix} HTTP/1.1\r\n")));
-    let headers = headers.to_ascii_lowercase();
+    let mut fields = headers.lines().filter_map(|line| line.split_once(':'));
+    let mut auth = fields.clone().filter(|(name, _)| {
+        name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
+    });
+    let (name, value) = auth.next().expect("missing authentication header");
+    assert!(auth.next().is_none(), "multiple authentication headers");
     if protocol == ANTHROPIC_MESSAGES_PROTOCOL {
-        assert!(headers.contains(&format!("x-api-key: {AUTH}\r\n")));
-        assert!(headers.contains("anthropic-version:"));
-        assert!(!headers.contains("authorization:"));
+        assert!(name.eq_ignore_ascii_case("x-api-key"));
+        assert!(value.trim() == AUTH);
+        assert!(fields.any(|(name, _)| name.eq_ignore_ascii_case("anthropic-version")));
     } else {
-        assert!(headers.contains(&format!("authorization: bearer {AUTH}\r\n")));
-        assert!(!headers.contains("x-api-key:"));
+        assert!(name.eq_ignore_ascii_case("authorization"));
+        let (scheme, token) = value.trim().split_once(' ').expect("missing bearer token");
+        assert!(scheme.eq_ignore_ascii_case("bearer") && token == AUTH);
     }
     assert_eq!(body["model"], WIRE_MODEL, "{protocol}");
     assert_eq!(body["stream"], false);
     let body = body.to_string();
     assert!(!body.contains(AUTH));
     assert!(!body.contains("SYNTHETIC_MARKDOWN_CLI_NOT_CONFIGURED"));
+}
+
+fn assert_public_artifacts(fixture: &Fixture, required: &[PathBuf]) {
+    let files = snapshot(fixture._directory.path());
+    for path in [
+        fixture.config.config_path(),
+        fixture.config.events_path(),
+        fixture.config.state_path(),
+    ]
+    .iter()
+    .chain(required)
+    {
+        assert!(
+            files
+                .get(path)
+                .and_then(Option::as_ref)
+                .is_some_and(|bytes| !bytes.is_empty()),
+            "missing or empty artifact: {path:?}"
+        );
+    }
+    for (path, bytes) in files {
+        let Some(bytes) = bytes else { continue };
+        assert!(
+            !bytes
+                .windows(AUTH.len())
+                .any(|part| part == AUTH.as_bytes()),
+            "authentication marker in {path:?}"
+        );
+        // Decode JSON escapes before checking persisted keys and string values.
+        let check = |text: &str| {
+            let value: Value = serde_json::from_str(text).unwrap();
+            assert!(
+                !value.to_string().contains(AUTH),
+                "authentication marker in {path:?}"
+            );
+        };
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("json") => check(std::str::from_utf8(&bytes).unwrap()),
+            Some("jsonl") => {
+                for line in std::str::from_utf8(&bytes).unwrap().lines() {
+                    check(line);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn assert_state(fixture: &Fixture, status: LoopStatus, completed: bool) {
@@ -3131,6 +3182,16 @@ fn real_http_markdown_three_protocols_edit_verify_project_and_reject_replay() {
         assert_eq!(fixture.contents("README.md"), "after\n");
         assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
         assert_state(&fixture, LoopStatus::Completed, true);
+        assert_public_artifacts(
+            &fixture,
+            &[
+                fixture.config.model_calls_path(),
+                fixture.config.tool_calls_path(),
+                fixture.config.checkpoints_path(),
+                fixture.config.traces_path(),
+                fixture.config.side_effects_path(),
+            ],
+        );
         let summary =
             steerbox::execution_query::provider_markdown_summary(&fixture.config, "loop", "task")
                 .unwrap()
@@ -3139,7 +3200,9 @@ fn real_http_markdown_three_protocols_edit_verify_project_and_reject_replay() {
             .unwrap()
             .read_all()
             .unwrap();
-        assert_verified_artifact(serde_json::to_value(summary).unwrap(), &events, 1);
+        let summary = serde_json::to_value(summary).unwrap();
+        assert!(!summary.to_string().contains(AUTH));
+        assert_verified_artifact(summary, &events, 1);
         let calls = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
         let records = calls.read_all().unwrap();
         assert_eq!(records.len(), 1);
@@ -3260,6 +3323,13 @@ fn pause_during_markdown_request_keeps_open_attempt_and_settled_usage() {
             CommandStatus::Applied
         );
         assert_state(&fixture, LoopStatus::Paused, false);
+        assert_public_artifacts(
+            &fixture,
+            &[
+                fixture.config.model_calls_path(),
+                fixture.config.commands_path(),
+            ],
+        );
         let state = StateStore::load(fixture.config.state_path()).unwrap();
         let task = state.task_run("task").unwrap();
         assert_eq!(task.status, TaskRunStatus::Running);
@@ -3399,6 +3469,10 @@ fn real_http_incomplete_markdown_action_never_mutates_or_retries() {
         assert_eq!(failures[0].model_id, LOCAL_MODEL_ID);
         assert_failed_call_measurements(&fixture, &failures[0].model_call_id, Some(true));
         assert_state(&fixture, LoopStatus::Failed, false);
+        assert_public_artifacts(
+            &fixture,
+            &[ModelCallStore::storage_paths_for(fixture.config.model_calls_path())[1].clone()],
+        );
         assert_request(&server.finish(), protocol);
     }
 }
