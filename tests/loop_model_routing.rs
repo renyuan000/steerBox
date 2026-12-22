@@ -472,24 +472,31 @@ fn assert_unapproved_route_is_blocked(request: RouteRequest) {
         controller.run_routed_model_step(&router, &adapters, request, "step-routing", "ready");
     assert_eq!(controller.status(), LoopStatus::Running);
     assert_eq!(controller.task_run().status, TaskRunStatus::Running);
-    let events = read_events(&events_path);
-    let route_index = events
-        .iter()
-        .position(|event| event.event_type == "model_route_decided")
-        .expect("approval-gated route is audited before refusal");
-    let route = &events[route_index];
-    assert_eq!(route.payload["approval_required"], json!(true));
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
         "unapproved route invoked adapter"
     );
     let error = result.expect_err("unapproved route must fail closed");
+    let events = read_events(&events_path);
+    assert_route_approval_audit(&events, &error);
+}
+
+fn assert_route_approval_audit(events: &[EventEnvelope], error: &LoopControllerError) {
+    let mut routes = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.event_type == "model_route_decided");
+    let (route_index, route) = routes
+        .next()
+        .expect("approval-gated route is audited before refusal");
+    assert!(routes.next().is_none(), "duplicate route decision");
+    assert_eq!(route.payload["approval_required"], json!(true));
     let route_decision_id = route.payload["route_decision_id"]
         .as_str()
         .expect("route decision id exists");
-    let audit_seq = match &error {
-        steerbox::loop_controller::LoopControllerError::ModelApprovalRequired {
+    let audit_seq = match error {
+        LoopControllerError::ModelApprovalRequired {
             route_decision_id: rejected_route_id,
             audit_seq: Some(seq),
         } => {
@@ -509,6 +516,7 @@ fn assert_unapproved_route_is_blocked(request: RouteRequest) {
     let (human_index, inquiry) = inquiries.next().expect("approval requirement is audited");
     assert!(inquiries.next().is_none(), "duplicate approval inquiry");
     assert!(route_index < human_index);
+    assert!(route.sequence_no.unwrap() < audit_seq);
     assert_eq!(inquiry.sequence_no, Some(audit_seq));
     assert_eq!(inquiry.payload["route_decision_id"], route_decision_id);
     for forbidden in ["step_started", "model_call_started", "loop_completed"] {
@@ -623,30 +631,8 @@ fn goal_high_risk_cannot_be_downgraded_by_low_route_request() {
         controller.run_routed_model_step(&router, &adapters, request, "step-routing", "ready");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let events = read_events(&events_path);
-    let route = events
-        .iter()
-        .find(|event| event.event_type == "model_route_decided")
-        .expect("goal-risk route decision is audited");
-    assert_eq!(route.payload["approval_required"], json!(true));
-    let route_id = route.payload["route_decision_id"]
-        .as_str()
-        .expect("route decision id exists");
-    assert!(matches!(
-        result,
-        Err(steerbox::loop_controller::LoopControllerError::ModelApprovalRequired {
-            route_decision_id,
-            audit_seq: Some(_),
-        }) if route_decision_id == route_id
-    ));
-    let mut inquiries = events
-        .iter()
-        .filter(|event| event.event_type == "human_intervention_required");
-    let inquiry = inquiries.next().expect("approval requirement is audited");
-    assert!(inquiries.next().is_none(), "duplicate approval inquiry");
-    assert_eq!(inquiry.payload["route_decision_id"], route_id);
-    for forbidden in ["step_started", "model_call_started", "loop_completed"] {
-        assert!(events.iter().all(|event| event.event_type != forbidden));
-    }
+    let error = result.expect_err("high-risk goal must require approval");
+    assert_route_approval_audit(&events, &error);
 }
 
 #[test]

@@ -1201,32 +1201,44 @@ fn real_http_markdown_source_only_in_authorized_user_context() {
 fn real_http_partial_expected_is_audited_without_edit_or_draft_retry() {
     use steerbox::execution_query::ExecutionQuery;
 
-    const SOURCE: &str = "# original\r\nprivate-fragment-381\r\n";
+    const ORIGINAL: &str = "private-original-381";
+    const FRAGMENT: &str = "private-fragment-381";
+    const EDIT: &str = "private-edit-381";
+    const ACTION: &str = "private-action-381";
+    const SUMMARY: &str = "private-summary-381";
+    let source = format!("# {ORIGINAL}\r\n{FRAGMENT}\r\n");
     for protocol in PROTOCOLS {
         let mut fixture = prepare_fixture(protocol);
         fixture.config.reported_token_limit = Some(10);
-        fs::write(fixture.workspace.join("README.md"), SOURCE).unwrap();
-        let mut decision = SyntheticTransport::new(&fixture.workspace, "after\n").action;
+        fs::write(fixture.workspace.join("README.md"), &source).unwrap();
+        let mut decision = SyntheticTransport::new(&fixture.workspace, EDIT).action;
+        decision["summary"] = json!(SUMMARY);
+        decision["action"]["action_id"] = json!(ACTION);
         // A valid, unique substring is not the authorized full source.
-        decision["action"]["parameters"]["expected"] = json!("private-fragment-381");
+        decision["action"]["parameters"]["expected"] = json!(FRAGMENT);
         let server = LocalServer::new(wire_response(protocol, decision, false), false);
         configure_http(&mut fixture, &server.endpoint);
         let mut args = http_args(&fixture);
         args.extend([
             "--authorize-source-sha256".into(),
-            source_sha256(SOURCE.as_bytes()),
+            source_sha256(source.as_bytes()),
             "--authorize-draft-correction".into(),
             "once".into(),
         ]);
-        let error = run_http_args(args, protocol).unwrap_err();
-        assert_request(&server.finish(), protocol);
+        let warnings = Warnings::default();
+        let error = run_http_args_with_warnings(args, protocol, warnings.clone()).unwrap_err();
+        let requests = server.finish();
+        assert_request(&requests, protocol);
+        let user = user_payload(&requests[0].1, protocol);
+        assert_eq!(
+            user["context_package"]["markdown_source"]["content"],
+            source
+        );
         assert_state(&fixture, LoopStatus::Failed, false);
         let log = EventLog::open(fixture.config.events_path()).unwrap();
-        let snapshot = ExecutionQuery::from_event_log(&log)
-            .unwrap()
-            .surface_snapshot("loop")
-            .unwrap();
-        let mut failures = snapshot
+        let query = ExecutionQuery::from_event_log(&log).unwrap();
+        let surface = query.surface_snapshot("loop").unwrap();
+        let mut failures = surface
             .events
             .iter()
             .filter(|e| e.event_type == "model_call_failed");
@@ -1237,6 +1249,27 @@ fn real_http_partial_expected_is_audited_without_edit_or_draft_retry() {
             format!("Markdown action rejected; audit_seq={seq}"),
             "{protocol}"
         );
+        let assert_public = |text: &str, channel: &str| {
+            for marker in [ORIGINAL, FRAGMENT, EDIT, ACTION, SUMMARY, AUTH] {
+                assert!(
+                    !text.contains(marker),
+                    "{protocol}: private data in {channel}"
+                );
+            }
+        };
+        assert_public(&error.to_string(), "CLI refusal");
+        assert_public(&String::from_utf8(warnings.0.take()).unwrap(), "warnings");
+        assert_public(&serde_json::to_string(&surface).unwrap(), "snapshot");
+        let page = query
+            .events_page("loop", 0, log.read_all().unwrap().len())
+            .unwrap();
+        assert!(!page.has_more);
+        assert_public(&serde_json::to_string(&page).unwrap(), "events page");
+        for (path, bytes) in snapshot(&fixture.config.data_root.join(".steerbox")) {
+            if let Some(bytes) = bytes {
+                assert_public(&String::from_utf8_lossy(&bytes), &path.to_string_lossy());
+            }
+        }
         let calls = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
         assert!(calls.read_all().unwrap().is_empty());
         let failures = calls.read_failures().unwrap();
@@ -1255,7 +1288,7 @@ fn real_http_partial_expected_is_audited_without_edit_or_draft_retry() {
         assert!(!fixture.config.tool_calls_path().exists());
         assert!(!fixture.config.checkpoints_path().exists());
         assert!(!fixture.config.side_effects_path().exists());
-        assert_eq!(fixture.contents("README.md"), SOURCE);
+        assert_eq!(fixture.contents("README.md"), source);
         assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
     }
 }

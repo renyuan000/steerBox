@@ -926,8 +926,18 @@ mod tests {
             .iter()
             .position(|e| e.event_type == "model_call_failed")
             .unwrap();
+        let finished = history
+            .iter()
+            .position(|e| e.event_type == "attempt_finished")
+            .unwrap();
         for index in [start, failed] {
-            history[index].event_id = format!("@loop:loop:{}", history[index].local_event_id());
+            let original = history[index].event_id.clone();
+            let scoped = format!("@loop:loop:{}", history[index].local_event_id());
+            let refs = history[finished].payload["evidence_refs"]
+                .as_array_mut()
+                .unwrap();
+            *refs.iter_mut().find(|id| **id == original).unwrap() = json!(scoped);
+            history[index].event_id = scoped;
         }
         // Check annotation directly so a projection error cannot mask a bad reference.
         let check = |events: &[steerbox::domain::EventEnvelope], case: &str, valid: bool| {
@@ -957,6 +967,15 @@ mod tests {
             }
         };
         check(&history, "scoped ids", true);
+        let mut extra_failure = history.clone();
+        let mut other = history[failed].clone();
+        other.event_id = "step-1:model_failed".into();
+        other.payload["model_call_id"] = json!("call-loop-step-1");
+        extra_failure.insert(failed + 1, other);
+        for (index, event) in extra_failure.iter_mut().enumerate().skip(failed + 1) {
+            event.sequence_no = Some(index as u64 + 1);
+        }
+        check(&extra_failure, "failed calls in two steps", false);
         for (index, field, value) in [
             (failed, "/sequence_no", json!(1)),
             (failed, "/attempt_id", json!("loop:attempt:2")),
@@ -983,6 +1002,85 @@ mod tests {
         check(&history, "unsealed failure ledger", false);
         fs::remove_file(failures).unwrap();
         check(&history, "missing failure ledger", false);
+    }
+
+    #[test]
+    fn readonly_refusal_omits_conflicting_references_even_when_projection_succeeds() {
+        for case in [
+            "missing step start reference",
+            "missing step failure reference",
+            "successful step",
+            "successful call",
+            "duplicate start",
+            "wrong quality call",
+            "late quality",
+            "missing failure evidence",
+            "wrong failure stage",
+        ] {
+            let fixture = Fixture::new("fixture");
+            let error = refused_action(&fixture, "fixture", true, || {
+                if case == "wrong failure stage" {
+                    let [_, path, _, _] =
+                        ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+                    let mut row: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(row["failure_stage"], "provider_response");
+                    row["failure_stage"] = json!("provider_request");
+                    fs::write(path, format!("{row}\n")).unwrap();
+                    return;
+                }
+                let path = fixture.config.events_path();
+                let mut history = EventLog::read_existing(&path).unwrap();
+                let last = |kind: &str| history.iter().rposition(|e| e.event_type == kind).unwrap();
+                let opened = last("step_started");
+                let closed = last("step_failed");
+                let quality = last("model_quality_assessed");
+                let finished = last("attempt_finished");
+                let call = history[last("model_call_failed")].payload["model_call_id"].clone();
+                match case {
+                    "missing step start reference" => history[opened].step_id = None,
+                    "missing step failure reference" => history[closed].step_id = None,
+                    "successful step" => history[closed].event_type = "step_completed".into(),
+                    "successful call" | "duplicate start" => {
+                        let kind = if case == "successful call" {
+                            "model_call_completed"
+                        } else {
+                            "model_call_started"
+                        };
+                        let first = history.iter_mut().find(|e| e.event_type == kind).unwrap();
+                        assert_ne!(first.payload["model_call_id"], call);
+                        first.payload["model_call_id"] = call;
+                    }
+                    "wrong quality call" => {
+                        history[quality].payload["measurements"]["model_call_id"] =
+                            json!("call-loop-step-1");
+                    }
+                    "late quality" => {
+                        history.swap(quality, closed);
+                        history[quality].sequence_no = Some(quality as u64 + 1);
+                        history[closed].sequence_no = Some(closed as u64 + 1);
+                    }
+                    "missing failure evidence" => {
+                        let refs = history[finished].payload["evidence_refs"]
+                            .as_array_mut()
+                            .unwrap();
+                        let id = refs
+                            .iter_mut()
+                            .find(|id| **id == "step-1:loop:2:model_failed")
+                            .unwrap();
+                        *id = json!("unrelated");
+                    }
+                    _ => unreachable!(),
+                }
+                let mut bytes = Vec::new();
+                for event in history {
+                    serde_json::to_writer(&mut bytes, &event).unwrap();
+                    bytes.push(b'\n');
+                }
+                fs::write(path, bytes).unwrap();
+            });
+            assert!(error.is::<ProviderRunError>(), "{case}");
+            assert!(!error.to_string().contains("audit_seq"), "{case}");
+        }
     }
 
     #[test]

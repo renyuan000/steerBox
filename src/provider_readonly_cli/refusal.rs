@@ -81,7 +81,7 @@ impl Identity {
             .iter()
             .filter(|e| e.event_type == "model_call_started");
         let start = starts.next_back()?;
-        let number = starts.count() + 1;
+        let number = starts.clone().count() + 1;
         let step = if number == 1 {
             "step-1".to_owned()
         } else {
@@ -92,20 +92,63 @@ impl Identity {
         let route = format!("{}:route:step-1", self.run);
         if failed.next().is_some()
             || number > self.limit as usize
-            || start.sequence_no? >= refusal.sequence_no?
+            || starts.any(|e| e.payload["model_call_id"] == call)
+            || current.iter().any(|e| {
+                e.event_type == "model_call_completed" && e.payload["model_call_id"] == call
+            })
             || start.local_event_id() != format!("{step}:model_started")
             || refusal.local_event_id() != format!("{step}:model_failed")
             || start.payload["model_id"] != self.model
             || refusal.payload["error"] != cause.to_string()
             || [start, refusal].iter().any(|e| {
-                e.aggregate_type != "loop_run"
-                    || e.aggregate_id != self.run
-                    || e.correlation_id != self.run
+                e.payload["model_call_id"] != call || e.payload["route_decision_id"] != route
+            })
+        {
+            return None;
+        }
+
+        // Only the step envelopes carry mandatory step IDs. Model events bind
+        // the step through their local IDs and the attempt cites full IDs.
+        let step_event = |kind: &str, suffix: &str| {
+            current.iter().find(|e| {
+                e.event_type == kind
+                    && e.aggregate_type == "loop_step"
+                    && e.aggregate_id == step
+                    && e.step_id.as_ref() == Some(&step)
+                    && e.local_event_id() == format!("{step}:{suffix}")
+            })
+        };
+        let opened = step_event("step_started", "started")?;
+        let closed = step_event("step_failed", "failed")?;
+        let mut assessments = current.iter().filter(|e| {
+            e.event_type == "model_quality_assessed"
+                && e.payload["measurements"]["model_call_id"] == call
+        });
+        let quality = assessments.next()?;
+        let stopped = current.iter().find(|e| e.event_type == "loop_failed")?;
+        let finished = current
+            .iter()
+            .find(|e| e.event_type == "attempt_finished")?;
+        let evidence = finished.payload["evidence_refs"].as_array()?;
+        let chain = [opened, start, refusal, quality, closed, stopped, finished];
+        if assessments.next().is_some()
+            || quality.local_event_id() != format!("{step}:quality_assessed")
+            || quality.payload["route_decision_id"] != route
+            || quality.payload["evidence_kind"] != "provider_failure"
+            || finished.aggregate_type != "task_run"
+            || finished.aggregate_id != self.task
+            || finished.payload["status"] != "failed"
+            || !chain.is_sorted_by(|a, b| a.sequence_no < b.sequence_no)
+            || chain.iter().any(|e| {
+                e.correlation_id != self.run
                     || e.attempt_id.as_ref() != Some(&attempt)
                     || e.step_id.as_ref().is_some_and(|id| id != &step)
                     || e.payload.get("audit_failure").is_some()
-                    || e.payload["model_call_id"] != call
-                    || e.payload["route_decision_id"] != route
+            })
+            || [start, refusal, quality, stopped].iter().any(|e| {
+                e.aggregate_type != "loop_run"
+                    || e.aggregate_id != self.run
+                    || !evidence.iter().any(|id| id.as_str() == Some(&e.event_id))
             })
         {
             return None;
