@@ -2856,6 +2856,45 @@ fn verify_installed_report(
         "outcome":"accepted", "evidence_ref":format!("loop-check-{verification_sequence}")
     });
     fs::write(&deliveries, format!("{delivery}\n")).unwrap();
+
+    // A complete price estimate is not evidence of an actual charge.
+    let before = snapshot(&fixture.config.data_root);
+    let output = Command::new(bin)
+        .env_clear()
+        .args(["model-call", "usage"])
+        .arg(&config)
+        .args(["--by-task", "--reconcile", "--prices"])
+        .arg(&prices)
+        .arg("--deliveries")
+        .arg(&deliveries)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(snapshot(&fixture.config.data_root), before);
+    let unbilled: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(unbilled["tasks"], json!(reports));
+    assert!(report.get("billing").is_none());
+    let models = report["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert!(models.iter().all(|model| model.get("billing").is_none()));
+    assert_eq!(
+        unbilled["delivery_tokens"],
+        json!({
+            "recorded_calls":2, "measured_calls":2, "complete":true,
+            "input_tokens":6, "output_tokens":4,
+            "per_accepted_delivery":{"input_tokens":6,"output_tokens":4,"divisor":1}
+        })
+    );
+    assert_eq!(
+        unbilled["delivery_cost"],
+        json!({
+            "outcome_source":"external", "cost_basis":null, "deliveries":1,
+            "accepted":1, "failed":0, "cancelled":0, "pending":0,
+            "complete_usd_nanos":null, "per_accepted_delivery":null,
+            "accepted_delivery_costs":[{"task_run_count":1,"complete_usd_nanos":null}]
+        })
+    );
+
     let bills = config.with_file_name("bills.jsonl");
     let charge = |index: usize, amount: u64| {
         let call = &calls[index];
