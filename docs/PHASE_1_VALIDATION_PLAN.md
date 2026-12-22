@@ -15,19 +15,36 @@
 验证 12 项通过。只读失败账本的供应商或端点与已配置前台路由不一致时，不再给出审计序号。
 此前中转离线检查为 `environment_missing`、`network_used=false`，未发收费请求。
 
-## P13 父任务写入
+## P13 单次修复预留与重建拒绝
 
-### P13 单次修复预留与重建拒绝
-
-2026-12-22：新增固定 empty-sum-v1:repair-claim:1 的只预留入口。它在同一事件锁内
-重核父任务五事件、失败序号、四项证据、固定输入和已有模型账本，只追加一个 child
-attempt_started；不调用模型、不消费审批、不写源码。预留金额按输入上限和输出上限的最高
-适用输入费率计算，并保存 provider、endpoint、model、price revision、四个纳美元费率和上限。
+2026-12-22：Linux 库入口 `empty_sum::reserve_repair` 在事件锁内重核父任务五事件、
+失败序号、四项证据、固定输入和已有模型账本，只追加一个子尝试的 `attempt_started`；
+不调用模型、不消费审批、不写源码。预留金额为输入上限乘以普通输入、缓存读、缓存写三者的
+最高费率，再加输出上限乘以输出费率。保存供应商、端点、模型、价目版本、四个纳美元费率和上限。
 未知或矛盾的供应商用量后续必须按保守规则结算，预留本身不代表真实账单。
 
 本地合成回归覆盖重复领取、额度/金额不足、父序号或时间错配、证据截短、普通 Retry 降级、
-loop 绑定、预留后心跳和模型调用次数为零。368 项库测试、git diff --check 和严格 Clippy
-在该工作树通过；尚未执行新的父任务 ignored 端到端验收。
+Loop 绑定、预留后心跳和模型调用次数为零。预留算术 10 项、五个常规集成目标 134 项通过，
+4 项忽略，严格 Clippy 通过。库测试一次并行 368 项通过，另一次并行 367 通过、1 失败：
+`source_ledger_terminals_must_be_present_and_unique` 的事件 16 时间早于事件 15，
+实际判定为 `InconsistentState` 而非 `PendingAudit`。单独复跑及在 `5aaed31` 串行运行
+`cargo test --locked --offline -j 2 --lib -- --test-threads=1`（368 项）通过；时间倒序原因未确认。
+
+新版父任务联合验收在 `5aaed31` 工作树获独立单次授权。一次 target 拼写错误及一次
+过滤零项均未运行用例。以下精确命令实际运行 1 项，通过 1 项、过滤 14 项（29.42 秒）：
+
+```sh
+cargo test --locked --offline -j 2 --test empty_sum_reproduce_cli execution::original_failure_is_bound_to_a_preexisting_task_once -- --exact --ignored --test-threads=1
+```
+
+覆盖固定原版检查器、五项探针、旧 pending 时序、父任务记录、子尝试预算预留、重开核验和
+重复记录拒绝。仅使用隔离临时项目，不联网、不调用模型、不发布源码、不重试。该次授权已用，
+证据不覆盖之后的控制器冲突检查和模型账本锁改动。
+
+同日另经独立授权，Linux 审批数据与锁文件的[降权专项](APPROVAL_STORE_IO.md)运行 1 项通过，
+7 项过滤。先前未收到单独确认的运行不计入验收，其他 runtime I/O 仍待验证。
+
+## P13 父任务写入
 
 2026-12-22：`empty_sum::` 和 `source_patch::` 两个过滤条件合计 82 项库测试通过。
 原版 CLI 13 项、模型来源 CLI 20 项、源码发布 78 项、任务重建 32 项、尝试血缘 5 项通过；
@@ -36,7 +53,7 @@ loop 绑定、预留后心跳和模型调用次数为零。368 项库测试、gi
 
 `execution::original_failure_is_bound_to_a_preexisting_task_once` 的首次过滤匹配零项，
 改正后实际执行一次通过，覆盖原版五项探针、父任务投影、重开和重复记录拒绝。
-执行前未收到该新增用例的单独授权，不计入正式验收。未调用模型或发布修复。
+旧版执行前未收到该新增用例的单独授权，不计入正式验收。未调用模型或发布修复。
 
 ## P13 修前父任务回查
 

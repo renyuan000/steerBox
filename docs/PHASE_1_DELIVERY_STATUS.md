@@ -7,8 +7,10 @@
 旧记录无匹配历史时仍显示原版验证结果，省略父任务引用。两个显式命令已接通固定流程：
 begin 在首次构建申请前写入 task_run_started/attempt_started，record 在已验证原版失败后写入
 `task_run_verification_failure_consumed`、`task_run_evidence`、`attempt_finished`。
-新增父任务端到端用例实测一次通过，未先取得独立授权，不计入正式验收。
-修复调用预留、模型反馈、子尝试领取、源码发布及完整修后验证仍未完成。
+旧版父任务用例未先取得单独授权，不计入正式验收。新版联合用例另获单次授权并通过，
+覆盖原版复现、父证据落盘和 Linux 库入口 `empty_sum::reserve_repair` 领取唯一子尝试、
+预留费用和拒绝重放，见[验收记录](PHASE_1_VALIDATION_PLAN.md#p13-单次修复预留与重建拒绝)。
+预留不是调用授权或实际账单。同一任务下模型观察失败、修复提案、源码发布及修后验证仍未完成。
 
 ## 2026-12-22 P13 固定失败只读诊断投影
 
