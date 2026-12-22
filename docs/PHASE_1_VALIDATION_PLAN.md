@@ -34,6 +34,26 @@ cargo test --offline --locked -j 2 --lib --bin steerbox --test loop_controller -
 
 ## 中断和拒绝引用复验
 
+2026-12-22：在 `5372e05` 加拒绝引用补丁的工作树复验。控制器核对策略、目标漂移、
+路由审批和升档阻断的事件序号；快照恢复不引用 Allow。策略拒绝后写回执、质量或步骤事件
+失败，以及升档安全阻断后关闭失败，保留原始错误和次生错误，复合错误不打印序号。
+Markdown CLI 对错序号、错误类别、调用、Attempt、步骤、聚合身份、缺质量或 Loop 失败事件、
+未封口账本及投影失败均省略引用。三协议回环的原文摘要错配各仅发送一次，不纠稿、不写文件。
+控制器引用来自追加回执，CLI 响应拒绝另核对模型账本，详见[输出合同](CLI_OUTPUT_FORMAT.md)。
+
+20 个目标单线程复验通过 1,168 项。扩大并发复验曾遇到审批测试失败，以及工具账本写后
+取锁 `WouldBlock` 和源码发布测试停止；单独复验通过不能证明并发问题消失。
+下列默认并发矩阵随后完整复跑通过 1,240 项，0 失败、0 忽略；同目标严格 Clippy 通过。
+
+~~~bash
+cargo test --locked --offline -j 2 --lib --bin steerbox --test loop_controller --test loop_strategy_controls \
+  --test loop_approval --test loop_model_routing --test model_call_controller_audit --test provider_markdown_runner \
+  --test provider_foreground_upgrade --test provider_markdown_cli --test provider_readonly_cli --test readonly_provider_loop \
+  --test source_patch_apply_cli --test recovery_input --test recovery_report_cli --test interrupt_capability_test \
+  --test permission_ux_test --test execution_query --test progress_lifecycle --test runtime_cli \
+  --test model_call_store --test controller_snapshot_integration --quiet --no-fail-fast
+~~~
+
 2026-12-21：在 `9ebeb29` 加本次中断补丁的工作树执行以下两个离线矩阵，
 分别通过 936 和 109 项，无失败、无忽略。
 
@@ -1518,7 +1538,7 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 | V13 Model Routing | 已验证本地路由、冻结请求、non-stream adapter 与库审计接线切片 | `tests/model_registry.rs`、`tests/model_router.rs`、`tests/model_role_fixtures.rs`、`tests/loop_model_routing.rs`、`tests/model_call_controller_audit.rs`、`tests/model_call_store.rs`、`tests/model_contracts.rs`、`tests/resolved_prompt.rs`、provider/Anthropic 与 localhost HTTP transport 测试；覆盖 binding/approval fail-closed、wire body hash、成功 resolved 调用的 usage/finish_reason 与成功 store、resolved adapter-error 的独立 `ModelCallFailureRecord`/failure JSONL、未知 response facts 为 None、原始 provider error 不落 failure 日志及失败审计错误；routed fixture fallback 有新 Attempt/真实事件/总预算和失败终态。不覆盖所有失败入口、live provider、resolved-provider fallback 或跨进程恢复；fixture 数值不是实测能力/成本/性能，脱敏不是通用 DLP |
 | V13.1 Resolved failure evidence | 已验证安全投影切片 | 两协议 fake transport 验证决策失败的精确 wire hash、逐字段 usage（含完整/缺失/部分/零）与受控 finish reason；OpenAI actionless 和 Markdown 后置门禁保留证据、零工具/原文不变；transport/wire 失败无证据；恶意正文/identity/未知 finish reason 不入错误或持久日志；失败审计写入错误 fail-closed、旧幂等/冲突和 one-shot 限制不变。独立 focused 101项、全量62套/733项、严格 clippy、lib/bin build、fmt/diff 通过。不含 live provider、token/成本预算或自动升级 |
 | V18 StreamReporter | 已验证 CLI 生命周期与动作进度 | 见[进度布局验收](#cli-进度布局验收)；逐事件刷新，禁用、输出故障、显示脱敏及 Action 与 Tool 时序已覆盖；ContinueObservation/RequestHuman 不伪报 loop completed；不代表网络实时流式传输 |
-| V26 紧凑交互与路由边界 | 部分验证 | 见上方 CLI 进度布局、中断和拒绝引用复验；策略与写入等安全拒绝的引用、完整凭据隔离仍待验证 |
+| V26 紧凑交互与路由边界 | 已验证离线切片 | 见上方 CLI 进度布局、中断和拒绝引用复验；拒绝引用已覆盖只读响应、工具策略、受控 Markdown 动作、升档安全阻断和 Allow 错误不授信。完整凭据隔离、真实中转和所有 provider 入口仍另行验收 |
 | V27 主动自适应路由 | 已验证 opt-in 单次升档、已报告token库门禁及配置/runner接线切片，完整运行链未完成 | `tests/config_provider_binding.rs`、`tests/model_call_controller_audit.rs`：默认关闭、显式同边界 factory、wire low→medium、相邻单次升档、新 Attempt/Route/PromptPack/Call、父证据和次数预算继承、两轮宿主质量验收、RequestHuman 不完成、安全/解析/动作错误不重调、预算与审计故障后不再发送、事件查询。`tests/reported_token_budget.rs`及`tests/reported_token_controller_boundary.rs`验证Option用量、checked累计/冲突/未知阻断、重复ID、store/progress修复后跨入口阻断、内存TaskRun恢复及实际child累计。`tests/reported_token_runner_config.rs`及两份provider runner测试验证缺省/null/0、类型拒绝不回显、prepare冻结、四路径零发送、两HTTP零resolver和正额度私有快照。`tests/provider_foreground_upgrade.rs`验证独立`prepare_upgrade()`纯观察入口、双重opt-in、可信宿主evaluator、实际两调wire/身份链、配置快照、同一transport及共享次数/token账本、失败和审计门禁；一次升档上限不是多次cooldown。CLI自动升档、统一采集、预留式硬上限、金额约束、跨进程恢复及live验收仍待完成 |
 | V19 Execution History Query | 已验证最小只读切片 | `tests/execution_query.rs`、`tests/runtime_cli.rs`；EventLog 事实源、StateStore 当前状态投影、metadata-only `execution list/show/page` 和 detached snapshot 分页；覆盖非法参数、空页、越界和未知 loop；底层仍依赖 `read_all()`，live worker/control plane 未实现 |
 | V14 Run Summary | 已验证最小切片 | `tests/audit_store.rs`、`tests/runtime_cli.rs`；完整 task/attempt/evidence 反查仍待实现 |

@@ -488,12 +488,20 @@ fn assert_unapproved_route_is_blocked(request: RouteRequest) {
     let route_decision_id = route.payload["route_decision_id"]
         .as_str()
         .expect("route decision id exists");
-    match error {
+    let audit_seq = match &error {
         steerbox::loop_controller::LoopControllerError::ModelApprovalRequired {
             route_decision_id: rejected_route_id,
-        } => assert_eq!(rejected_route_id, route_decision_id),
+            audit_seq: Some(seq),
+        } => {
+            assert_eq!(rejected_route_id, route_decision_id);
+            *seq
+        }
         other => panic!("expected ModelApprovalRequired, got {other:?}"),
-    }
+    };
+    assert_eq!(
+        error.to_string(),
+        format!("model route requires human approval; audit_seq={audit_seq}")
+    );
     let mut inquiries = events
         .iter()
         .enumerate()
@@ -501,6 +509,7 @@ fn assert_unapproved_route_is_blocked(request: RouteRequest) {
     let (human_index, inquiry) = inquiries.next().expect("approval requirement is audited");
     assert!(inquiries.next().is_none(), "duplicate approval inquiry");
     assert!(route_index < human_index);
+    assert_eq!(inquiry.sequence_no, Some(audit_seq));
     assert_eq!(inquiry.payload["route_decision_id"], route_decision_id);
     for forbidden in ["step_started", "model_call_started", "loop_completed"] {
         assert!(
@@ -626,6 +635,7 @@ fn goal_high_risk_cannot_be_downgraded_by_low_route_request() {
         result,
         Err(steerbox::loop_controller::LoopControllerError::ModelApprovalRequired {
             route_decision_id,
+            audit_seq: Some(_),
         }) if route_decision_id == route_id
     ));
     let mut inquiries = events

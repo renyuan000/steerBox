@@ -61,11 +61,12 @@ impl ReadOnlyLoopController {
             ToolRegistry::project_memory_retrieval().map_err(|_| ProjectMemoryUnavailable)?;
         let gate = PolicyGate::new();
         let policy = gate.evaluate(&registry, &self.goal, &request);
-        gate.record_decision(&mut self.event_log, &request, &policy)?;
+        let policy_seq = gate.record_decision(&mut self.event_log, &request, &policy)?;
         if policy.decision != PolicyDecision::Allow {
             return Err(LoopControllerError::PolicyDenied {
                 decision: policy.decision,
                 reason: policy.reason,
+                audit_seq: Some(policy_seq),
             });
         }
         let as_of = chrono::Utc::now();

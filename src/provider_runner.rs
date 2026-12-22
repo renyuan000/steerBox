@@ -1153,7 +1153,9 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for MarkdownBoundAdapter<'_, 
             })
         {
             return Err(ResolvedCallFailure::after_response(
-                ModelAdapterError::ProviderTextUnmappable,
+                ModelAdapterError::DecisionOutputRejected {
+                    reason: crate::model_adapter::DecisionOutputRejection::ActionRejected,
+                },
                 &response.input_context_hash,
                 &response.provider_response,
                 pack.model_name(),

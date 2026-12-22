@@ -102,13 +102,7 @@ impl ModelCallStore {
     }
 
     pub fn read_all(&self) -> Result<Vec<ModelCallRecord>, ModelCallStoreError> {
-        let (parent, _lock) = self.acquire_lock(false)?;
-        let file = parent.open_read()?;
-        let mut records = Vec::new();
-        scan_history(file.as_ref(), |line, text| {
-            records.push(parse_success(line, text)?);
-            Ok(())
-        })?;
+        let (records, _) = self.read_ledger(false, parse_success)?;
         Ok(records)
     }
 
@@ -149,14 +143,36 @@ impl ModelCallStore {
     }
 
     pub fn read_failures(&self) -> Result<Vec<ModelCallFailureRecord>, ModelCallStoreError> {
-        let (parent, _lock) = self.acquire_lock(true)?;
+        let (records, _) = self.read_ledger(true, parse_failure)?;
+        Ok(records)
+    }
+
+    /// Read successes and failures for audit references, requiring sealed JSONL
+    /// in both ledgers. Locks are per ledger, not a cross-ledger snapshot.
+    pub fn read_sealed_history(
+        &self,
+    ) -> Result<(Vec<ModelCallRecord>, Vec<ModelCallFailureRecord>), ModelCallStoreError> {
+        let (successes, success_tail) = self.read_ledger(false, parse_success)?;
+        let (failures, failure_tail) = self.read_ledger(true, parse_failure)?;
+        if let Some(line) = success_tail.or(failure_tail) {
+            return Err(ModelCallStoreError::UnterminatedRecord { line });
+        }
+        Ok((successes, failures))
+    }
+
+    fn read_ledger<T>(
+        &self,
+        failure: bool,
+        parse: impl Fn(usize, &str) -> Result<T, ModelCallStoreError>,
+    ) -> Result<(Vec<T>, Option<usize>), ModelCallStoreError> {
+        let (parent, _lock) = self.acquire_lock(failure)?;
         let file = parent.open_read()?;
         let mut records = Vec::new();
-        scan_history(file.as_ref(), |line, text| {
-            records.push(parse_failure(line, text)?);
+        let tail = scan_history(file.as_ref(), |line, text| {
+            records.push(parse(line, text)?);
             Ok(())
         })?;
-        Ok(records)
+        Ok((records, tail))
     }
 
     pub(crate) fn contains_run_identity(

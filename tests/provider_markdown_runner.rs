@@ -613,7 +613,7 @@ fn run_with_progress(
 mod markdown_source {
     use super::*;
     use steerbox::domain::EventEnvelope;
-    use steerbox::model_adapter::ModelAdapterError;
+    use steerbox::model_adapter::{DecisionOutputRejection, ModelAdapterError};
     use steerbox::provider_runner::ProviderRunOutcome;
     use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
 
@@ -775,6 +775,30 @@ mod markdown_source {
         }
     }
 
+    fn assert_expected_rejection(error: &ProviderRunError, events: &[EventEnvelope]) {
+        let ProviderRunError::Controller(LoopControllerError::MarkdownActionRejected {
+            audit_seq,
+            cause:
+                ModelAdapterError::DecisionOutputRejected {
+                    reason: DecisionOutputRejection::ActionRejected,
+                },
+        }) = error
+        else {
+            panic!("expected an audited Markdown action rejection: {error:?}");
+        };
+        let mut failures = events
+            .iter()
+            .filter(|e| e.event_type == "model_call_failed");
+        let failed = failures.next().unwrap();
+        assert!(failures.next().is_none());
+        assert_eq!(failed.sequence_no, Some(*audit_seq));
+        assert_eq!(failed.payload["model_call_id"], "call-loop-step-1");
+        assert_eq!(
+            error.to_string(),
+            format!("Markdown action rejected; audit_seq={audit_seq}")
+        );
+    }
+
     fn exercise(scenario: Scenario) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -824,10 +848,13 @@ mod markdown_source {
             assert!(events.contains("model_action_verified"));
             assert_eq!(calls.read_all().unwrap()[0].verification_status, "passed");
         } else {
-            assert!(result.is_err());
+            let error = result.unwrap_err();
             let retained = if scenario == Scenario::PartialExpected {
+                let history = EventLog::read_existing(root.join("events.jsonl")).unwrap();
+                assert_expected_rejection(&error, &history);
                 SOURCE
             } else {
+                assert!(!error.to_string().contains("audit_seq="));
                 CHANGED
             };
             assert_eq!(fs::read(&target).unwrap(), retained.as_bytes());
@@ -1703,12 +1730,7 @@ mod markdown_source {
         else {
             panic!("expected both the model and close errors: {error:?}");
         };
-        assert!(matches!(
-            *original_error,
-            ProviderRunError::Controller(LoopControllerError::ModelAdapter(
-                ModelAdapterError::ProviderTextUnmappable
-            ))
-        ));
+        assert_expected_rejection(&original_error, &events);
         assert!(matches!(
             (kind, *close_error),
             (CommandKind::Pause, LoopControllerError::Paused)
@@ -1720,7 +1742,6 @@ mod markdown_source {
         let failures = calls.read_failures().unwrap();
         assert_eq!(failures.len(), 1);
         let count = |kind: &str| events.iter().filter(|e| e.event_type == kind).count();
-        assert_eq!(count("model_call_failed"), 1);
         assert_eq!(count("loop_failed") + count("task_run_failed"), 0);
         let state = StateStore::rebuild(&events).unwrap();
         let task = state.task_run("task").unwrap();

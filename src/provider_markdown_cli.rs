@@ -1,5 +1,7 @@
 //! Bounded Markdown CLI: offline preparation or one explicitly authorized run.
 
+mod refusal;
+
 use crate::CliCredentialResolver;
 use std::{
     error::Error,
@@ -45,6 +47,13 @@ fn execution_failure(error: &ProviderRunError, projection_failed: bool) -> Strin
         Some(LoopControllerError::InterruptAuditIncomplete) => " interrupt=audit_incomplete",
         _ => "",
     };
+    if let ProviderRunError::Controller(controller) = original {
+        if let Some((cause, secondary)) = refusal::compound_failure(controller) {
+            return format!(
+                "{EXECUTION_FAILED}; cause={cause} secondary={secondary} close_failed={close_failed} projection_failed={projection_failed}{detail}"
+            );
+        }
+    }
     if !close_failed
         && !projection_failed
         && !matches!(
@@ -64,6 +73,10 @@ fn execution_failure(error: &ProviderRunError, projection_failed: bool) -> Strin
         ProviderRunError::Controller(LoopControllerError::WorkspaceToolExecution(_)) => {
             "workspace_action"
         }
+        ProviderRunError::Controller(LoopControllerError::MarkdownActionRejected { .. }) => {
+            "markdown_action_rejected"
+        }
+        ProviderRunError::Controller(LoopControllerError::PolicyDenied { .. }) => "policy_denied",
         ProviderRunError::Controller(LoopControllerError::StopConditionAuditFailed { .. }) => {
             "stop_audit"
         }
@@ -352,6 +365,7 @@ fn run_with(
 ) -> Result<String, Box<dyn Error>> {
     const SCOPE_FAILED: &str = "provider-markdown scope or runtime check failed";
     let args = parse(args, true)?;
+    let identity = refusal::Identity::new(&args);
     let config = RuntimeConfig::load(args.config_path)
         .map_err(|_| "invalid provider-markdown configuration")?;
     // Only the complete CLI parse grants this invocation's scope authorization.
@@ -420,20 +434,22 @@ fn run_with(
     };
     let result = execute(prepared, args.credentials, events, calls);
     // Project actual events even on execution failure. Never retry the mutation.
-    let projection = (|| -> Result<(), Box<dyn Error>> {
+    let projection = (|| -> Result<bool, Box<dyn Error>> {
         revalidate(&paths, &args.workspace, &events_path)?;
         let events = EventLog::open(&events_path)?.read_all()?;
         let state = StateStore::rebuild(&events)?;
         revalidate(&paths, &args.workspace, &events_path)?;
         state.persist(config.state_path())?;
-        Ok(())
+        Ok(matches!(&result, Err(ProviderRunError::Controller(error))
+            if identity.verify(error, &config, &events, &state) == Some(true)))
     })();
     let outcome = match (result, projection) {
+        (Err(error), Ok(true)) => return Err(error.into()),
         (Err(error), projection) => {
             return Err(execution_failure(&error, projection.is_err()).into())
         }
         (Ok(_), Err(_)) => return Err(PROJECTION_FAILED.into()),
-        (Ok(outcome), Ok(())) => outcome,
+        (Ok(outcome), Ok(_)) => outcome,
     };
     Ok(format!(
         "decision={:?} loop_status={:?} scope=markdown",

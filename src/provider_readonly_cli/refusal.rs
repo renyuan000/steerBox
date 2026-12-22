@@ -113,7 +113,7 @@ impl Identity {
 
         // A start alone does not prove that a provider returned a response.
         let calls = ModelCallStore::open(config.model_calls_path()).ok()?;
-        let failures = calls.read_failures().ok()?;
+        let (successes, failures) = calls.read_sealed_history().ok()?;
         let mut matching = failures
             .iter()
             .filter(|f| f.task_run_id == self.task || f.model_call_id == call);
@@ -128,11 +128,7 @@ impl Identity {
             || record.failure_stage != "provider_response"
             || record.failure_class != "response_unmappable"
             || record.input_context_hash.is_none()
-            || calls
-                .read_all()
-                .ok()?
-                .iter()
-                .any(|r| r.model_call_id == call)
+            || successes.iter().any(|r| r.model_call_id == call)
         {
             return None;
         }

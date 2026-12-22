@@ -1002,14 +1002,132 @@ fn markdown_cli_rejects_outside_scope_wrong_verifier_and_nonterminal_actions() {
                 }
             }
             let sends = transport.sends.clone();
-            assert_eq!(
-                fixture.run(transport).unwrap_err().to_string(),
-                EXECUTION_FAILED
-            );
+            let message = fixture.run(transport).unwrap_err().to_string();
+            if violation <= 1 {
+                let log = EventLog::open(fixture.config.events_path()).unwrap();
+                let snapshot = steerbox::execution_query::ExecutionQuery::from_event_log(&log)
+                    .unwrap()
+                    .surface_snapshot("loop")
+                    .unwrap();
+                let mut failed = snapshot
+                    .events
+                    .iter()
+                    .filter(|e| e.event_type == "model_call_failed");
+                let seq = failed.next().unwrap().sequence_no.unwrap();
+                assert!(failed.next().is_none());
+                assert_eq!(
+                    message,
+                    format!("Markdown action rejected; audit_seq={seq}")
+                );
+                assert!(!fixture.config.tool_calls_path().exists());
+                assert!(!fixture.config.checkpoints_path().exists());
+            } else {
+                assert_eq!(message, EXECUTION_FAILED);
+            }
             assert_eq!(sends.get(), 1);
             assert_eq!(fixture.contents("README.md"), "before\n");
             assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
         }
+    }
+}
+
+#[test]
+fn markdown_rejection_reference_requires_exact_event_and_successful_projection() {
+    for case in [
+        "wrong_sequence",
+        "wrong_error",
+        "wrong_call",
+        "wrong_attempt",
+        "wrong_step",
+        "wrong_aggregate",
+        "wrong_start_step",
+        "missing_quality",
+        "missing_loop_failure",
+        "unsealed_receipt",
+        "missing_receipt",
+        "projection",
+    ] {
+        let fixture = Fixture::new(false);
+        let mut transport = SyntheticTransport::new(&fixture.workspace, "private draft");
+        transport.action["action"]["verification"]["parameters"]["path"] = json!("OTHER.md");
+        let sends = transport.sends.clone();
+        let error = run_with(fixture.args().into_iter(), |prepared, _, events, calls| {
+            let mut error = execute(prepared, events, calls, transport, false).unwrap_err();
+            let ProviderRunError::Controller(LoopControllerError::MarkdownActionRejected {
+                audit_seq,
+                cause,
+            }) = &mut error
+            else {
+                panic!("expected an audited refusal")
+            };
+            match case {
+                "wrong_sequence" => *audit_seq -= 1,
+                "wrong_error" => *cause = steerbox::model_adapter::ModelAdapterError::EmptyModelId,
+                "wrong_call"
+                | "wrong_attempt"
+                | "wrong_step"
+                | "wrong_aggregate"
+                | "wrong_start_step"
+                | "missing_quality"
+                | "missing_loop_failure" => {
+                    let path = fixture.config.events_path();
+                    let mut history = EventLog::read_existing(&path).unwrap();
+                    let entry = &mut history[*audit_seq as usize - 1];
+                    assert_eq!(entry.event_type, "model_call_failed");
+                    match case {
+                        "wrong_call" => entry.payload["model_call_id"] = json!("call-loop-step-2"),
+                        "wrong_attempt" => entry.attempt_id = Some("loop:attempt:retry:1".into()),
+                        "wrong_step" => entry.step_id = Some("step-2".into()),
+                        "wrong_aggregate" => entry.aggregate_id = "foreign-loop".into(),
+                        "missing_quality" | "missing_loop_failure" => {
+                            let kind = if case == "missing_quality" {
+                                "model_quality_assessed"
+                            } else {
+                                "loop_failed"
+                            };
+                            let event = history.iter_mut().find(|e| e.event_type == kind).unwrap();
+                            event.event_type = "unrelated_event".into();
+                        }
+                        _ => {
+                            let start = history
+                                .iter_mut()
+                                .find(|e| e.event_type == "model_call_started")
+                                .unwrap();
+                            start.step_id = Some("step-2".into());
+                        }
+                    }
+                    let mut bytes = Vec::new();
+                    for event in history {
+                        serde_json::to_writer(&mut bytes, &event).unwrap();
+                        bytes.push(b'\n');
+                    }
+                    fs::write(path, bytes).unwrap();
+                }
+                "unsealed_receipt" => {
+                    let paths =
+                        ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+                    let mut bytes = fs::read(&paths[1]).unwrap();
+                    assert_eq!(bytes.pop(), Some(b'\n'));
+                    fs::write(&paths[1], bytes).unwrap();
+                }
+                "missing_receipt" => {
+                    let paths =
+                        ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+                    fs::rename(&paths[1], paths[1].with_extension("saved")).unwrap();
+                }
+                _ => fs::create_dir(fixture.config.state_path()).unwrap(),
+            }
+            Err(error)
+        })
+        .unwrap_err();
+        let message = error.to_string();
+        if case == "projection" {
+            assert_eq!(message, format!("{EXECUTION_FAILED}; cause=markdown_action_rejected close_failed=false projection_failed=true"));
+        } else {
+            assert_eq!(message, EXECUTION_FAILED, "{case}");
+        }
+        assert_eq!(sends.get(), 1);
+        assert_eq!(fixture.contents("README.md"), "before\n");
     }
 }
 
@@ -1196,6 +1314,18 @@ fn markdown_cli_preserves_execution_classification_when_projection_also_fails() 
 
 #[test]
 fn markdown_cli_reports_cancel_and_compound_errors_without_inner_text() {
+    use steerbox::model_adapter::{DecisionOutputRejection, ModelAdapterError};
+    let rejection = LoopControllerError::ModelAdapter(ModelAdapterError::DecisionOutputRejected {
+        reason: DecisionOutputRejection::ActionRejected,
+    });
+    let error = ProviderRunError::Controller(LoopControllerError::StopConditionAuditFailed {
+        original_error: Box::new(rejection),
+        audit_error: Box::new(LoopControllerError::ProgressReport("private audit".into())),
+    });
+    assert_eq!(
+        execution_failure(&error, false),
+        format!("{EXECUTION_FAILED}; cause=markdown_action_rejected secondary=audit close_failed=false projection_failed=false")
+    );
     assert_eq!(
         execution_failure(&ProviderRunError::IncompleteMarkdownRun, false),
         format!("{EXECUTION_FAILED}; cause=incomplete_decision close_failed=false projection_failed=false")

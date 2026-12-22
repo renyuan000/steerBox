@@ -1628,6 +1628,82 @@ fn resolved_effect_upgrade_rejects_non_whitelisted_host_observations() {
     }
 }
 
+fn reserve_audit_id(directory: &TestDirectory, id: &str) {
+    let mut event = steerbox::domain::EventEnvelope::new(
+        "test",
+        id,
+        "test_id_reserved",
+        "seed",
+        "seed",
+        json!({}),
+    )
+    .unwrap();
+    event.loop_run_id = Some("loop-model-audit".into());
+    EventLog::open(directory.events())
+        .unwrap()
+        .append(event)
+        .unwrap();
+}
+
+#[test]
+fn refusal_audit_upgrade_close_preserves_only_security_block_and_close_error() {
+    use steerbox::adaptive_routing::QualityObservation;
+    use steerbox::event_log::EventLogError;
+
+    for security_boundary in [false, true] {
+        let directory = TestDirectory::new();
+        reserve_audit_id(&directory, "loop-model-audit:failed");
+        let transport = FakeTransport::valid();
+        let sends = transport.sends.clone();
+        let mut controller =
+            upgrade_controller(&directory, LoopBudget::new(4, 0, 4, 4, 0, 4, 4, 4))
+                .with_model_call_store(ModelCallStore::open(directory.model_calls()).unwrap());
+        let error = controller
+            .run_resolved_upgrade_model_step(
+                primary_upgrade_candidate(&effect_upgrade_config(true), transport),
+                "step-upgrade",
+                |_| QualityObservation {
+                    security_boundary,
+                    ..QualityObservation::default()
+                },
+                |_, _| panic!("blocked observation cannot upgrade"),
+            )
+            .unwrap_err();
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert_eq!(controller.status(), steerbox::domain::LoopStatus::Failed);
+        assert!(!error.to_string().contains("audit_seq"));
+        let events = EventLog::open(directory.events())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let stop = events.last().unwrap();
+        assert_eq!(stop.event_type, "model_adaptation_stopped");
+        let close = if security_boundary {
+            let LoopControllerError::StopConditionAuditFailed {
+                original_error,
+                audit_error,
+            } = error
+            else {
+                panic!("lost security block: {error:?}");
+            };
+            assert!(matches!(
+                *original_error,
+                LoopControllerError::UpgradeSecurityBlocked {
+                    audit_seq,
+                    cause: ModelAdapterError::ResolvedBindingMismatch { field: "upgrade_observation" },
+                } if Some(audit_seq) == stop.sequence_no
+            ));
+            *audit_error
+        } else {
+            error
+        };
+        assert!(matches!(
+            close,
+            LoopControllerError::EventLog(EventLogError::DuplicateId)
+        ));
+    }
+}
+
 #[test]
 fn resolved_effect_upgrade_audits_non_upgradeable_quality_without_another_call() {
     use steerbox::adaptive_routing::QualityObservation;
@@ -5435,6 +5511,128 @@ fn resolved_action_audit_write_failure_keeps_evidence_without_claiming_completio
     }));
 }
 
+#[test]
+fn resolved_markdown_rejection_preserves_each_audit_failure_without_reference() {
+    use steerbox::event_log::EventLogError;
+
+    let rejected = json!({
+        "decision": "continue_observation", "summary": "fixture edit",
+        "action": {
+            "schema_version": 1, "action_id": "action-1", "tool_id": "edit_markdown",
+            "parameters": {"shell": "fixture-response-body"},
+            "path_scope": {"root": "/workspace", "allowed_paths": ["README.md"]},
+            "verification": {"verifier_tool_id": "markdown_link_check", "parameters": {"path": "README.md"}}
+        }
+    })
+    .to_string();
+    let expected = ["model_call_failed", "model_quality_assessed", "step_failed"];
+    for (reserved, completed, edit, content) in [
+        (None, 3, true, rejected.as_str()),
+        (Some("step-1:model_failed"), 0, true, rejected.as_str()),
+        (Some("step-1:quality_assessed"), 1, true, rejected.as_str()),
+        (Some("step-1:failed"), 2, true, rejected.as_str()),
+        (Some("step-1:failed"), 2, false, rejected.as_str()),
+        (Some("step-1:failed"), 2, true, "not decision JSON"),
+    ] {
+        let directory = TestDirectory::new();
+        let mut log = EventLog::open(directory.events()).unwrap();
+        if let Some(id) = reserved {
+            let mut seed = steerbox::domain::EventEnvelope::new(
+                "test",
+                id,
+                "test_id_reserved",
+                "seed",
+                "seed",
+                json!({}),
+            )
+            .unwrap();
+            seed.loop_run_id = Some("loop-model-audit".into());
+            log.append(seed).unwrap();
+        }
+        let (pack, route) = resolved_fixture();
+        let store = ModelCallStore::open(directory.model_calls()).unwrap();
+        let mut controller = controller(&directory).with_model_call_store(store.clone());
+        let transport = FakeTransport::with_decision_content(content.into());
+        let sends = transport.sends.clone();
+        let adapter = ProviderModelAdapter::new(
+            OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+            None,
+        );
+        let request = token_budget_request(&pack, "step-1");
+        let error = if edit {
+            let registry = ToolRegistry::baseline().unwrap();
+            let gate = PolicyGate::new();
+            let runtime = WorkspaceEditActionRuntime::new(
+                &registry,
+                &gate,
+                &WorkspaceToolExecutor,
+                &ReadOnlyToolExecutor,
+                &directory.path,
+                false,
+            );
+            controller.run_resolved_model_step_with_workspace_edit(
+                &adapter, request, &pack, &route, &runtime, "step-1",
+            )
+        } else {
+            controller.run_resolved_model_step(&adapter, request, &pack, &route, "step-1")
+        }
+        .unwrap_err();
+        assert_eq!(sends.lock().unwrap().len(), 1);
+        assert_eq!(controller.budget().model_calls_used, 1);
+        assert!(store.read_all().unwrap().is_empty());
+        assert_eq!(store.read_failures().unwrap().len(), 1);
+        let events = log.read_all().unwrap();
+        let start = events
+            .iter()
+            .position(|e| e.event_type == "model_call_started")
+            .unwrap();
+        let tail = &events[start + 1..];
+        assert_eq!(
+            tail.iter()
+                .map(|e| e.event_type.as_str())
+                .collect::<Vec<_>>(),
+            &expected[..completed],
+            "{reserved:?}"
+        );
+        if reserved.is_none() {
+            let LoopControllerError::MarkdownActionRejected { audit_seq, cause } = error else {
+                panic!("missing rejection reference: {error:?}");
+            };
+            assert_eq!(Some(audit_seq), tail[0].sequence_no);
+            assert_eq!(
+                cause,
+                ModelAdapterError::DecisionOutputRejected {
+                    reason: DecisionOutputRejection::ActionRejected
+                }
+            );
+            continue;
+        }
+        assert!(!error.to_string().contains("audit_seq"));
+        let audit = if edit && content == rejected {
+            let LoopControllerError::StopConditionAuditFailed {
+                original_error,
+                audit_error,
+            } = error
+            else {
+                panic!("lost Markdown rejection at {reserved:?}: {error:?}");
+            };
+            assert!(matches!(
+                *original_error,
+                LoopControllerError::ModelAdapter(ModelAdapterError::DecisionOutputRejected {
+                    reason: DecisionOutputRejection::ActionRejected
+                })
+            ));
+            *audit_error
+        } else {
+            error
+        };
+        assert!(matches!(
+            audit,
+            LoopControllerError::EventLog(EventLogError::DuplicateId)
+        ));
+    }
+}
+
 fn resolved_workspace_edit(
     directory: &TestDirectory,
     max_tool_calls: u32,
@@ -5594,6 +5792,72 @@ fn resolved_workspace_missing_ledger_records_no_tool_attempt() {
         "# Before\n"
     );
     assert_workspace_audit(&directory, 0, "not_run");
+}
+
+#[test]
+fn refusal_audit_policy_denial_survives_receipt_quality_and_step_failures() {
+    use steerbox::event_log::EventLogError;
+    use steerbox::policy_gate::PolicyDecision;
+
+    for (permit, fault) in [
+        (true, "quality_assessed"),
+        (false, "quality_assessed"),
+        (false, "step_action_failed"),
+        (false, "receipt"),
+    ] {
+        let directory = TestDirectory::new();
+        if fault == "receipt" {
+            fs::create_dir(directory.model_calls()).unwrap();
+        } else {
+            reserve_audit_id(&directory, &format!("workspace-audit-step:{fault}"));
+        }
+        // Missing checkpoint is an ordinary action failure when policy allows the edit.
+        let (_, result) = resolved_workspace_edit(&directory, 2, false, true, permit, "# Before\n");
+        let error = result.unwrap_err();
+        assert!(!error.to_string().contains("audit_seq"));
+        assert_eq!(
+            fs::read(directory.path.join("README.md")).unwrap(),
+            b"# Before\n"
+        );
+        let events = EventLog::open(directory.events())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let policy = events
+            .iter()
+            .find(|e| e.event_type == "policy_decision")
+            .unwrap();
+        let audit = if permit {
+            assert_eq!(policy.payload["decision"], "allow");
+            error
+        } else {
+            assert_eq!(policy.payload["decision"], "block");
+            let LoopControllerError::StopConditionAuditFailed {
+                original_error,
+                audit_error,
+            } = error
+            else {
+                panic!("lost policy denial at {fault}: {error:?}");
+            };
+            assert!(matches!(
+                *original_error,
+                LoopControllerError::PolicyDenied {
+                    decision: PolicyDecision::Block,
+                    reason,
+                    audit_seq: Some(seq),
+                } if reason == "workspace edit was denied by policy" && Some(seq) == policy.sequence_no
+            ));
+            *audit_error
+        };
+        if fault == "receipt" {
+            assert!(matches!(audit, LoopControllerError::ModelCallStore(_)));
+        } else {
+            assert!(matches!(
+                audit,
+                LoopControllerError::EventLog(EventLogError::DuplicateId)
+            ));
+        }
+    }
 }
 
 #[test]

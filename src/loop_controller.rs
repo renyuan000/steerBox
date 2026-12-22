@@ -157,14 +157,29 @@ pub enum LoopControllerError {
     PlanExecution(#[from] PlanExecutionError),
     #[error("model adapter failed: {0}")]
     ModelAdapter(#[from] ModelAdapterError),
+    #[error("Markdown action rejected; audit_seq={audit_seq}")]
+    MarkdownActionRejected {
+        audit_seq: u64,
+        #[source]
+        cause: ModelAdapterError,
+    },
+    #[error("model upgrade blocked by security boundary; audit_seq={audit_seq}")]
+    UpgradeSecurityBlocked {
+        audit_seq: u64,
+        #[source]
+        cause: ModelAdapterError,
+    },
     #[error("model routing failed: {0}")]
     ModelRouter(#[from] ModelRouterError),
     #[error("no adapter registered for routed model: {0}")]
     ModelAdapterNotFound(String),
     #[error("routed observation deadline exhausted before candidate dispatch")]
     RouteDeadlineExceeded,
-    #[error("model route requires human approval: {route_decision_id}")]
-    ModelApprovalRequired { route_decision_id: String },
+    #[error("model route requires human approval{}", audit_suffix(*.audit_seq))]
+    ModelApprovalRequired {
+        route_decision_id: String,
+        audit_seq: Option<u64>,
+    },
     #[error("route decision serialization failed: {0}")]
     RouteDecisionSerialization(String),
     #[error("model audit contract rejected: {0}")]
@@ -181,10 +196,11 @@ pub enum LoopControllerError {
     StrategyApprovalRequired { strategy_event_id: String },
     #[error("strategy revision number overflow")]
     StrategyRevisionOverflow,
-    #[error("tool call denied by policy: {decision:?}: {reason}")]
+    #[error("tool call denied by policy: {decision:?}{}", audit_suffix(*.audit_seq))]
     PolicyDenied {
         decision: PolicyDecision,
         reason: String,
+        audit_seq: Option<u64>,
     },
     #[error("policy gate failed: {0}")]
     PolicyGate(#[from] PolicyGateError),
@@ -236,6 +252,10 @@ pub enum LoopControllerError {
     PromptResolution(#[from] PromptResolutionError),
 }
 
+fn audit_suffix(sequence: Option<u64>) -> String {
+    sequence.map_or_else(String::new, |seq| format!("; audit_seq={seq}"))
+}
+
 impl LoopControllerError {
     fn stop_audit_summary(&self) -> &'static str {
         match self {
@@ -257,6 +277,8 @@ impl LoopControllerError {
                 "model decision rejected"
             }
             Self::ModelCallStore(_) => "model call store failed",
+            Self::PolicyDenied { .. } => "policy denied",
+            Self::UpgradeSecurityBlocked { .. } => "upgrade security blocked",
             Self::TaskRun(AttemptLineageError::AttemptBudgetExhausted) => {
                 "attempt budget exhausted"
             }
@@ -1163,6 +1185,7 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::PolicyDenied {
                 decision: PolicyDecision::Block,
                 reason: "restore authorization scope does not match controller state".into(),
+                audit_seq: None,
             });
         }
         let request = PolicyRequest {
@@ -1180,11 +1203,12 @@ impl ReadOnlyLoopController {
             human_steering_mode: self.goal.human_steering_mode,
         };
         let policy = gate.evaluate(registry, &self.goal, &request);
-        gate.record_decision(&mut self.event_log, &request, &policy)?;
+        let policy_seq = gate.record_decision(&mut self.event_log, &request, &policy)?;
         if policy.decision != PolicyDecision::RequireHumanApproval {
             return Err(LoopControllerError::PolicyDenied {
                 decision: policy.decision,
                 reason: "snapshot restore requires its dedicated approval policy".into(),
+                audit_seq: (policy.decision != PolicyDecision::Allow).then_some(policy_seq),
             });
         }
         let ledger = self.side_effect_ledger.clone().ok_or_else(|| {
@@ -1950,7 +1974,11 @@ impl ReadOnlyLoopController {
             // State closure precedes the loop_failed append, so an audit or
             // progress failure cannot leave another invocation able to send.
             let close = self.close_failed_routed_run();
-            if matches!(error, LoopControllerError::StopConditionAuditFailed { .. }) {
+            if matches!(
+                error,
+                LoopControllerError::StopConditionAuditFailed { .. }
+                    | LoopControllerError::UpgradeSecurityBlocked { .. }
+            ) {
                 return Err(Self::with_stop_audit_error(error, close));
             }
             close?;
@@ -2893,6 +2921,7 @@ impl ReadOnlyLoopController {
         if route.approval_required {
             return Err(LoopControllerError::ModelApprovalRequired {
                 route_decision_id: route.route_decision_id.clone(),
+                audit_seq: None,
             });
         }
         // Only the actual second step charges step and model-call usage.
@@ -3138,6 +3167,7 @@ impl ReadOnlyLoopController {
         if route.approval_required {
             return Err(LoopControllerError::ModelApprovalRequired {
                 route_decision_id: route.route_decision_id.clone(),
+                audit_seq: None,
             });
         }
         self.prepare_step_action()?;
@@ -3469,7 +3499,23 @@ impl ReadOnlyLoopController {
                     let failed = Self::with_stop_audit_error(error.into(), Err(store_error.into()));
                     return Err(Self::with_stop_audit_error(failed, report));
                 }
-                self.append_model_event(
+                let markdown_rejected = can_edit
+                    && evidence.is_some()
+                    && matches!(
+                        error,
+                        ModelAdapterError::DecisionOutputRejected {
+                            reason: DecisionOutputRejection::ActionRejected
+                        }
+                    );
+                // An incomplete audit cannot supply a rejection reference, even after model_call_failed.
+                let audit_failure = |cause: ModelAdapterError, audit| {
+                    if markdown_rejected {
+                        Self::with_stop_audit_error(cause.into(), Err(audit))
+                    } else {
+                        audit
+                    }
+                };
+                let audit_seq = match self.append_model_event(
                     "model_call_failed",
                     &format!("{step_id}:model_failed"),
                     json!({
@@ -3477,8 +3523,11 @@ impl ReadOnlyLoopController {
                         "route_decision_id": route.route_decision_id,
                         "model_call_id": model_call_id,
                     }),
-                )?;
-                self.append_provider_quality_assessment(
+                ) {
+                    Ok(seq) => seq,
+                    Err(audit) => return Err(audit_failure(error, audit)),
+                };
+                if let Err(audit) = self.append_provider_quality_assessment(
                     &step_id,
                     Some(&route.route_decision_id),
                     QualityAssessment::from_observation(QualityObservation {
@@ -3519,8 +3568,10 @@ impl ReadOnlyLoopController {
                         no_progress_steps,
                         same_action_repetitions,
                     }),
-                )?;
-                append_step_event(
+                ) {
+                    return Err(audit_failure(error, audit));
+                }
+                if let Err(audit) = append_step_event(
                     &mut self.event_log,
                     &self.goal,
                     &self.loop_run,
@@ -3529,7 +3580,9 @@ impl ReadOnlyLoopController {
                     &format!("{step_id}:failed"),
                     json!({"summary": redact_audit_text(&error.to_string())}),
                     self.task_run.current_attempt_id.clone(),
-                )?;
+                ) {
+                    return Err(audit_failure(error, audit));
+                }
                 for (subject, id, summary) in [
                     (
                         ProgressSubject::Model,
@@ -3550,6 +3603,12 @@ impl ReadOnlyLoopController {
                             progress_error: Box::new(progress_error),
                         });
                     }
+                }
+                if markdown_rejected {
+                    return Err(LoopControllerError::MarkdownActionRejected {
+                        audit_seq,
+                        cause: error,
+                    });
                 }
                 return Err(LoopControllerError::ModelAdapter(error));
             }
@@ -3718,48 +3777,65 @@ impl ReadOnlyLoopController {
                 });
             }
         }
+        let audit_failure = |cause, audit| match cause {
+            Some(denial @ LoopControllerError::PolicyDenied { .. }) => {
+                Self::with_stop_audit_error(denial, Err(audit))
+            }
+            _ => audit,
+        };
         if let Err(error) = receipt {
-            self.append_model_event(
-                "model_call_failed",
-                &format!("{step_id}:audit_failed"),
-                json!({
-                    "error": redact_audit_text(&error.to_string()),
-                    "route_decision_id": route.route_decision_id,
-                    "model_call_id": model_call_id,
-                    "audit_failure": true,
-                }),
-            )?;
-            append_step_event(
-                &mut self.event_log,
-                &self.goal,
-                &self.loop_run,
-                &step,
-                "step_failed",
-                &format!("{step_id}:step_audit_failed"),
-                json!({"summary": redact_audit_text(&error.to_string()), "audit_failure": true}),
-                self.task_run.current_attempt_id.clone(),
-            )?;
-            self.report_progress(
-                ProgressSubject::Model,
-                model_progress_id.clone(),
-                ProgressStatus::Failed,
-                Some("model audit failed"),
-                None,
-            )?;
-            self.report_progress(
-                ProgressSubject::Step,
-                step.step_id.clone(),
-                ProgressStatus::Failed,
-                Some("step failed"),
-                None,
-            )?;
-            return Err(LoopControllerError::ModelCallStore(error));
+            let report = (|| {
+                self.append_model_event(
+                    "model_call_failed",
+                    &format!("{step_id}:audit_failed"),
+                    json!({
+                        "error": redact_audit_text(&error.to_string()),
+                        "route_decision_id": route.route_decision_id,
+                        "model_call_id": model_call_id,
+                        "audit_failure": true,
+                    }),
+                )?;
+                append_step_event(
+                    &mut self.event_log,
+                    &self.goal,
+                    &self.loop_run,
+                    &step,
+                    "step_failed",
+                    &format!("{step_id}:step_audit_failed"),
+                    json!({"summary": redact_audit_text(&error.to_string()), "audit_failure": true}),
+                    self.task_run.current_attempt_id.clone(),
+                )?;
+                self.report_progress(
+                    ProgressSubject::Model,
+                    model_progress_id.clone(),
+                    ProgressStatus::Failed,
+                    Some("model audit failed"),
+                    None,
+                )?;
+                self.report_progress(
+                    ProgressSubject::Step,
+                    step.step_id.clone(),
+                    ProgressStatus::Failed,
+                    Some("step failed"),
+                    None,
+                )
+            })();
+            let store_error = LoopControllerError::ModelCallStore(error);
+            if matches!(
+                action_failure,
+                Some(LoopControllerError::PolicyDenied { .. })
+            ) {
+                let denied = audit_failure(action_failure, store_error);
+                return Err(Self::with_stop_audit_error(denied, report));
+            }
+            report?;
+            return Err(store_error);
         }
         let draft_rejected = matches!(
             action_failure,
             Some(LoopControllerError::MarkdownDraftRejected { .. })
         );
-        self.append_provider_quality_assessment(
+        let quality_result = self.append_provider_quality_assessment(
             &step_id,
             Some(&route.route_decision_id),
             QualityAssessment::from_observation(QualityObservation {
@@ -3791,7 +3867,10 @@ impl ReadOnlyLoopController {
                 no_progress_steps,
                 same_action_repetitions,
             }),
-        )?;
+        );
+        if let Err(audit_error) = quality_result {
+            return Err(audit_failure(action_failure, audit_error));
+        }
         if let Some(error) = action_failure {
             let failure_payload = if let LoopControllerError::MarkdownDraftRejected {
                 sequence,
@@ -3817,7 +3896,7 @@ impl ReadOnlyLoopController {
                     "model_call_id": model_call_id,
                 })
             } else {
-                self.append_model_event(
+                let event_result = self.append_model_event(
                     "model_action_failed",
                     &format!("{step_id}:action_failed"),
                     json!({
@@ -3825,7 +3904,10 @@ impl ReadOnlyLoopController {
                         "error": action_audit_summary(&error),
                         "verification_status": record.verification_status,
                     }),
-                )?;
+                );
+                if let Err(audit_error) = event_result {
+                    return Err(audit_failure(Some(error), audit_error));
+                }
                 if let Some(sequence) = missing_links_failure_sequence {
                     self.append_model_event(
                         "model_call_verification_failed",
@@ -3848,7 +3930,7 @@ impl ReadOnlyLoopController {
             } else {
                 format!("{step_id}:step_action_failed")
             };
-            append_step_event(
+            if let Err(audit_error) = append_step_event(
                 &mut self.event_log,
                 &self.goal,
                 &self.loop_run,
@@ -3857,7 +3939,9 @@ impl ReadOnlyLoopController {
                 &step_failure_id,
                 failure_payload,
                 self.task_run.current_attempt_id.clone(),
-            )?;
+            ) {
+                return Err(audit_failure(Some(error), audit_error));
+            }
             let error = self.finish_failed_action(error);
             for (subject, id, summary) in [
                 (
@@ -4345,7 +4429,7 @@ impl ReadOnlyLoopController {
         // No approval resolver is wired yet. Record the request and fail closed
         // before allocating a step, consuming call budget, or invoking an adapter.
         if route_decision.approval_required {
-            self.append_model_event(
+            let audit_seq = self.append_model_event(
                 "human_intervention_required",
                 &format!("{}:approval_required", route_decision.route_decision_id),
                 json!({
@@ -4355,6 +4439,7 @@ impl ReadOnlyLoopController {
             )?;
             return Err(LoopControllerError::ModelApprovalRequired {
                 route_decision_id: route_decision.route_decision_id,
+                audit_seq: Some(audit_seq),
             });
         }
         let adapter = adapters
@@ -4671,9 +4756,15 @@ impl ReadOnlyLoopController {
             human_steering_mode: self.goal.human_steering_mode,
         };
         let result = gate.evaluate(registry, &self.goal, &request);
-        gate.record_decision(&mut self.event_log, &request, &result)?;
+        let policy_seq = gate.record_decision(&mut self.event_log, &request, &result)?;
         if result.decision != PolicyDecision::Allow {
-            if self.policy_approval_allows(&request, &result, false, "tool-call-registration")? {
+            if self.policy_approval_allows(
+                &request,
+                &result,
+                policy_seq,
+                false,
+                "tool-call-registration",
+            )? {
                 // A previously approved scoped request authorized this call.
             } else {
                 self.report_progress(
@@ -4686,6 +4777,7 @@ impl ReadOnlyLoopController {
                 return Err(LoopControllerError::PolicyDenied {
                     decision: result.decision,
                     reason: result.reason,
+                    audit_seq: Some(policy_seq),
                 });
             }
         }
@@ -4947,7 +5039,7 @@ impl ReadOnlyLoopController {
             ("allow", "within_goal_and_plan")
         };
         let blocked = decision == "block";
-        self.append_model_event(
+        let audit_seq = self.append_model_event(
             "goal_alignment_checked",
             &format!("{step_id}:goal_alignment"),
             json!({
@@ -4964,6 +5056,7 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::PolicyDenied {
                 decision: PolicyDecision::Block,
                 reason: reason.into(),
+                audit_seq: Some(audit_seq),
             });
         }
         Ok(())
@@ -5019,7 +5112,7 @@ impl ReadOnlyLoopController {
             human_steering_mode: self.goal.human_steering_mode,
         };
         let decision = gate.evaluate(registry, &self.goal, &request);
-        gate.record_decision(&mut self.event_log, &request, &decision)?;
+        let policy_seq = gate.record_decision(&mut self.event_log, &request, &decision)?;
         // Bind authority to the complete validated action, not model summary text.
         // Only the digest is persisted; the parameters never enter the approval log.
         let action_bytes = serde_json::to_vec(action).map_err(|_| {
@@ -5029,7 +5122,7 @@ impl ReadOnlyLoopController {
         let permitted = match decision.decision {
             PolicyDecision::Allow => true,
             PolicyDecision::RequireHumanApproval => {
-                self.policy_approval_allows(&request, &decision, approved, &capability)?
+                self.policy_approval_allows(&request, &decision, policy_seq, approved, &capability)?
             }
             PolicyDecision::RequireCheckpoint | PolicyDecision::Warn | PolicyDecision::Block => {
                 false
@@ -5043,6 +5136,7 @@ impl ReadOnlyLoopController {
             )?;
             return Err(LoopControllerError::PolicyDenied {
                 decision: decision.decision,
+                audit_seq: Some(policy_seq),
                 reason: if decision.decision == PolicyDecision::RequireHumanApproval {
                     "workspace edit approval was not provided".into()
                 } else {
@@ -5852,7 +5946,7 @@ impl ReadOnlyLoopController {
             || observation.output_truncated
             || observation.latency_budget_exceeded
         {
-            self.append_model_event(
+            let audit_seq = self.append_model_event(
                 "model_adaptation_stopped",
                 &format!("{step_id}:upgrade_observation_not_authorized"),
                 json!({
@@ -5864,11 +5958,13 @@ impl ReadOnlyLoopController {
                     "signal": assessment.signal,
                 }),
             )?;
-            return Err(LoopControllerError::ModelAdapter(
-                ModelAdapterError::ResolvedBindingMismatch {
-                    field: "upgrade_observation",
-                },
-            ));
+            let cause = ModelAdapterError::ResolvedBindingMismatch {
+                field: "upgrade_observation",
+            };
+            if observation.security_boundary {
+                return Err(LoopControllerError::UpgradeSecurityBlocked { audit_seq, cause });
+            }
+            return Err(LoopControllerError::ModelAdapter(cause));
         }
         Ok(assessment)
     }
@@ -6654,6 +6750,7 @@ impl ReadOnlyLoopController {
         &mut self,
         request: &PolicyRequest,
         result: &crate::policy_gate::PolicyResult,
+        policy_seq: u64,
         explicitly_approved: bool,
         capability: &str,
     ) -> Result<bool, LoopControllerError> {
@@ -6704,6 +6801,7 @@ impl ReadOnlyLoopController {
             PolicyApproval::Denied => Err(LoopControllerError::PolicyDenied {
                 decision: PolicyDecision::RequireHumanApproval,
                 reason: "approval is rejected, expired, or already consumed".into(),
+                audit_seq: Some(policy_seq),
             }),
             PolicyApproval::Pending => Err(LoopControllerError::ApprovalRequired { request_id }),
         }

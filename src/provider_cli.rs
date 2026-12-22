@@ -272,6 +272,13 @@ impl ExecutionAndProjectionFailed {
             }
             LoopControllerError::Paused => return f.write_str(": Paused"),
             LoopControllerError::Terminal => return f.write_str(": Terminal"),
+            LoopControllerError::MarkdownActionRejected { .. } => {
+                return f.write_str(": MarkdownActionRejected")
+            }
+            LoopControllerError::UpgradeSecurityBlocked { .. } => {
+                return f.write_str(": UpgradeSecurityBlocked")
+            }
+            LoopControllerError::PolicyDenied { .. } => return f.write_str(": PolicyDenied"),
             LoopControllerError::EventLog(_) => return f.write_str(": EventLog"),
             LoopControllerError::BudgetExhausted(kind) => {
                 return write!(f, ": BudgetExhausted: {kind:?}")
@@ -1728,6 +1735,28 @@ mod tests {
         use LoopControllerError as Controller;
         let private = || Box::new(Controller::ProgressReport("private-diagnostic".into()));
         for (original, category) in [
+            (
+                ProviderRunError::Controller(Controller::MarkdownActionRejected {
+                    audit_seq: 123,
+                    cause: ModelAdapterError::EmptyModelId,
+                }),
+                "MarkdownActionRejected",
+            ),
+            (
+                ProviderRunError::Controller(Controller::UpgradeSecurityBlocked {
+                    audit_seq: 456,
+                    cause: ModelAdapterError::EmptyModelId,
+                }),
+                "UpgradeSecurityBlocked",
+            ),
+            (
+                ProviderRunError::Controller(Controller::PolicyDenied {
+                    audit_seq: Some(789),
+                    decision: steerbox::policy_gate::PolicyDecision::Block,
+                    reason: "private-reason-marker".into(),
+                }),
+                "PolicyDenied",
+            ),
             (
                 ProviderRunError::Controller(Controller::RouteDeadlineExceeded),
                 "RouteDeadlineExceeded",

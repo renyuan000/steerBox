@@ -977,6 +977,10 @@ mod tests {
 
         let [_, failures, _, _] =
             ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+        let mut tail = fs::read(&failures).unwrap();
+        assert_eq!(tail.pop(), Some(b'\n'));
+        fs::write(&failures, tail).unwrap();
+        check(&history, "unsealed failure ledger", false);
         fs::remove_file(failures).unwrap();
         check(&history, "missing failure ledger", false);
     }

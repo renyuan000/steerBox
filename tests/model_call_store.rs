@@ -320,6 +320,56 @@ fn missing_model_call_log_reads_as_empty() {
 }
 
 #[test]
+fn sealed_history_rejects_either_unterminated_ledger_but_diagnostics_still_read_it() {
+    for unsealed in [0, 1] {
+        let directory = TestDirectory::new();
+        let store = ModelCallStore::open(directory.file()).unwrap();
+        let [success_path, failure_path, _, _] = store.storage_paths();
+        let success = record("call-success");
+        let failure = failure_record("call-failure");
+        let mut rows = [
+            format!("\n{}\n", serde_json::to_string(&success).unwrap()),
+            format!("\n\n{}\n", serde_json::to_string(&failure).unwrap()),
+        ];
+        assert_eq!(rows[unsealed].pop(), Some('\n'));
+        fs::write(&success_path, &rows[0]).unwrap();
+        fs::write(&failure_path, &rows[1]).unwrap();
+
+        assert_eq!(store.read_all().unwrap(), vec![success]);
+        assert_eq!(store.read_failures().unwrap(), vec![failure]);
+        assert!(matches!(
+            store.read_sealed_history(),
+            Err(ModelCallStoreError::UnterminatedRecord { line }) if line == unsealed + 2
+        ));
+        assert_eq!(fs::read_to_string(success_path).unwrap(), rows[0]);
+        assert_eq!(fs::read_to_string(failure_path).unwrap(), rows[1]);
+    }
+}
+
+#[test]
+fn sealed_history_preserves_missing_empty_and_complete_ledgers() {
+    let directory = TestDirectory::new();
+    let store = ModelCallStore::open(directory.file()).unwrap();
+    let [success_path, failure_path, _, _] = store.storage_paths();
+    assert_eq!(store.read_sealed_history().unwrap(), (vec![], vec![]));
+    assert!(!success_path.exists());
+    assert!(!failure_path.exists());
+
+    let failure = failure_record("call-failure");
+    store.append_failure(&failure).unwrap();
+    let failure_only = (vec![], vec![failure]);
+    assert_eq!(store.read_sealed_history().unwrap(), failure_only);
+    assert!(!success_path.exists());
+    fs::write(&success_path, b"").unwrap();
+    assert_eq!(store.read_sealed_history().unwrap(), failure_only);
+
+    let success = record("call-success");
+    store.append(&success).unwrap();
+    let both = (vec![success], failure_only.1);
+    assert_eq!(store.read_sealed_history().unwrap(), both);
+}
+
+#[test]
 fn malformed_json_reports_the_one_based_line_number() {
     let directory = TestDirectory::new();
     let file = directory.file();

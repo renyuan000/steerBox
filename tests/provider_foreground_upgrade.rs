@@ -563,9 +563,29 @@ fn security_or_missing_host_evidence_does_not_upgrade() {
             evaluations += 1;
             observation
         });
-        assert!(result.is_err());
+        let error = result.unwrap_err();
         assert_eq!(evaluations, 1);
         harness.assert_host_rejection(1, status, signal, reason);
+        if observation.security_boundary {
+            let snapshot =
+                steerbox::execution_query::ExecutionQuery::from_event_log(&harness.events())
+                    .unwrap()
+                    .surface_snapshot("loop-upgrade")
+                    .unwrap();
+            let seq = snapshot
+                .events
+                .iter()
+                .find(|e| e.event_type == "model_adaptation_stopped")
+                .unwrap()
+                .sequence_no
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!("model upgrade blocked by security boundary; audit_seq={seq}")
+            );
+        } else {
+            assert!(!error.to_string().contains("audit_seq="));
+        }
     }
 }
 

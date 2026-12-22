@@ -1350,6 +1350,63 @@ fn restore_preflight_failure_keeps_metadata_and_file_body_out_of_events() {
 }
 
 #[test]
+fn refusal_audit_snapshot_restore_cannot_cite_an_allow_decision() {
+    use steerbox::loop_controller::{LoopControllerError, RestoreApprovalContext};
+    use steerbox::policy_gate::PolicyDecision;
+
+    let fixture = Fixture::new();
+    let mut controller = fixture.controller();
+    fixture
+        .run_edit(&mut controller, &fixture.action("after\n"), "edit")
+        .unwrap();
+    let snapshot_id = fixture.snapshot_ids().pop().unwrap();
+    let expected_after_hash = sha256(b"after\n");
+    let mut profile = ToolRegistry::baseline()
+        .unwrap()
+        .get("restore_workspace_snapshot")
+        .unwrap()
+        .clone();
+    profile.side_effect_class = steerbox::tool_registry::SideEffectClass::None;
+    profile.risk_level = steerbox::domain::RiskLevel::Low;
+    let mut registry = ToolRegistry::new();
+    registry.register(profile).unwrap();
+    let error = controller
+        .restore_workspace_snapshot_with_authorization(
+            &registry,
+            &PolicyGate::new(),
+            RestoreApprovalContext {
+                approval_request_id: "restore-approval".into(),
+                project_id: fixture.goal.project_id.clone(),
+                goal_id: fixture.goal.goal_id.clone(),
+                task_run_id: "task-controller-snapshot".into(),
+                loop_run_id: "loop-controller-snapshot".into(),
+                step_id: "edit".into(),
+                snapshot_id,
+                expected_after_hash,
+            },
+        )
+        .unwrap_err();
+    let events = fixture.events();
+    let policy = events.last().unwrap();
+    assert_eq!(policy.event_type, "policy_decision");
+    assert_eq!(policy.payload["tool_id"], "restore_workspace_snapshot");
+    assert_eq!(policy.payload["decision"], "allow");
+    assert_eq!(
+        fs::read(fixture.workspace.join("README.md")).unwrap(),
+        b"after\n"
+    );
+    assert!(!error.to_string().contains("audit_seq"), "{error}");
+    assert!(matches!(
+        error,
+        LoopControllerError::PolicyDenied {
+            decision: PolicyDecision::Allow,
+            audit_seq: None,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn authorized_snapshot_restore_uses_policy_approval_and_side_effect_ledger() {
     let fixture = Fixture::new();
     let mut controller = fixture.controller();

@@ -1562,6 +1562,7 @@ fn workspace_alignment_blocks_scope_and_plan_drift_before_approval() {
         controller
             .advance_plan_execution(PlanExecutionStage::Executing)
             .unwrap();
+        let mut denied = Vec::new();
         for _ in 0..2 {
             let result = controller.execute_workspace_edit_action(
                 &ToolRegistry::baseline().unwrap(),
@@ -1573,13 +1574,15 @@ fn workspace_alignment_blocks_scope_and_plan_drift_before_approval() {
                 "edit",
                 true,
             );
-            assert!(matches!(
-                result,
-                Err(LoopControllerError::PolicyDenied {
-                    decision: PolicyDecision::Block,
-                    ..
-                })
-            ));
+            let Err(LoopControllerError::PolicyDenied {
+                decision: PolicyDecision::Block,
+                audit_seq: Some(sequence),
+                ..
+            }) = result
+            else {
+                panic!("missing alignment denial")
+            };
+            denied.push(sequence);
         }
         assert_eq!(controller.budget().tool_calls_used, 0);
         assert_eq!(
@@ -1602,7 +1605,8 @@ fn workspace_alignment_blocks_scope_and_plan_drift_before_approval() {
             StateStore::rebuild(&events).unwrap(),
             StateStore::rebuild(&events[..events.len() - 2]).unwrap()
         );
-        for check in checks {
+        for (check, sequence) in checks.into_iter().zip(denied) {
+            assert_eq!(check.sequence_no, Some(sequence));
             assert_eq!(check.step_id.as_deref(), Some("edit"));
             assert_eq!(check.task_run_id.as_deref(), Some("run"));
             assert_eq!(check.payload["decision"], "block");

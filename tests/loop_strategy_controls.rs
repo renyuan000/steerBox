@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use steerbox::domain::{BudgetKind, GoalContract, LoopBudget, LoopStatus, RiskLevel};
 use steerbox::event_log::EventLog;
+use steerbox::execution_query::ExecutionQuery;
 use steerbox::loop_controller::{LoopControllerError, LoopStopCondition, ReadOnlyLoopController};
 use steerbox::model_adapter::{
     ModelAdapter, ModelAdapterError, ModelDecision, ModelRequest, ModelResponse,
 };
-use steerbox::policy_gate::{PolicyDecision, PolicyGate};
+use steerbox::policy_gate::{PolicyDecision, PolicyGate, PolicyGateError};
+use steerbox::stream_reporter::{ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject};
 use steerbox::task_features::{BlastRadius, ProfessionalDomain, TaskFeatures};
 use steerbox::tool_executor::{ReadOnlyToolExecutor, ToolCallInput};
 use steerbox::tool_registry::ToolRegistry;
@@ -224,22 +226,128 @@ fn selected_strategy_does_not_override_goal_or_registry_policy_denials() {
             _ => unreachable!(),
         };
         let mut controller = start(&directory, contract, budget());
-        let error = controller
-            .request_tool_call(&registry, &PolicyGate::new(), tool_id, "policy-step")
-            .unwrap_err();
-        assert!(
-            matches!(error, LoopControllerError::PolicyDenied { decision: PolicyDecision::Block, reason } if reason == expected_reason)
-        );
+        // The same step can be denied again; each error must point to its own append.
+        let mut sequences = Vec::new();
+        for _ in 0..2 {
+            let error = controller
+                .request_tool_call(&registry, &PolicyGate::new(), tool_id, "policy-step")
+                .unwrap_err();
+            let LoopControllerError::PolicyDenied {
+                decision: PolicyDecision::Block,
+                reason,
+                audit_seq: Some(seq),
+            } = &error
+            else {
+                panic!("expected an audited policy block, got {error:?}");
+            };
+            assert_eq!(reason, expected_reason);
+            assert_eq!(
+                error.to_string(),
+                format!("tool call denied by policy: Block; audit_seq={seq}")
+            );
+            sequences.push(*seq);
+        }
+        assert!(sequences[0] < sequences[1]);
+        assert_eq!(controller.budget().tool_calls_used, 0);
         let events = directory.log().read_all().unwrap();
-        assert!(events
+        let snapshot = ExecutionQuery::from_events(&events)
+            .unwrap()
+            .surface_snapshot("loop")
+            .unwrap();
+        let decisions = events
             .iter()
-            .any(|event| event.event_type == "policy_decision"
-                && event.payload["decision"] == "block"));
+            .filter(|event| event.event_type == "policy_decision")
+            .collect::<Vec<_>>();
+        assert_eq!(decisions.len(), sequences.len());
+        for (decision, seq) in decisions.into_iter().zip(sequences) {
+            assert_eq!(decision.sequence_no, Some(seq));
+            assert_eq!(decision.step_id.as_deref(), Some("policy-step"));
+            assert_eq!(decision.payload["tool_id"], tool_id);
+            assert_eq!(decision.payload["decision"], "block");
+            assert_eq!(decision.payload["reason"], expected_reason);
+            let mut hits = snapshot
+                .events
+                .iter()
+                .filter(|event| event.sequence_no == Some(seq));
+            let hit = hits.next().expect("audit_seq resolves in the loop history");
+            assert_eq!(hit.event_type, "policy_decision");
+            assert_eq!(hit.event_id, decision.event_id);
+            assert!(hits.next().is_none(), "audit_seq must be unambiguous");
+        }
         assert!(!events.iter().any(|event| matches!(
             event.event_type.as_str(),
             "tool_call_requested" | "tool_call_completed"
         )));
     }
+}
+
+#[test]
+fn tool_policy_audit_failure_does_not_reuse_a_previous_denial() {
+    let directory = TestDirectory::new();
+    let registry = ToolRegistry::baseline().unwrap();
+    let mut contract = goal();
+    contract.forbidden_tools.push("git_status".into());
+    let mut controller = start(&directory, contract, budget());
+    let deny = |controller: &mut ReadOnlyLoopController| {
+        controller
+            .request_tool_call(&registry, &PolicyGate::new(), "git_status", "same-step")
+            .unwrap_err()
+    };
+    assert!(matches!(
+        deny(&mut controller),
+        LoopControllerError::PolicyDenied {
+            decision: PolicyDecision::Block,
+            audit_seq: Some(_),
+            ..
+        }
+    ));
+    let path = directory.0.join("events.jsonl");
+    let saved = path.with_extension("saved");
+    let prefix = fs::read(&path).unwrap();
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+
+    let error = deny(&mut controller);
+    assert!(matches!(
+        error,
+        LoopControllerError::PolicyGate(PolicyGateError::EventLog(_))
+    ));
+    assert!(!error.to_string().contains("audit_seq="));
+    assert_eq!(fs::read(saved).unwrap(), prefix);
+    assert_eq!(controller.budget().tool_calls_used, 0);
+}
+
+#[test]
+fn tool_policy_progress_failure_still_takes_precedence_after_append() {
+    struct FailProgress;
+    impl ProgressSink for FailProgress {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            assert_eq!(event.subject, ProgressSubject::Tool);
+            assert_eq!(event.status, ProgressStatus::Failed);
+            assert_eq!(event.summary.as_deref(), Some("tool call denied by policy"));
+            Err(std::io::Error::other("fixture progress failure"))
+        }
+    }
+
+    let directory = TestDirectory::new();
+    let mut controller = start(&directory, goal(), budget()).with_progress_sink(FailProgress);
+    let error = controller
+        .request_tool_call(
+            &ToolRegistry::baseline().unwrap(),
+            &PolicyGate::new(),
+            "fixture-unknown-tool",
+            "policy-step",
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        LoopControllerError::ProgressReport(message) if message == "fixture progress failure"
+    ));
+    let events = directory.log().read_all().unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.event_type, "policy_decision");
+    assert_eq!(last.payload["decision"], "block");
+    assert_eq!(controller.budget().tool_calls_used, 0);
 }
 
 #[test]

@@ -1198,6 +1198,69 @@ fn real_http_markdown_source_only_in_authorized_user_context() {
 }
 
 #[test]
+fn real_http_partial_expected_is_audited_without_edit_or_draft_retry() {
+    use steerbox::execution_query::ExecutionQuery;
+
+    const SOURCE: &str = "# original\r\nprivate-fragment-381\r\n";
+    for protocol in PROTOCOLS {
+        let mut fixture = prepare_fixture(protocol);
+        fixture.config.reported_token_limit = Some(10);
+        fs::write(fixture.workspace.join("README.md"), SOURCE).unwrap();
+        let mut decision = SyntheticTransport::new(&fixture.workspace, "after\n").action;
+        // A valid, unique substring is not the authorized full source.
+        decision["action"]["parameters"]["expected"] = json!("private-fragment-381");
+        let server = LocalServer::new(wire_response(protocol, decision, false), false);
+        configure_http(&mut fixture, &server.endpoint);
+        let mut args = http_args(&fixture);
+        args.extend([
+            "--authorize-source-sha256".into(),
+            source_sha256(SOURCE.as_bytes()),
+            "--authorize-draft-correction".into(),
+            "once".into(),
+        ]);
+        let error = run_http_args(args, protocol).unwrap_err();
+        assert_request(&server.finish(), protocol);
+        assert_state(&fixture, LoopStatus::Failed, false);
+        let log = EventLog::open(fixture.config.events_path()).unwrap();
+        let snapshot = ExecutionQuery::from_event_log(&log)
+            .unwrap()
+            .surface_snapshot("loop")
+            .unwrap();
+        let mut failures = snapshot
+            .events
+            .iter()
+            .filter(|e| e.event_type == "model_call_failed");
+        let seq = failures.next().unwrap().sequence_no.unwrap();
+        assert!(failures.next().is_none());
+        assert_eq!(
+            error.to_string(),
+            format!("Markdown action rejected; audit_seq={seq}"),
+            "{protocol}"
+        );
+        let calls = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+        assert!(calls.read_all().unwrap().is_empty());
+        let failures = calls.read_failures().unwrap();
+        assert_eq!(failures.len(), 1);
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.budget.model_calls_used, 1);
+        assert_eq!(task.budget.tool_calls_used, 0);
+        let tokens = task.reported_token_budget().unwrap();
+        assert_eq!(tokens.records().len(), 1);
+        assert_eq!(
+            tokens.records()[0].model_call_id(),
+            failures[0].model_call_id
+        );
+        assert_eq!(tokens.known_total_tokens(), 5);
+        assert!(!fixture.config.tool_calls_path().exists());
+        assert!(!fixture.config.checkpoints_path().exists());
+        assert!(!fixture.config.side_effects_path().exists());
+        assert_eq!(fixture.contents("README.md"), SOURCE);
+        assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+    }
+}
+
+#[test]
 fn real_http_authorized_source_then_tool_free_feedback_on_same_wire_model() {
     use sha2::{Digest, Sha256};
     use steerbox::execution_query::{
