@@ -3,7 +3,9 @@ use super::*;
 use crate::{domain::EventEnvelope, state_store::StateStore};
 
 mod recording;
+mod reservation;
 pub use recording::{begin_reproduction, record_failure};
+pub use reservation::reserve_repair;
 
 fn root_id(build: &BuildIntent) -> Option<String> {
     Some(format!("p13-{}", build.sha256.strip_prefix("sha256:")?))
@@ -309,5 +311,87 @@ mod tests {
             assert!(check(&changed).is_none());
         }
         assert_eq!(fs::read(path).unwrap(), bytes);
+        check_repair_reservation(&build, &events);
+    }
+
+    fn check_repair_reservation(build: &BuildIntent, history: &[EventEnvelope]) {
+        use crate::model_economics::{reservation::CallReservation, ModelIdentity};
+        let quote = CallReservation {
+            identity: ModelIdentity {
+                provider_id: "relay".into(),
+                endpoint_id: "foreground:fixture".into(),
+                model_id: "fixture".into(),
+            },
+            price_revision: "quote-1".into(),
+            max_input_tokens: 400,
+            max_output_tokens: 100,
+            input_nusd_per_token: 2,
+            output_nusd_per_token: 4,
+            cache_read_nusd_per_token: 1,
+            cache_write_nusd_per_token: 3,
+            max_cost_nusd: 1600,
+        };
+        let prepare = |events: &[EventEnvelope], limit, quote: &CallReservation| {
+            reservation::prepare(build, events, "second", 5, limit, quote)
+        };
+        let (event, claim) = prepare(history, 500, &quote).unwrap();
+        assert_eq!(claim.reserved_nusd, 1600);
+        assert!(prepare(history, 501, &quote).is_none());
+        let mut over = quote.clone();
+        over.max_cost_nusd -= 1;
+        assert!(prepare(history, 500, &over).is_none());
+        over.max_cost_nusd = 2000;
+        over.max_input_tokens += 1;
+        assert!(prepare(history, 500, &over).is_none());
+        let mut rows = history.to_vec();
+        rows.push(event.clone());
+        let root = root_id(build).unwrap();
+        let rebuilt = StateStore::rebuild(&rows).unwrap();
+        let run = rebuilt.task_run(&root).unwrap();
+        assert_eq!(run.repair_claim(), Some(&claim));
+        assert_eq!(run.budget.attempts_used, 2);
+        assert_eq!(run.budget.model_calls_used, 0);
+        assert_eq!(run.attempts[1].parent_attempt_id, history[4].attempt_id);
+        assert!(prepare(&rows, 500, &quote).is_none());
+        let changes: &[fn(&mut [EventEnvelope])] = &[
+            |r| r[4].sequence_no = None,
+            |r| r[5].occurred_at = r[0].occurred_at.clone(),
+            |r| r[5].payload["repair_claim"]["failure_sequence"] = json!(4),
+            |r| r[5].payload["repair_claim"]["reserved_nusd"] = json!(1),
+            |r| r[5].payload["repair_claim"]["model_call_id"] = json!("other"),
+            |r| r[5].payload["repair_claim"]["verification_key"] = json!("other"),
+            |r| r[5].payload["repair_claim"]["reservation"]["price_revision"] = json!("v2"),
+            |r| r[5].payload["route_decision_id"] = json!("other"),
+            |r| r[5].payload["repair_claim"] = Value::Null,
+            |r| {
+                r[5].payload.as_object_mut().unwrap().remove("repair_claim");
+            },
+            |r| r[5].loop_run_id = Some("loop".into()),
+            |r| r[0].payload["reported_token_limit"] = json!(501),
+            |r| {
+                r[5].event_id = "retry".into();
+                r[5].payload["resolved_prompt_pack_id"] = json!("ordinary");
+                r[5].payload.as_object_mut().unwrap().remove("repair_claim");
+            },
+            |r| {
+                r[3].payload["evidence_refs"].as_array_mut().unwrap().pop();
+            },
+        ];
+        let mut accepted = Vec::new();
+        for (index, change) in changes.iter().enumerate() {
+            let mut invalid = rows.clone();
+            change(&mut invalid);
+            if StateStore::rebuild(&invalid).is_ok() {
+                accepted.push(index);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted changes: {accepted:?}");
+        let mut heartbeat = event;
+        heartbeat.sequence_no = Some(7);
+        heartbeat.event_id = "next".into();
+        heartbeat.event_type = "task_run_heartbeat".into();
+        heartbeat.payload = json!({});
+        rows.push(heartbeat);
+        assert!(StateStore::rebuild(&rows).is_err());
     }
 }

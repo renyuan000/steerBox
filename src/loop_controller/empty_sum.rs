@@ -24,7 +24,8 @@ use std::{collections::BTreeMap, path::Path};
 #[cfg(target_os = "linux")]
 pub use testing::{
     baseline_inspect, baseline_test_stage, begin_reproduction, inspect, inspect_pair,
-    record_failure, reproduce_inspect, reproduce_test_stage, test_stage, TestAction,
+    record_failure, reproduce_inspect, reproduce_test_stage, reserve_repair, test_stage,
+    TestAction,
 };
 
 const TARGET: &str = "src/totals.rs";

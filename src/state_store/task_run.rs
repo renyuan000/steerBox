@@ -1,4 +1,5 @@
 use super::{check_identity, invalid_field, StateStoreError};
+use crate::domain::repair_claim::RepairClaim;
 use crate::domain::{
     AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, TaskRun, TaskRunStatus,
 };
@@ -63,6 +64,7 @@ struct AttemptStarted {
     parent_attempt_id: Option<String>,
     route_decision_id: Option<String>,
     resolved_prompt_pack_id: Option<String>,
+    repair_claim: Option<RepairClaim>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +80,8 @@ struct AttemptFinished {
 pub(super) struct Replay<'a> {
     origins: BTreeMap<&'a str, &'a EventEnvelope>,
     loop_bindings: BTreeMap<&'a str, &'a EventEnvelope>,
+    repair_history: BTreeMap<&'a str, Vec<&'a EventEnvelope>>,
+    claimed_runs: BTreeMap<&'a str, &'a EventEnvelope>,
     // Run -> pending call -> owning attempt. Settled IDs are guarded by check_send.
     pending_calls: BTreeMap<&'a str, BTreeMap<&'a str, &'a str>>,
     // A tool step is charged once for the lifetime of its task run.
@@ -122,6 +126,13 @@ impl<'a> Replay<'a> {
             }
         }
         for actual in loops.values() {
+            if let Some(event) = self.claimed_runs.get(actual.task_run_id.as_str()) {
+                return Err(invalid_field(
+                    event,
+                    "repair_claim",
+                    "unexpected loop binding",
+                ));
+            }
             if let Some(event) = self.loop_bindings.get(actual.task_run_id.as_str()) {
                 let id = event.loop_run_id.as_deref().expect("explicit binding");
                 check_identity(event, "loop_run_id", &actual.loop_run_id, id)?;
@@ -152,14 +163,15 @@ impl<'a> Replay<'a> {
             }
             self.last_sequence = Some(sequence);
         }
-        if !chrono::DateTime::parse_from_rfc3339(&event.occurred_at)
-            .is_ok_and(|time| time.offset().local_minus_utc() == 0)
-        {
+        let Some(occurred) = utc(&event.occurred_at) else {
             return Err(invalid("expected UTC occurred_at"));
-        }
+        };
         let task = required_id(event, "task_id", event.task_id.as_deref())?;
         let id = required_id(event, "task_run_id", event.task_run_id.as_deref())?;
         check_identity(event, "aggregate_id", id, &event.aggregate_id)?;
+        if RepairClaim::is_root(id) {
+            self.repair_history.entry(id).or_default().push(event);
+        }
         // Older v1 events may omit the loop; explicit bindings must agree.
         if let Some(binding) = event.loop_run_id.as_deref() {
             let first = self.loop_bindings.entry(id).or_insert(event);
@@ -226,13 +238,70 @@ impl<'a> Replay<'a> {
         if run.status != TaskRunStatus::Running {
             return Err(invalid("run already closed"));
         }
+        if run.repair_claim.is_some() {
+            return Err(invalid("repair reservation requires reconciliation"));
+        }
         let attempt = required_id(event, "attempt_id", event.attempt_id.as_deref())?;
         let payload = event
             .payload
             .as_object()
             .ok_or_else(|| invalid("expected lifecycle object"))?;
         if kind == "attempt_started" {
-            return start_attempt(run, event, attempt);
+            if payload.get("repair_claim").is_some_and(|v| !v.is_object()) {
+                return Err(invalid("expected repair claim object"));
+            }
+            let start = AttemptStarted::deserialize(&event.payload)
+                .map_err(|_| invalid_field(event, "attempt", "invalid attempt start"))?;
+            if start.repair_claim.is_none()
+                && self.repair_history.contains_key(id)
+                && !run.attempts.is_empty()
+                && run.attempts[0].attempt_id == format!("{id}:attempt:1")
+            {
+                return Err(invalid("missing repair reservation"));
+            }
+            if let Some(claim) = &start.repair_claim {
+                let history = self
+                    .repair_history
+                    .get(id)
+                    .ok_or_else(|| invalid("missing repair history"))?;
+                let [origin, initial, failure, evidence, parent, _] = history.as_slice() else {
+                    return Err(invalid("unexpected repair history length"));
+                };
+                if origin.event_type != "task_run_started"
+                    || initial.event_type != "attempt_started"
+                    || failure.event_type != "task_run_verification_failure_consumed"
+                    || evidence.event_type != "task_run_evidence"
+                    || parent.event_type != "attempt_finished"
+                    || evidence.payload["evidence_refs"] != parent.payload["evidence_refs"]
+                    || history.iter().any(|row| row.sequence_no.is_none())
+                {
+                    return Err(invalid("incomplete repair parent evidence"));
+                }
+                let sequence = parent
+                    .sequence_no
+                    .ok_or_else(|| invalid("unsequenced repair parent finish"))?;
+                let ordered = utc(&parent.occurred_at)
+                    .zip(utc(&parent.recorded_at))
+                    .is_some_and(|(at, recorded)| at <= recorded && recorded <= occurred)
+                    && utc(&event.recorded_at).is_some_and(|t| occurred <= t);
+                if parent.attempt_id != start.parent_attempt_id
+                    || parent.attempt_id != run.current_attempt_id
+                    || !ordered
+                    || self.loop_bindings.contains_key(id)
+                    || self
+                        .pending_calls
+                        .get(id)
+                        .is_some_and(|calls| !calls.is_empty())
+                    || !claim.matches(run, event, sequence)
+                {
+                    return Err(invalid("invalid repair reservation"));
+                }
+            }
+            start_attempt(run, event, attempt, start)?;
+            if run.repair_claim.is_some() {
+                self.claimed_runs.insert(id, event);
+            }
+            return Ok(());
         }
         if run.current_attempt_id.as_deref() != Some(attempt) {
             return Err(invalid("not the current attempt"));
@@ -412,14 +481,19 @@ impl<'a> Replay<'a> {
     }
 }
 
+fn utc(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .filter(|time| time.offset().local_minus_utc() == 0)
+}
+
 fn start_attempt(
     run: &mut TaskRun,
     event: &EventEnvelope,
     id: &str,
+    start: AttemptStarted,
 ) -> Result<(), StateStoreError> {
     let invalid = |reason| invalid_field(event, "attempt", reason);
-    let start = AttemptStarted::deserialize(&event.payload)
-        .map_err(|_| invalid("invalid attempt start"))?;
     if blank(&start.route_decision_id)
         || blank(&start.resolved_prompt_pack_id)
         || run
@@ -436,6 +510,7 @@ fn start_attempt(
     attempt.started_at = event.occurred_at.clone();
     attempt.route_decision_id = start.route_decision_id;
     attempt.resolved_prompt_pack_id = start.resolved_prompt_pack_id;
+    run.repair_claim = start.repair_claim;
     Ok(())
 }
 

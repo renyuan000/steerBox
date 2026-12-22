@@ -20,6 +20,7 @@ mod inspection;
 mod lineage;
 pub use inspection::{
     baseline_inspect, begin_reproduction, inspect, inspect_pair, record_failure, reproduce_inspect,
+    reserve_repair,
 };
 
 pub enum TestAction {

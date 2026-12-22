@@ -4,6 +4,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub mod project;
+pub mod repair_claim;
 pub mod side_effect;
 
 fn now() -> String {
@@ -970,6 +971,8 @@ pub struct TaskRun {
     pub budget: LoopBudget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reported_token_budget: Option<crate::reported_token_budget::ReportedTokenBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repair_claim: Option<repair_claim::RepairClaim>,
     pub status: TaskRunStatus,
     pub verification_status: String,
     pub artifact_refs: Vec<String>,
@@ -1001,6 +1004,7 @@ impl TaskRun {
             workspace_ref: None,
             budget,
             reported_token_budget: None,
+            repair_claim: None,
             status: TaskRunStatus::Running,
             verification_status: "not_run".into(),
             artifact_refs: Vec::new(),
@@ -1012,6 +1016,10 @@ impl TaskRun {
             current_attempt_id: None,
             attempts: Vec::new(),
         })
+    }
+
+    pub fn repair_claim(&self) -> Option<&repair_claim::RepairClaim> {
+        self.repair_claim.as_ref()
     }
 
     pub fn reported_token_budget(

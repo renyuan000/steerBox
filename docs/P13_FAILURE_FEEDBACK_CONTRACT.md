@@ -85,6 +85,26 @@ Each batch must fit the bounded event history. A write or synchronization error 
 leave a prefix or all records visible. This is not a transaction; inspect before taking
 any further action. A partial or duplicate root must never be replaced or replayed.
 
+## Single repair reservation v1
+
+The trusted Linux host may reserve the only repair slot without sending anything. It
+must recheck the original receipt, approvals, exact failed parent and original inputs
+under the same event lock. Use one v1 `attempt_started` event for `<root>:attempt:2`
+with reason `retry`, the initial parent ID, route and prompt IDs, and a required-for-this-path
+non-null `repair_claim` object (schema `empty-sum-v1:repair-claim:1`). The claim binds the
+parent failure sequence, ordered evidence, verification key, fixed call ID, price revision,
+provider/endpoint/model, input/output ceilings, four integer nano-USD/token rates, local
+monetary ceiling and reserved amount to the intent digest. No prior publication, prior
+call or sibling may claim the same slot. Generic attempt starts remain unchanged.
+
+The amount holds the most expensive input bucket plus maximum output. Reject overflow,
+insufficient headroom or missing rates. One reservation occupies the sole call slot; it
+is not a sent call, usage report or actual invoice. An interrupted append is uncertain;
+never resend or replace on recovery. Replay must retain the hold and reject downstream
+lifecycle transitions until a separate authorized dispatch/reconciliation path exists.
+Neither a reservation nor a successful replay grants model, publication, build or test
+authority. Cross-store execution checks remain mandatory before any future send.
+
 ## Action Order
 
 1. Create or load the root TaskRun and initial Attempt from trusted local state. Confirm the run is active, its lineage is unambiguous, and remaining step/model-call/token/Attempt/build/test/cost budgets permit the work. The authoritative state must be reconstructable from validated versioned TaskRun/Attempt events and reconciled call/usage ledgers; the existing caller-supplied `RecoveryInput` snapshot alone is insufficient and currently grants no resume authority. If the fixed CLI cannot persist and recover that state with cumulative budgets intact, stop this slice as unsupported; do not emulate continuity with unrelated CLI records.
