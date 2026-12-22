@@ -1,4 +1,4 @@
-use crate::audit_store::AuditParent;
+use crate::audit_store::{AuditLock, AuditParent};
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord, ModelContractError};
 use serde_json::Error as JsonError;
 use std::fs::File;
@@ -267,7 +267,7 @@ impl ModelCallStore {
         Ok(records)
     }
 
-    fn acquire_lock(&self, failure: bool) -> Result<(AuditParent, File), ModelCallStoreError> {
+    fn acquire_lock(&self, failure: bool) -> Result<(AuditParent, AuditLock), ModelCallStoreError> {
         // Missing parents remain errors after construction. Each operation
         // pins once, then opens both the real lock and its data as siblings.
         let mut parent = AuditParent::open(&self.path, false)?
@@ -288,7 +288,7 @@ impl ModelCallStore {
         let lock = lock_parent.open_lock()?;
         lock.lock()
             .map_err(|error| model_io_error("lock acquire", error))?;
-        Ok((parent, lock))
+        Ok((parent, AuditLock::from_locked(lock)))
     }
 }
 

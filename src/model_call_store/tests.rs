@@ -301,6 +301,28 @@ fn invalid_inputs_fail_before_lock_or_any_io_seam() {
 }
 
 #[test]
+fn model_lock_release_is_not_delayed_by_a_duplicate_descriptor() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+    for failure in [false, true] {
+        let (_parent, guard) = store.acquire_lock(failure).unwrap();
+        let duplicate = guard.file().try_clone().unwrap();
+        let contender = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&store.storage_paths()[if failure { 3 } else { 2 }])
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        contender.try_lock().unwrap();
+        drop(duplicate);
+    }
+}
+
+#[test]
 fn real_lock_is_held_through_new_and_retry_barriers_and_released_after_errors() {
     for failure in [false, true] {
         for retry in [false, true] {
@@ -328,6 +350,7 @@ fn real_lock_is_held_through_new_and_retry_barriers_and_released_after_errors() 
                 available
                     .try_lock()
                     .expect("locking is supported before operation");
+                available.unlock().unwrap();
                 drop(available);
                 let expected_file = if retry {
                     let metadata = fs::metadata(&paths[usize::from(failure)]).unwrap();
