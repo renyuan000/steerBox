@@ -1290,6 +1290,25 @@ fn real_http_partial_expected_is_audited_without_edit_or_draft_retry() {
         assert!(!fixture.config.side_effects_path().exists());
         assert_eq!(fixture.contents("README.md"), source);
         assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+        if let Some(bin) = std::env::var_os("STEERBOX_TEST_INSTALLED_BIN") {
+            assert!(Path::new(&bin).is_absolute());
+            let before = snapshot(&fixture.config.data_root);
+            let output = std::process::Command::new(bin)
+                .env_clear()
+                .args(["execution", "show"])
+                .arg(fixture.config.config_path())
+                .arg("loop")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{protocol}");
+            assert_public(&String::from_utf8_lossy(&output.stdout), "installed stdout");
+            assert_public(&String::from_utf8_lossy(&output.stderr), "installed stderr");
+            let show: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(show["execution"]["status"], json!(LoopStatus::Failed));
+            assert_eq!(show["events"], json!(surface.events));
+            assert_eq!(snapshot(&fixture.config.data_root), before);
+            println!("installed_partial_refusal_redaction=passed");
+        }
     }
 }
 

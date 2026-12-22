@@ -948,6 +948,16 @@ check_installed_markdown real_http_markdown_append_only_three_protocols_preserve
     installed_append_success 3
 check_installed_markdown real_http_markdown_append_only_broken_links_fail_after_write_without_retry \
     installed_append_failure 3
+check_installed_markdown real_http_partial_expected_is_audited_without_edit_or_draft_retry \
+    installed_partial_refusal_redaction 3
+# Companion controller regression from the same source, not a binary invocation.
+route_test=high_risk_route_requires_approval_without_invoking_adapter
+route_log="$tmp/installed-route-approval.out"
+isolated_cargo test --offline --locked --jobs 2 --manifest-path "$repo/Cargo.toml" --test loop_model_routing \
+    -- --exact "$route_test" --nocapture --test-threads=1 --color never --format pretty | tee "$route_log"
+grep -Fxq 'running 1 test' "$route_log" || fail 'expected exactly one route approval test'
+grep -Fq "test $route_test ..." "$route_log" || fail 'missing route approval test'
+grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$route_log" || fail 'route approval test did not pass'
 
 if [[ $mode == --release-package ]]; then
     printf 'release_package=passed sha=%s package_sha256=%s binary_sha256=%s template_sha256=%s published=false\n' \
