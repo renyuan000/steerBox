@@ -160,6 +160,7 @@ fn check_interrupt_chain(
     for (kind, transition) in [
         (CommandKind::Pause, "loop_paused"),
         (CommandKind::Cancel, "loop_cancelled"),
+        (CommandKind::Takeover, "human_takeover_requested"),
     ] {
         let dir = private_dir();
         let (c, paths) = controller(dir.path());
@@ -184,6 +185,11 @@ fn check_interrupt_chain(
         );
         assert_eq!(chain[0].event_id, "cmd:interrupt_requested");
         assert_eq!(chain[2].event_id, "cmd:interrupt_applied");
+        if kind == CommandKind::Takeover {
+            assert_eq!(chain[1].event_id, "cmd:takeover");
+            assert_eq!(chain[1].payload["command_id"], "cmd");
+            assert_eq!(chain[3].payload["command_kind"], "takeover");
+        }
         for event in &chain[..3] {
             assert_eq!(event.payload["interrupt_id"], "cmd:interrupt");
         }
@@ -321,6 +327,12 @@ fn mismatched_interrupt_ids_are_inconsistent() {
     check_interrupt_conflict("null receipt interrupt ID", |chain| {
         chain[3].payload["interrupt_id"] = serde_json::Value::Null;
     });
+    check_interrupt_conflict("wrong transition event ID", |chain| {
+        chain[1].event_id = "cmd:other".into();
+    });
+    check_interrupt_conflict("wrong transition aggregate", |chain| {
+        chain[1].aggregate_id = "other-loop".into();
+    });
     for index in [0, 2] {
         check_interrupt_conflict(&format!("wrong event ID {index}"), |chain| {
             chain[index].event_id = format!("other:{}", chain[index].event_type);
@@ -380,6 +392,154 @@ fn assert_verdict(
 fn apply_pending(c: &mut ReadOnlyLoopController) {
     let mut poller = CommandPoller::new(ReadCommandReader::new(&b""[..]));
     c.poll_and_apply_commands(&mut poller, 1).unwrap();
+}
+
+#[test]
+fn takeover_receipts_match_the_prior_status_and_version_until_cancelled() {
+    use steerbox::domain::LoopStatus::{Cancelled, Paused};
+    use CommandKind::{Cancel, Pause, Resume, Takeover};
+    use CommandStatus::{Applied, Rejected};
+    use RecoveryVerdict::{InconsistentState, InputsMatchOnly};
+
+    for paused in [false, true] {
+        let dir = private_dir();
+        let (c, paths) = controller(dir.path());
+        let path = dir.path().join("events.jsonl");
+        let commands = dir.path().join("commands.jsonl");
+        let paths = paths.with_source(RecoverySource::Commands, &commands);
+        let inbox = UserCommandInbox::open(&commands);
+        let mut c = c.with_command_inbox(inbox.clone());
+        let mut version = 1;
+        if paused {
+            inbox.submit(control_command("pause", Pause)).unwrap();
+            apply_pending(&mut c);
+            version += 1;
+        }
+        for (id, kind, status) in [
+            ("take", Takeover, Applied),
+            ("resume", Resume, Rejected),
+            ("again", Takeover, Rejected),
+            ("cancel", Cancel, Applied),
+            ("terminal", Takeover, Rejected),
+        ] {
+            let mut command = control_command(id, kind);
+            command.expected_object_version = Some(version);
+            inbox.submit(command).unwrap();
+            apply_pending(&mut c);
+            assert_eq!(inbox.latest(id).unwrap().status, status, "{id}");
+            if status == Applied {
+                version += 1;
+            }
+            let input = c.capture_recovery_input(&paths).unwrap();
+            let run = input.state().loop_run();
+            assert_eq!(run.object_version, version, "{id}");
+            let cancelled = matches!(id, "cancel" | "terminal");
+            assert_eq!(run.status, if cancelled { Cancelled } else { Paused });
+            assert_verdict(id, &input, &paths, InputsMatchOnly);
+        }
+
+        let history = EventLog::read_existing(&path).unwrap();
+        let active = "manual takeover active";
+        let invalid = "invalid loop transition";
+        for (id, reason, forged) in [
+            ("resume", active, invalid),
+            ("again", active, invalid),
+            ("terminal", invalid, active),
+        ] {
+            let mut events = history.clone();
+            let receipt_id = format!("{id}:rejected");
+            let receipt = events
+                .iter_mut()
+                .find(|e| e.event_id == receipt_id)
+                .unwrap();
+            assert_eq!(receipt.payload["reason"], reason);
+            receipt.payload["reason"] = forged.into();
+            write_control_history(&path, &mut events);
+            let input = c.capture_recovery_input(&paths).unwrap();
+            assert_verdict(id, &input, &paths, InconsistentState);
+        }
+    }
+}
+
+#[test]
+fn legacy_unsupported_takeover_rejections_still_match() {
+    for terminal in [false, true] {
+        check_command_inbox(
+            "legacy takeover",
+            RecoveryVerdict::InputsMatchOnly,
+            |c, inbox, path| {
+                if terminal {
+                    c.complete().unwrap();
+                }
+                inbox
+                    .submit(control_command("old", CommandKind::Takeover))
+                    .unwrap();
+                inbox.update_status("old", CommandStatus::Rejected).unwrap();
+                let path = path.with_file_name("events.jsonl");
+                let mut events = EventLog::read_existing(&path).unwrap();
+                let mut receipt = events.last().unwrap().clone();
+                receipt.event_id = "old:rejected".into();
+                receipt.event_type = "user_command_rejected".into();
+                receipt.payload = serde_json::json!({
+                    "command_id": "old",
+                    "reason": "command kind is not implemented at this safe boundary"
+                });
+                events.push(receipt);
+                write_control_history(&path, &mut events);
+            },
+        );
+    }
+}
+
+#[test]
+fn takeover_cannot_use_a_legacy_pair_or_resume_without_inbox() {
+    use CommandKind::{Pause, Resume, Takeover};
+    use RecoveryVerdict::{InconsistentState, InputsMatchOnly};
+
+    let dir = private_dir();
+    let (c, paths) = controller(dir.path());
+    let path = dir.path().join("events.jsonl");
+    let inbox = UserCommandInbox::open(dir.path().join("commands.jsonl"));
+    let mut c = c.with_command_inbox(inbox.clone());
+    inbox.submit(control_command("take", Takeover)).unwrap();
+    apply_pending(&mut c);
+    let mut events = EventLog::read_existing(&path).unwrap();
+    let mut legacy = legacy_control_history(&path);
+    assert_eq!(legacy[1].event_type, "human_takeover_requested");
+    let payload = legacy[1].payload.as_object_mut().unwrap();
+    payload.remove("interrupt_id");
+    write_control_history(&path, &mut legacy);
+    let input = c.capture_recovery_input(&paths).unwrap();
+    assert_verdict("unmarked pair", &input, &paths, InconsistentState);
+
+    // A second request alone must conflict before a duplicate transition exists.
+    let mut duplicate = events[1].clone();
+    duplicate.event_id = "again:interrupt_requested".into();
+    duplicate.payload["command_id"] = "again".into();
+    duplicate.payload["interrupt_id"] = "again:interrupt".into();
+    events.push(duplicate);
+    write_control_history(&path, &mut events);
+    let input = c.capture_recovery_input(&paths).unwrap();
+    assert_verdict("duplicate request", &input, &paths, InconsistentState);
+    events.pop();
+
+    // Replace a real pause with takeover, keeping the resumed snapshot and version.
+    let running = private_dir();
+    let (c, paths) = controller(running.path());
+    let path = running.path().join("events.jsonl");
+    let inbox = UserCommandInbox::open(running.path().join("commands.jsonl"));
+    let mut c = c.with_command_inbox(inbox.clone());
+    for (id, kind) in [("pause", Pause), ("resume", Resume)] {
+        inbox.submit(control_command(id, kind)).unwrap();
+        apply_pending(&mut c);
+    }
+    let input = c.capture_recovery_input(&paths).unwrap();
+    assert_verdict("ordinary resume", &input, &paths, InputsMatchOnly);
+    let history = EventLog::read_existing(&path).unwrap();
+    events.extend_from_slice(&history[history.len() - 2..]);
+    write_control_history(&path, &mut events);
+    let input = c.capture_recovery_input(&paths).unwrap();
+    assert_verdict("forged resume", &input, &paths, InconsistentState);
 }
 
 #[test]

@@ -2542,7 +2542,8 @@ fn assert_boundary_interrupt<'a>(
     let (kind, transition) = match command.command_kind {
         CommandKind::Pause => ("pause", "loop_paused"),
         CommandKind::Cancel => ("cancel", "loop_cancelled"),
-        _ => panic!("expected a pause or cancel command"),
+        CommandKind::Takeover => ("takeover", "human_takeover_requested"),
+        _ => panic!("expected an interrupt command"),
     };
     let chain = events
         .iter()
@@ -2562,6 +2563,13 @@ fn assert_boundary_interrupt<'a>(
     );
     let interrupt_id = chain[0].payload["interrupt_id"].as_str().unwrap();
     assert!(!interrupt_id.trim().is_empty());
+    if command.command_kind == CommandKind::Takeover {
+        assert_eq!(
+            chain[1].local_event_id(),
+            format!("{}:takeover", command.command_id)
+        );
+        assert_eq!(chain[1].payload["interrupt_id"], interrupt_id);
+    }
     for (event, status) in [(chain[0], "requested"), (chain[2], "applied")] {
         assert_eq!(
             event.payload,
@@ -2983,12 +2991,9 @@ fn polling_without_an_inbox_fails_closed_without_persisting_a_command() {
     assert!(!command_path.exists());
 }
 
-#[test]
-fn polled_takeover_is_rejected_without_changing_attempt_or_budget() {
-    let directory = test_data_dir();
-    fs::create_dir_all(&directory).expect("test directory creates");
+fn takeover_controller(directory: &std::path::Path) -> (ReadOnlyLoopController, UserCommandInbox) {
     let inbox = UserCommandInbox::open(directory.join("commands.jsonl"));
-    let mut controller = ReadOnlyLoopController::start(
+    let controller = ReadOnlyLoopController::start(
         EventLog::open(directory.join("events.jsonl")).expect("event log opens"),
         GoalContract::new(
             "goal-takeover",
@@ -3004,41 +3009,163 @@ fn polled_takeover_is_rejected_without_changing_attempt_or_budget() {
     )
     .expect("loop starts")
     .with_command_inbox(inbox.clone());
-    let attempt_before = controller
-        .current_attempt_id()
-        .expect("attempt exists")
-        .to_owned();
-    let budget_before = controller.budget().clone();
-    let takeover = steering_command(
-        "takeover-polled",
+    (controller, inbox)
+}
+
+fn takeover_loop_command(id: &str, kind: CommandKind) -> UserCommand {
+    steering_command(
+        id,
         "project-takeover",
         "goal-takeover",
         "task-run-takeover",
         "loop-takeover",
-        CommandKind::Takeover,
+        kind,
+    )
+}
+
+#[test]
+fn polled_takeover_when_paused_rejects_resume_and_repeat_but_allows_cancel() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut controller, inbox) = takeover_controller(directory.path());
+    inbox
+        .submit(takeover_loop_command("pause-first", CommandKind::Pause))
+        .unwrap();
+    assert!(matches!(
+        controller.run_observation("step-paused", "must not execute"),
+        Err(LoopControllerError::Paused)
+    ));
+    assert_eq!(controller.status(), LoopStatus::Paused);
+    assert_eq!(
+        controller.evaluate_stop_condition().unwrap(),
+        Some(LoopStopCondition::Paused)
     );
+
+    let budget_before = controller.budget().clone();
+    let takeover = takeover_loop_command("takeover-polled", CommandKind::Takeover);
     let mut poller = command_poller(&takeover);
     assert!(matches!(
         controller.poll_and_submit_command(&mut poller),
         Ok(CommandPollResult::Command(_))
     ));
 
-    controller
-        .run_observation("step-after-takeover", "normal action remains allowed")
-        .expect("rejected takeover does not stop normal loop action");
-    assert_eq!(controller.status(), LoopStatus::Running);
-    assert_eq!(
-        controller.current_attempt_id(),
-        Some(attempt_before.as_str())
-    );
-    assert_eq!(controller.budget().steps_used, budget_before.steps_used + 1);
-    assert_eq!(
+    for (resume, repeat, step) in [
+        ("resume-same", "repeat-same", "step-same"),
+        ("resume-later", "repeat-later", "step-later"),
+    ] {
+        // Stop-condition evaluation records evidence on the attempt after each boundary.
+        let task_before = controller.task_run().clone();
         inbox
-            .latest("takeover-polled")
-            .expect("takeover status exists")
-            .status,
-        CommandStatus::Rejected
+            .submit(takeover_loop_command(resume, CommandKind::Resume))
+            .unwrap();
+        inbox
+            .submit(takeover_loop_command(repeat, CommandKind::Takeover))
+            .unwrap();
+        assert!(matches!(
+            controller.run_observation(step, "must not execute"),
+            Err(LoopControllerError::Paused)
+        ));
+        assert_eq!(
+            inbox.latest(&takeover.command_id).unwrap().status,
+            CommandStatus::Applied
+        );
+        for id in [resume, repeat] {
+            assert_eq!(inbox.latest(id).unwrap().status, CommandStatus::Rejected);
+        }
+        assert_eq!(controller.status(), LoopStatus::Paused);
+        assert_eq!(controller.task_run().attempts, task_before.attempts);
+        assert_eq!(
+            controller.task_run().current_attempt_id,
+            task_before.current_attempt_id
+        );
+        assert_eq!(controller.task_run().budget, task_before.budget);
+        assert_eq!(controller.budget(), &budget_before);
+        assert_eq!(
+            controller.evaluate_stop_condition().unwrap(),
+            Some(LoopStopCondition::HumanRequired)
+        );
+    }
+
+    let cancel = takeover_loop_command("cancel-after-takeover", CommandKind::Cancel);
+    inbox.submit(cancel.clone()).unwrap();
+    assert!(matches!(
+        controller.run_observation("step-cancelled", "must not execute"),
+        Err(LoopControllerError::Terminal)
+    ));
+    assert_eq!(
+        inbox.latest(&cancel.command_id).unwrap().status,
+        CommandStatus::Applied
     );
+    assert_eq!(controller.status(), LoopStatus::Cancelled);
+    assert_eq!(controller.budget(), &budget_before);
+    assert_eq!(
+        controller.evaluate_stop_condition().unwrap(),
+        Some(LoopStopCondition::Cancelled)
+    );
+    let events = EventLog::open(directory.path().join("events.jsonl"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_boundary_interrupt(&events, &takeover);
+    assert_boundary_interrupt(&events, &cancel);
+    for id in ["resume-same", "repeat-same", "resume-later", "repeat-later"] {
+        let recorded = events
+            .iter()
+            .filter(|event| event.payload["command_id"] == id)
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(recorded, ["user_command_rejected"]);
+    }
+}
+
+#[test]
+fn takeover_requires_matching_runtime_identity_and_version() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut controller, inbox) = takeover_controller(directory.path());
+    let task_before = controller.task_run().clone();
+    let budget_before = controller.budget().clone();
+    let request = |id| takeover_loop_command(id, CommandKind::Takeover);
+    let mut project = request("wrong-project");
+    project.project_id = "another-project".into();
+    let mut other_loop = request("wrong-loop");
+    other_loop.loop_run_id = "another-loop".into();
+    let mut goal = request("wrong-goal");
+    goal.goal_id = "another-goal".into();
+    let mut task = request("wrong-task");
+    task.task_run_id = "another-task".into();
+    for command in [project, other_loop, goal, task] {
+        inbox.submit(command).unwrap();
+    }
+    let mut conflict = request("wrong-version");
+    conflict.expected_object_version = Some(u64::MAX);
+    let result = controller
+        .poll_and_apply_commands(&mut command_poller(&conflict), 1)
+        .unwrap();
+    assert_eq!(result.applied_count, 0);
+    assert_eq!(result.rejected_count, 3);
+    for id in ["wrong-project", "wrong-loop"] {
+        assert_eq!(inbox.latest(id).unwrap().status, CommandStatus::Pending);
+    }
+    for id in ["wrong-goal", "wrong-task"] {
+        assert_eq!(inbox.latest(id).unwrap().status, CommandStatus::Rejected);
+    }
+    assert_eq!(
+        inbox.latest("wrong-version").unwrap().status,
+        CommandStatus::Conflict
+    );
+    assert_eq!(controller.status(), LoopStatus::Running);
+    assert_eq!(controller.task_run(), &task_before);
+    assert_eq!(controller.budget(), &budget_before);
+    let events = EventLog::open(directory.path().join("events.jsonl"))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert!(!events.iter().any(|event| matches!(
+        event.event_type.as_str(),
+        "interrupt_requested"
+            | "human_takeover_requested"
+            | "interrupt_applied"
+            | "user_command_applied"
+    )));
 }
 
 #[test]

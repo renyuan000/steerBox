@@ -141,6 +141,9 @@ store 打开或锁查询可能产生运行文件，故实际 run 不承诺零磁
 模型发送次数为零，以及模型返回时排队的取消保留模型审计、原文件和零写入检查点。
 已开始的编辑不会被异步中断。通过 `command show` 和 `execution show` 复查生效情况。
 
+也可以[请求人工接管](BOUNDED_READONLY_PROVIDER_CLI.md#人工接管)。在编辑前生效时，
+已报告的模型用量仍结算，编辑不执行。若工作区副作用不确定，则等待人工核查，不能按成功接管处理。
+
 本命令默认至多调用一次模型，接受至多一次授权范围内的 `edit_markdown`，并要求同文件
 `markdown_link_check`。请求中的 `tool_summary.action_schema` 描述完整动作结构、各模式的参数
 和同路径验证要求。成功必须到达 `CompleteLoop`/`Completed`；`RequestHuman`、

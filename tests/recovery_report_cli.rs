@@ -746,6 +746,98 @@ fn human_pause_survives_cold_start() {
             if saved { "matches" } else { "missing" }
         );
         assert_loop(&report, "paused", 2);
+        assert_eq!(report["loops"][0]["manual_takeover"], false);
+    }
+}
+
+#[test]
+fn submitted_takeover_survives_cold_start_without_granting_resume() {
+    use steerbox::domain::GoalContract;
+    use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
+
+    let project = Project::new();
+    let config = &project.config;
+    let inbox = UserCommandInbox::open(config.commands_path());
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(config.events_path()).unwrap(),
+        GoalContract::new(
+            "private-goal",
+            &config.project_ref,
+            "inspect",
+            vec![],
+            vec![],
+            vec![],
+        ),
+        LOOP_ID,
+        TASK_ID,
+        LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1),
+    )
+    .unwrap()
+    .with_command_inbox(inbox);
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .args(["command", "takeover"])
+        .arg(config.config_path())
+        .args([LOOP_ID, "private-command", "private-actor"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["status"], "pending");
+    assert_eq!(receipt["command_kind"], "takeover");
+    assert_eq!(receipt["loop_run_id"], LOOP_ID);
+    assert_eq!(receipt["task_run_id"], TASK_ID);
+    assert_eq!(receipt["payload_omitted"], true);
+    assert!(matches!(
+        controller.run_observation("step", "must not run"),
+        Err(LoopControllerError::Paused)
+    ));
+    drop(controller);
+    // Re-submitting the equivalent JSON intent returns the original receipt.
+    let before = snapshot(project.root.path());
+    let retry = UserCommand::new(
+        "private-command",
+        "private-actor",
+        &config.project_ref,
+        "private-goal",
+        TASK_ID,
+        LOOP_ID,
+        CommandKind::Takeover,
+        "private-command",
+        json!({}),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .args(["command", "submit"])
+        .arg(config.config_path())
+        .arg(serde_json::to_string(&retry).unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let repeated: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(repeated["requested_at"], receipt["requested_at"]);
+    assert_eq!(repeated["status"], "applied");
+    assert_eq!(snapshot(project.root.path()), before);
+    let history = EventLog::read_existing(config.events_path()).unwrap();
+    assert_eq!(history.len(), 5);
+    let query = steerbox::execution_query::ExecutionQuery::from_events(&history).unwrap();
+    assert!(query.record(LOOP_ID).unwrap().manual_takeover);
+    let state = StateStore::rebuild(&history).unwrap();
+    for saved in [false, true] {
+        if saved {
+            state.persist(config.state_path()).unwrap();
+            assert_eq!(StateStore::load(config.state_path()).unwrap(), state);
+        }
+        let report = project.report_with_stores(&[], 2);
+        assert_loop(&report, "paused", 3);
+        assert_eq!(report["loops"][0]["manual_takeover"], true);
+        assert_eq!(report["commands"][0]["kind"], "takeover");
+        assert_eq!(report["commands"][0]["status"], "applied");
+        assert_eq!(
+            report["sources"]["state"],
+            if saved { "matches" } else { "missing" }
+        );
     }
 }
 

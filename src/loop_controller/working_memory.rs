@@ -55,6 +55,7 @@ impl ReadOnlyLoopController {
                 e.event_type.as_str(),
                 "loop_started"
                     | "loop_paused"
+                    | "human_takeover_requested"
                     | "loop_resumed"
                     | "loop_completed"
                     | "loop_cancelled"

@@ -1,5 +1,23 @@
 # Phase 1 Validation Plan
 
+## 人工接管复验
+
+2026-12-22：在 `3ef617b` 加人工接管补丁的工作树执行以下离线矩阵，18 个目标 968 项通过，
+0 失败、0 忽略。相同目标的严格 Clippy 检查通过。
+
+~~~bash
+cargo test --offline --locked -j 2 --lib --bin steerbox --test loop_controller --test state_store \
+  --test recovery_input --test recovery_report_cli --test provider_markdown_runner --test interrupt_capability_test \
+  --test execution_query --test recovery_inspector --test user_command_inbox --test provider_readonly_cli \
+  --test provider_inflight_cancel --test provider_foreground_runner --test working_memory --test runtime_cli \
+  --test progress_lifecycle --test source_patch_apply_cli --quiet
+~~~
+
+验证运行中和暂停中接管、同批及后续恢复被拒绝、取消仍可生效、历史拒绝记录兼容。
+受控 Markdown 的合成响应在编辑前接管时只结算一次，工作区状态不确定时不报告接管成功。
+通过 CLI 快捷命令提交并以 JSON 重提同一意图；冷启动报告在有无 State 文件时都识别接管，
+不授权执行。未验证在途外部请求抢占、交还控制权、后台调度或真实中转。
+
 ## 中断和拒绝引用复验
 
 2026-12-21：在 `9ebeb29` 加本次中断补丁的工作树执行以下两个离线矩阵，
@@ -1481,7 +1499,7 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 | V8 SideEffectLedger | 已验证记录与基础派生解释切片 | `tests/loop_controller.rs`、`tests/dev_vertical_slice.rs`、`tests/audit_store.rs`、`tests/workspace_edit_audit_gates.rs`；ledger 缺失或 mutation 前 append 故障阻止 controller Markdown 写入。disposition/status 是 metadata 派生解释，不改变 JSONL schema、不构成执行授权或完整恢复/补偿状态机 |
 | V9 GoalAlignmentCheck | 已验证受控 Markdown 写入口 | `tests/drift_guard.rs`、`tests/loop_controller.rs`；范围、目标绑定、介入判断与步骤审计 |
 | V10 DriftGuard | 已验证静态检测 | `tests/drift_guard.rs`，结构变更要求调用方提供完整明细，非自动 Git 采集 |
-| V11 Human Steering Mode | 已验证最小运行时切片 | `tests/user_command_inbox.rs`、`tests/loop_controller.rs`、`tests/state_store.rs`；已覆盖 Inbox 幂等、pause/resume/cancel 安全边界和状态重建，takeover、后台 worker、控制面仍未实现 |
+| V11 Human Steering Mode | 已验证最小运行时切片 | 已覆盖 Inbox 幂等、pause/resume/cancel 安全边界、[人工接管](#人工接管复验)和状态重建；后台 worker 和完整控制面仍未实现 |
 | V12 Baseline Tool Recipes | 部分验证 | registry/recipe 边界已有；只读工具以 `tool_call_requested`、bounded workspace-edit 以 `model_action_started` 的 EventLog sequence 派生运行内 `tool_call_id`，同一请求生命周期复用同一 ID，mutation 与 verification identity 分离，同一 step 重复调用产生不同 ID；identity 字段非法或超长时在 policy/checkpoint/request 事件前 fail-closed；`tool_call_failed` 已记录该 ID、failure category 和最小 LessonCandidate；CLI 已通过 `tool-call page` 验证 metadata-only 分页、脱敏字段边界和 1024 limit 上限；Markdown link-check recipe 已注册并接入受控执行（`tests/tool_policy.rs`、`tests/tool_executor.rs`）；摘要绑定源码搜索新增单文件固定字符串执行路径及有界结果，provider 接入仅限独立源码提案入口并由 `tests/readonly_provider_loop.rs` 覆盖合成动作；不代表普通 provider allowlist、递归搜索或真实模型验收。shell 引用指南及示例回读见 V12，失败工具候选已覆盖只读生成，尚未验证晋升流程 |
 | V13 Model Routing | 已验证本地路由、冻结请求、non-stream adapter 与库审计接线切片 | `tests/model_registry.rs`、`tests/model_router.rs`、`tests/model_role_fixtures.rs`、`tests/loop_model_routing.rs`、`tests/model_call_controller_audit.rs`、`tests/model_call_store.rs`、`tests/model_contracts.rs`、`tests/resolved_prompt.rs`、provider/Anthropic 与 localhost HTTP transport 测试；覆盖 binding/approval fail-closed、wire body hash、成功 resolved 调用的 usage/finish_reason 与成功 store、resolved adapter-error 的独立 `ModelCallFailureRecord`/failure JSONL、未知 response facts 为 None、原始 provider error 不落 failure 日志及失败审计错误；routed fixture fallback 有新 Attempt/真实事件/总预算和失败终态。不覆盖所有失败入口、live provider、resolved-provider fallback 或跨进程恢复；fixture 数值不是实测能力/成本/性能，脱敏不是通用 DLP |
 | V13.1 Resolved failure evidence | 已验证安全投影切片 | 两协议 fake transport 验证决策失败的精确 wire hash、逐字段 usage（含完整/缺失/部分/零）与受控 finish reason；OpenAI actionless 和 Markdown 后置门禁保留证据、零工具/原文不变；transport/wire 失败无证据；恶意正文/identity/未知 finish reason 不入错误或持久日志；失败审计写入错误 fail-closed、旧幂等/冲突和 one-shot 限制不变。独立 focused 101项、全量62套/733项、严格 clippy、lib/bin build、fmt/diff 通过。不含 live provider、token/成本预算或自动升级 |
@@ -1498,7 +1516,7 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 | V21 运行内工作记忆 | 已验证宿主可见性 | `tests/working_memory.rs`：按运行隔离、已知 Attempt 配对、日志回退拒绝、重复启动、暂停与终态、32 步截断及无正文；不代表跨进程恢复或自动注入 |
 | V24 Memory candidate persistence | 已验证 JSONL 与 catalog 加载切片 | `tests/memory_store.rs`：round-trip、缺失 JSONL 不创建该日志（可创建锁文件/父目录）、锁内重复 ID 拒绝、物理行 JSON/字段错误不回显摘要；`read_catalog()` 复用 insert，稳定过滤/排序并保留 lifecycle。当前整份加载 catalog，不是分页/向量检索；不自动解析 source events、promotion 或授权 |
 | V25 Goal/Plan revision boundary | 已验证最小领域契约切片 | `tests/domain_contracts.rs`：schema/unknown-field 拒绝、revision/parent/goal_revision 边界、supersede 后旧对象失效、plan 仅对 active 且 goal revision 精确匹配有效；不接后台 takeover、自动重规划或审批恢复 |
-| V22 本地行为 acceptance | 已验证 smoke 与回归切片 | `tests/acceptance/` 的四个 Cargo target，共 23 项；使用生产 Redactor、精确 policy decision/reason、正确 loop/task 身份和 pause/resume/cancel 状态/预算/事件断言，takeover 明确 Rejected；同一受限 Markdown 写在交互模式需审批、自主模式可 Allow。进度延迟仅为本地 controller/in-memory sink smoke，不是 TUI/Web、模型首字节性能、在途抢占、完整接管或通用 DLP 验收 |
+| V22 本地行为 acceptance | 已验证 smoke 与回归切片 | `tests/acceptance/` 使用生产 Redactor、精确 policy decision/reason、正确 loop/task 身份和 pause/resume/cancel 状态/预算/事件断言；旧版接管拒绝断言已由[人工接管复验](#人工接管复验)替代。同一受限 Markdown 写在交互模式需审批、自主模式可 Allow。进度延迟仅为本地 controller/in-memory sink smoke，不是 TUI/Web、模型首字节性能、在途抢占、完整接管或通用 DLP 验收 |
 | V23 Routed 故障封口 | 已验证当前进程内切片 | `tests/loop_model_routing.rs`：fallback/route/loop-failed 事件写入失败及多阶段 ProgressSink 故障后不再调用模型、不伪造 evidence refs、不误覆盖 completed/cancelled/paused；审批拒绝不当成失败重试。不保证失败终态持久化，不扩展 non-routed/resolved 或跨进程恢复 |
 
 状态更新规则：只有可复现命令、测试输出或运行日志支持时，才能把“未验证”改为“已验证”。

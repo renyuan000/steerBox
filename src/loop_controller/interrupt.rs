@@ -24,7 +24,9 @@ impl InterruptRequest<'_> {
 
 impl ReadOnlyLoopController {
     pub(crate) fn interrupt_needs_review(&self) -> bool {
-        self.interrupt_audit_open || self.interrupt_effect == Effect::WaitingHuman
+        self.manual_takeover
+            || self.interrupt_audit_open
+            || self.interrupt_effect == Effect::WaitingHuman
     }
 
     pub(super) fn request_interrupt<'a>(
@@ -34,7 +36,7 @@ impl ReadOnlyLoopController {
     ) -> Result<Option<InterruptRequest<'a>>, LoopControllerError> {
         if !matches!(
             command.command_kind,
-            CommandKind::Pause | CommandKind::Cancel
+            CommandKind::Pause | CommandKind::Cancel | CommandKind::Takeover
         ) {
             return Ok(None);
         }
@@ -99,7 +101,11 @@ impl ReadOnlyLoopController {
 #[test]
 fn unacknowledged_request_cannot_be_replayed() {
     use super::{EventLog, GoalContract, LoopBudget, LoopStatus};
-    for kind in [CommandKind::Pause, CommandKind::Cancel] {
+    for kind in [
+        CommandKind::Pause,
+        CommandKind::Cancel,
+        CommandKind::Takeover,
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("events.jsonl");
         let inbox = UserCommandInbox::open(dir.path().join("commands.jsonl"));

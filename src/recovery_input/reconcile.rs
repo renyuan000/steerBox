@@ -283,6 +283,13 @@ pub(super) fn scan(
     Ok(result)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Takeover {
+    Never,
+    Active,
+    Cancelled,
+}
+
 fn reconcile_commands(
     events: &[EventEnvelope],
     state: &RecoveryState,
@@ -292,6 +299,7 @@ fn reconcile_commands(
     let loop_id = state.loop_run.loop_run_id.as_str();
     let mut status = None;
     let mut version = 0;
+    let mut takeover = Takeover::Never;
     // The controller finishes a command's receipt before applying the next command.
     let mut open = None;
     let mut settled = HashSet::new();
@@ -299,6 +307,14 @@ fn reconcile_commands(
     for event in events {
         if event.aggregate_id != loop_id && !belongs_to_loop(event, loop_id) {
             continue;
+        }
+        // A takeover holds even after its interrupt chain has settled.
+        if takeover == Takeover::Active
+            && (event.event_type == "loop_resumed"
+                || (event.event_type == "interrupt_requested"
+                    && event.payload["kind"] == "takeover"))
+        {
+            return false;
         }
         if !interrupt.observe(event, state, inbox.as_ref(), status, version, &settled) {
             return false;
@@ -310,7 +326,16 @@ fn reconcile_commands(
             status = match event.event_type.as_str() {
                 "loop_started" | "loop_resumed" => Some(LoopStatus::Running),
                 "loop_paused" => Some(LoopStatus::Paused),
-                "loop_cancelled" => Some(LoopStatus::Cancelled),
+                "human_takeover_requested" => {
+                    takeover = Takeover::Active;
+                    Some(LoopStatus::Paused)
+                }
+                "loop_cancelled" => {
+                    if takeover == Takeover::Active {
+                        takeover = Takeover::Cancelled;
+                    }
+                    Some(LoopStatus::Cancelled)
+                }
                 "loop_completed" => Some(LoopStatus::Completed),
                 "loop_failed" => Some(LoopStatus::Failed),
                 _ => return false,
@@ -321,6 +346,7 @@ fn reconcile_commands(
             "loop_paused" => (Some(CommandKind::Pause), ":paused"),
             "loop_resumed" => (Some(CommandKind::Resume), ":resumed"),
             "loop_cancelled" => (Some(CommandKind::Cancel), ":cancelled"),
+            "human_takeover_requested" => (Some(CommandKind::Takeover), ":takeover"),
             "user_command_applied" => (None, ":applied"),
             "user_command_rejected" if event.local_event_id().ends_with(":conflict") => {
                 (None, ":conflict")
@@ -373,9 +399,22 @@ fn reconcile_commands(
             let Some(row) = rows.remove(id) else {
                 return false;
             };
-            if !receipt_matches(&row, event, suffix, state, prior_status, prior_version) {
+            if !receipt_matches(
+                &row,
+                event,
+                suffix,
+                state,
+                prior_status,
+                prior_version,
+                takeover,
+            ) {
                 return false;
             }
+        } else if event.event_type == "user_command_rejected"
+            && event.payload["reason"] == "manual takeover active"
+            && (takeover != Takeover::Active || suffix != ":rejected")
+        {
+            return false;
         }
         // A rejection has no state transition. An applied receipt must follow one.
         if event.event_type == "user_command_rejected" {
@@ -417,6 +456,7 @@ fn receipt_matches(
     state: &RecoveryState,
     status: Option<LoopStatus>,
     version: u64,
+    takeover: Takeover,
 ) -> bool {
     let command = &row.command;
     if command.project_id != state.goal.project_id
@@ -443,6 +483,7 @@ fn receipt_matches(
                 })
         }
         CommandStatus::Rejected => {
+            const UNSUPPORTED: &str = "command kind is not implemented at this safe boundary";
             let reason = if !target {
                 "runtime target mismatch"
             } else if command
@@ -450,15 +491,31 @@ fn receipt_matches(
                 .is_some_and(|v| v != version)
             {
                 return false;
+            } else if takeover == Takeover::Active
+                && matches!(
+                    command.command_kind,
+                    CommandKind::Resume | CommandKind::Takeover
+                )
+            {
+                "manual takeover active"
+            } else if command.command_kind == CommandKind::Takeover
+                && takeover == Takeover::Never
+                && event.payload["reason"] == UNSUPPORTED
+            {
+                // Older controllers rejected Takeover even on terminal loops.
+                UNSUPPORTED
             } else if status.is_some_and(|s| !command.command_kind.transition_allowed(s)) {
                 "invalid loop transition"
             } else if matches!(
                 command.command_kind,
-                CommandKind::Pause | CommandKind::Resume | CommandKind::Cancel
+                CommandKind::Pause
+                    | CommandKind::Resume
+                    | CommandKind::Cancel
+                    | CommandKind::Takeover
             ) {
                 return false;
             } else {
-                "command kind is not implemented at this safe boundary"
+                UNSUPPORTED
             };
             suffix == ":rejected" && event.payload["reason"] == reason
         }
@@ -1200,6 +1257,7 @@ fn lifecycle_event(event: &EventEnvelope) -> bool {
             | "loop_completed"
             | "loop_failed"
             | "loop_paused"
+            | "human_takeover_requested"
             | "loop_resumed"
             | "loop_cancelled"
     )

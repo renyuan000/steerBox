@@ -333,6 +333,7 @@ pub struct ReadOnlyLoopController {
     command_inbox: Option<UserCommandInbox>,
     interrupt_effect: interrupt::Effect,
     interrupt_audit_open: bool,
+    manual_takeover: bool,
     goal_revision: GoalRevision,
     plan_binding: Option<PlanRevisionBinding>,
     plan_execution: Option<PlanExecutionState>,
@@ -603,6 +604,7 @@ impl ReadOnlyLoopController {
             command_inbox: None,
             interrupt_effect: interrupt::Effect::None,
             interrupt_audit_open: false,
+            manual_takeover: false,
             plan_execution: None,
             last_verification: None,
             markdown_plan_target: None,
@@ -6805,15 +6807,26 @@ impl ReadOnlyLoopController {
                 counts.rejected_count += 1;
                 continue;
             }
-            if !command
-                .command_kind
-                .transition_allowed(self.loop_run.status)
+            let held = self.manual_takeover
+                && matches!(
+                    command.command_kind,
+                    CommandKind::Resume | CommandKind::Takeover
+                );
+            if held
+                || !command
+                    .command_kind
+                    .transition_allowed(self.loop_run.status)
             {
+                let reason = if held {
+                    "manual takeover active"
+                } else {
+                    "invalid loop transition"
+                };
                 inbox.update_status(&command.command_id, CommandStatus::Rejected)?;
                 self.append_model_event(
                     "user_command_rejected",
                     &format!("{}:rejected", command.command_id),
-                    json!({"command_id": command.command_id, "reason": "invalid loop transition"}),
+                    json!({"command_id": command.command_id, "reason": reason}),
                 )?;
                 counts.rejected_count += 1;
                 continue;
@@ -6821,6 +6834,24 @@ impl ReadOnlyLoopController {
 
             let interrupt = self.request_interrupt(&command, &inbox)?;
             let progress = match command.command_kind {
+                CommandKind::Takeover => {
+                    self.append_model_event(
+                        "human_takeover_requested",
+                        &format!("{}:takeover", command.command_id),
+                        json!({
+                            "command_id": command.command_id,
+                            "interrupt_id": interrupt.as_ref().map(interrupt::InterruptRequest::id),
+                        }),
+                    )?;
+                    // Taking over an already paused loop also invalidates old commands.
+                    self.loop_run.status = LoopStatus::Paused;
+                    self.loop_run.object_version += 1;
+                    self.manual_takeover = true;
+                    Some((
+                        ProgressStatus::Paused,
+                        "automation paused for human takeover",
+                    ))
+                }
                 CommandKind::Pause => {
                     self.append_model_event(
                         "loop_paused",
@@ -6871,6 +6902,7 @@ impl ReadOnlyLoopController {
                         json!({"command_id": command.command_id, "interrupt_id": interrupt.as_ref().map(interrupt::InterruptRequest::id)}),
                     )?;
                     self.loop_run.cancel();
+                    self.manual_takeover = false;
                     cancelled.status = TaskRunStatus::Cancelled;
                     cancelled.finished_at = self.loop_run.finished_at.clone();
                     self.task_run = cancelled;

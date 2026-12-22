@@ -4,12 +4,12 @@
 // 1. pause 命令在安全边界响应 < 1s
 // 2. 取消命令在下一安全边界生效，不声称中断正在执行的工具或模型调用
 // 3. resume 恢复执行
-// 4. 当前未实现的 takeover 明确拒绝，不声称接管完成
+// 4. takeover 暂停自动执行并请求人工接管，不代表授予人员权限
 
 use std::time::{Duration, Instant};
 use steerbox::domain::{GoalContract, LoopBudget, LoopStatus};
 use steerbox::event_log::EventLog;
-use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
+use steerbox::loop_controller::{LoopControllerError, LoopStopCondition, ReadOnlyLoopController};
 use steerbox::user_command_inbox::{CommandKind, CommandStatus, UserCommand, UserCommandInbox};
 
 fn test_directory() -> tempfile::TempDir {
@@ -242,7 +242,7 @@ fn resume_command_restores_execution() {
 }
 
 #[test]
-fn unsupported_takeover_is_rejected_without_claiming_handoff() {
+fn takeover_requests_human_review_and_blocks_the_next_step() {
     let dir = test_directory();
 
     let inbox = UserCommandInbox::open(dir.path().join("commands.jsonl"));
@@ -260,39 +260,61 @@ fn unsupported_takeover_is_rejected_without_claiming_handoff() {
         .run_observation("step-1", "obs 1")
         .expect("step 1 runs");
 
+    assert_eq!(controller.status(), LoopStatus::Running);
+    let attempts_before = controller.task_run().attempts.clone();
     let attempt_before = controller.current_attempt_id().unwrap().to_owned();
     let budget_before = controller.budget().clone();
     let takeover_cmd =
         steering_command(&controller, dir.path(), "takeover-1", CommandKind::Takeover);
     inbox.submit(takeover_cmd).expect("takeover submits");
 
-    controller
-        .run_observation("step-2", "obs 2")
-        .expect("unsupported takeover does not stop normal action");
+    assert!(matches!(
+        controller.run_observation("step-2", "must not execute"),
+        Err(LoopControllerError::Paused)
+    ));
     assert_eq!(
         inbox.latest("takeover-1").unwrap().status,
-        CommandStatus::Rejected
+        CommandStatus::Applied
     );
-    assert_eq!(controller.status(), LoopStatus::Running);
+    assert_eq!(controller.status(), LoopStatus::Paused);
     assert_eq!(
         controller.current_attempt_id(),
         Some(attempt_before.as_str())
     );
-    let mut expected_budget = budget_before;
-    expected_budget.consume_step().unwrap();
-    assert_eq!(controller.budget(), &expected_budget);
+    assert_eq!(controller.task_run().attempts, attempts_before);
+    assert_eq!(controller.budget(), &budget_before);
+    assert_eq!(
+        controller.evaluate_stop_condition().unwrap(),
+        Some(LoopStopCondition::HumanRequired)
+    );
 
     let events = EventLog::open(dir.path().join("events.jsonl"))
         .expect("log reopens")
         .read_all()
         .expect("events read");
 
-    assert!(events.iter().any(|event| {
-        event.event_type == "user_command_rejected"
-            && event.payload["command_id"] == "takeover-1"
-            && event.payload["reason"] == "command kind is not implemented at this safe boundary"
-    }));
-    assert!(!events.iter().any(|event| {
-        event.event_type == "user_command_applied" && event.payload["command_id"] == "takeover-1"
-    }));
+    assert!(!events
+        .iter()
+        .any(|event| event.step_id.as_deref() == Some("step-2")));
+    let chain = events
+        .iter()
+        .filter(|event| event.payload["command_id"] == "takeover-1")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        chain
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "interrupt_requested",
+            "human_takeover_requested",
+            "interrupt_applied",
+            "user_command_applied"
+        ]
+    );
+    assert_eq!(chain[1].local_event_id(), "takeover-1:takeover");
+    let interrupt_id = chain[0].payload["interrupt_id"].as_str().unwrap();
+    assert!(!interrupt_id.trim().is_empty());
+    assert_eq!(chain[1].payload["interrupt_id"], interrupt_id);
+    assert_eq!(chain[2].payload["interrupt_id"], interrupt_id);
 }

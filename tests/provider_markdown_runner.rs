@@ -916,15 +916,23 @@ mod markdown_source {
         }
 
         fn check(end: Option<ProgressStatus>, tools: u32) {
-            let directory = tempfile::tempdir().unwrap();
-            let root = directory.path();
-            let updates = Rc::new(RefCell::new(Vec::new()));
-            let interrupt = match end {
+            let command = match end {
                 Some(Cancelled) => Some(CommandKind::Cancel),
                 Some(Paused) => Some(CommandKind::Pause),
                 _ => None,
-            }
-            .map(|kind| CommandOnProgress {
+            };
+            check_with_command(end, tools, command);
+        }
+
+        fn check_with_command(
+            end: Option<ProgressStatus>,
+            tools: u32,
+            command: Option<CommandKind>,
+        ) {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let updates = Rc::new(RefCell::new(Vec::new()));
+            let interrupt = command.map(|kind| CommandOnProgress {
                 inbox: UserCommandInbox::open(root.join("commands.jsonl")),
                 kind,
                 when: if tools == 0 {
@@ -966,6 +974,48 @@ mod markdown_source {
                 usize::from(end == Some(Completed))
             );
             assert_eq!(count("task_run_tool_call_consumed"), tools as usize);
+            if command == Some(CommandKind::Takeover) {
+                let receipt = UserCommandInbox::open(root.join("commands.jsonl"))
+                    .latest("interrupt")
+                    .unwrap();
+                assert_eq!(receipt.command.command_kind, CommandKind::Takeover);
+                assert_eq!(receipt.status, CommandStatus::Applied);
+                // Applying the request pauses automation; it does not grant control.
+                let chain = events
+                    .iter()
+                    .filter(|e| {
+                        e.payload["command_id"] == "interrupt" || e.event_type.contains("takeover")
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    chain
+                        .iter()
+                        .map(|e| e.event_type.as_str())
+                        .collect::<Vec<_>>(),
+                    [
+                        "interrupt_requested",
+                        "human_takeover_requested",
+                        "interrupt_applied",
+                        "user_command_applied"
+                    ]
+                );
+                assert_eq!(
+                    chain[1].payload,
+                    json!({"command_id": "interrupt", "interrupt_id": "interrupt:interrupt"})
+                );
+                for (event, status) in [(chain[0], "requested"), (chain[2], "applied")] {
+                    assert_eq!(event.payload["command_id"], "interrupt");
+                    assert_eq!(event.payload["interrupt_id"], "interrupt:interrupt");
+                    assert_eq!(event.payload["kind"], "takeover");
+                    assert_eq!(event.payload["status"], status);
+                    assert_eq!(event.payload["safe_boundary"], "next_boundary");
+                    assert_eq!(event.payload["side_effect_state"], "none");
+                }
+                assert_eq!(chain[3].payload["command_kind"], "takeover");
+                assert_eq!(count("loop_paused"), 0);
+                assert_eq!(count("file_change_recorded"), 0);
+                assert_eq!(count("task_run_model_settled"), 1);
+            }
             assert_eq!(records[0].tool_call_count, tools);
             assert_eq!(tool_call_records(root).len(), 2 * tools as usize);
             assert_eq!(
@@ -1093,6 +1143,11 @@ mod markdown_source {
         }
 
         #[test]
+        fn takeover_on_action_start_pauses_before_write_and_settles_model_usage() {
+            check_with_command(Some(Paused), 0, Some(CommandKind::Takeover));
+        }
+
+        #[test]
         fn cancelled_after_write_before_verification() {
             check(Some(Cancelled), 1);
         }
@@ -1104,15 +1159,20 @@ mod markdown_source {
 
         #[test]
         fn concurrent_edit_waits_for_human_on_pause_or_cancel() {
-            check_concurrent_edit(false);
+            check_concurrent_edit(false, &[CommandKind::Pause, CommandKind::Cancel]);
+        }
+
+        #[test]
+        fn concurrent_edit_waits_for_human_on_takeover() {
+            check_concurrent_edit(false, &[CommandKind::Takeover]);
         }
 
         #[test]
         fn concurrent_edit_settles_once_when_first_interrupt_request_id_conflicts() {
-            check_concurrent_edit(true);
+            check_concurrent_edit(true, &[CommandKind::Pause, CommandKind::Cancel]);
         }
 
-        fn check_concurrent_edit(request_conflict: bool) {
+        fn check_concurrent_edit(request_conflict: bool, commands: &[CommandKind]) {
             struct ConcurrentEdit {
                 target: std::path::PathBuf,
                 interrupt: CommandOnProgress,
@@ -1129,7 +1189,7 @@ mod markdown_source {
                 }
             }
 
-            for kind in [CommandKind::Pause, CommandKind::Cancel] {
+            for &kind in commands {
                 let directory = tempfile::tempdir().unwrap();
                 let root = directory.path();
                 if request_conflict {
@@ -1211,6 +1271,7 @@ mod markdown_source {
                         LoopControllerError::InterruptWaitingHuman
                     ));
                     assert_eq!(status, CommandStatus::WaitingHuman);
+                    assert!(!events.iter().any(|e| e.event_type.contains("takeover")));
                     let request = interrupts.next().unwrap();
                     let waiting = interrupts.next().unwrap();
                     assert!(interrupts.next().is_none());

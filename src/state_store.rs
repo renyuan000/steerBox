@@ -91,6 +91,8 @@ pub struct LoopState {
     pub goal_id: String,
     pub task_run_id: String,
     pub status: LoopStatus,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_takeover: bool,
     pub current_step_id: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
@@ -227,7 +229,9 @@ impl StateStore {
             "goal_created" => self.apply_goal_created(event),
             "loop_started" => self.apply_loop_started(event),
             "loop_completed" | "loop_failed" => self.apply_loop_terminal(event),
-            "loop_paused" | "loop_resumed" | "loop_cancelled" => self.apply_loop_control(event),
+            "loop_paused" | "loop_resumed" | "loop_cancelled" | "human_takeover_requested" => {
+                self.apply_loop_control(event)
+            }
             "step_started" => self.apply_step_started(event),
             "step_completed" | "step_failed" => self.apply_step_terminal(event),
             _ => Ok(()),
@@ -305,6 +309,7 @@ impl StateStore {
                 goal_id,
                 task_run_id,
                 status: LoopStatus::Running,
+                manual_takeover: false,
                 current_step_id: None,
                 started_at: event.occurred_at.clone(),
                 finished_at: None,
@@ -366,13 +371,37 @@ impl StateStore {
             "loop_paused" if loop_state.status == LoopStatus::Running => {
                 loop_state.status = LoopStatus::Paused;
             }
-            "loop_resumed" if loop_state.status == LoopStatus::Paused => {
+            "human_takeover_requested"
+                if !loop_state.manual_takeover
+                    && matches!(loop_state.status, LoopStatus::Running | LoopStatus::Paused) =>
+            {
+                let command = required_string(event, "command_id", None)?;
+                if command.trim().is_empty()
+                    || event.aggregate_type != "loop_run"
+                    || event.aggregate_id != loop_id
+                    || event.loop_run_id.as_ref() != Some(&loop_id)
+                    || event.local_event_id() != format!("{command}:takeover")
+                    || event.payload["interrupt_id"] != format!("{command}:interrupt")
+                {
+                    return Err(invalid_field(
+                        event,
+                        "interrupt_id",
+                        "invalid takeover binding",
+                    ));
+                }
+                loop_state.status = LoopStatus::Paused;
+                loop_state.manual_takeover = true;
+            }
+            "loop_resumed"
+                if loop_state.status == LoopStatus::Paused && !loop_state.manual_takeover =>
+            {
                 loop_state.status = LoopStatus::Running;
             }
             "loop_cancelled"
                 if matches!(loop_state.status, LoopStatus::Running | LoopStatus::Paused) =>
             {
                 loop_state.status = LoopStatus::Cancelled;
+                loop_state.manual_takeover = false;
                 loop_state.finished_at = Some(event.occurred_at.clone());
             }
             _ => {

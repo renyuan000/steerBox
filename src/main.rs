@@ -624,13 +624,13 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 serde_json::to_string_pretty(&command_metadata(&entry))?
             );
         }
-        (Some("command"), Some("cancel")) => {
+        (Some("command"), Some(action @ ("cancel" | "takeover"))) => {
             let path = args.next().ok_or("missing config path")?;
             let loop_run_id = args.next().ok_or("missing loop_run_id")?;
             let command_id = args.next().ok_or("missing command_id")?;
             let actor_ref = args.next().ok_or("missing actor_ref")?;
             if args.next().is_some() {
-                return Err("unexpected command cancel argument".into());
+                return Err(format!("unexpected command {action} argument").into());
             }
             let config = RuntimeConfig::load(path)?;
             let log = EventLog::open(config.events_path())?;
@@ -646,7 +646,11 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 run.goal_id,
                 run.task_run_id,
                 loop_run_id,
-                CommandKind::Cancel,
+                if action == "takeover" {
+                    CommandKind::Takeover
+                } else {
+                    CommandKind::Cancel
+                },
                 &command_id,
                 serde_json::json!({}),
             )?;
@@ -1837,6 +1841,7 @@ fn print_usage() {
     eprintln!("  steerbox tool-call page <config.json> <offset> <limit>");
     eprintln!("  steerbox command submit <config.json> <command-json>");
     eprintln!("  steerbox command cancel <config.json> <loop_run_id> <command_id> <actor_ref>");
+    eprintln!("  steerbox command takeover <config.json> <loop_run_id> <command_id> <actor_ref>");
     eprintln!("  steerbox command show <config.json> <command_id>");
     eprintln!("  steerbox board list <config.json>");
     eprintln!("  steerbox loop readonly <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <objective> <observation>");

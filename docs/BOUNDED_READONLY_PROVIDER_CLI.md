@@ -121,6 +121,21 @@ steerbox execution show "$config" review-loop-1
 历史快照无法证明有进程在消费命令。若提交时运行恰好结束、同步入口已经返回，或入口未接入收件箱，
 命令可能一直处于 `pending`。此时核对执行事件，不要用新 ID 重复提交。
 
+## 人工接管
+
+要暂停自动工作并由人接手，请在另一个终端对仍在运行的示例执行以下命令，替代上面的取消操作：
+
+~~~bash
+steerbox command takeover "$config" review-loop-1 takeover-1 local-user
+steerbox command show "$config" takeover-1
+steerbox execution show "$config" review-loop-1
+~~~
+
+提交只表示排队。控制器在安全边界处理后，核对命令为 `applied`，执行为 `paused` 且
+`manual_takeover=true`。普通暂停也可转入接管；同一命令 ID 和相同意图可查原收据。
+新 ID 的重复接管和普通恢复不能解除人工暂停。接管不授予操作权限，也不抢占在途请求。
+若控制器仍在消费收件箱，可明确取消；前台进程已退出时，提交命令不会重启它。
+
 ## 验证及性能边界
 
 自动化验证使用合成配置与注入式 provider 响应，不读取真实账号。

@@ -44,6 +44,8 @@ pub struct ExecutionRecord {
     pub goal_id: String,
     pub task_run_id: String,
     pub status: LoopStatus,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_takeover: bool,
     pub started_at: String,
     pub finished_at: Option<String>,
     pub event_count: usize,
@@ -96,6 +98,7 @@ impl ExecutionQuery {
                 goal_id: run.goal_id.clone(),
                 task_run_id: run.task_run_id.clone(),
                 status: run.status,
+                manual_takeover: run.manual_takeover,
                 started_at: run.started_at.clone(),
                 finished_at: run.finished_at.clone(),
                 event_count: 0,
@@ -219,6 +222,7 @@ fn is_current_surface_event(event_type: &str) -> bool {
             | "loop_completed"
             | "loop_failed"
             | "loop_paused"
+            | "human_takeover_requested"
             | "loop_resumed"
             | "loop_cancelled"
             | "step_started"

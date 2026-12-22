@@ -26,7 +26,7 @@ impl CommandKind {
         match self {
             Self::Pause => status == Running,
             Self::Resume => status == Paused,
-            Self::Cancel => matches!(status, Running | Paused),
+            Self::Cancel | Self::Takeover => matches!(status, Running | Paused),
             _ => true,
         }
     }

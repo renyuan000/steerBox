@@ -194,7 +194,7 @@ impl Sources {
                 "last_observed_attempt_ref": attempts.get(&(&row.loop_run_id, &row.task_run_id)).copied().map(reference),
                 "step_ref": row.current_step_id.as_deref().map(reference),
                 "step_status": step.map(|s| s.status), "last_sequence_no": row.last_sequence_no,
-                "status": row.status, "liveness": "unknown",
+                "status": row.status, "manual_takeover": row.manual_takeover, "liveness": "unknown",
             })
         }).collect();
         (loops, runs)

@@ -64,6 +64,7 @@ fn projection() -> StateStore {
             goal_id: "synthetic-goal".into(),
             task_run_id: "synthetic-task-run".into(),
             status: LoopStatus::Running,
+            manual_takeover: false,
             current_step_id: None,
             started_at: "2026-11-22T00:00:00Z".into(),
             finished_at: None,

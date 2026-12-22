@@ -38,6 +38,7 @@ impl<'a> Chain<'a> {
                 | "interrupt_applied"
                 | "loop_paused"
                 | "loop_cancelled"
+                | "human_takeover_requested"
                 | "loop_resumed"
                 | "user_command_applied"
                 | "user_command_rejected"
@@ -67,6 +68,7 @@ impl<'a> Chain<'a> {
                 let command = match payload["kind"].as_str() {
                     Some("pause") => CommandKind::Pause,
                     Some("cancel") => CommandKind::Cancel,
+                    Some("takeover") => CommandKind::Takeover,
                     _ => return false,
                 };
                 if settled.contains(id)
@@ -119,16 +121,18 @@ impl<'a> Chain<'a> {
                 }
                 Self::Requested(event)
             }
+            // Takeover has no legacy two-event form.
+            (Self::Idle, "human_takeover_requested") => return false,
             (Self::Idle, "interrupt_applied" | "side_effect_uncertain") => return false,
             (Self::Idle, _) => return !marked,
-            (Self::Requested(request), "loop_paused" | "loop_cancelled")
+            (Self::Requested(request), _)
                 if request.payload["safe_boundary"] == "next_boundary"
-                    && request.payload["kind"]
-                        == if kind == "loop_paused" {
-                            "pause"
-                        } else {
-                            "cancel"
-                        }
+                    && matches!(
+                        (kind, request.payload["kind"].as_str()),
+                        ("loop_paused", Some("pause"))
+                            | ("loop_cancelled", Some("cancel"))
+                            | ("human_takeover_requested", Some("takeover"))
+                    )
                     && request.payload["command_id"] == id
                     && request.payload["interrupt_id"] == payload["interrupt_id"]
                     && same_call_context(request, event) =>

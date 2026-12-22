@@ -317,6 +317,7 @@ fn scan_events(
                         | "loop_completed"
                         | "loop_failed"
                         | "loop_paused"
+                        | "human_takeover_requested"
                         | "loop_resumed"
                         | "loop_cancelled"
                         | "step_started"
