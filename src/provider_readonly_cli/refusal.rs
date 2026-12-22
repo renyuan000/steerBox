@@ -1,5 +1,6 @@
 use super::{Error, EventLog, ModelCallStore, ProviderRunError, ProviderRunRequest, RuntimeConfig};
 use std::fmt;
+use steerbox::adaptive_routing::ADAPTIVE_ROUTING_SCHEMA_VERSION;
 use steerbox::loop_controller::LoopControllerError;
 use steerbox::model_adapter::ModelAdapterError;
 
@@ -120,6 +121,10 @@ impl Identity {
         };
         let opened = step_event("step_started", "started")?;
         let closed = step_event("step_failed", "failed")?;
+        let initial = current.get(1)?;
+        let first_call = current
+            .iter()
+            .find(|e| e.event_type == "model_call_started")?;
         let mut assessments = current.iter().filter(|e| {
             e.event_type == "model_quality_assessed"
                 && e.payload["measurements"]["model_call_id"] == call
@@ -130,11 +135,23 @@ impl Identity {
             .iter()
             .find(|e| e.event_type == "attempt_finished")?;
         let evidence = finished.payload["evidence_refs"].as_array()?;
-        let chain = [opened, start, refusal, quality, closed, stopped, finished];
-        if assessments.next().is_some()
+        let chain = [
+            initial, opened, start, refusal, quality, closed, stopped, finished,
+        ];
+        if initial.event_type != "attempt_started"
+            || initial.aggregate_type != "task_run"
+            || initial.aggregate_id != self.task
+            || initial.payload["route_decision_id"] != route
+            || first_call.payload["route_decision_id"] != route
+            || initial.payload["resolved_prompt_pack_id"].as_str()?
+                != first_call.payload["resolved_prompt_pack_id"].as_str()?
+            || assessments.next().is_some()
             || quality.local_event_id() != format!("{step}:quality_assessed")
             || quality.payload["route_decision_id"] != route
             || quality.payload["evidence_kind"] != "provider_failure"
+            || quality.payload["schema_version"] != ADAPTIVE_ROUTING_SCHEMA_VERSION
+            || quality.payload["status"] != "failed"
+            || quality.payload["signal"] != "insufficient_evidence"
             || finished.aggregate_type != "task_run"
             || finished.aggregate_id != self.task
             || finished.payload["status"] != "failed"
@@ -148,7 +165,11 @@ impl Identity {
             || [start, refusal, quality, stopped].iter().any(|e| {
                 e.aggregate_type != "loop_run"
                     || e.aggregate_id != self.run
-                    || !evidence.iter().any(|id| id.as_str() == Some(&e.event_id))
+                    || evidence
+                        .iter()
+                        .filter(|id| id.as_str() == Some(&e.event_id))
+                        .count()
+                        != 1
             })
         {
             return None;

@@ -980,13 +980,20 @@ mod tests {
             (failed, "/sequence_no", json!(1)),
             (failed, "/attempt_id", json!("loop:attempt:2")),
             (failed, "/payload/model_call_id", json!("call-loop-step-1")),
-            (start, "/event_id", json!("step-1:model_started")),
-            (failed, "/event_id", json!("step-1:model_failed")),
+            (start, "/event_id", json!("step-3:model_started")),
+            (failed, "/event_id", json!("step-3:model_failed")),
             (failed, "/step_id", json!("step-1")),
         ] {
             let mut events = history.clone();
             let mut event = serde_json::to_value(&events[index]).unwrap();
             *event.pointer_mut(field).unwrap() = value;
+            if field == "/event_id" {
+                let original = &history[index].event_id;
+                let refs = events[finished].payload["evidence_refs"]
+                    .as_array_mut()
+                    .unwrap();
+                *refs.iter_mut().find(|id| **id == *original).unwrap() = event["event_id"].clone();
+            }
             events[index] = serde_json::from_value(event).unwrap();
             check(&events, field, false);
         }
@@ -1013,6 +1020,12 @@ mod tests {
             "successful call",
             "duplicate start",
             "wrong quality call",
+            "wrong initial route",
+            "wrong initial prompt",
+            "unknown quality version",
+            "verified quality",
+            "timeout signal",
+            "duplicate failure evidence",
             "late quality",
             "missing failure evidence",
             "wrong failure stage",
@@ -1032,6 +1045,7 @@ mod tests {
                 let mut history = EventLog::read_existing(&path).unwrap();
                 let last = |kind: &str| history.iter().rposition(|e| e.event_type == kind).unwrap();
                 let opened = last("step_started");
+                let initial = last("attempt_started");
                 let closed = last("step_failed");
                 let quality = last("model_quality_assessed");
                 let finished = last("attempt_finished");
@@ -1053,6 +1067,26 @@ mod tests {
                     "wrong quality call" => {
                         history[quality].payload["measurements"]["model_call_id"] =
                             json!("call-loop-step-1");
+                    }
+                    "wrong initial route" => {
+                        history[initial].payload["route_decision_id"] = json!("unrelated");
+                    }
+                    "wrong initial prompt" => {
+                        history[initial].payload["resolved_prompt_pack_id"] = json!("unrelated");
+                    }
+                    "unknown quality version" => {
+                        history[quality].payload["schema_version"] = json!(999);
+                    }
+                    "verified quality" => history[quality].payload["status"] = json!("verified"),
+                    "timeout signal" => {
+                        history[quality].payload["signal"] = json!("provider_timeout");
+                    }
+                    "duplicate failure evidence" => {
+                        let failure = history[last("model_call_failed")].event_id.clone();
+                        history[finished].payload["evidence_refs"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!(failure));
                     }
                     "late quality" => {
                         history.swap(quality, closed);
@@ -1081,6 +1115,36 @@ mod tests {
             assert!(error.is::<ProviderRunError>(), "{case}");
             assert!(!error.to_string().contains("audit_seq"), "{case}");
         }
+    }
+
+    #[test]
+    fn readonly_refusal_with_two_step_outcomes_preserves_rebuild_failure() {
+        let fixture = Fixture::new("fixture");
+        let error = refused_action(&fixture, "fixture", false, || {
+            let path = fixture.config.events_path();
+            let mut history = EventLog::read_existing(&path).unwrap();
+            let closed = history
+                .iter()
+                .position(|e| e.event_type == "step_failed")
+                .unwrap();
+            let mut conflict = history[closed].clone();
+            conflict.event_type = "step_completed".into();
+            conflict.event_id = "step-1:completed".into();
+            history.insert(closed + 1, conflict);
+            let mut bytes = Vec::new();
+            for (i, event) in history.iter_mut().enumerate() {
+                event.sequence_no = Some(i as u64 + 1);
+                serde_json::to_writer(&mut bytes, event).unwrap();
+                bytes.push(b'\n');
+            }
+            fs::write(path, bytes).unwrap();
+        });
+        let both = error
+            .downcast_ref::<ExecutionAndProjectionFailed>()
+            .unwrap();
+        assert_eq!(both.projection().0, "state rebuild");
+        assert!(both.source().unwrap().is::<ProviderRunError>());
+        assert!(!error.to_string().contains("audit_seq"));
     }
 
     #[test]
