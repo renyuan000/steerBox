@@ -621,6 +621,135 @@ fn cold_start_matches_settlement_to_model_journal() {
     assert_eq!(accounting["review_required"], false);
 }
 
+fn rewrite_retry_history(project: &Project, edit: impl FnOnce(&mut Vec<EventEnvelope>)) {
+    let path = project.config.events_path();
+    let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
+    edit(&mut events);
+    let mut bytes = Vec::new();
+    for (index, event) in events.iter_mut().enumerate() {
+        event.sequence_no = Some(index as u64 + 1);
+        serde_json::to_writer(&mut bytes, event).unwrap();
+        bytes.push(b'\n');
+    }
+    fs::write(path, bytes).unwrap();
+    StateStore::rebuild(&events)
+        .unwrap()
+        .persist(project.config.state_path())
+        .unwrap();
+}
+
+#[test]
+fn cold_start_rejects_unbacked_initial_model_charges() {
+    let project = completed_retry_with_journal(3, 2, true);
+    rewrite_retry_history(&project, |events| {
+        let start = events
+            .iter_mut()
+            .find(|e| e.event_type == "task_run_started")
+            .unwrap();
+        start.payload["budget"]["steps_used"] = json!(1);
+        start.payload["budget"]["model_calls_used"] = json!(1);
+    });
+    let report = project.report_with_stores(&[], 2);
+    assert_eq!(report["models"]["status"], "reconciled");
+    assert_eq!(report["task_runs"][0]["budget"]["model_calls_used"], 2);
+    let accounting = settled_accounting(&report);
+    assert_eq!(accounting["conflict"], true);
+    assert_eq!(accounting["review_required"], true);
+}
+
+#[test]
+fn cold_start_checks_first_model_binding_of_retry_attempt() {
+    for field in ["route_decision_id", "resolved_prompt_pack_id"] {
+        let project = completed_retry_with_journal(3, 2, true);
+        rewrite_retry_history(&project, |events| {
+            let attempt = events
+                .iter_mut()
+                .find(|e| {
+                    e.event_type == "attempt_started" && e.attempt_id.as_deref() == Some(RETRY)
+                })
+                .unwrap();
+            attempt.payload[field] = json!("private-mismatch");
+        });
+        let report = project.report_with_stores(&[], 2);
+        assert_eq!(report["models"]["status"], "reconciled");
+        let accounting = settled_accounting(&report);
+        assert_eq!(accounting["conflict"], true, "{field}");
+        assert_eq!(accounting["review_required"], true);
+    }
+}
+
+#[test]
+fn cold_start_checks_headroom_even_when_settlements_lag() {
+    use steerbox::model_contracts::ModelCallRecord;
+
+    // The second call can overshoot, but must start with headroom after the first five tokens.
+    for (inherited, limit, conflict) in [(0, 5, true), (0, 6, false), (5, 10, true), (5, 11, false)]
+    {
+        let project = completed_retry_with_journal(3, 2, true);
+        let path = project.config.model_calls_path();
+        let mut second: ModelCallRecord =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        second.model_call_id = "private-second-call".into();
+        second.resolved_prompt_pack_id = "private-second-pack".into();
+        second.input_tokens = Some(1);
+        second.output_tokens = Some(1);
+        ModelCallStore::open(path).unwrap().append(&second).unwrap();
+        rewrite_retry_history(&project, |events| {
+            for event in events.iter_mut() {
+                if matches!(
+                    event.event_type.as_str(),
+                    "task_run_started" | "model_call_started"
+                ) {
+                    event.payload["reported_token_limit"] = json!(limit);
+                }
+                if inherited != 0 && event.event_type == "task_run_started" {
+                    event.payload["repair"] = json!({
+                        "parent_loop_run_id": "private-parent", "parent_task_run_id": "private-prior-run",
+                        "usage": {"model_call_id":"call-private-parent-step-1", "input_tokens":3, "output_tokens":2}
+                    });
+                }
+            }
+            let first: Vec<_> = events
+                .iter()
+                .filter(|e| e.payload["model_call_id"] == CALL)
+                .cloned()
+                .collect();
+            assert_eq!(first.len(), 4);
+            for mut event in first {
+                event.event_id.push_str(":second");
+                event.payload["model_call_id"] = json!(second.model_call_id);
+                if event.payload.get("resolved_prompt_pack_id").is_some() {
+                    event.payload["resolved_prompt_pack_id"] =
+                        json!(second.resolved_prompt_pack_id);
+                }
+                let before = if event.event_type == "task_run_model_settled" {
+                    event.payload["input_tokens"] = json!(1);
+                    event.payload["output_tokens"] = json!(1);
+                    "attempt_finished"
+                } else {
+                    "loop_completed"
+                };
+                let pos = events.iter().rposition(|e| e.event_type == before).unwrap();
+                events.insert(pos, event);
+            }
+        });
+        let report = project.report_with_stores(&[], if conflict { 2 } else { 0 });
+        assert_eq!(report["sources"]["state"], "matches");
+        assert_eq!(report["models"]["status"], "reconciled");
+        let run = &report["task_runs"][0];
+        assert_eq!(
+            run["reported_token_budget"]["known_total_tokens"],
+            inherited + 7
+        );
+        assert_eq!(run["budget"]["model_calls_used"], 2);
+        let accounting = &run["model_accounting"];
+        assert_eq!(accounting["charged_calls"], 2);
+        assert_eq!(accounting["without_settlement"], 0);
+        assert_eq!(accounting["conflict"], conflict);
+        assert_eq!(accounting["review_required"], conflict);
+    }
+}
+
 #[test]
 fn cold_start_detects_model_start_limit_mismatch_after_rebuild() {
     let project = completed_retry_with_journal(3, 2, true);

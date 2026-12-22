@@ -128,10 +128,11 @@ impl Sources {
                 self.review |= run.status != TaskRunStatus::Succeeded;
                 let run_ref = reference(&run.task_run_id);
                 let tokens = run.reported_token_budget();
-                let charges = accounting
+                let mut charges = accounting
                     .get(run.task_run_id.as_str())
                     .copied()
                     .unwrap_or_default();
+                charges.conflict |= charges.total != run.budget.model_calls_used as usize;
                 let missing = tokens.map(|_| charges.without_settlement);
                 let without_evidence = evidence_available.then_some(charges.without_evidence);
                 let unresolved = charges.without_start != 0
