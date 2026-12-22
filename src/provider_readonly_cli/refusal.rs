@@ -182,10 +182,17 @@ impl Identity {
             .iter()
             .filter(|f| f.task_run_id == self.task || f.model_call_id == call);
         let record = matching.next()?;
+        // The fixed foreground route uses the validated profile, not the wire model or URL.
+        let profile = config
+            .model_profiles
+            .iter()
+            .find(|p| p.model_id == self.model)?;
         if matching.next().is_some()
             || record.model_call_id != call
             || record.task_id != self.task
             || record.task_run_id != self.task
+            || record.provider_id != profile.provider
+            || record.endpoint_id != format!("foreground:{}", profile.model_id)
             || record.model_id != self.model
             || record.route_decision_id != route
             || start.payload["resolved_prompt_pack_id"] != record.resolved_prompt_pack_id

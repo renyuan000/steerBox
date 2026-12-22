@@ -1012,6 +1012,31 @@ mod tests {
     }
 
     #[test]
+    fn readonly_refusal_requires_the_prepared_backend_in_the_failure_ledger() {
+        for provider in ["fixture", "anthropic"] {
+            for second in [false, true] {
+                for field in ["provider_id", "endpoint_id"] {
+                    let fixture = Fixture::new(provider);
+                    let error = refused_action(&fixture, provider, second, || {
+                        let [_, path, _, _] =
+                            ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+                        let mut row: Value =
+                            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                        assert_ne!(row[field].as_str().unwrap(), "unrelated");
+                        row[field] = json!("unrelated");
+                        fs::write(path, format!("{row}\n")).unwrap();
+                    });
+                    assert!(
+                        !error.to_string().contains("audit_seq"),
+                        "{provider} second={second} {field}: {error}"
+                    );
+                    assert!(error.is::<ProviderRunError>());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn readonly_refusal_omits_conflicting_references_even_when_projection_succeeds() {
         for case in [
             "missing step start reference",
