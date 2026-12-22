@@ -1,5 +1,20 @@
 # Phase 1 Validation Plan
 
+## 跨协议缓存计量与拒绝引用
+
+2026-12-22：`bash scripts/verify_local_install.sh --committed` 固定在
+`27e50bd2210d191fa1d0b05f15943f37d2ffa5da`，退出 0，`local_install=passed`。
+临时安装、初始化、导入合成 profile 与离线凭据检查通过。测试进程驱动合成 HTTP 回环，
+安装版独立查询执行记录、交付结果和用量。三个协议的六组有向切换均返回
+`installed_draft_delivery=passed`。每组合成首稿命中 2 个输入 Token、修正稿明确为 0，
+请求命中率 1/2，输入命中率 2/6；核对每个后端的明细，无账单时不推算实际金额。
+在途取消、写后失败、追加成功与失败、拒绝脱敏各有三组通过。禁用凭据负例只记录一次失败，
+工作区未变。此快照不含后续 P13 父任务命令；不是实际中转、外部账单或在线安装验收。
+
+另用 `cargo test --locked --offline -j 2 --bin steerbox -- readonly_refusal cross_protocol_draft`
+验证 12 项通过。只读失败账本的供应商或端点与已配置前台路由不一致时，不再给出审计序号。
+此前中转离线检查为 `environment_missing`、`network_used=false`，未发收费请求。
+
 ## P13 父任务写入
 
 2026-12-22：`empty_sum::` 和 `source_patch::` 两个过滤条件合计 82 项库测试通过。
@@ -33,6 +48,10 @@
 `execution::original_empty_sum_failure_is_reproduced_once_without_publication`（默认忽略），
 1 项通过，未重试。核对了检查器、五项探针、原始回执与投影摘要、只读前后快照一致、
 探针/测试意图错配及额外自由文本拒绝、构建和测试重放拒绝。没有调用模型或发布修复。
+
+更正：上述单次授权已在 2026-12-22 17:34（北京时间）使用。会话恢复后误将同一回复当作新授权，
+在 `b1d5628` 工作树额外运行同一原版测试一次（1 通过、14 过滤）。未联网、未调用模型或发布源码，
+额外结果不计入正式验收。后续单次执行前须按审批标识核对既往执行记录。
 
 ## 审计锁释放复验
 
