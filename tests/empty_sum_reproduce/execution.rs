@@ -163,6 +163,20 @@ fn original_empty_sum_failure_is_reproduced_once_without_publication() {
     let inspect = || report(&f, "inspect-empty-sum", &[VERIFY, build], 0);
     let before = snapshot(f.project.path());
     let inspection = inspect();
+    let projection = json!({
+        "schema": "empty-sum-v1:test-diagnostic:1",
+        "policy_version": 1,
+        "source_kind": "test",
+        "source_sha256": ORIGINAL,
+        "build_intent_sha256": build,
+        "test_intent_sha256": test,
+        "receipt_sha256": digest(&original),
+        "category": "functional_test_failed",
+        "test_exit": 101,
+        "failed_case": "empty",
+        "probe_exit": 42,
+        "complete": true
+    });
     assert_eq!(
         inspection,
         json!({
@@ -173,16 +187,21 @@ fn original_empty_sum_failure_is_reproduced_once_without_publication() {
             "status": "incomplete",
             "incomplete_reason": "functional_test_failed",
             "defect_reproduced": true,
-            "test_exit": 101
+            "test_exit": 101,
+            "test_diagnostic": {
+                "projection": projection,
+                "projection_sha256": digest(serde_json::to_vec(&projection).unwrap())
+            }
         })
     );
     assert_eq!(snapshot(f.project.path()), before);
-    for field in ["probe", "binding"] {
+    for field in ["probe", "binding", "free_text"] {
         let mut changed = tested.clone();
-        if field == "probe" {
-            changed["result"]["probes"][0]["exit"] = json!(0);
-        } else {
-            changed["test_intent_sha256"] = json!(build);
+        match field {
+            "probe" => changed["result"]["probes"][0]["exit"] = json!(0),
+            "binding" => changed["test_intent_sha256"] = json!(build),
+            "free_text" => changed["message"] = json!("synthetic untrusted test output"),
+            _ => unreachable!(),
         }
         fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
         f.refused(f.reproduce("inspect-empty-sum").args([VERIFY, build]));

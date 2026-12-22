@@ -1,5 +1,19 @@
 # Phase 1 Validation Plan
 
+## P13 固定失败只读诊断投影
+
+2026-12-22：固定 `empty-sum-v1` 的只读 `--reproduce` 回查在完整重核测试回执后，
+仅对 `functional_test_failed`、退出码 101 且空输入探针退出码 42 的原版失败生成
+`empty-sum-v1:test-diagnostic:1` 投影。投影只含固定分类、版本、源码/构建意图/测试意图/
+回执摘要及 `projection_sha256`，不复制测试输出或自由文本；Baseline、Published、未知结果、
+不确定执行和绑定错配均不生成。该投影是只读诊断，不证明模型已观察失败，不创建 TaskRun/Attempt、
+不授予模型调用、源码发布、编译测试或恢复权限。
+
+本次 `empty_sum::` 库测试 48 项、`empty_sum_reproduce_cli` 常规测试 9 项通过。另经单次授权执行
+`execution::original_empty_sum_failure_is_reproduced_once_without_publication`（默认忽略），
+1 项通过，未重试。核对了检查器、五项探针、原始回执与投影摘要、只读前后快照一致、
+探针/测试意图错配及额外自由文本拒绝、构建和测试重放拒绝。没有调用模型或发布修复。
+
 ## 审计锁释放复验
 
 2026-12-22：三个合成回归先复现 event log、approval store 与 tool-call store 在

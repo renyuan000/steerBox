@@ -6,6 +6,7 @@ struct Inspection {
     receipt_sha256: String,
     reason: Option<&'static str>,
     test_exit: Option<i32>,
+    test_diagnostic: Option<Value>,
     tested: Option<ProductRun>,
 }
 
@@ -77,9 +78,8 @@ fn inspect_for(
             }
             let result = inspect_run(&build, &ledger, key, sources.get(super::super::TARGET)?)?;
             if mode == Mode::Reproduce {
-                let reproduced = result.test_exit == Some(101)
-                    && result.reason == Some("functional_test_failed");
-                return Some(json!({
+                let reproduced = result.test_diagnostic.is_some();
+                let mut report = json!({
                     "schema":"empty-sum-v1:reproduction-inspection:1",
                     "reproduction_key":build.metadata["reproduction_key"],
                     "build_intent_sha256":build.sha256,
@@ -87,7 +87,11 @@ fn inspect_for(
                     "status":"incomplete", "incomplete_reason":result.reason,
                     "defect_reproduced":reproduced,
                     "test_exit":result.test_exit,
-                }));
+                });
+                if let Some(diagnostic) = result.test_diagnostic {
+                    report["test_diagnostic"] = diagnostic;
+                }
+                return Some(report);
             }
             Some(json!({
                 "schema":"empty-sum-v1:inspection:1",
@@ -254,6 +258,7 @@ fn build_failure(
         receipt_sha256,
         reason: Some(reason),
         test_exit: None,
+        test_diagnostic: None,
         tested: None,
     })
 }
@@ -337,16 +342,46 @@ fn test_result(
     } else {
         Some(product_run(build, verified, &receipt, &receipt_sha256)?)
     };
+    let test_exit = if uncertain {
+        None
+    } else {
+        Some(receipt["test_exit"].as_i64()?.try_into().ok()?)
+    };
+    let test_diagnostic =
+        reproduction_diagnostic(build, &verified.sha256, &receipt_sha256, reason, test_exit);
     Some(Inspection {
         receipt_sha256,
         reason,
-        test_exit: if uncertain {
-            None
-        } else {
-            Some(receipt["test_exit"].as_i64()?.try_into().ok()?)
-        },
+        test_exit,
+        test_diagnostic,
         tested,
     })
+}
+
+// Called only after check_results and exact receipt reconciliation. The fixed
+// failing suite has one empty-input panic; never copy messages from the receipt.
+fn reproduction_diagnostic(
+    build: &BuildIntent,
+    test_intent: &str,
+    receipt: &str,
+    reason: Option<&str>,
+    exit: Option<i32>,
+) -> Option<Value> {
+    if build.mode != Mode::Reproduce
+        || reason != Some("functional_test_failed")
+        || exit != Some(101)
+    {
+        return None;
+    }
+    let projection = json!({
+        "schema":"empty-sum-v1:test-diagnostic:1", "policy_version":1,
+        "source_kind":"test", "source_sha256":build.source_sha256()?,
+        "build_intent_sha256":build.sha256, "test_intent_sha256":test_intent,
+        "receipt_sha256":receipt, "category":"functional_test_failed",
+        "test_exit":101, "failed_case":"empty", "probe_exit":42, "complete":true,
+    });
+    let hash = digest(&serde_json::to_vec(&projection).ok()?);
+    Some(json!({"projection":projection, "projection_sha256":hash}))
 }
 
 fn product_run(
@@ -531,6 +566,47 @@ fn check_results(result: &Value) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_reproduced_original_failure_has_a_test_diagnostic() {
+        let build = BuildIntent {
+            metadata: json!({"message":"private-marker"}),
+            sha256: digest(b"build"),
+            project_id: "private-project".into(),
+            artifact_policy: ArtifactPolicy::LocalBuildReceipt,
+            mode: Mode::Reproduce,
+        };
+        let test = digest(b"test");
+        let receipt = digest(b"receipt bytes");
+        let failed = Some("functional_test_failed");
+        let diagnostic =
+            reproduction_diagnostic(&build, &test, &receipt, failed, Some(101)).unwrap();
+        let projection = &diagnostic["projection"];
+        assert_eq!(projection["source_sha256"], super::super::super::ORIGINAL);
+        assert_eq!(projection["build_intent_sha256"], build.sha256);
+        assert_eq!(projection["test_intent_sha256"], test);
+        assert_eq!(projection["receipt_sha256"], receipt);
+        assert_eq!(projection["failed_case"], "empty");
+        assert_eq!(projection["probe_exit"], 42);
+        assert_eq!(
+            diagnostic["projection_sha256"],
+            digest(&serde_json::to_vec(projection).unwrap())
+        );
+        assert!(!diagnostic.to_string().contains("private-"));
+        for (mode, reason, exit) in [
+            (Mode::Baseline, failed, Some(101)),
+            (Mode::Published, failed, Some(101)),
+            (Mode::Reproduce, Some("test_execution_uncertain"), None),
+            (Mode::Reproduce, None, Some(101)),
+            (Mode::Reproduce, failed, Some(0)),
+        ] {
+            let other = BuildIntent {
+                mode,
+                ..build.clone()
+            };
+            assert!(reproduction_diagnostic(&other, &test, &receipt, reason, exit).is_none());
+        }
+    }
 
     #[test]
     fn diagnostic_fields_must_match_the_observed_failure() {

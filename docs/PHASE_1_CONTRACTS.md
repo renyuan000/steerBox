@@ -733,6 +733,14 @@ Phase 1 的 run summary 必须能从 task、attempt、event、verification、che
 才报告 `defect_reproduced=true`，交付仍为 `incomplete`。未保留原始测试输出，
 回查仅验证其摘要格式；不能独立证明模型已观察该失败。
 
+仅上述已复现的只读回查附加 `test_diagnostic`；其它结果省略该字段，旧回执不修改。
+其 `projection` 使用 `schema=empty-sum-v1:test-diagnostic:1` 和 `policy_version=1`，
+只含固定分类（`source_kind=test`、`category=functional_test_failed`、`failed_case=empty`）、
+`test_exit=101`、`probe_exit=42`、`complete=true` 以及原版、构建意图、测试意图和测试回执的
+`source_sha256`、`build_intent_sha256`、`test_intent_sha256`、`receipt_sha256`。
+`projection_sha256` 为键按字典序排列的紧凑 JSON 投影字节的 SHA-256（`sha256:` 前缀）。
+`complete` 只指上述固定诊断完整；摘要不能证明来源身份，不能替代 TaskRun、Attempt、预算或授权。
+
 该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
 资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，
 编译失败尚无面向模型的诊断反馈。此证据子集不关闭真实模型自主修复或通用开发验收。
