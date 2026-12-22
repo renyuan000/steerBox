@@ -2419,7 +2419,30 @@ fn run_cross_protocol_drafts(case: CrossDraft) {
         for second in PROTOCOLS.into_iter().filter(|p| *p != first) {
             let mut fixture = prepare_fixture(first);
             let source = fixture.contents("README.md");
-            let mut body = response(&fixture, first, first_draft, false);
+            let draft_response = |protocol: &str, draft: &str, cached: u64| {
+                let body = response(&fixture, protocol, draft, false);
+                if !matches!(case, CrossDraft::Corrected) {
+                    return body;
+                }
+                let mut wire: Value = serde_json::from_str(&body).unwrap();
+                let usage = &mut wire["usage"];
+                match protocol {
+                    OPENAI_COMPATIBLE_CHAT_PROTOCOL => {
+                        usage["prompt_tokens_details"] = json!({"cached_tokens": cached});
+                    }
+                    OPENAI_RESPONSES_PROTOCOL => {
+                        usage["input_tokens_details"] = json!({"cached_tokens": cached});
+                    }
+                    ANTHROPIC_MESSAGES_PROTOCOL => {
+                        // Messages reports uncached input separately from cache reads.
+                        usage["input_tokens"] = json!(3 - cached);
+                        usage["cache_read_input_tokens"] = json!(cached);
+                    }
+                    _ => unreachable!(),
+                }
+                wire.to_string()
+            };
+            let mut body = draft_response(first, first_draft, 2);
             if matches!(case, CrossDraft::UnknownUsage) {
                 let mut wire: Value = serde_json::from_str(&body).unwrap();
                 assert!(wire.as_object_mut().unwrap().remove("usage").is_some());
@@ -2430,7 +2453,7 @@ fn run_cross_protocol_drafts(case: CrossDraft) {
             let expected = source.clone();
             let commands = fixture.config.commands_path();
             let alternate = LocalServer::scripted_with_check(
-                vec![response(&fixture, second, second_draft, false)],
+                vec![draft_response(second, second_draft, 0)],
                 false,
                 move || {
                     assert_eq!(fs::read_to_string(&path).unwrap(), expected);
@@ -2532,6 +2555,16 @@ fn run_cross_protocol_drafts(case: CrossDraft) {
             };
             let usage = (calls[0].input_tokens, calls[0].output_tokens);
             assert_eq!(usage, expected_usage);
+            if matches!(case, CrossDraft::Corrected) {
+                assert_eq!(calls[0].cache_read_tokens, Some(2), "{first}");
+                assert_eq!(calls[1].cache_read_tokens, Some(0), "{second}");
+                assert_eq!(
+                    (calls[1].input_tokens, calls[1].output_tokens),
+                    expected_usage
+                );
+            } else {
+                assert!(calls.iter().all(|call| call.cache_read_tokens.is_none()));
+            }
             if !accepted_first {
                 let terminal = events
                     .iter()
@@ -2803,6 +2836,7 @@ fn verify_installed_report(
             "price":{
                 "identity":{"provider_id":call.provider_id,"endpoint_id":call.endpoint_id,"model_id":call.model_id},
                 "input_usd_per_million": index + 1,
+                "cache_read_usd_per_million": index + 1,
                 "output_usd_per_million": 2
             }
         });
@@ -2877,6 +2911,29 @@ fn verify_installed_report(
     let models = report["models"].as_array().unwrap();
     assert_eq!(models.len(), 2);
     assert!(models.iter().all(|model| model.get("billing").is_none()));
+    let usage = &unbilled["tasks"][0]["usage"];
+    assert_eq!(usage["cache_measured_calls"], 2);
+    assert_eq!(usage["cache_hit_calls"], 1);
+    assert_eq!(usage["cache_read_tokens"], 2);
+    assert_eq!(usage["input_tokens_in_cache_sample"], 6);
+    assert_eq!(usage["cache_hit_rate_by_call"], 0.5);
+    assert_eq!(usage["cache_hit_rate_by_input_token"], 2.0 / 6.0);
+    for (provider, hits, read) in [("relay-first", 1, 2), ("relay-second", 0, 0)] {
+        let model = models
+            .iter()
+            .find(|model| model["identity"]["provider_id"] == provider)
+            .unwrap();
+        let usage = &model["usage"];
+        assert_eq!(usage["cache_measured_calls"], 1);
+        assert_eq!(usage["cache_hit_calls"], hits);
+        assert_eq!(usage["cache_read_tokens"], read);
+        assert_eq!(usage["input_tokens_in_cache_sample"], 3);
+        assert_eq!(usage["cache_hit_rate_by_call"], f64::from(hits));
+        assert_eq!(
+            usage["cache_hit_rate_by_input_token"],
+            f64::from(read) / 3.0
+        );
+    }
     assert_eq!(
         unbilled["delivery_tokens"],
         json!({
