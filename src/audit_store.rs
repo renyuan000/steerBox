@@ -11,6 +11,35 @@ use thiserror::Error;
 mod safe_file;
 pub(crate) use safe_file::AuditParent;
 
+/// A duplicate descriptor (including one inherited before exec) can outlive
+/// the critical section. Only the acquiring process may release the lock.
+#[derive(Debug)]
+pub(crate) struct AuditLock {
+    file: File,
+    owner: u32,
+}
+
+impl AuditLock {
+    pub(crate) fn from_locked(file: File) -> Self {
+        Self {
+            file,
+            owner: std::process::id(),
+        }
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Drop for AuditLock {
+    fn drop(&mut self) {
+        if self.owner == std::process::id() {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod run_summary_tests;
 

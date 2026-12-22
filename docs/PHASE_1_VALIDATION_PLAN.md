@@ -1,6 +1,31 @@
 # Phase 1 Validation Plan
 
+## 审计锁释放复验
+
+2026-12-22：三个合成回归先复现 event log、approval store 与 tool-call store 在
+持锁描述符被 clone 后，释放原守卫仍无法立即获取锁。增加共享 RAII `AuditLock`：
+持锁进程退出作用域时显式解锁；fork 子进程只关闭自己的描述符，不提前解除父进程锁。
+测试确认临界区内仍互斥，守卫释放后立即可获取，且残留 clone 不解除后来取得的锁。
+三项回归由修复前 3 failed 变为修复后 3 passed。
+
+定向离线矩阵覆盖 lib、CLI、approval store、event log、tool-call store、
+source-patch 和 recovery report，725 项通过，0 失败、0 忽略。
+审批 pending 另覆盖未来时间、过期与合成 OS 锁竞争，锁错误仍作为锁错误返回；
+同目标严格 Clippy 通过。未定位此前每一次并发失败的具体原因，也不证明其他存储、
+真实降权权限或跨平台锁行为已验收。
+
+~~~bash
+cargo test --locked --offline -j 2 --lib release_is_not_delayed_by_a_duplicate_descriptor
+cargo test --locked --offline -j 2 --lib --bin steerbox --test approval_contract --test approval_store_compat \
+  --test approval_store_paths --test approval_store_process --test event_log_paths --test event_log_recovery \
+  --test tool_call_store --test tool_call_store_paths --test tool_call_store_runtime --test source_patch_apply_cli \
+  --test recovery_report_cli --quiet --no-fail-fast
+~~~
+
 ## 安装版人工接管
+
+2026-12-22：在提交 `f395473` 再次执行下述安装脚本，退出 0，`local_install=passed`。
+三协议回环追加与断链不重试通过；禁用凭据负例仅记录一次失败，工作区不变。未访问真实中转。
 
 2026-12-22：使用新增接管断言的工作树脚本执行 `bash scripts/verify_local_install.sh --committed`，
 程序、模板及回环测试来自 `2115a435e3d4dff262b6e2ec8329df16ed6756d1`，退出 0，`local_install=passed`。

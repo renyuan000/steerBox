@@ -1,5 +1,12 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-22 审计锁释放
+
+EventLog、ApprovalStore 与 ToolCallRecordStore 共用显式释放的 RAII 文件锁，
+避免 fork/exec 窗口中的重复描述符延长锁生命周期。三项故障回归及 725 项定向离线
+矩阵已通过；证据和边界见[审计锁释放复验](PHASE_1_VALIDATION_PLAN.md#审计锁释放复验)。
+这不关闭其他实际 runtime I/O、权限或崩溃恢复验收。
+
 ## 2026-12-22 人工接管
 
 运行中或普通暂停的 Loop 可以通过 [command takeover](BOUNDED_READONLY_PROVIDER_CLI.md#人工接管)

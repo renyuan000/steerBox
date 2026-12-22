@@ -1,4 +1,4 @@
-use crate::audit_store::AuditParent;
+use crate::audit_store::{AuditLock, AuditParent};
 use crate::domain::EventEnvelope;
 use serde_json::Error as JsonError;
 use std::fs::File;
@@ -35,7 +35,7 @@ pub struct EventLog {
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct RunWriter {
-    _file: std::sync::Arc<File>,
+    lock: std::sync::Arc<AuditLock>,
 }
 
 impl EventLog {
@@ -90,7 +90,7 @@ impl EventLog {
             std::fs::TryLockError::Error(error) => EventLogError::Io(error),
         })?;
         Ok(RunWriter {
-            _file: std::sync::Arc::new(file),
+            lock: std::sync::Arc::new(AuditLock::from_locked(file)),
         })
     }
 
@@ -112,7 +112,7 @@ impl EventLog {
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         if !self.covers_acknowledged_history(events.len() as u64)
             || crate::recovery_inspector::metadata_changed(
-                &writer._file.metadata()?,
+                &writer.lock.file().metadata()?,
                 &file.metadata()?,
             )
         {
@@ -497,6 +497,28 @@ mod tests {
             serde_json::json!({}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn writer_release_is_not_delayed_by_a_duplicate_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.jsonl");
+        let mut log = EventLog::open(&path).unwrap();
+        let writer = log.try_run_writer().unwrap();
+        let duplicate = writer.lock.file().try_clone().unwrap();
+        let mut next = EventLog::open(&path).unwrap();
+        drop(log);
+        assert!(matches!(
+            next.try_run_writer(),
+            Err(EventLogError::WriterBusy)
+        ));
+        drop(writer);
+        let _next_writer = next.try_run_writer().unwrap();
+        drop(duplicate);
+        assert!(matches!(
+            EventLog::open(&path).unwrap().try_run_writer(),
+            Err(EventLogError::WriterBusy)
+        ));
     }
 
     #[test]

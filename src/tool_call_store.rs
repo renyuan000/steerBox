@@ -1,4 +1,4 @@
-use crate::audit_store::AuditParent;
+use crate::audit_store::{AuditLock, AuditParent};
 use crate::domain::ToolCallRecord;
 use crate::redaction::Redactor;
 use serde_json::Error as JsonError;
@@ -148,7 +148,7 @@ impl ToolCallRecordStore {
         Ok(())
     }
 
-    fn acquire_lock(&self) -> Result<(AuditParent, File), ToolCallStoreError> {
+    fn acquire_lock(&self) -> Result<(AuditParent, AuditLock), ToolCallStoreError> {
         let parent = AuditParent::open(&self.path, false)?
             .ok_or_else(|| tool_io_error("parent open", io::ErrorKind::NotFound.into()))?;
         let mut lock_name = self
@@ -162,7 +162,7 @@ impl ToolCallRecordStore {
         validate_opened_file(&lock)?;
         lock.lock()
             .map_err(|error| tool_io_error("lock acquire", error))?;
-        Ok((parent, lock))
+        Ok((parent, AuditLock::from_locked(lock)))
     }
 }
 

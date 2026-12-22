@@ -105,6 +105,23 @@ fn contender(path: &Path) -> File {
 }
 
 #[test]
+fn tool_lock_release_is_not_delayed_by_a_duplicate_descriptor() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tools.jsonl");
+    let store = ToolCallRecordStore::open(&path).unwrap();
+    let contender = contender(&path);
+    let (_parent, guard) = store.acquire_lock().unwrap();
+    let duplicate = guard.file().try_clone().unwrap();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(guard);
+    contender.try_lock().unwrap();
+    drop(duplicate);
+}
+
+#[test]
 fn append_ack_holds_real_lock_until_same_fd_and_parent_are_synchronized() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("tools.jsonl");

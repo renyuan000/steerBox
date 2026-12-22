@@ -260,7 +260,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::time::Duration;
-    use steerbox::approval_contract::ApprovalRequest;
+    use steerbox::approval_contract::{ApprovalError, ApprovalRequest};
     use steerbox::provider_adapter::{ProviderTransport, TransportError, TransportResponse};
 
     struct Relay<'a> {
@@ -314,6 +314,13 @@ mod tests {
     }
 
     fn fixture() -> (tempfile::TempDir, RuntimeConfig, ApprovalRecord) {
+        fixture_with_window(-5, 5)
+    }
+
+    fn fixture_with_window(
+        created_offset_minutes: i64,
+        expires_offset_minutes: i64,
+    ) -> (tempfile::TempDir, RuntimeConfig, ApprovalRecord) {
         std::fs::create_dir_all("/temp/steerbox").unwrap();
         let root = tempfile::Builder::new()
             .prefix("approval-review-")
@@ -342,13 +349,58 @@ mod tests {
                     "local-capability",
                     "metadata_only",
                     "local-summary",
-                    now,
-                    now + chrono::Duration::minutes(5),
+                    now + chrono::Duration::minutes(created_offset_minutes),
+                    now + chrono::Duration::minutes(expires_offset_minutes),
                 )
                 .unwrap(),
             )
             .unwrap();
         (root, config, record)
+    }
+
+    #[test]
+    fn pending_rejects_future_request() {
+        let (_root, config, record) = fixture_with_window(5, 10);
+        assert_eq!(record.status, ApprovalStatus::Pending);
+        assert_eq!(
+            pending(&config, "local-request").unwrap_err().to_string(),
+            "expected an active metadata-only request for this project"
+        );
+    }
+
+    #[test]
+    fn pending_rejects_expired_request() {
+        let (_root, config, record) = fixture_with_window(-10, -5);
+        assert_eq!(record.status, ApprovalStatus::Pending);
+        assert_eq!(
+            pending(&config, "local-request").unwrap_err().to_string(),
+            "expected an active metadata-only request for this project"
+        );
+    }
+
+    #[test]
+    fn pending_preserves_approval_store_lock_error() {
+        let (_root, config, record) = fixture();
+        let mut lock_path = config.approvals_path().into_os_string();
+        lock_path.push(".lock");
+        let held_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        held_lock.try_lock().unwrap();
+        let error = pending(&config, "local-request").unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<ApprovalError>(),
+                Some(ApprovalError::Initialization(message))
+                    if message == "approval store is busy or locking is unsupported"
+            ),
+            "{error}"
+        );
+        held_lock.unlock().unwrap();
+        drop(held_lock);
+        assert_eq!(pending(&config, "local-request").unwrap(), record);
     }
 
     #[test]

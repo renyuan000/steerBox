@@ -9,6 +9,22 @@ use std::os::unix::fs::MetadataExt;
 
 type FileIdentity = (u64, u64, u32, u32, u32);
 
+#[test]
+fn approval_release_is_not_delayed_by_a_duplicate_descriptor() {
+    let fixture = Fixture::approved_once();
+    let guard = fixture.store.lock_state().unwrap();
+    let duplicate = guard._lock.file().try_clone().unwrap();
+    let other = ApprovalStore::open(&fixture.path);
+    assert!(matches!(
+        other.read_all(),
+        Err(ApprovalError::Initialization(_))
+    ));
+    drop(guard);
+    assert_eq!(other.read_all().unwrap().len(), 1);
+    drop(duplicate);
+    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+}
+
 fn identity(metadata: &fs::Metadata) -> FileIdentity {
     (
         metadata.dev(),

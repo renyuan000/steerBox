@@ -6,7 +6,7 @@
 //! snapshots by `request_id` and therefore preserves the latest state without
 //! requiring an in-memory database.
 
-use crate::audit_store::AuditParent;
+use crate::audit_store::{AuditLock, AuditParent};
 use crate::redaction::Redactor;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -195,11 +195,11 @@ struct ApprovalState {
 }
 
 struct ApprovalStateGuard<'a> {
+    // Release the OS lock before the mutex. Keep the lock inode in place so
+    // every process competes for the same lock.
+    _lock: AuditLock,
     state: std::sync::MutexGuard<'a, ApprovalState>,
     parent: AuditParent,
-    // Dropping the file releases the OS lock, including after a crash. Keep the
-    // lock file itself: unlinking it permits parallel processes to lock two inodes.
-    _lock_file: File,
 }
 
 impl std::ops::Deref for ApprovalStateGuard<'_> {
@@ -499,14 +499,15 @@ impl ApprovalStore {
         lock_file.try_lock().map_err(|_| {
             ApprovalError::Initialization("approval store is busy or locking is unsupported".into())
         })?;
+        let lock = AuditLock::from_locked(lock_file);
         // Refresh under the same OS lock as submit/resolve/consume, so separate
         // stores and restarted workers cannot consume a stale approved snapshot.
         state.records = load_records_at(&parent)?;
         state.initialization_error = None;
         Ok(ApprovalStateGuard {
+            _lock: lock,
             state,
             parent,
-            _lock_file: lock_file,
         })
     }
 
