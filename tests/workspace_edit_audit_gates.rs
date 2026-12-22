@@ -609,6 +609,66 @@ fn first_policy_event_append_failure_prevents_mutation() {
 }
 
 #[test]
+fn unacknowledged_model_action_started_prevents_mutation() {
+    use steerbox::audit_store::{CheckpointStore, RecoveryAction};
+    use steerbox::domain::EventEnvelope;
+    use steerbox::event_log::EventLogError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("events.jsonl");
+    let mut seed = EventEnvelope::new(
+        "fixture",
+        "seed",
+        "seed",
+        "seed",
+        "seed",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    // The fourth append persists MAX before overflow prevents acknowledgement and reopen.
+    seed.sequence_no = Some(u64::MAX - 4);
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&seed).unwrap()),
+    )
+    .unwrap();
+    let observer = EventLog::open(&path).unwrap();
+    let mut controller = controller(root, true, true, true);
+    assert!(matches!(
+        edit(&mut controller, root, false),
+        Err(LoopControllerError::EventLog(
+            EventLogError::SequenceOverflow
+        ))
+    ));
+    assert_original(root);
+    let checkpoint = CheckpointStore::open(root.join("checkpoints.jsonl"))
+        .latest_for_loop_step("loop-gates", "step-gates")
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.action, RecoveryAction::ManualIntervention);
+    assert_eq!(checkpoint.after_hash, None);
+
+    let events = observer.read_all().unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.sequence_no, Some(u64::MAX));
+    assert_eq!(last.payload["action_id"], "action-gates");
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "seed",
+            "loop_started",
+            "goal_alignment_checked",
+            "policy_decision",
+            "model_action_started"
+        ]
+    );
+}
+
+#[test]
 fn pre_write_checkpoint_append_failure_prevents_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let mut controller = controller(dir.path(), true, true, true);

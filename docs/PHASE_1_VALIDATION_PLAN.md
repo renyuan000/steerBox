@@ -1869,7 +1869,12 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 
 ### V6. 文件修改与 diff boundary
 
-前置门禁验收：在 policy Allow 与显式 approval 两条路径分别缺少 checkpoint、ledger 或两者；提交 pending pause/cancel 或使 loop completed/failed；使 policy EventLog、checkpoint、trace、ledger 的 mutation 前写入失败。目标原始字节必须保持，不能产生 `file_change_recorded`/`model_action_verified`。trace/ledger 故障可留下前置 started 事件，不承诺审计原子性。首次 policy append 故障已有测试，第二次 action_started append 尚无独立故障注入。
+前置门禁验收：在 policy Allow 与显式 approval 两条路径分别缺少 checkpoint、ledger 或两者；提交 pending pause/cancel 或使 loop completed/failed；使 policy EventLog、checkpoint、trace、ledger 的 mutation 前写入失败。目标原始字节必须保持，不能产生 `file_change_recorded`/`model_action_verified`。trace/ledger 故障可留下前置 started 事件，不承诺审计原子性。
+
+2026-12-22：除已有 policy 追加失败外，新增 `unacknowledged_model_action_started_prevents_mutation`。
+合成序号使 `model_action_started` 已落盘但因序号溢出未获确认。核对它确为日志最后一行，
+写前检查点要求人工介入且无 after hash，README 字节未变，也没有写入或验证成功事件。
+`cargo test --locked --offline -j 2 --test workspace_edit_audit_gates -- --test-threads=1` 通过 25 项。
 
 Focused 命令：`CARGO_TARGET_DIR=/tmp/steerbox-phase1-target CARGO_BUILD_JOBS=2 cargo test --locked --offline --test workspace_edit_audit_gates --test loop_controller --test loop_approval`。
 
