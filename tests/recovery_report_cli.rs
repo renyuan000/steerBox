@@ -263,6 +263,39 @@ mod applied_rejection {
         store
     }
 
+    #[test]
+    fn approval_alone_requires_review_after_a_settled_retry() {
+        use steerbox::approval_contract::ApprovalScope;
+
+        let project = completed_retry_with_journal(3, 2, true);
+        let clean = project.report_with_stores(&[], 0);
+        assert_eq!(clean["approvals"], json!([]));
+        assert_eq!(settled_accounting(&clean)["review_required"], false);
+
+        let check = |status: &str, scope: Option<&str>| {
+            let report = project.report_with_stores(&[], 2);
+            assert_eq!(report["sources"]["approvals"], "complete");
+            assert_eq!(report["task_runs"], clean["task_runs"]);
+            assert_eq!(report["models"], clean["models"]);
+            assert_eq!(report["loops"], clean["loops"]);
+            assert_eq!(
+                report["approvals"],
+                json!([{
+                    "request_ref": reference(REQUEST), "task_run_ref": reference(TASK_ID),
+                    "status": status, "scope": scope, "past_expiry": false, "outcome": "unknown"
+                }])
+            );
+        };
+        let store = pending(&project, REQUEST);
+        check("pending", None);
+        let approved = store
+            .resolve(REQUEST, ApprovalDecision::Approve(ApprovalScope::Once))
+            .unwrap();
+        check("approved", Some("once"));
+        assert!(store.consume(&approved.request).unwrap());
+        check("consumed", Some("once"));
+    }
+
     fn completed() -> Project {
         let project = Project::new();
         let config = &project.config;
