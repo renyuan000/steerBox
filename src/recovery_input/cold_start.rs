@@ -145,7 +145,7 @@ impl Sources {
                     || charges.conflict
                     || tokens.is_some_and(|b| b.blocked().is_some());
                 self.review |= unresolved;
-                json!({
+                let mut row = json!({
                     "task_ref": reference(&run.task_id),
                     "task_run_ref": run_ref,
                     "object_version": run.object_version,
@@ -174,7 +174,19 @@ impl Sources {
                     "attempts_used": run.budget.attempts_used,
                     "max_attempts": run.budget.max_attempts,
                     "liveness": "unknown",
-                })
+                });
+                // A replayed hold is neither a dispatched call nor a measured cost.
+                if let Some(claim) = run.repair_claim() {
+                    self.review = true;
+                    row["repair_reservation"] = json!({
+                        "status": "reserved",
+                        "model_call_ref": reference(&claim.model_call_id),
+                        "failure_sequence": claim.failure_sequence,
+                        "reserved_nusd": claim.reserved_nusd,
+                        "review_required": true,
+                    });
+                }
+                row
             })
             .collect();
         self.review |= state.loops().next().is_none()

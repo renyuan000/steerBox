@@ -665,6 +665,7 @@ fn cold_start_inherits_repair_usage_without_charging_a_local_call() {
         .unwrap();
     let report = project.report(&[], 2);
     let run = &report["task_runs"][0];
+    assert!(run.get("repair_reservation").is_none());
     assert_eq!(run["budget"]["model_calls_used"], 0);
     assert_eq!(run["reported_token_budget"]["known_total_tokens"], 5);
     assert_eq!(run["reported_token_budget"]["settled_calls"], 1);
@@ -674,6 +675,172 @@ fn cold_start_inherits_repair_usage_without_charging_a_local_call() {
     assert_eq!(accounting["without_evidence"], 0);
     assert_eq!(accounting["review_required"], false);
     assert_eq!(report["review_required"], true);
+}
+
+// Build the v1 wire history without running a recipe or invoking a provider.
+fn repair_parent_and_claim() -> (Project, EventEnvelope) {
+    let project = Project::new();
+    let build = reference("private-build");
+    let root = format!("p13-{}", build.strip_prefix("sha256:").unwrap());
+    let parent = format!("{root}:attempt:1");
+    let child = format!("{root}:attempt:2");
+    let call = format!("call-{root}-repair-step-1");
+    let workspace = reference("private-workspace");
+    let refs = ["build", "test", "receipt", "diagnostic"].map(|role| {
+        let digest = reference(&format!("private-{role}"));
+        format!("p13:v1:{role}:{digest}")
+    });
+    let event = |kind: &str, attempt: Option<&str>, payload| {
+        let mut row = retry_event(&project, kind, attempt, payload);
+        row.aggregate_id = root.clone();
+        row.task_run_id = Some(root.clone());
+        row.loop_run_id = None;
+        row.goal_id = None;
+        row.occurred_at = "2026-01-01T00:00:00Z".into();
+        row.recorded_at.clone_from(&row.occurred_at);
+        row
+    };
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    for (kind, payload) in [
+        (
+            "task_run_started",
+            json!({
+                "budget": LoopBudget::new(4, 3, 1, 2, 0, 2, 2, 2),
+                "reported_token_limit": 500, "workspace_ref": workspace,
+            }),
+        ),
+        ("attempt_started", json!({"reason":"initial"})),
+        ("task_run_verification_failure_consumed", json!({})),
+        ("task_run_evidence", json!({"evidence_refs":refs})),
+        (
+            "attempt_finished",
+            json!({
+                "status":"failed", "verification_status":"functional_test_failed",
+                "artifact_refs":[], "evidence_refs":refs,
+            }),
+        ),
+    ] {
+        let attempt = (kind != "task_run_started").then_some(parent.as_str());
+        log.append(event(kind, attempt, payload)).unwrap();
+    }
+    let quote = json!({
+        "identity": {
+            "provider_id":"private-provider", "endpoint_id":"private-endpoint",
+            "model_id":"private-model",
+        },
+        "price_revision":"private-rate", "max_input_tokens":400, "max_output_tokens":100,
+        "input_nusd_per_token":2, "output_nusd_per_token":4,
+        "cache_read_nusd_per_token":1, "cache_write_nusd_per_token":3, "max_cost_nusd":2000,
+    });
+    let intent = json!({
+        "schema":"empty-sum-v1:repair-claim:1", "project_id":project.config.project_ref,
+        "task_id":"private-task", "task_run_id":root, "workspace_ref":workspace,
+        "parent_attempt_id":parent, "attempt_id":child, "failure_sequence":5,
+        "evidence_refs":refs, "verification_key":"private-verification", "model_call_id":call,
+        "reported_token_limit":500, "reservation":quote, "reserved_nusd":1600,
+    });
+    let digest = reference(&intent.to_string());
+    let mut claim = event(
+        "attempt_started",
+        Some(&child),
+        json!({
+            "reason":"retry", "parent_attempt_id":parent,
+            "route_decision_id":format!("route:{digest}"),
+            "resolved_prompt_pack_id":format!("empty-sum-v1:repair:{digest}"),
+            "repair_claim": {
+                "schema":intent["schema"], "failure_sequence":5,
+                "verification_key":intent["verification_key"], "model_call_id":call,
+                "reservation":quote, "reserved_nusd":1600, "intent_sha256":digest,
+            },
+        }),
+    );
+    claim.event_id = format!("{root}:repair-claim:1");
+    (project, claim)
+}
+
+#[test]
+fn cold_start_reports_repair_reservation_without_a_send_or_charge() {
+    let (project, claim) = repair_parent_and_claim();
+    let before = project.report(&[], 2);
+    let parent = &before["task_runs"][0];
+    assert_eq!(parent["attempt_status"], "failed");
+    assert!(parent.get("repair_reservation").is_none());
+
+    let call = claim.payload["repair_claim"]["model_call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    assert_eq!(log.append(claim).unwrap(), 6);
+    let unsaved = project.report(&[], 2);
+    assert_eq!(unsaved["sources"]["state"], "missing");
+    StateStore::rebuild(&log.read_all().unwrap())
+        .unwrap()
+        .persist(project.config.state_path())
+        .unwrap();
+    drop(log);
+    let report = project.report(&[], 2);
+    assert_eq!(report["sources"]["state"], "matches");
+    assert_eq!(report["task_runs"], unsaved["task_runs"]);
+    let run = &report["task_runs"][0];
+    assert_eq!(run["attempts_used"], 2);
+    assert_eq!(run["parent_attempt_ref"], parent["current_attempt_ref"]);
+    assert_eq!(
+        run["repair_reservation"],
+        json!({
+            "status":"reserved",
+            "model_call_ref":reference(&call), "failure_sequence":5,
+            "reserved_nusd":1600, "review_required":true,
+        })
+    );
+    assert!(!report.to_string().contains(&call));
+    assert_eq!(run["budget"]["model_calls_used"], 0);
+    assert_eq!(run["reported_token_budget"]["settled_calls"], 0);
+    assert_eq!(run["model_accounting"], parent["model_accounting"]);
+    assert_eq!(run["model_accounting"]["charged_calls"], 0);
+    assert_eq!(run["model_accounting"]["without_settlement"], 0);
+    assert_eq!(report["models"]["status"], "no_evidence");
+    assert_eq!(report["models"]["actual_cost"], "unknown");
+
+    append_jsonl(project.config.model_calls_path(), &json!({})).unwrap();
+    let broken = project.report_with_stores(&[], 2);
+    assert_eq!(broken["models"]["status"], "unavailable");
+    let row = &broken["task_runs"][0];
+    assert_eq!(row["repair_reservation"], run["repair_reservation"]);
+    assert_eq!(row["model_accounting"]["review_required"], true);
+    assert_eq!(
+        row["model_accounting"].get("without_evidence"),
+        Some(&Value::Null)
+    );
+}
+
+#[test]
+fn cold_start_rejects_invalid_repair_history_even_with_a_valid_saved_hold() {
+    for tamper_amount in [true, false] {
+        let (project, mut claim) = repair_parent_and_claim();
+        let mut log = EventLog::open(project.config.events_path()).unwrap();
+        let mut valid = log.read_all().unwrap();
+        claim.sequence_no = Some(6);
+        valid.push(claim.clone());
+        StateStore::rebuild(&valid)
+            .unwrap()
+            .persist(project.config.state_path())
+            .unwrap();
+        if tamper_amount {
+            claim.payload["repair_claim"]["reserved_nusd"] = json!(1);
+        } else {
+            log.append(claim.clone()).unwrap();
+            claim.event_id = "private-heartbeat".into();
+            claim.event_type = "task_run_heartbeat".into();
+            claim.payload = json!({});
+        }
+        log.append(claim).unwrap();
+        drop(log);
+        let report = project.report(&[], 2);
+        assert_eq!(report["sources"]["events"], "invalid_lifecycle");
+        assert_eq!(report["sources"]["state"], "not_compared");
+        assert_eq!(report["task_runs"], json!([]));
+    }
 }
 
 #[test]

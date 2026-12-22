@@ -124,6 +124,14 @@ edit can lack a normal model terminal: retain `PendingAudit` with events and
 model rows alone, not permission to resend. This check does not read live
 workspace files, revalidate a repair reservation or authorize a repair.
 
+Separately, `steerbox recovery report` emits `task_runs[].repair_reservation` only
+when event replay establishes a P13 hold. It includes `status: "reserved"`, the
+hashed `model_call_ref`, parent `failure_sequence` and local `reserved_nusd`.
+The hold and the report require review. A hold does not establish whether a
+request reached a provider, particularly if a model journal is unavailable.
+It contributes no model charge, token settlement, actual bill or resume grant.
+An invalid lifecycle yields no task projection even if saved State looks valid.
+
 For the original edit, a valid `model_call_verification_failed` closes the
 model call, not the step. If the log stops there before `step_failed`, report
 `PendingAudit` even when usage is accounted for. A conflicting model record
