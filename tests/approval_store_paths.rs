@@ -85,7 +85,7 @@ fn reject_data_path(path: &Path) {
 }
 
 fn rejection_probe(path: &Path, operation: &str) -> Output {
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "approval_path_rejection_probe", "--nocapture"])
         .env_clear()
         .env(PROBE_OPERATION, operation)
@@ -95,6 +95,10 @@ fn rejection_probe(path: &Path, operation: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    wait_for_probe(child)
+}
+
+fn wait_for_probe(mut child: std::process::Child) -> Output {
     let started = Instant::now();
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -268,4 +272,124 @@ fn approval_path_rejection_probe() {
         _ => panic!("unsupported approval path probe operation"),
     }
     println!("approval_path_rejected=passed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires explicit approval for an isolated Linux permission probe"]
+fn real_os_permissions_protect_approval_history_and_lock() {
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "approval_permission_probe",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env(PROBE_OPERATION, "permissions")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = wait_for_probe(child);
+    assert!(
+        output.status.success(),
+        "approval permission probe failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("approval_permissions=passed"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "child of real_os_permissions_protect_approval_history_and_lock"]
+fn approval_permission_probe() {
+    if std::env::var(PROBE_OPERATION).as_deref() != Ok("permissions") {
+        return;
+    }
+
+    // Only the isolated probe changes identity, before creating any fixture.
+    if unsafe { libc::geteuid() } == 0 {
+        assert_eq!(unsafe { libc::setgroups(0, std::ptr::null()) }, 0);
+        assert_eq!(unsafe { libc::setgid(65534) }, 0);
+        assert_eq!(unsafe { libc::setuid(65534) }, 0);
+        assert_eq!(unsafe { libc::geteuid() }, 65534);
+        assert_eq!(unsafe { libc::getegid() }, 65534);
+        assert_eq!(unsafe { libc::getgroups(0, std::ptr::null_mut()) }, 0);
+    }
+    assert_ne!(unsafe { libc::geteuid() }, 0);
+    check_approval_permissions();
+    println!("approval_permissions=passed");
+}
+
+#[cfg(target_os = "linux")]
+fn check_approval_permissions() {
+    use std::io::ErrorKind;
+    use steerbox::approval_contract::ApprovalScope;
+
+    fn denied<T: std::fmt::Debug>(result: Result<T, ApprovalError>) {
+        assert!(
+            matches!(&result, Err(ApprovalError::Io(e)) if e.kind() == ErrorKind::PermissionDenied),
+            "got {result:?}"
+        );
+        assert_io(result);
+    }
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let data = root.path().join(PATH_SENTINEL);
+    let lock = root.path().join(format!("{PATH_SENTINEL}.lock"));
+    write_private(&data, &pending_history());
+    write_private(&lock, b"synthetic lock marker\n");
+    let store = ApprovalStore::open(&data);
+    let approved = store
+        .resolve("approval-1", ApprovalDecision::Approve(ApprovalScope::Once))
+        .unwrap();
+    let expected = vec![approved.clone()];
+    assert_eq!(store.read_all().unwrap(), expected);
+    let history = fs::read(&data).unwrap();
+    let original = (identity(&data), identity(&lock));
+
+    for path in [&data, &lock] {
+        for mode in [0o400, 0o200, 0o000] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            let restricted = (identity(&data), identity(&lock));
+            let os_error = if mode == 0o400 {
+                fs::OpenOptions::new().write(true).open(path).unwrap_err()
+            } else {
+                fs::File::open(path).unwrap_err()
+            };
+            assert_eq!(os_error.kind(), ErrorKind::PermissionDenied);
+
+            // Advisory inspection needs only data; all other reads require a R/W lock.
+            if path == &lock || mode == 0o400 {
+                assert_eq!(ApprovalStore::inspect(&data).unwrap(), expected);
+            } else {
+                denied(ApprovalStore::inspect(&data));
+            }
+            let reopened = ApprovalStore::open(&data);
+            for current in [&store, &reopened] {
+                if path == &data && mode == 0o400 {
+                    assert_eq!(current.read_all().unwrap(), expected);
+                    assert_eq!(current.latest("approval-1").as_ref(), Some(&approved));
+                    assert_eq!(current.submit(approved.request.clone()).unwrap(), approved);
+                } else {
+                    denied(current.read_all());
+                    assert!(current.latest("approval-1").is_none());
+                }
+                denied(current.submit(request("approval-2")));
+                denied(current.consume(&approved.request));
+            }
+
+            assert_eq!((identity(&data), identity(&lock)), restricted);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!((identity(&data), identity(&lock)), original);
+            assert_eq!(fs::read(&data).unwrap(), history);
+            assert_eq!(fs::read(&lock).unwrap(), b"synthetic lock marker\n");
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+            assert_eq!(store.read_all().unwrap(), expected);
+            assert_eq!(reopened.read_all().unwrap(), expected);
+        }
+    }
 }

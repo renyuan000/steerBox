@@ -8,7 +8,7 @@
 本轮验证限定于普通合成文件、已落盘的两项 symlink 回归及实际进程锁/重载。
 私有 FD 测试覆盖 partial write、完整写入后报错、文件同步失败、父目录同步失败
 与 parent rename+witness；运行结果与最终门禁分别记录，不以测试定义代替通过证据。
-扩展特殊路径矩阵、FIFO 和真实降权权限验证被审批层拒绝，未实施、未验收；
+当时扩展特殊路径矩阵、FIFO 和真实降权权限验证被审批层拒绝，未实施、未验收；
 共享 helper 的既有测试不能替代审批公开入口专项。本片不据此放开 live 写入或宣称完整 A1。
 
 2026-12-18，公开 `ApprovalStore` 入口新增合成路径矩阵：data/lock symlink、父目录
@@ -18,6 +18,14 @@ symlink、父路径 `..`、hardlink data 及 FIFO data/lock 均验证 fail-close
 hardlink/FIFO data 拒绝前可能创建普通 `.lock` sidecar，此行为由测试明确核对。
 这不包含真实降权权限测试、State/workspace 替换端、任意 UID 对抗或完整 runtime I/O
 验收；因此 A1 仍为部分验收，不解除 live 写 CLI 门禁。
+
+2026-12-22，`real_os_permissions_protect_approval_history_and_lock` 在独立 Linux 子进程
+中验证非 root 身份（若初始为 root 则先清除附加组并降至 UID/GID 65534），然后才在
+`/tmp` 创建合成审批数据和锁。数据为 `0400` 时同意图提交可返回旧记录，新提交和消费失败；
+`0200`、`0000` 数据不可读。锁为上述任一模式时需读写锁的操作均拒绝，独立 `inspect` 只需读数据。
+恢复 `0600` 后检查字节、文件身份与条目数。两个入口均默认忽略，需单独授权。
+此前工作树报告一次 `1 passed; 0 failed`，执行前未收到该专项的单独确认，未复跑，不计入正式验收。
+本次常规 `approval_store_paths` 回归为 6 通过、2 忽略；不涉及真实运行目录或系统账户修改。
 
 ## 单次操作的边界
 
