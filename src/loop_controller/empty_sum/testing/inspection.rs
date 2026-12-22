@@ -3,12 +3,14 @@ use super::super::repair_pair::{product_pair, ProductRun, TestVerdict};
 use super::*;
 
 mod parent;
+pub use parent::{begin_reproduction, record_failure};
 
 struct Inspection {
     receipt_sha256: String,
     reason: Option<&'static str>,
     test_exit: Option<i32>,
     test_diagnostic: Option<Value>,
+    completed_at: Option<DateTime<Utc>>,
     failed_parent: Option<Value>,
     tested: Option<ProductRun>,
 }
@@ -266,6 +268,7 @@ fn build_failure(
         reason: Some(reason),
         test_exit: None,
         test_diagnostic: None,
+        completed_at: None,
         failed_parent: None,
         tested: None,
     })
@@ -357,14 +360,14 @@ fn test_result(
     };
     let test_diagnostic =
         reproduction_diagnostic(build, &verified.sha256, &receipt_sha256, reason, test_exit);
+    let completed_at = timestamp(&receipt, "completed_at");
     let failed_parent = test_diagnostic.as_ref().and_then(|diagnostic| {
-        let request = build_request(build, key, &build.sha256)?;
         parent::inspect(
             build,
             ledger.events,
             diagnostic,
-            ledger.records.get(&request.request_id)?.request.created_at,
-            timestamp(&receipt, "completed_at")?,
+            parent::first_request(build, ledger.records.values().map(|r| &r.request))?,
+            completed_at?,
         )
     });
     Some(Inspection {
@@ -372,6 +375,7 @@ fn test_result(
         reason,
         test_exit,
         test_diagnostic,
+        completed_at,
         failed_parent,
         tested,
     })

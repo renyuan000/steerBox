@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 
 mod inspection;
 mod lineage;
-pub use inspection::{baseline_inspect, inspect, inspect_pair, reproduce_inspect};
+pub use inspection::{
+    baseline_inspect, begin_reproduction, inspect, inspect_pair, record_failure, reproduce_inspect,
+};
 
 pub enum TestAction {
     Preflight,

@@ -23,8 +23,8 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 #[cfg(target_os = "linux")]
 pub use testing::{
-    baseline_inspect, baseline_test_stage, inspect, inspect_pair, reproduce_inspect,
-    reproduce_test_stage, test_stage, TestAction,
+    baseline_inspect, baseline_test_stage, begin_reproduction, inspect, inspect_pair,
+    record_failure, reproduce_inspect, reproduce_test_stage, test_stage, TestAction,
 };
 
 const TARGET: &str = "src/totals.rs";

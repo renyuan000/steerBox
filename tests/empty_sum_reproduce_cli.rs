@@ -401,3 +401,142 @@ fn reproduce_flag_must_be_leading_and_exclusive_at_every_stage() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+mod reproduction_history {
+    use super::*;
+    use steerbox::{
+        domain::{AttemptReason, AttemptStatus, TaskRunStatus},
+        event_log::EventLog,
+        state_store::StateStore,
+    };
+
+    const BEGIN: &str = "begin-empty-sum-reproduction";
+    const RECORD: &str = "record-empty-sum-failure";
+    const LIMIT: u64 = 7319;
+
+    fn set_limit(f: &mut Fixture, limit: u64) {
+        f.config.reported_token_limit = Some(limit);
+        f.config.write_json(f.config.config_path()).unwrap();
+    }
+
+    fn begin(f: &Fixture, hash: &str) -> Command {
+        let mut cmd = f.command(BEGIN, &[], TASK, f.work.path());
+        cmd.arg(hash);
+        cmd
+    }
+
+    #[test]
+    fn begin_replays_only_the_running_initial_attempt_and_requires_real_failure() {
+        let mut f = Fixture::new();
+        set_limit(&mut f, LIMIT);
+        let preflight = f.success(PREFLIGHT, &[], "ready_for_approval");
+        let hash = preflight["build_intent_sha256"].as_str().unwrap();
+        let workspace = preflight["build_intent"]["workspace_root_hash"]
+            .as_str()
+            .unwrap();
+        let root = format!("p13-{}", hash.strip_prefix("sha256:").unwrap());
+        let attempt = format!("{root}:attempt:1");
+        let before = snapshot(f.work.path());
+        let mut project = snapshot(f.project.path());
+        let output = begin(&f, hash).output().unwrap();
+        assert!(output.status.success(), "{:?}", output.status);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["status"], "started");
+        assert_eq!(report["task_run_id"], root);
+        assert_eq!(report["attempt_id"], attempt);
+        assert_eq!(report["repair_authorized"], false);
+        assert_eq!(snapshot(f.work.path()), before);
+        let path = f.config.events_path();
+        project.insert(path.clone(), Some(fs::read(&path).unwrap()));
+        assert_eq!(snapshot(f.project.path()), project);
+        assert!(!f.config.approvals_path().exists());
+        assert!(!lock_path(&f).exists());
+
+        let events = EventLog::read_existing(path).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event_type, "task_run_started");
+        assert_eq!(events[0].attempt_id, None);
+        assert_eq!(events[1].event_type, "attempt_started");
+        assert_eq!(events[1].attempt_id.as_ref(), Some(&attempt));
+        for event in &events {
+            assert_eq!(event.project_id.as_ref(), Some(&f.config.project_ref));
+            assert_eq!(event.task_run_id.as_ref(), Some(&root));
+            assert!(event.loop_run_id.is_none());
+        }
+        let state = StateStore::rebuild(&events).unwrap();
+        let run = state.task_run(&root).unwrap();
+        assert_eq!(run.task_id, TASK);
+        assert_eq!(run.workspace_ref.as_deref(), Some(workspace));
+        assert_eq!(run.status, TaskRunStatus::Running);
+        assert_eq!(run.current_attempt_id.as_ref(), Some(&attempt));
+        assert_eq!(run.attempts.len(), 1);
+        assert_eq!(run.attempts[0].attempt_id, attempt);
+        assert_eq!(run.attempts[0].reason, AttemptReason::Initial);
+        assert_eq!(run.attempts[0].status, AttemptStatus::Running);
+        assert_eq!(run.attempts[0].parent_attempt_id, None);
+        assert_eq!(run.budget.attempts_used, 1);
+        assert_eq!(run.budget.steps_used, 0);
+        assert_eq!(run.budget.tool_calls_used, 0);
+        assert_eq!(run.budget.model_calls_used, 0);
+        assert_eq!(run.budget.consecutive_verification_failures, 0);
+        let tokens = run.reported_token_budget().unwrap();
+        assert_eq!(tokens.limit(), LIMIT);
+        assert_eq!(tokens.known_total_tokens(), 0);
+        assert!(tokens.records().is_empty());
+        assert!(tokens.blocked().is_none());
+
+        f.refused(&mut begin(&f, hash));
+        let record = || f.command(RECORD, &[], TASK, f.work.path());
+        f.refused(record().args([VERIFY, hash]));
+        f.success(REQUEST, &[VERIFY, hash], "pending");
+        f.success(DECIDE, &[VERIFY, hash, "approve-once"], "approved");
+        f.refused(record().args([VERIFY, hash]));
+    }
+
+    #[test]
+    fn begin_requires_positive_limit_matching_digest_and_all_original_inputs() {
+        let mut f = Fixture::new();
+        let hash = f.preflight();
+        f.refused(&mut begin(&f, &hash));
+        set_limit(&mut f, 0);
+        f.refused(&mut begin(&f, &hash));
+        set_limit(&mut f, LIMIT);
+        assert_eq!(f.preflight(), hash);
+        f.refused(&mut begin(&f, ORIGINAL));
+        for (path, text) in INPUTS {
+            let file = f.work.path().join(path);
+            fs::write(&file, format!("{text}\n")).unwrap();
+            f.refused(&mut begin(&f, &hash));
+            fs::write(file, text).unwrap();
+        }
+        assert_eq!(f.preflight(), hash);
+    }
+
+    #[test]
+    fn begin_never_backfills_a_parent_for_an_orphaned_build() {
+        let mut f = Fixture::new();
+        set_limit(&mut f, LIMIT);
+        let hash = f.preflight();
+        let dir = f
+            .config
+            .data_root
+            .join(".steerbox")
+            .join(format!("build-{}", hash.strip_prefix("sha256:").unwrap()));
+        fs::create_dir(&dir).unwrap();
+        f.refused(&mut begin(&f, &hash));
+        fs::write(dir.join("planned.json"), b"{}").unwrap();
+        f.refused(&mut begin(&f, &hash));
+    }
+
+    #[test]
+    fn begin_rejects_a_build_already_requested_or_approved() {
+        let mut f = Fixture::new();
+        set_limit(&mut f, LIMIT);
+        let hash = f.preflight();
+        f.success(REQUEST, &[VERIFY, &hash], "pending");
+        f.refused(&mut begin(&f, &hash));
+        f.success(DECIDE, &[VERIFY, &hash, "approve-once"], "approved");
+        f.refused(&mut begin(&f, &hash));
+    }
+}

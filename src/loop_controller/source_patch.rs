@@ -368,6 +368,22 @@ pub(super) struct PinnedApprovalLedger<'a> {
     pub(super) records: &'a BTreeMap<String, crate::approval_contract::ApprovalRecord>,
 }
 
+impl PinnedApprovalLedger<'_> {
+    pub(super) fn append_original_events(
+        &self,
+        project: &str,
+        pending: &[EventEnvelope],
+    ) -> Option<()> {
+        append_original_events(
+            self.event_path,
+            self.event_metadata,
+            self.events,
+            project,
+            pending,
+        )
+    }
+}
+
 /// Keep the event lock through the caller's input checks. Restoring the
 /// original bytes or choosing a different run key cannot undo a publication.
 pub(super) fn original_history(
@@ -596,6 +612,71 @@ fn persist_source_evidence<W: std::io::Write>(
     confirm(file).ok_or(EvidenceWriteUncertain)
 }
 
+fn persist_pinned_evidence(
+    path: &Path,
+    pinned: &std::fs::Metadata,
+    pending: Option<&[u8]>,
+) -> Option<Result<(), EvidenceWriteUncertain>> {
+    let parent = crate::audit_store::AuditParent::open(path, false).ok()??;
+    let mut file = parent.open_existing_append().ok()?;
+    if crate::recovery_inspector::metadata_changed(pinned, &file.metadata().ok()?) {
+        return None;
+    }
+    Some(persist_source_evidence(&mut file, pending, |file| {
+        file.sync_data().ok()?;
+        parent.sync_directory().ok()?;
+        let current = crate::audit_store::AuditParent::open(path, false)
+            .ok()??
+            .open_read()
+            .ok()??;
+        (!crate::recovery_inspector::metadata_changed(
+            &file.metadata().ok()?,
+            &current.metadata().ok()?,
+        ))
+        .then_some(())
+    }))
+}
+
+/// The caller holds the original_history lock. None may follow a partial
+/// write or failed confirmation; reconcile the history before any further work.
+pub(super) fn append_original_events(
+    path: &Path,
+    pinned: &std::fs::Metadata,
+    history: &[EventEnvelope],
+    project: &str,
+    pending: &[EventEnvelope],
+) -> Option<()> {
+    let count = history.len() as u64;
+    if !(1..=3).contains(&pending.len())
+        || project.trim().is_empty()
+        || !crate::recovery_input::memory_events_fit(pinned.len(), count, pending.len() as u32)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for (index, event) in pending.iter().enumerate() {
+        if event.schema_version != 1
+            || event.aggregate_type != "task_run"
+            || event.project_id.as_deref() != Some(project)
+            || event.sequence_no != Some(count + index as u64 + 1)
+            || event.event_id.trim().is_empty()
+            || history
+                .iter()
+                .chain(&pending[..index])
+                .any(|prior| prior.event_id == event.event_id)
+        {
+            return None;
+        }
+        let start = bytes.len();
+        serde_json::to_writer(&mut bytes, event).ok()?;
+        bytes.push(b'\n');
+        if bytes.len() - start > RECOVERY_LINE_LIMIT {
+            return None;
+        }
+    }
+    persist_pinned_evidence(path, pinned, Some(&bytes))?.ok()
+}
+
 /// None rejects before writing. An inner error requires reconciliation.
 /// Keep the verified history and both locks together for the derived record.
 pub(crate) fn with_source_evidence<T>(
@@ -616,15 +697,9 @@ pub(crate) fn with_source_evidence<T>(
         |_| Some(()),
         |publication, ledger, ()| {
             let (result, pending) = derive(&publication, ledger.events)?;
-            let parent = crate::audit_store::AuditParent::open(ledger.event_path, false).ok()??;
-            let mut file = parent.open_existing_append().ok()?;
-            let metadata = file.metadata().ok()?;
-            if crate::recovery_inspector::metadata_changed(ledger.event_metadata, &metadata) {
-                return None;
-            }
             let pending = if let Some(mut event) = pending {
                 let count = ledger.events.len() as u64;
-                if !crate::recovery_input::memory_events_fit(metadata.len(), count, 1)
+                if !crate::recovery_input::memory_events_fit(ledger.event_metadata.len(), count, 1)
                     || event.project_id.as_ref() != Some(&publication.project_id)
                     || ledger.events.iter().any(|e| e.event_id == event.event_id)
                 {
@@ -640,19 +715,11 @@ pub(crate) fn with_source_evidence<T>(
             } else {
                 None
             };
-            let persisted = persist_source_evidence(&mut file, pending.as_deref(), |file| {
-                file.sync_data().ok()?;
-                parent.sync_directory().ok()?;
-                let current = crate::audit_store::AuditParent::open(ledger.event_path, false)
-                    .ok()??
-                    .open_read()
-                    .ok()??;
-                (!crate::recovery_inspector::metadata_changed(
-                    &file.metadata().ok()?,
-                    &current.metadata().ok()?,
-                ))
-                .then_some(())
-            });
+            let persisted = persist_pinned_evidence(
+                ledger.event_path,
+                ledger.event_metadata,
+                pending.as_deref(),
+            )?;
             Some(persisted.map(|()| result))
         },
     )
@@ -681,6 +748,149 @@ fn source_evidence_requires_confirmation_even_on_replay() {
         Ok(())
     );
     assert_eq!(file, b"{}\n");
+}
+
+#[cfg(all(test, unix))]
+mod original_event_tests {
+    use super::*;
+    use std::fs;
+    use std::io::Seek;
+
+    fn fixture() -> (tempfile::TempDir, RuntimeConfig, Vec<EventEnvelope>) {
+        let runtime = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::default_for_project("original-events").unwrap();
+        config.data_root = runtime.path().canonicalize().unwrap();
+        EventLog::open(config.events_path()).unwrap();
+        let rows = (1..=5)
+            .map(|n| {
+                let mut event = EventEnvelope::new(
+                    "task_run",
+                    format!("event-{n}"),
+                    "task_run_heartbeat",
+                    "task",
+                    "task",
+                    json!({}),
+                )
+                .unwrap();
+                event.project_id = Some(config.project_ref.clone());
+                event.task_run_id = Some("task".into());
+                event.sequence_no = Some(n);
+                event
+            })
+            .collect();
+        (runtime, config, rows)
+    }
+
+    #[test]
+    fn original_events_preserve_prefix_and_reject_stale_pin() {
+        let (_runtime, config, rows) = fixture();
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_path = workspace.path().canonicalize().unwrap();
+        let root = identity(&config, &workspace_path).unwrap();
+        let path = config.events_path();
+        let project = &config.project_ref;
+        with_original_inputs(
+            &config,
+            &workspace_path,
+            &root,
+            "src/value.rs",
+            true,
+            || Some(()),
+            |ledger, ()| ledger.append_original_events(project, &rows[..1]),
+        )
+        .unwrap();
+        let prefix = fs::read(&path).unwrap();
+        let (mut lock, pinned, history) = original_history(&config, &root, "src/value.rs").unwrap();
+        assert_eq!(history, rows[..1]);
+        let append = || append_original_events(&path, &pinned, &history, project, &rows[1..4]);
+        assert_eq!(append(), Some(()));
+        assert_eq!(append(), None);
+        assert!(fs::read(&path).unwrap().starts_with(&prefix));
+        lock.rewind().unwrap();
+        assert_eq!(
+            crate::recovery_input::read_memory_events(&mut lock).unwrap(),
+            rows[..4]
+        );
+    }
+
+    #[test]
+    fn original_events_validate_entire_batch_before_append() {
+        let (_runtime, config, rows) = fixture();
+        let path = config.events_path();
+        let mut prefix = serde_json::to_vec(&rows[0]).unwrap();
+        prefix.push(b'\n');
+        fs::write(&path, &prefix).unwrap();
+        let (_lock, pinned, history) = original_history(&config, "root", "src/value.rs").unwrap();
+        let reject = |pending: &[EventEnvelope]| {
+            assert_eq!(
+                append_original_events(&path, &pinned, &history, &config.project_ref, pending),
+                None
+            );
+            assert_eq!(fs::read(&path).unwrap(), prefix);
+        };
+        reject(&[]);
+        reject(&rows[1..]);
+        let invalid: &[fn(&mut EventEnvelope)] = &[
+            |e| e.schema_version = 2,
+            |e| e.aggregate_type = "loop_run".into(),
+            |e| e.project_id = None,
+            |e| e.project_id = Some("other".into()),
+            |e| e.sequence_no = None,
+            |e| e.sequence_no = Some(5),
+            |e| e.event_id = " ".into(),
+            |e| e.event_id = "event-1".into(),
+            |e| e.event_id = "event-2".into(),
+            |e| e.payload = json!({"padding": "x".repeat(RECOVERY_LINE_LIMIT)}),
+        ];
+        for mutate in invalid {
+            let mut pending = rows[1..4].to_vec();
+            mutate(&mut pending[2]);
+            reject(&pending);
+        }
+    }
+
+    #[test]
+    fn original_events_reserve_capacity_for_the_whole_batch() {
+        let (_runtime, config, mut rows) = fixture();
+        let path = config.events_path();
+        let count = RECOVERY_RECORD_LIMIT - 2;
+        let mut prefix = Vec::new();
+        let mut prior = rows.pop().unwrap();
+        for n in 1..=count {
+            prior.event_id = format!("prior-{n}");
+            prior.sequence_no = Some(n as u64);
+            serde_json::to_writer(&mut prefix, &prior).unwrap();
+            prefix.push(b'\n');
+        }
+        fs::write(&path, &prefix).unwrap();
+        let (_lock, pinned, history) = original_history(&config, "root", "src/value.rs").unwrap();
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.sequence_no = Some((count + index + 1) as u64);
+        }
+        let append = |n: usize| {
+            append_original_events(&path, &pinned, &history, &config.project_ref, &rows[..n])
+        };
+        assert_eq!(append(3), None);
+        assert_eq!(fs::read(&path).unwrap(), prefix);
+        assert_eq!(append(2), Some(()));
+    }
+
+    #[test]
+    fn original_events_never_create_or_follow_replaced_log() {
+        let (_runtime, config, rows) = fixture();
+        let path = config.events_path();
+        let (_lock, pinned, history) = original_history(&config, "root", "src/value.rs").unwrap();
+        let append =
+            || append_original_events(&path, &pinned, &history, &config.project_ref, &rows[..1]);
+        let moved = path.with_extension("moved");
+        fs::rename(&path, &moved).unwrap();
+        assert_eq!(append(), None);
+        assert!(!path.try_exists().unwrap());
+        EventLog::open(&path).unwrap();
+        assert_eq!(append(), None);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(fs::metadata(&moved).unwrap().len(), 0);
+    }
 }
 
 /// Both trusted digests must come from the operator, outside the patch document.

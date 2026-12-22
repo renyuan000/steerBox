@@ -740,6 +740,8 @@ Phase 1 的 run summary 必须能从 task、attempt、event、verification、che
 `source_sha256`、`build_intent_sha256`、`test_intent_sha256`、`receipt_sha256`。
 `projection_sha256` 为键按字典序排列的紧凑 JSON 投影字节的 SHA-256（`sha256:` 前缀）。
 `complete` 只指上述固定诊断完整；摘要不能证明来源身份，不能替代 TaskRun、Attempt、预算或授权。
+父任务引用现支持固定 Linux 入口写入的五条 v1 事件；入口只建立事实链，不授予修复权限。
+严格要求 begin -> failure -> record -> reopen 的顺序，拒绝重复记录，详见[父任务引用合同](P13_FAILURE_FEEDBACK_CONTRACT.md#pre-fix-parent-reference-v1)。
 
 该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
 资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，

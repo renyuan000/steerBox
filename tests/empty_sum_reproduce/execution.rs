@@ -40,11 +40,35 @@ fn assert_consumed(f: &Fixture, stages: &[(&str, &str)]) {
 #[test]
 #[ignore = "requires explicit isolated original build/test approval"]
 fn original_empty_sum_failure_is_reproduced_once_without_publication() {
-    let f = Fixture::new();
+    run_original(false);
+}
+
+#[test]
+#[ignore = "requires separate approval for one isolated original lifecycle test"]
+fn original_failure_is_bound_to_a_preexisting_task_once() {
+    run_original(true);
+}
+
+fn run_original(with_parent: bool) {
+    let mut f = Fixture::new();
     let workspace = snapshot(f.work.path());
-    let events = fs::read(f.config.events_path()).unwrap();
     let hash = f.preflight();
     let build = hash.as_str();
+    if with_parent {
+        f.config.reported_token_limit = Some(8192);
+        f.config.write_json(f.config.config_path()).unwrap();
+        let start = f
+            .command("begin-empty-sum-reproduction", &[], TASK, f.work.path())
+            .arg(build)
+            .output()
+            .unwrap();
+        assert!(start.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&start.stdout).unwrap()["status"],
+            "started"
+        );
+    }
+    let events = fs::read(f.config.events_path()).unwrap();
     let name = format!("build-{}", build.strip_prefix("sha256:").unwrap());
     let dir = f.config.data_root.join(".steerbox").join(name);
 
@@ -195,6 +219,11 @@ fn original_empty_sum_failure_is_reproduced_once_without_publication() {
         })
     );
     assert_eq!(snapshot(f.project.path()), before);
+    let record = || {
+        let mut command = f.command("record-empty-sum-failure", &[], TASK, f.work.path());
+        command.args([VERIFY, build]);
+        command
+    };
     for field in ["probe", "binding", "free_text"] {
         let mut changed = tested.clone();
         match field {
@@ -205,10 +234,46 @@ fn original_empty_sum_failure_is_reproduced_once_without_publication() {
         }
         fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
         f.refused(f.reproduce("inspect-empty-sum").args([VERIFY, build]));
+        if with_parent {
+            f.refused(&mut record());
+        }
         fs::write(&path, &original).unwrap();
         assert_eq!(inspect(), inspection);
     }
     assert_eq!(snapshot(f.project.path()), before);
     assert_eq!(snapshot(f.work.path()), workspace);
     assert_eq!(fs::read(f.config.events_path()).unwrap(), events);
+    if with_parent {
+        let output = record().output().unwrap();
+        assert!(output.status.success());
+        let parent: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let root = format!("p13-{}", build.strip_prefix("sha256:").unwrap());
+        assert_eq!(
+            parent,
+            json!({
+                "schema":"empty-sum-v1:failed-parent:1", "task_run_id":root,
+                "attempt_id":format!("{root}:attempt:1"), "failure_sequence":5,
+                "repair_authorized":false,
+            })
+        );
+        let mut expected = inspection;
+        expected["failed_parent"] = parent;
+        let mut after = before;
+        after.insert(
+            f.config.events_path(),
+            Some(fs::read(f.config.events_path()).unwrap()),
+        );
+        assert_eq!(inspect(), expected);
+        f.refused(&mut record());
+        let history = steerbox::event_log::EventLog::read_existing(f.config.events_path()).unwrap();
+        assert_eq!(history.len(), 5);
+        let state = steerbox::state_store::StateStore::rebuild(&history).unwrap();
+        let run = state.task_run(&root).unwrap();
+        assert_eq!(run.reported_token_budget().unwrap().limit(), 8192);
+        assert_eq!(run.budget.attempts_used, 1);
+        assert_eq!(run.budget.consecutive_verification_failures, 1);
+        assert_eq!(run.budget.model_calls_used, 0);
+        assert_eq!(snapshot(f.project.path()), after);
+        assert_eq!(snapshot(f.work.path()), workspace);
+    }
 }

@@ -264,6 +264,19 @@ steerbox dev inspect-empty-sum "${repro[@]}" "$verify_key" "$build_intent_sha256
 `status=incomplete` 表示未完成交付。证据不全时保留现场，不自动重跑。复现不证明模型依据失败修复，
 也不证明修前、修后属于同一 TaskRun。
 
+若需将原版失败关联到持久任务，先配置正数 `reported_token_limit`。以下两条 Linux 命令
+分别插入上面的流程，不带 `--reproduce`，也不能在流程结束后一并补跑：
+
+1. 取得构建摘要后、首次申请构建前，执行
+   `steerbox dev begin-empty-sum-reproduction "$config" sum-original "$workspace" "$build_intent_sha256"`。
+   这只登记 TaskRun 和初始 Attempt。已存在同一构建的申请或构建目录时拒绝补建。
+2. 确认原版复现后、发布前，执行
+   `steerbox dev record-empty-sum-failure "$config" sum-original "$workspace" "$verify_key" "$build_intent_sha256"`。
+   再次只读查询应能看到 `failed_parent`，包含任务、尝试、失败事件序号及 `repair_authorized=false`。
+
+这两条命令只追加事件，不批准或执行构建、测试、模型请求或修复。中断或报错时保留现场并
+核对事件与回执，不自动补写或重新执行。详见[失败反馈合同](docs/P13_FAILURE_FEEDBACK_CONTRACT.md#pre-fix-parent-reference-v1)。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

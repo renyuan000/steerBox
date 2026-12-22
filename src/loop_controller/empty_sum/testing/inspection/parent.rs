@@ -2,6 +2,35 @@
 use super::*;
 use crate::{domain::EventEnvelope, state_store::StateStore};
 
+mod recording;
+pub use recording::{begin_reproduction, record_failure};
+
+fn root_id(build: &BuildIntent) -> Option<String> {
+    Some(format!("p13-{}", build.sha256.strip_prefix("sha256:")?))
+}
+
+fn initial_budget() -> crate::domain::LoopBudget {
+    crate::domain::LoopBudget::new(4, 3, 1, 2, 0, 2, 2, 2)
+}
+
+// An older pending or rejected request also predates any later verification key.
+pub(super) fn first_request<'a>(
+    build: &BuildIntent,
+    requests: impl Iterator<Item = &'a ApprovalRequest>,
+) -> Option<DateTime<Utc>> {
+    let capability = format!("empty-sum-reproduce-build-v1:{}", build.sha256);
+    requests
+        .filter(|r| r.capability == capability)
+        .map(|r| r.created_at)
+        .min()
+}
+
+fn belongs(e: &EventEnvelope, root: &str, attempt: &str) -> bool {
+    e.task_run_id.as_deref() == Some(root)
+        || e.attempt_id.as_deref() == Some(attempt)
+        || (e.aggregate_type == "task_run" && e.aggregate_id == root)
+}
+
 fn references(build: &BuildIntent, diagnostic: &Value) -> Option<[String; 4]> {
     let projection = &diagnostic["projection"];
     let test = projection["test_intent_sha256"].as_str()?;
@@ -23,13 +52,9 @@ pub(super) fn inspect(
     requested: DateTime<Utc>,
     completed: DateTime<Utc>,
 ) -> Option<Value> {
-    let root = format!("p13-{}", build.sha256.strip_prefix("sha256:")?);
+    let root = root_id(build)?;
     let attempt = format!("{root}:attempt:1");
-    let mut history = events.iter().filter(|e| {
-        e.task_run_id.as_ref() == Some(&root)
-            || e.attempt_id.as_ref() == Some(&attempt)
-            || (e.aggregate_type == "task_run" && e.aggregate_id == root)
-    });
+    let mut history = events.iter().filter(|e| belongs(e, &root, &attempt));
     let mut last = None;
     let mut sequence = 0;
     let refs = references(build, diagnostic)?;
@@ -57,6 +82,7 @@ pub(super) fn inspect(
             || (index < 2 && recorded > requested)
             || (index >= 2 && time < completed)
             || (index == 0 && e.payload.get("repair").is_some())
+            || (index == 0 && e.payload["budget"] != json!(initial_budget()))
             || (index == 3 && e.payload["evidence_refs"] != json!(refs))
         {
             return None;
@@ -105,6 +131,19 @@ mod tests {
             mode: Mode::Reproduce,
         };
         let test = digest(b"test");
+        let mut prior = build_request(&build, "first", &build.sha256).unwrap();
+        let current = build_request(&build, "second", &build.sha256).unwrap();
+        prior.created_at = "2026-01-01T00:00:00Z".parse().unwrap();
+        let mut unrelated = prior.clone();
+        unrelated.capability = "unrelated".into();
+        assert_eq!(
+            first_request(&build, [&current, &prior].into_iter()),
+            Some(prior.created_at)
+        );
+        assert_eq!(
+            first_request(&build, [&unrelated, &current].into_iter()),
+            Some(current.created_at)
+        );
         let receipt = digest(b"receipt");
         let diagnostic = reproduction_diagnostic(
             &build,
@@ -182,6 +221,23 @@ mod tests {
         );
         for n in 0..events.len() {
             assert!(check(&events[..n]).is_none());
+        }
+        let finish = |history: &[EventEnvelope]| {
+            recording::failure_batch(
+                &build,
+                history,
+                &diagnostic,
+                "2026-01-01T00:01:10Z".parse().unwrap(),
+                "2026-01-01T00:01:50Z".parse().unwrap(),
+            )
+        };
+        let (pending, report) = finish(&events[..2]).unwrap();
+        assert_eq!(Some(report), check(&events));
+        let mut combined = events[..2].to_vec();
+        combined.extend(pending);
+        assert_eq!(check(&combined), check(&events));
+        for n in [0, 1, 3, 4, 5] {
+            assert!(finish(&combined[..n]).is_none());
         }
         let mut active = events.clone();
         let mut started = EventEnvelope::new(

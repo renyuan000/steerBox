@@ -67,6 +67,24 @@ test verdict. This check covers the initial failure only, not a general continua
 It cannot attest to external effects or reconcile cost reservations. Never backfill a
 parent from a historical reproduction after the fact.
 
+Two explicit Linux commands produce this history. Neither dispatches a model, requests
+approval, runs the recipe, writes source or grants continuation. The start requires a
+positive configured reported-token limit. The fixed v1 envelope reserves no money: its
+count ceilings are 4 steps, 3 tools, 1 model call, 2 Attempts, 0 revisions, 2 no-progress
+steps, 2 identical actions and 2 consecutive verification failures. These are limits,
+not permission; the independent monetary, execution and recovery gates still apply.
+
+- `dev begin-empty-sum-reproduction <config> <key> <workspace> <build-intent-sha256>`
+  appends the first two records before any matching build request. No implicit start.
+- `dev record-empty-sum-failure <config> <key> <workspace> <verification-key> <build-intent-sha256>`
+  rechecks the exact original inputs, consumed approvals and completed failure while
+  holding the original history lock. It appends the remaining three records only when
+  replay of the combined history matches the parent reference above.
+
+Each batch must fit the bounded event history. A write or synchronization error may
+leave a prefix or all records visible. This is not a transaction; inspect before taking
+any further action. A partial or duplicate root must never be replaced or replayed.
+
 ## Action Order
 
 1. Create or load the root TaskRun and initial Attempt from trusted local state. Confirm the run is active, its lineage is unambiguous, and remaining step/model-call/token/Attempt/build/test/cost budgets permit the work. The authoritative state must be reconstructable from validated versioned TaskRun/Attempt events and reconciled call/usage ledgers; the existing caller-supplied `RecoveryInput` snapshot alone is insufficient and currently grants no resume authority. If the fixed CLI cannot persist and recover that state with cumulative budgets intact, stop this slice as unsupported; do not emulate continuity with unrelated CLI records.

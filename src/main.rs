@@ -923,6 +923,37 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{}", provider_cli::preflight(args)?);
         }
         #[cfg(target_os = "linux")]
+        (
+            Some("dev"),
+            Some(command @ ("begin-empty-sum-reproduction" | "record-empty-sum-failure")),
+        ) => {
+            use steerbox::loop_controller::empty_sum;
+            const INVALID: &str = "invalid fixed reproduction arguments";
+            let values: Vec<_> = args.collect();
+            if values.iter().any(|v| v.is_empty() || v.starts_with("--")) {
+                return Err(INVALID.into());
+            }
+            let result = match (command, values.as_slice()) {
+                ("begin-empty-sum-reproduction", [config, key, workspace, digest]) => {
+                    empty_sum::begin_reproduction(config.as_ref(), key, workspace.as_ref(), digest)
+                }
+                ("record-empty-sum-failure", [config, key, workspace, verification, digest]) => {
+                    empty_sum::record_failure(
+                        config.as_ref(),
+                        key,
+                        workspace.as_ref(),
+                        verification,
+                        digest,
+                    )
+                }
+                _ => return Err(INVALID.into()),
+            }
+            .ok_or(
+                "fixed reproduction outcome unconfirmed; inspect event and verification records",
+            )?;
+            println!("{result}");
+        }
+        #[cfg(target_os = "linux")]
         (Some("dev"), Some("inspect-empty-sum-pair")) => {
             const INVALID: &str = "fixed repair pair evidence unavailable";
             let [config, publication, workspace, baseline_key, candidate_key, candidate_digest] =
@@ -1898,6 +1929,8 @@ fn print_usage() {
     );
     #[cfg(target_os = "linux")]
     {
+        eprintln!("  steerbox dev begin-empty-sum-reproduction <config.json> <reproduction-key> <absolute-workspace> <build_intent_sha256>");
+        eprintln!("  steerbox dev record-empty-sum-failure <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build_intent_sha256>");
         eprintln!("  steerbox dev preflight-empty-sum-test {empty_sum_args} <verification-key> <build_intent_sha256>");
         eprintln!("  steerbox dev request-empty-sum-test {empty_sum_args} <verification-key> <test_intent_sha256>");
         eprintln!("  steerbox dev decide-empty-sum-test {empty_sum_args} <verification-key> <test_intent_sha256> <approve-once|reject>");
