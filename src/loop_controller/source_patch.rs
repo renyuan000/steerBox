@@ -1033,16 +1033,20 @@ impl Publication<'_> {
         }
         for entry in pending {
             let encoded = serde_json::to_vec(entry).map_err(|_| refuse())?.len() as u64;
-            // A status snapshot copies the complete entry. Pause/resume/cancel
-            // produce two events, including the command ID and actor reference.
+            // Interrupts add a request and an application to the transition and receipt.
+            let command_events = match entry.command.command_kind {
+                CommandKind::Pause | CommandKind::Cancel | CommandKind::Takeover => 4,
+                CommandKind::Resume => 2,
+                _ => 1,
+            };
             let command_event_bytes = record_bytes + 4 * encoded;
             if command_event_bytes >= RECOVERY_LINE_LIMIT as u64
                 || encoded + 64 >= RECOVERY_LINE_LIMIT as u64
             {
                 return Err(refuse());
             }
-            event_count += 2;
-            event_bytes += 2 * command_event_bytes;
+            event_count += command_events;
+            event_bytes += command_events as u64 * command_event_bytes;
             command_bytes += encoded + 64;
         }
         if !log_has_append_capacity(
@@ -1142,6 +1146,18 @@ impl Publication<'_> {
         started: &mut bool,
         audit_incomplete: &mut bool,
     ) -> Result<RecordedVerification, LoopControllerError> {
+        let verification = self.execute_step(config, c, started, audit_incomplete)?;
+        self.complete(config, c)?;
+        Ok(verification)
+    }
+
+    fn execute_step(
+        &self,
+        config: &RuntimeConfig,
+        c: &mut ReadOnlyLoopController,
+        started: &mut bool,
+        audit_incomplete: &mut bool,
+    ) -> Result<RecordedVerification, LoopControllerError> {
         self.prepare_action(config, c, PublicationStage::Started)?;
         let mut registry = ToolRegistry::new();
         registry
@@ -1174,6 +1190,7 @@ impl Publication<'_> {
             json!({"phase":"act","step_no":step.step_no}),
             c.task_run.current_attempt_id.clone(),
         )?;
+        let previous_effect = c.interrupt_effect;
         let verification = self
             .publish(config, c, &registry, started, audit_incomplete)
             .inspect_err(|_| {
@@ -1204,7 +1221,10 @@ impl Publication<'_> {
             json!({"summary":summary}),
             c.task_run.current_attempt_id.clone(),
         )?;
-        self.complete(config, c)?;
+        // Only a verified, fully audited step can confirm this write, never an earlier one.
+        if previous_effect != interrupt::Effect::Uncertain {
+            c.interrupt_effect = interrupt::Effect::Known;
+        }
         Ok(verification)
     }
 
@@ -1281,6 +1301,7 @@ impl Publication<'_> {
             }
             self.prepare_action(config, c, PublicationStage::BeforeWrite)?;
             *started = true;
+            c.interrupt_effect = interrupt::Effect::Uncertain;
             crate::workspace_edit::publish_source(
                 self.workspace,
                 &c.goal,
@@ -1513,22 +1534,29 @@ mod capacity_tests {
             bytes.push(b'\n');
         }
         std::fs::write(events.path(), bytes).unwrap();
+        let mut goal = GoalContract::new(
+            "goal",
+            &config.project_ref,
+            "synthetic source publication",
+            vec!["src/value.rs".into()],
+            vec![],
+            vec!["source_bytes_verified".into()],
+        );
+        goal.allowed_tools = vec![TOOL.into()];
+        goal.risk_level = RiskLevel::High;
+        goal.rollback_or_compensation_plan = "manual_reconciliation".into();
         let mut controller = ReadOnlyLoopController::start(
             EventLog::open(config.events_path()).unwrap(),
-            GoalContract::new(
-                "goal",
-                &config.project_ref,
-                "synthetic source publication",
-                vec!["src/value.rs".into()],
-                vec![],
-                vec![],
-            ),
+            goal,
             "loop",
             "task",
             LoopBudget::new(1, 1, 0, 1, 0, 1, 1, 1),
         )
         .unwrap()
-        .with_command_inbox(UserCommandInbox::open(config.commands_path()));
+        .with_command_inbox(UserCommandInbox::open(config.commands_path()))
+        .with_tool_call_store(ToolCallRecordStore::open(config.tool_calls_path()).unwrap())
+        .with_audit_stores(config.traces_path(), config.side_effects_path())
+        .with_approval_store(ApprovalStore::open(config.approvals_path()));
         let patch = prepare(
             workspace.path(),
             "src/value.rs",
@@ -1545,6 +1573,7 @@ mod capacity_tests {
             scope: None,
             proposal_source: None,
         };
+        controller.bind_workspace_root(publication.root.clone());
         test(&publication, &config, &mut controller);
     }
 
@@ -1661,6 +1690,151 @@ mod capacity_tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn completing_reserves_both_interrupt_chains_before_draining() {
+        // Six slots fit the old two-event estimate plus the completion tail, not eight events.
+        with_publication(RECOVERY_RECORD_LIMIT - 6 - 1, |p, config, c| {
+            submit(config, "hold", CommandKind::Takeover);
+            submit(config, "cancel", CommandKind::Cancel);
+            let events = std::fs::read(config.events_path()).unwrap();
+            let commands = std::fs::read(config.commands_path()).unwrap();
+            assert!(matches!(
+                p.complete(config, c),
+                Err(LoopControllerError::WorkspaceToolExecution(message))
+                    if message == CAPACITY_UNAVAILABLE
+            ));
+            assert_eq!(std::fs::read(config.events_path()).unwrap(), events);
+            assert_eq!(std::fs::read(config.commands_path()).unwrap(), commands);
+            assert_eq!(c.loop_run.status, LoopStatus::Running);
+        });
+        // A resume only needs its transition and receipt.
+        with_publication(RECOVERY_RECORD_LIMIT - 8 - 1, |p, config, c| {
+            submit(config, "pause", CommandKind::Pause);
+            submit(config, "resume", CommandKind::Resume);
+            p.complete(config, c).unwrap();
+            assert_eq!(c.loop_run.status, LoopStatus::Completed);
+            assert_eq!(
+                c.event_log.read_all().unwrap().len(),
+                RECOVERY_RECORD_LIMIT - 1
+            );
+        });
+    }
+
+    #[test]
+    fn interrupt_bytes_can_exhaust_capacity_before_record_count() {
+        with_publication(0, |p, config, c| {
+            // Each ID also supplies the correlation ID. At ~144 KiB per command,
+            // 24 estimated events fit, 30 exceed 16 MiB, and the inbox fits both.
+            let prefix = "x".repeat(72 * 1024);
+            for n in 0..5 {
+                submit(config, &format!("{prefix}-pause-{n}"), CommandKind::Pause);
+                submit(config, &format!("{prefix}-resume-{n}"), CommandKind::Resume);
+                if n == 3 {
+                    p.check_capacity(config, &c.event_log, "loop", PublicationStage::Completing)
+                        .unwrap();
+                }
+            }
+            assert!(matches!(
+                p.complete(config, c),
+                Err(LoopControllerError::WorkspaceToolExecution(message))
+                    if message == CAPACITY_UNAVAILABLE
+            ));
+            assert_eq!(c.event_log.read_all().unwrap().len(), 1);
+            let inbox = UserCommandInbox::open(config.commands_path());
+            let pending = inbox.pending_for_loop(&config.project_ref, "loop").unwrap();
+            assert_eq!(pending.len(), 10);
+        });
+    }
+
+    #[test]
+    fn takeover_after_verified_publication_reports_known_and_replays() {
+        use crate::recovery_input::{RecoveryInputPaths, RecoverySource, RecoveryVerdict};
+
+        with_publication(0, |p, config, c| {
+            let mut started = false;
+            let mut incomplete = false;
+            let verified = p
+                .execute_step(config, c, &mut started, &mut incomplete)
+                .unwrap();
+            assert!(started && !incomplete);
+            submit(config, "hold", CommandKind::Takeover);
+            assert!(matches!(
+                p.complete(config, c),
+                Err(LoopControllerError::Paused)
+            ));
+            assert_eq!(
+                std::fs::read_to_string(p.workspace.join(p.relative)).unwrap(),
+                p.patch.candidate
+            );
+            let events = c.event_log.read_all().unwrap();
+            let tail = &events[verified.sequence as usize..];
+            assert_eq!(
+                tail.iter()
+                    .map(|e| e.event_type.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "step_completed",
+                    "interrupt_requested",
+                    "human_takeover_requested",
+                    "interrupt_applied",
+                    "user_command_applied"
+                ]
+            );
+            for event in [&tail[1], &tail[3]] {
+                assert_eq!(event.payload["side_effect_state"], "known");
+            }
+            let state = StateStore::rebuild(&events).unwrap();
+            assert!(state.loop_run("loop").unwrap().manual_takeover);
+            let paths = RecoveryInputPaths::events_only(config.events_path())
+                .with_source(RecoverySource::ToolCalls, config.tool_calls_path())
+                .with_source(RecoverySource::SideEffects, config.side_effects_path())
+                .with_source(RecoverySource::Checkpoints, config.checkpoints_path())
+                .with_source(RecoverySource::Approvals, config.approvals_path())
+                .with_source(RecoverySource::Commands, config.commands_path());
+            let result = c.capture_recovery_input(&paths).unwrap().assess(&paths);
+            assert_eq!(result.verdict, RecoveryVerdict::AuditReconciliationRequired);
+            assert!(!result.resume_authorized);
+        });
+    }
+
+    #[test]
+    fn failed_publication_audit_never_confirms_the_write() {
+        with_publication(0, |p, config, c| {
+            // Force the verification append to fail only after the file has changed.
+            c.append_model_event("fixture", "step-1:bytes_verified", json!({}))
+                .unwrap();
+            let mut started = false;
+            let mut incomplete = false;
+            assert!(matches!(
+                p.execute_step(config, c, &mut started, &mut incomplete),
+                Err(LoopControllerError::EventLog(EventLogError::DuplicateId))
+            ));
+            assert!(started);
+            assert_eq!(
+                std::fs::read_to_string(p.workspace.join(p.relative)).unwrap(),
+                p.patch.candidate
+            );
+            submit(config, "hold", CommandKind::Takeover);
+            assert!(matches!(
+                p.complete(config, c),
+                Err(LoopControllerError::InterruptWaitingHuman)
+            ));
+            assert_eq!(
+                UserCommandInbox::open(config.commands_path())
+                    .latest("hold")
+                    .unwrap()
+                    .status,
+                CommandStatus::WaitingHuman
+            );
+            let events = c.event_log.read_all().unwrap();
+            assert_eq!(events.last().unwrap().event_type, "side_effect_uncertain");
+            assert!(!events.iter().any(|e| matches!(
+                e.event_type.as_str(),
+                "human_takeover_requested" | "interrupt_applied" | "user_command_applied"
+            )));
+        });
     }
 
     #[test]
