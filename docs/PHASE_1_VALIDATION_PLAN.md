@@ -1,5 +1,14 @@
 # Phase 1 Validation Plan
 
+## P13 修前父任务回查
+
+2026-12-22：按 [v1 引用合同](P13_FAILURE_FEEDBACK_CONTRACT.md#pre-fix-parent-reference-v1)，
+用合成事件写入并重新打开 EventLog，核对工作区、项目、任务、时间顺序、四个引用、失败计数和
+剩余额度。逐段截断、错配、已有子尝试、载荷中关联的 Loop、无对应事件的初始工具调用均不返回
+`failed_parent`；读前后文件字节一致。最终 `cargo test --locked --offline -j 2 --lib empty_sum::`
+通过 53 项。此前同一轮 `task_run_state` 32 项、`task_attempt_lineage` 5 项和原版 CLI 常规
+9 项通过。此项没有再次执行隔离原版用例，尚未验证真实生产者写入这些父任务事件。
+
 ## P13 固定失败只读诊断投影
 
 2026-12-22：固定 `empty-sum-v1` 的只读 `--reproduce` 回查在完整重核测试回执后，

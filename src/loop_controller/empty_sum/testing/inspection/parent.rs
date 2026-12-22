@@ -1,0 +1,257 @@
+//! Match an original test failure to its pre-existing, pinned TaskRun history.
+use super::*;
+use crate::{domain::EventEnvelope, state_store::StateStore};
+
+fn references(build: &BuildIntent, diagnostic: &Value) -> Option<[String; 4]> {
+    let projection = &diagnostic["projection"];
+    let test = projection["test_intent_sha256"].as_str()?;
+    let receipt = projection["receipt_sha256"].as_str()?;
+    let hash = diagnostic["projection_sha256"].as_str()?;
+    Some([
+        format!("p13:v1:build:{}", build.sha256),
+        format!("p13:v1:test:{test}"),
+        format!("p13:v1:receipt:{receipt}"),
+        format!("p13:v1:diagnostic:{hash}"),
+    ])
+}
+
+// The caller constructs the projection from the verified receipt, never from CLI input.
+pub(super) fn inspect(
+    build: &BuildIntent,
+    events: &[EventEnvelope],
+    diagnostic: &Value,
+    requested: DateTime<Utc>,
+    completed: DateTime<Utc>,
+) -> Option<Value> {
+    let root = format!("p13-{}", build.sha256.strip_prefix("sha256:")?);
+    let attempt = format!("{root}:attempt:1");
+    let mut history = events.iter().filter(|e| {
+        e.task_run_id.as_ref() == Some(&root)
+            || e.attempt_id.as_ref() == Some(&attempt)
+            || (e.aggregate_type == "task_run" && e.aggregate_id == root)
+    });
+    let mut last = None;
+    let mut sequence = 0;
+    let refs = references(build, diagnostic)?;
+    for (index, kind) in [
+        "task_run_started",
+        "attempt_started",
+        "task_run_verification_failure_consumed",
+        "task_run_evidence",
+        "attempt_finished",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let e = history.next()?;
+        let time = e.occurred_at.parse::<DateTime<Utc>>().ok()?;
+        let recorded = e.recorded_at.parse::<DateTime<Utc>>().ok()?;
+        if e.event_type != *kind
+            || e.task_run_id.as_ref() != Some(&root)
+            || e.project_id.as_ref() != Some(&build.project_id)
+            || e.attempt_id.as_ref() != (index != 0).then_some(&attempt)
+            || e.loop_run_id.is_some()
+            || e.sequence_no? <= sequence
+            || last.is_some_and(|previous| time < previous)
+            || recorded < time
+            || (index < 2 && recorded > requested)
+            || (index >= 2 && time < completed)
+            || (index == 0 && e.payload.get("repair").is_some())
+            || (index == 3 && e.payload["evidence_refs"] != json!(refs))
+        {
+            return None;
+        }
+        last = Some(recorded);
+        sequence = e.sequence_no?;
+    }
+    if history.next().is_some() || last? > Utc::now() || requested > completed {
+        return None;
+    }
+    let state = StateStore::rebuild(events).ok()?;
+    let run = state.task_run(&root)?;
+    if state.loops().any(|current| current.task_run_id == root) {
+        return None;
+    }
+    let parent = super::super::lineage::failed_parent(run, &refs)?;
+    if run.task_id != build.metadata["reproduction_key"].as_str()?
+        || run.workspace_ref.as_deref()? != build.metadata["workspace_root_hash"].as_str()?
+        || run.budget.model_calls_used != 0
+        || run.budget.tool_calls_used != 0
+        || run.budget.consecutive_verification_failures != 1
+        || parent.route_decision_id.is_some()
+        || parent.resolved_prompt_pack_id.is_some()
+        || !parent.artifact_refs.is_empty()
+    {
+        return None;
+    }
+    Some(json!({
+        "schema":"empty-sum-v1:failed-parent:1", "task_run_id":root,
+        "attempt_id":attempt, "failure_sequence":sequence, "repair_authorized":false,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{domain::LoopBudget, event_log::EventLog};
+
+    #[test]
+    fn reopened_history_requires_the_exact_preexisting_parent_and_failure() {
+        let build = BuildIntent {
+            metadata: json!({"reproduction_key":"original", "workspace_root_hash":digest(b"work")}),
+            sha256: digest(b"build"),
+            project_id: "project".into(),
+            artifact_policy: ArtifactPolicy::LocalBuildReceipt,
+            mode: Mode::Reproduce,
+        };
+        let test = digest(b"test");
+        let receipt = digest(b"receipt");
+        let diagnostic = reproduction_diagnostic(
+            &build,
+            &test,
+            &receipt,
+            Some("functional_test_failed"),
+            Some(101),
+        )
+        .unwrap();
+        let root = format!("p13-{}", &build.sha256[7..]);
+        let attempt = format!("{root}:attempt:1");
+        let refs = [
+            format!("p13:v1:build:{}", build.sha256),
+            format!("p13:v1:test:{test}"),
+            format!("p13:v1:receipt:{receipt}"),
+            format!(
+                "p13:v1:diagnostic:{}",
+                diagnostic["projection_sha256"].as_str().unwrap()
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut log = EventLog::open(&path).unwrap();
+        for (i, (kind, payload)) in [
+            (
+                "task_run_started",
+                json!({
+                    "budget":LoopBudget::new(4, 3, 1, 2, 0, 2, 2, 2),
+                    "reported_token_limit":500, "workspace_ref":digest(b"work"),
+                }),
+            ),
+            ("attempt_started", json!({"reason":"initial"})),
+            ("task_run_verification_failure_consumed", json!({})),
+            ("task_run_evidence", json!({"evidence_refs":refs})),
+            (
+                "attempt_finished",
+                json!({
+                    "status":"failed", "verification_status":"functional_test_failed",
+                    "artifact_refs":[], "evidence_refs":refs,
+                }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut event =
+                EventEnvelope::new("task_run", kind, kind, &root, "corr", payload).unwrap();
+            event.occurred_at = format!("2026-01-01T00:0{i}:00Z");
+            event.recorded_at.clone_from(&event.occurred_at);
+            event.project_id = Some(build.project_id.clone());
+            event.task_id = Some("original".into());
+            event.task_run_id = Some(root.clone());
+            event.attempt_id = (i != 0).then(|| attempt.clone());
+            log.append(event).unwrap();
+        }
+        drop(log);
+        let bytes = fs::read(&path).unwrap();
+        let events =
+            crate::recovery_input::read_memory_events(&mut fs::File::open(&path).unwrap()).unwrap();
+        let check = |events: &[EventEnvelope]| {
+            inspect(
+                &build,
+                events,
+                &diagnostic,
+                "2026-01-01T00:01:10Z".parse().unwrap(),
+                "2026-01-01T00:01:50Z".parse().unwrap(),
+            )
+        };
+        assert_eq!(
+            check(&events).unwrap(),
+            json!({
+                "schema":"empty-sum-v1:failed-parent:1", "task_run_id":root,
+                "attempt_id":attempt, "failure_sequence":5, "repair_authorized":false,
+            })
+        );
+        for n in 0..events.len() {
+            assert!(check(&events[..n]).is_none());
+        }
+        let mut active = events.clone();
+        let mut started = EventEnvelope::new(
+            "loop_run",
+            "loop-start",
+            "loop_started",
+            "loop",
+            "loop",
+            json!({"goal_id":"goal", "task_run_id":root, "loop_run_id":"loop"}),
+        )
+        .unwrap();
+        started.sequence_no = Some(6);
+        active.push(started);
+        assert_eq!(
+            StateStore::rebuild(&active)
+                .unwrap()
+                .loop_run("loop")
+                .unwrap()
+                .task_run_id,
+            root
+        );
+        let mut used = events.clone();
+        used[0].payload["budget"]["tool_calls_used"] = json!(1);
+        assert_eq!(
+            [check(&active).is_some(), check(&used).is_some()],
+            [false, false]
+        );
+        for i in 0..4 {
+            let mut changed = events.clone();
+            for e in &mut changed[3..] {
+                e.payload["evidence_refs"][i] = json!("wrong");
+            }
+            assert!(check(&changed).is_none());
+        }
+        let changes: &[fn(&mut Vec<EventEnvelope>)] = &[
+            |rows| rows[0].payload["workspace_ref"] = json!("other"),
+            |rows| rows[0].payload["reported_token_limit"] = json!(0),
+            |rows| rows[0].payload["budget"]["max_attempts"] = json!(1),
+            |rows| rows[1].recorded_at = "2026-01-01T00:01:11Z".into(),
+            |rows| rows[2].occurred_at = "2026-01-01T00:01:49Z".into(),
+            |rows| {
+                rows[3].payload["evidence_refs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .truncate(3);
+            },
+            |rows| rows[4].payload["verification_status"] = json!("passed"),
+            |rows| rows[4].sequence_no = Some(3),
+            |rows| {
+                rows.iter_mut()
+                    .for_each(|e| e.project_id = Some("other".into()))
+            },
+            |rows| {
+                rows.iter_mut()
+                    .for_each(|e| e.task_id = Some("other".into()))
+            },
+            |rows| {
+                let mut child = rows[1].clone();
+                child.event_id = "retry".into();
+                child.sequence_no = Some(6);
+                child.payload = json!({"reason":"retry", "parent_attempt_id":child.attempt_id});
+                child.attempt_id = Some("child".into());
+                rows.push(child);
+            },
+        ];
+        for change in changes {
+            let mut changed = events.clone();
+            change(&mut changed);
+            assert!(check(&changed).is_none());
+        }
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}

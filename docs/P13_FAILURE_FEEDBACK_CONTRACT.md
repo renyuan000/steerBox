@@ -41,6 +41,32 @@ Approval records must identify the exact candidate/intent and operation. Each ca
 
 The above are required evidence fields/relationships, not a claim that matching event types or durable TaskRun storage already exist. Any new event or receipt type must be versioned and documented before implementation. Suggested event names, if needed, are explicitly proposals: `p13_pre_fix_verification_recorded`, `p13_diagnostic_projection_recorded`, `p13_repair_candidate_recorded`, `p13_candidate_build_recorded`, and `p13_candidate_test_recorded` (**suggested names only; not existing event types**).
 
+## Pre-fix parent reference v1
+
+The optional read-only `failed_parent` in a reproduction inspection uses schema
+`empty-sum-v1:failed-parent:1`. It reports only the root and initial Attempt IDs, the
+sequence of the matching failure and `repair_authorized=false`. It is not a claim or
+permission. Existing reproduction receipts without a bound history remain inspectable.
+
+Use existing v1 TaskRun events, not a new event type. The root is `p13-<build-intent hex>`
+(full digest, including project, reproduction key, workspace, source and recipe in the
+hashed intent), task ID is the reproduction key, workspace_ref is the workspace root
+hash, and the only Attempt is `<root>:attempt:1`. Require this ordered root history:
+
+1. `task_run_started` with a finite reported token budget, then `attempt_started`
+   (initial), both no later than the original build approval request.
+2. After the verified original test completes, `task_run_verification_failure_consumed`,
+   `task_run_evidence` and `attempt_finished` (failed, `functional_test_failed`).
+   Both evidence lists must equal the ordered references `p13:v1:<role>:sha256:<hex>`
+   for roles `build`, `test`, `receipt`, `diagnostic`, respectively the two intents,
+   the original test receipt bytes and the re-derived projection. No child or call yet.
+
+Check the pinned event snapshot and approval records together. Incomplete, ambiguous,
+out-of-order, exhausted or conflicting history omits the reference; it never changes the
+test verdict. This check covers the initial failure only, not a general continuation gate.
+It cannot attest to external effects or reconcile cost reservations. Never backfill a
+parent from a historical reproduction after the fact.
+
 ## Action Order
 
 1. Create or load the root TaskRun and initial Attempt from trusted local state. Confirm the run is active, its lineage is unambiguous, and remaining step/model-call/token/Attempt/build/test/cost budgets permit the work. The authoritative state must be reconstructable from validated versioned TaskRun/Attempt events and reconciled call/usage ledgers; the existing caller-supplied `RecoveryInput` snapshot alone is insufficient and currently grants no resume authority. If the fixed CLI cannot persist and recover that state with cumulative budgets intact, stop this slice as unsupported; do not emulate continuity with unrelated CLI records.

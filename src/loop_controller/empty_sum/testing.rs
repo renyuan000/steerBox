@@ -17,6 +17,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 mod inspection;
+mod lineage;
 pub use inspection::{baseline_inspect, inspect, inspect_pair, reproduce_inspect};
 
 pub enum TestAction {

@@ -2,11 +2,14 @@
 use super::super::repair_pair::{product_pair, ProductRun, TestVerdict};
 use super::*;
 
+mod parent;
+
 struct Inspection {
     receipt_sha256: String,
     reason: Option<&'static str>,
     test_exit: Option<i32>,
     test_diagnostic: Option<Value>,
+    failed_parent: Option<Value>,
     tested: Option<ProductRun>,
 }
 
@@ -78,7 +81,8 @@ fn inspect_for(
             }
             let result = inspect_run(&build, &ledger, key, sources.get(super::super::TARGET)?)?;
             if mode == Mode::Reproduce {
-                let reproduced = result.test_diagnostic.is_some();
+                let reproduced = result.test_exit == Some(101)
+                    && result.reason == Some("functional_test_failed");
                 let mut report = json!({
                     "schema":"empty-sum-v1:reproduction-inspection:1",
                     "reproduction_key":build.metadata["reproduction_key"],
@@ -90,6 +94,9 @@ fn inspect_for(
                 });
                 if let Some(diagnostic) = result.test_diagnostic {
                     report["test_diagnostic"] = diagnostic;
+                }
+                if let Some(parent) = result.failed_parent {
+                    report["failed_parent"] = parent;
                 }
                 return Some(report);
             }
@@ -259,6 +266,7 @@ fn build_failure(
         reason: Some(reason),
         test_exit: None,
         test_diagnostic: None,
+        failed_parent: None,
         tested: None,
     })
 }
@@ -349,11 +357,22 @@ fn test_result(
     };
     let test_diagnostic =
         reproduction_diagnostic(build, &verified.sha256, &receipt_sha256, reason, test_exit);
+    let failed_parent = test_diagnostic.as_ref().and_then(|diagnostic| {
+        let request = build_request(build, key, &build.sha256)?;
+        parent::inspect(
+            build,
+            ledger.events,
+            diagnostic,
+            ledger.records.get(&request.request_id)?.request.created_at,
+            timestamp(&receipt, "completed_at")?,
+        )
+    });
     Some(Inspection {
         receipt_sha256,
         reason,
         test_exit,
         test_diagnostic,
+        failed_parent,
         tested,
     })
 }

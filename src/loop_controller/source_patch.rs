@@ -360,7 +360,7 @@ pub(crate) struct VerifiedSourcePublication {
 pub(super) struct PinnedApprovalLedger<'a> {
     event_path: &'a Path,
     event_metadata: &'a std::fs::Metadata,
-    events: &'a [EventEnvelope],
+    pub(super) events: &'a [EventEnvelope],
     pub(super) runtime: &'a Path,
     pub(super) parent: &'a crate::audit_store::AuditParent,
     pub(super) metadata: &'a std::fs::Metadata,
