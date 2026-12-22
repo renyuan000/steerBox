@@ -624,9 +624,25 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 serde_json::to_string_pretty(&command_metadata(&entry))?
             );
         }
-        (Some("command"), Some(action @ ("cancel" | "takeover"))) => {
+        (Some("command"), Some(action @ ("cancel" | "takeover" | "reject-action"))) => {
             let path = args.next().ok_or("missing config path")?;
             let loop_run_id = args.next().ok_or("missing loop_run_id")?;
+            let (kind, payload) = match action {
+                "reject-action" => {
+                    let id = args.next().ok_or("missing approval_request_id")?;
+                    if id.trim().is_empty()
+                        || !steerbox::redaction::redact_text(&id).is_ok_and(|s| s == id)
+                    {
+                        return Err("invalid approval request reference".into());
+                    }
+                    (
+                        CommandKind::RejectAction,
+                        serde_json::json!({"approval_request_id": id}),
+                    )
+                }
+                "takeover" => (CommandKind::Takeover, serde_json::json!({})),
+                _ => (CommandKind::Cancel, serde_json::json!({})),
+            };
             let command_id = args.next().ok_or("missing command_id")?;
             let actor_ref = args.next().ok_or("missing actor_ref")?;
             if args.next().is_some() {
@@ -646,13 +662,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 run.goal_id,
                 run.task_run_id,
                 loop_run_id,
-                if action == "takeover" {
-                    CommandKind::Takeover
-                } else {
-                    CommandKind::Cancel
-                },
+                kind,
                 &command_id,
-                serde_json::json!({}),
+                payload,
             )?;
             let inbox = UserCommandInbox::open(config.commands_path());
             if !matches!(run.status, LoopStatus::Running | LoopStatus::Paused) {
@@ -1842,6 +1854,7 @@ fn print_usage() {
     eprintln!("  steerbox command submit <config.json> <command-json>");
     eprintln!("  steerbox command cancel <config.json> <loop_run_id> <command_id> <actor_ref>");
     eprintln!("  steerbox command takeover <config.json> <loop_run_id> <command_id> <actor_ref>");
+    eprintln!("  steerbox command reject-action <config.json> <loop_run_id> <approval_request_id> <command_id> <actor_ref>");
     eprintln!("  steerbox command show <config.json> <command_id>");
     eprintln!("  steerbox board list <config.json>");
     eprintln!("  steerbox loop readonly <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <objective> <observation>");

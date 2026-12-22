@@ -136,6 +136,32 @@ steerbox execution show "$config" review-loop-1
 新 ID 的重复接管和普通恢复不能解除人工暂停。接管不授予操作权限，也不抢占在途请求。
 若控制器仍在消费收件箱，可明确取消；前台进程已退出时，提交命令不会重启它。
 
+## 拒绝待审批动作
+
+在另一个终端，对已知的待审批请求提交拒绝，再用同一命令 ID 核对回执：
+
+~~~bash
+steerbox command reject-action "$config" "$loop_id" "$approval_request_id" reject-1 local-user
+steerbox command show "$config" reject-1
+~~~
+
+只有仍在处理收件箱且绑定了对应审批账本的控制器才能应用拒绝。`pending` 只表示入队；
+`applied` 表示指定审批已拒绝，不会暂停无关工作，也不会解除现有暂停。`rejected` 表示
+**命令本身被拒绝**，不能当作动作已阻止。版本冲突返回 `conflict`，副作用不确定时
+`waiting_human` 要求先人工核对。`command show` 不显示请求载荷。
+
+如运行报告审计失败，请同时核查审批账本和事件链。拒绝快照写入后，命令可能仍为 `pending`；
+收件箱已记 `applied` 时，最终 `user_command_applied` 事件也可能尚未写入。两种情况下
+都不要自动重放命令或重新执行写入。
+`steerbox recovery report` 对已应用的拒绝命令保守提示人工复核（退出码 2），即使事件完整
+也不例外。用命令的 `approval_ref` 对照审批记录的 `request_ref`；这是脱敏引用，不是执行授权。
+
+目标必须是处理时仍有效的本项目、本 Loop、本 TaskRun 的待审批请求。未挂审批账本的
+只读入口不能代为拒绝。单次源码发布在登记审批后、消费授权前检查队列，不会等待人工输入；
+提前到达但目标不是当前待审请求、或在授权已经消费后才到达的命令都不能保证阻止写入；源码发布
+会保留精确匹配其预定审批 ID 的预排队拒绝，并在登记审批后处理。要停止整个运行请使用
+`command cancel` 并检查执行状态。固定配方的构建与测试须沿用各自的专用决策命令。
+
 ## 验证及性能边界
 
 自动化验证使用合成配置与注入式 provider 响应，不读取真实账号。

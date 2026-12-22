@@ -586,7 +586,43 @@ mod tests {
             let result = input.assess(&self.paths);
             assert!(!result.resume_authorized);
             assert!(!result.complete_recovery_coverage);
-            assert_eq!(result.verdict, expected);
+            assert_eq!(
+                result.verdict,
+                expected,
+                "run={key}; {}",
+                self.timeline(&id)
+            );
+        }
+
+        fn timeline(&self, id: &str) -> String {
+            let events: Vec<_> = fs::read_to_string(self.config.events_path())
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<EventEnvelope>(line).ok())
+                .filter(|event| event.loop_run_id.as_deref() == Some(id))
+                .map(|event| {
+                    let verification_times = event
+                        .payload
+                        .get("verification_result")
+                        .and_then(|value| {
+                            serde_json::from_value::<VerificationResult>(value.clone()).ok()
+                        })
+                        .map(|result| (result.started_at, result.finished_at));
+                    (
+                        event.sequence_no,
+                        event.event_type,
+                        event.occurred_at,
+                        event.recorded_at,
+                        verification_times,
+                    )
+                })
+                .collect();
+            let approval =
+                crate::approval_contract::ApprovalStore::inspect(self.config.approvals_path())
+                    .ok()
+                    .and_then(|rows| rows.into_iter().find(|r| r.request.session_id == id))
+                    .map(|r| (r.request.created_at, r.resolved_at, r.request.expires_at));
+            format!("event times={events:?}; approval times={approval:?}")
         }
 
         fn mutate(&self, path: PathBuf, edit: impl FnOnce(&mut Vec<Value>)) {
@@ -626,20 +662,10 @@ mod tests {
                 &mut fs::File::open(f.config.approvals_path()).unwrap(),
             )
             .unwrap_or_else(|| {
-                let timeline: Vec<_> = fs::read_to_string(f.config.events_path())
-                    .unwrap()
-                    .lines()
-                    .map(|line| serde_json::from_str::<EventEnvelope>(line).unwrap())
-                    .filter(|event| event.loop_run_id.as_deref() == Some(&format!("loop-{key}")))
-                    .map(|event| {
-                        let verification_times = event.payload.get("verification_result")
-                            .and_then(|value| serde_json::from_value::<VerificationResult>(value.clone()).ok())
-                            .map(|result| (result.started_at, result.finished_at));
-                        (event.sequence_no, event.event_type, event.occurred_at,
-                            event.recorded_at, verification_times)
-                    })
-                    .collect();
-                panic!("legacy publication must retain its manual approval binding; run={key}; event times={timeline:?}");
+                panic!(
+                    "legacy publication must retain its manual approval binding; run={key}; {}",
+                    f.timeline(&format!("loop-{key}"))
+                );
             });
             assert!(publication.proposal_source.is_none());
         }

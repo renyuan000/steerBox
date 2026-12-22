@@ -2,6 +2,7 @@ use super::{
     io, validation, RecoveryInputError, RecoveryInputPaths, RecoverySource, RecoveryState,
     RecoveryVerdict, SourceBoundary, SourceContent, AUDIT_CAP, EVENT_CAP, SOURCES,
 };
+use crate::approval_contract::{ApprovalRecord, ApprovalStatus};
 use crate::audit_store::TraceRecord;
 use crate::domain::{EventEnvelope, LoopStatus, ToolCallRecord};
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
@@ -50,7 +51,7 @@ pub(super) fn decode_events(lines: &[&[u8]]) -> Result<Vec<EventEnvelope>, Recov
 
 pub(super) fn decode_approvals(
     lines: &[&[u8]],
-) -> Result<BTreeMap<String, crate::approval_contract::ApprovalRecord>, RecoveryInputError> {
+) -> Result<BTreeMap<String, ApprovalRecord>, RecoveryInputError> {
     let mut grants = BTreeMap::new();
     for (index, line) in lines.iter().enumerate() {
         crate::approval_contract::replay_snapshot(
@@ -260,7 +261,7 @@ pub(super) fn scan(
         result.sources.push(SourceBoundary { kind, content });
     }
     consistent &= reconcile_budget(state, &history, &calls, &mut pending);
-    consistent &= reconcile_commands(&history, state, commands, &mut pending);
+    consistent &= reconcile_commands(&history, state, commands, approvals.as_ref(), &mut pending);
     consistent &= super::effects::reconcile(
         state,
         &history,
@@ -290,10 +291,13 @@ enum Takeover {
     Cancelled,
 }
 
+const REJECTION_UNAVAILABLE: &str = "action rejection target unavailable";
+
 fn reconcile_commands(
     events: &[EventEnvelope],
     state: &RecoveryState,
     mut inbox: Option<HashMap<String, UserCommandEntry>>,
+    approvals: Option<&BTreeMap<String, ApprovalRecord>>,
     pending: &mut bool,
 ) -> bool {
     let loop_id = state.loop_run.loop_run_id.as_str();
@@ -303,6 +307,7 @@ fn reconcile_commands(
     // The controller finishes a command's receipt before applying the next command.
     let mut open = None;
     let mut settled = HashSet::new();
+    let mut rejected = HashSet::new();
     let mut interrupt = interrupt::Chain::default();
     for event in events {
         if event.aggregate_id != loop_id && !belongs_to_loop(event, loop_id) {
@@ -347,6 +352,32 @@ fn reconcile_commands(
             "loop_resumed" => (Some(CommandKind::Resume), ":resumed"),
             "loop_cancelled" => (Some(CommandKind::Cancel), ":cancelled"),
             "human_takeover_requested" => (Some(CommandKind::Takeover), ":takeover"),
+            "action_rejected" => {
+                let Some(key) = event.payload["approval_request_id"].as_str() else {
+                    return false;
+                };
+                if !rejected.insert(key) {
+                    return false;
+                }
+                if let Some(grants) = approvals {
+                    let Some(grant) = grants.get(key) else {
+                        return false;
+                    };
+                    if grant.status != ApprovalStatus::Rejected
+                        || !grant
+                            .resolved_at
+                            .is_some_and(|at| grant.request.allows_action_rejection_at(at))
+                        || grant.request.project_id != state.goal.project_id
+                        || grant.request.session_id != loop_id
+                        || grant.request.task_run_id != state.task_run.task_run_id
+                    {
+                        return false;
+                    }
+                } else {
+                    *pending = true;
+                }
+                (Some(CommandKind::RejectAction), ":action_rejected")
+            }
             "user_command_applied" => (None, ":applied"),
             "user_command_rejected" if event.local_event_id().ends_with(":conflict") => {
                 (None, ":conflict")
@@ -410,11 +441,22 @@ fn reconcile_commands(
             ) {
                 return false;
             }
-        } else if event.event_type == "user_command_rejected"
-            && event.payload["reason"] == "manual takeover active"
-            && (takeover != Takeover::Active || suffix != ":rejected")
-        {
-            return false;
+        } else if event.event_type == "user_command_rejected" {
+            match event.payload["reason"].as_str() {
+                Some("manual takeover active")
+                    if takeover != Takeover::Active || suffix != ":rejected" =>
+                {
+                    return false;
+                }
+                Some(REJECTION_UNAVAILABLE)
+                    if suffix != ":rejected"
+                        || !prior_status
+                            .is_some_and(|s| CommandKind::RejectAction.transition_allowed(s)) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
         }
         // A rejection has no state transition. An applied receipt must follow one.
         if event.event_type == "user_command_rejected" {
@@ -506,6 +548,8 @@ fn receipt_matches(
                 UNSUPPORTED
             } else if status.is_some_and(|s| !command.command_kind.transition_allowed(s)) {
                 "invalid loop transition"
+            } else if command.command_kind == CommandKind::RejectAction {
+                REJECTION_UNAVAILABLE
             } else if matches!(
                 command.command_kind,
                 CommandKind::Pause

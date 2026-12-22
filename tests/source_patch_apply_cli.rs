@@ -354,6 +354,85 @@ fn applied_source_receipt_survives_state_projection_failure_without_retrying_wri
     assert_eq!(approvals[0].status, ApprovalStatus::Consumed);
 }
 
+const SOURCE_REQUEST: &str = "loop-sum-fix:step-1:edit_source:approval";
+
+fn prequeue_rejection(fixture: &Fixture) -> UserCommandInbox {
+    let inbox = UserCommandInbox::open(fixture.config.commands_path());
+    let command = UserCommand::new(
+        "deny",
+        "actor",
+        &fixture.config.project_ref,
+        "goal-sum-fix",
+        "task-sum-fix",
+        "loop-sum-fix",
+        CommandKind::RejectAction,
+        "deny",
+        json!({"approval_request_id": SOURCE_REQUEST}),
+    )
+    .unwrap();
+    assert_eq!(
+        inbox.submit(command).unwrap().status,
+        CommandStatus::Pending
+    );
+    inbox
+}
+
+#[test]
+fn prequeued_rejection_does_not_defer_cancellation_or_create_an_approval() {
+    let fixture = Fixture::new();
+    let inbox = prequeue_rejection(&fixture);
+    let mut cancel = inbox.latest("deny").unwrap().command;
+    cancel.command_id = "cancel".into();
+    cancel.command_kind = CommandKind::Cancel;
+    cancel.payload = json!({});
+    inbox.submit(cancel).unwrap();
+    let before = snapshot(fixture.workspace.path());
+    assert_eq!(fixture.apply().status.code(), Some(1));
+    assert_eq!(
+        inbox.latest("cancel").unwrap().status,
+        CommandStatus::Applied
+    );
+    assert_eq!(snapshot(fixture.workspace.path()), before);
+    assert!(ApprovalStore::inspect(fixture.config.approvals_path())
+        .unwrap()
+        .is_empty());
+    let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+    assert!(!events.iter().any(|e| e.event_type == "step_started"));
+}
+
+#[test]
+fn prequeued_rejection_for_the_planned_source_action_prevents_publication() {
+    let fixture = Fixture::new();
+    let inbox = prequeue_rejection(&fixture);
+    let original = snapshot(fixture.workspace.path());
+    let output = fixture.apply();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(snapshot(fixture.workspace.path()), original);
+    assert_eq!(inbox.latest("deny").unwrap().status, CommandStatus::Applied);
+    let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].request.request_id, SOURCE_REQUEST);
+    assert_eq!(approvals[0].status, ApprovalStatus::Rejected);
+    let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+    let kinds: Vec<_> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "loop_started",
+            "step_started",
+            "policy_decision",
+            "interrupt_requested",
+            "action_rejected",
+            "interrupt_applied",
+            "user_command_applied",
+            "step_failed",
+            "loop_failed",
+        ]
+    );
+    assert!(!fixture.config.checkpoints_path().exists());
+}
+
 #[test]
 fn stopped_source_publication_reports_projection_failure_and_preserves_stop_reason() {
     let fixture = Fixture::new();

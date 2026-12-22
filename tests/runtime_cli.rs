@@ -280,6 +280,89 @@ fn tool_call_record(id: &str, status: &str) -> ToolCallRecord {
 }
 
 #[test]
+fn reject_action_cli_reports_pending_before_boundary_and_applied_afterwards() {
+    use steerbox::approval_contract::{ApprovalRequest, ApprovalStatus, ApprovalStore};
+    use steerbox::domain::{GoalContract, LoopBudget};
+    use steerbox::loop_controller::ReadOnlyLoopController;
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("reject-cli-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = dir.path().file_name().unwrap().to_str().unwrap();
+    let config = RuntimeConfig::default_for_project(project).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let store = ApprovalStore::open(config.approvals_path());
+    let now = chrono::Utc::now();
+    let id = "private-request-42";
+    store
+        .submit(
+            ApprovalRequest::at(
+                id,
+                project,
+                "loop",
+                "task",
+                "edit_markdown",
+                "workspace-edit",
+                "metadata_only",
+                "synthetic pending edit",
+                now - chrono::Duration::minutes(1),
+                now + chrono::Duration::minutes(10),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(config.events_path()).unwrap(),
+        GoalContract::new("goal", project, "inspect", vec![], vec![], vec![]),
+        "loop",
+        "task",
+        LoopBudget::new(2, 1, 1, 1, 1, 2, 2, 2),
+    )
+    .unwrap()
+    .with_command_inbox(UserCommandInbox::open(config.commands_path()))
+    .with_approval_store(store);
+    let command = |action: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .args(["command", action])
+            .arg(config.config_path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let submit = |key: &str| command("reject-action", &["loop", id, key, "operator"]);
+    let receipt = |output: std::process::Output, status: &str| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(id));
+        let row: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(row["command_kind"], "reject_action");
+        assert_eq!(row["status"], status);
+        assert_eq!(row["payload_omitted"], true);
+        assert!(row.get("payload").is_none());
+    };
+    assert!(
+        !command("reject-action", &["loop", " ", "deny", "operator"])
+            .status
+            .success()
+    );
+    receipt(submit("deny"), "pending");
+    let status = || ApprovalStore::inspect(config.approvals_path()).unwrap()[0].status;
+    assert_eq!(status(), ApprovalStatus::Pending);
+    controller.run_observation("observe", "metadata").unwrap();
+    assert_eq!(status(), ApprovalStatus::Rejected);
+    receipt(command("show", &["deny"]), "applied");
+    controller.complete().unwrap();
+    receipt(submit("deny"), "applied");
+    assert!(!submit("new").status.success());
+    assert!(!config.model_calls_path().exists());
+}
+
+#[test]
 fn command_cli_submits_and_shows_metadata_without_payload() {
     let project_ref = project_ref();
     let config = RuntimeConfig::default_for_project(project_ref.clone()).expect("config builds");

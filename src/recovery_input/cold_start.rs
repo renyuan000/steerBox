@@ -231,12 +231,21 @@ impl Sources {
         entries.sort_by(|a, b| a.command.command_id.cmp(&b.command.command_id));
         entries.into_iter().map(|row| {
             let cmd = row.command;
+            // The inbox can say Applied before the final receipt is durable.
+            // Cold start has no per-run RecoveryState to reconcile that chain.
+            let applied_rejection = row.status == CommandStatus::Applied
+                && cmd.command_kind == CommandKind::RejectAction;
             self.review |= matches!(row.status, CommandStatus::Pending | CommandStatus::Classified | CommandStatus::WaitingHuman | CommandStatus::Conflict)
+                || applied_rejection
                 || (row.status == CommandStatus::Applied && matches!(cmd.command_kind, CommandKind::Pause | CommandKind::Cancel | CommandKind::Takeover));
-            json!({
+            let mut entry = json!({
                 "command_ref": reference(&cmd.command_id), "loop_ref": reference(&cmd.loop_run_id),
                 "task_run_ref": reference(&cmd.task_run_id), "kind": cmd.command_kind, "status": row.status,
-            })
+            });
+            if applied_rejection {
+                entry["approval_ref"] = json!(cmd.rejection_target().map(reference));
+            }
+            entry
         }).collect()
     }
 

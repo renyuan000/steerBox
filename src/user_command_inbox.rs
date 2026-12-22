@@ -17,6 +17,7 @@ pub enum CommandKind {
     Cancel,
     Approve,
     Takeover,
+    RejectAction,
     NewTask,
 }
 
@@ -26,7 +27,9 @@ impl CommandKind {
         match self {
             Self::Pause => status == Running,
             Self::Resume => status == Paused,
-            Self::Cancel | Self::Takeover => matches!(status, Running | Paused),
+            Self::Cancel | Self::Takeover | Self::RejectAction => {
+                matches!(status, Running | Paused)
+            }
             _ => true,
         }
     }
@@ -62,6 +65,15 @@ pub struct UserCommand {
 }
 
 impl UserCommand {
+    pub(crate) fn rejection_target(&self) -> Option<&str> {
+        if self.command_kind != CommandKind::RejectAction || self.payload.as_object()?.len() != 1 {
+            return None;
+        }
+        self.payload["approval_request_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         command_id: impl Into<String>,

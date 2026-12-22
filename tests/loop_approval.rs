@@ -9,6 +9,11 @@ use steerbox::tool_executor::{ReadOnlyToolExecutor, WorkspaceToolExecutor};
 use steerbox::tool_registry::ToolRegistry;
 
 fn controller(root: &std::path::Path) -> ReadOnlyLoopController {
+    controller_without_approvals(root)
+        .with_approval_store(ApprovalStore::open(root.join("approvals.jsonl")))
+}
+
+fn controller_without_approvals(root: &std::path::Path) -> ReadOnlyLoopController {
     let mut goal = GoalContract::new(
         "goal",
         "project",
@@ -28,7 +33,6 @@ fn controller(root: &std::path::Path) -> ReadOnlyLoopController {
     .unwrap()
     .with_checkpoint_store(root.join("checkpoints.jsonl"))
     .with_audit_stores(root.join("traces.jsonl"), root.join("side-effects.jsonl"))
-    .with_approval_store(ApprovalStore::open(root.join("approvals.jsonl")))
 }
 
 fn action(root: &std::path::Path) -> ModelActionEnvelope {
@@ -238,6 +242,252 @@ fn scoped_grant_does_not_leave_a_new_pending_request() {
 #[test]
 fn expired_pending_retry_after_reopen_is_denied() {
     check_expired_retry(false);
+}
+
+mod reject_action {
+    use super::*;
+    use serde_json::json;
+    use std::path::Path;
+    use steerbox::approval_contract::ApprovalStatus;
+    use steerbox::domain::EventEnvelope;
+    use steerbox::user_command_inbox::{
+        CommandKind, CommandPoller, CommandStatus, ReadCommandReader, UserCommand, UserCommandInbox,
+    };
+
+    fn command(id: &str, target: &str, version: u64) -> UserCommand {
+        let mut command = UserCommand::new(
+            id,
+            "operator",
+            "project",
+            "goal",
+            "task",
+            "loop",
+            CommandKind::RejectAction,
+            id,
+            json!({"approval_request_id": target}),
+        )
+        .unwrap();
+        command.expected_object_version = Some(version);
+        command
+    }
+
+    fn events(root: &Path) -> Vec<EventEnvelope> {
+        EventLog::open(root.join("events.jsonl"))
+            .unwrap()
+            .read_all()
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn apply(
+        controller: &mut ReadOnlyLoopController,
+        root: &Path,
+        command: &UserCommand,
+        expected: CommandStatus,
+    ) {
+        let before = events(root).len();
+        let ledger = root.join("approvals.jsonl");
+        let original = fs::read(&ledger).unwrap();
+        let budget = controller.budget().clone();
+        let status = controller.status();
+        let line = format!("{}\n", serde_json::to_string(command).unwrap());
+        let mut poller = CommandPoller::new(ReadCommandReader::new(line.as_bytes()));
+        let result = controller.poll_and_apply_commands(&mut poller, 1).unwrap();
+        let inbox = UserCommandInbox::open(root.join("commands.jsonl"));
+        let id = command.command_id.as_str();
+        assert_eq!(inbox.latest(id).unwrap().status, expected, "{id}");
+        assert_eq!(controller.status(), status);
+        assert_eq!(controller.budget(), &budget);
+        let history = events(root);
+        let chain = &history[before..];
+        for event in chain {
+            assert_eq!(event.payload["command_id"], id);
+            assert_eq!(event.project_id.as_deref(), Some("project"));
+            assert_eq!(event.loop_run_id.as_deref(), Some("loop"));
+            assert_eq!(event.task_run_id.as_deref(), Some("task"));
+        }
+        let kinds: Vec<_> = chain.iter().map(|e| e.event_type.as_str()).collect();
+        if expected != CommandStatus::Applied {
+            assert_eq!((result.applied_count, result.rejected_count), (0, 1));
+            assert_eq!(kinds, ["user_command_rejected"]);
+            let reason = if expected == CommandStatus::Conflict {
+                "version conflict"
+            } else {
+                "action rejection target unavailable"
+            };
+            assert_eq!(chain[0].payload["reason"], reason);
+            assert_eq!(fs::read(ledger).unwrap(), original);
+            return;
+        }
+
+        assert_eq!((result.applied_count, result.rejected_count), (1, 0));
+        assert_eq!(
+            kinds,
+            [
+                "interrupt_requested",
+                "action_rejected",
+                "interrupt_applied",
+                "user_command_applied",
+            ]
+        );
+        let target = command.payload["approval_request_id"].as_str().unwrap();
+        let interrupt = chain[0].payload["interrupt_id"].as_str().unwrap();
+        assert!(!interrupt.trim().is_empty());
+        assert_eq!(chain[0].payload["kind"], "reject_action");
+        assert_eq!(chain[0].payload["approval_request_id"], target);
+        assert_eq!(chain[1].local_event_id(), format!("{id}:action_rejected"));
+        assert_eq!(
+            chain[1].payload,
+            json!({"command_id": id, "interrupt_id": interrupt, "approval_request_id": target})
+        );
+        assert_eq!(chain[2].payload["interrupt_id"], interrupt);
+        assert_eq!(chain[2].payload["kind"], "reject_action");
+        assert_eq!(chain[3].payload["command_kind"], "reject_action");
+        assert_eq!(
+            ApprovalStore::open(ledger).latest(target).unwrap().status,
+            ApprovalStatus::Rejected
+        );
+    }
+
+    #[test]
+    fn pending_edit_is_rejected_once_without_writing_or_charging_and_observation_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("README.md"), "before").unwrap();
+        let inbox = UserCommandInbox::open(root.join("commands.jsonl"));
+        let mut controller = controller(root).with_command_inbox(inbox.clone());
+        let edit_action = action(root);
+        let id = pending_id(edit(&mut controller, root, &edit_action));
+        let budget = controller.budget().clone();
+        let reject = command("reject", &id, 1);
+        apply(&mut controller, root, &reject, CommandStatus::Applied);
+        assert_eq!(inbox.submit(reject).unwrap().status, CommandStatus::Applied);
+        // A fresh command at the same version must reach the now-terminal approval.
+        let repeat = command("repeat", &id, 1);
+        apply(&mut controller, root, &repeat, CommandStatus::Rejected);
+        assert!(matches!(
+            edit(&mut controller, root, &edit_action),
+            Err(LoopControllerError::PolicyDenied { .. })
+        ));
+        assert_eq!(controller.budget(), &budget);
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "before"
+        );
+        assert!(!events(root)
+            .iter()
+            .any(|e| e.event_type == "file_change_recorded"));
+        controller
+            .run_observation("unrelated", "metadata observation")
+            .unwrap();
+        assert_eq!(controller.status(), LoopStatus::Running);
+        assert_eq!(controller.budget().steps_used, budget.steps_used + 1);
+    }
+
+    #[test]
+    fn paused_rejection_checks_version_and_does_not_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("README.md"), "before").unwrap();
+        let inbox = UserCommandInbox::open(root.join("commands.jsonl"));
+        let mut controller = controller(root).with_command_inbox(inbox.clone());
+        let id = pending_id(edit(&mut controller, root, &action(root)));
+        let mut pause = command("pause", &id, 1);
+        pause.command_kind = CommandKind::Pause;
+        pause.payload = json!({});
+        inbox.submit(pause).unwrap();
+        assert!(matches!(
+            controller.run_observation("hold", "hold"),
+            Err(LoopControllerError::Paused)
+        ));
+        assert_eq!(controller.status(), LoopStatus::Paused);
+        for (name, version, expected) in [
+            ("stale", 1, CommandStatus::Conflict),
+            ("reject", 2, CommandStatus::Applied),
+            ("repeat", 2, CommandStatus::Rejected),
+        ] {
+            let reject = command(name, &id, version);
+            apply(&mut controller, root, &reject, expected);
+        }
+        assert!(matches!(
+            controller.run_observation("still-held", "hold"),
+            Err(LoopControllerError::Paused)
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "before"
+        );
+    }
+
+    #[test]
+    fn malformed_payloads_and_unknown_targets_leave_the_edit_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("README.md"), "before").unwrap();
+        let inbox = UserCommandInbox::open(root.join("commands.jsonl"));
+        let mut controller = controller(root).with_command_inbox(inbox);
+        let id = pending_id(edit(&mut controller, root, &action(root)));
+        for (name, payload) in [
+            ("missing", json!({})),
+            ("scalar", json!(id)),
+            ("number", json!({"approval_request_id": 1})),
+            ("blank", json!({"approval_request_id": " "})),
+            ("unknown", json!({"approval_request_id": "unknown"})),
+            ("extra", json!({"approval_request_id": id, "extra": true})),
+        ] {
+            let mut invalid = command(name, &id, 1);
+            invalid.payload = payload;
+            apply(&mut controller, root, &invalid, CommandStatus::Rejected);
+        }
+        let valid = command("valid", &id, 1);
+        apply(&mut controller, root, &valid, CommandStatus::Applied);
+    }
+
+    #[test]
+    fn foreign_and_approved_requests_cannot_be_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("README.md"), "before").unwrap();
+        let inbox = UserCommandInbox::open(root.join("commands.jsonl"));
+        let mut controller = controller(root).with_command_inbox(inbox);
+        let id = pending_id(edit(&mut controller, root, &action(root)));
+        let store = ApprovalStore::open(root.join("approvals.jsonl"));
+        let request = store.latest(&id).unwrap().request;
+        for (name, project, session, task) in [
+            ("wrong-project", "other", "loop", "task"),
+            ("wrong-session", "project", "other", "task"),
+            ("wrong-task", "project", "loop", "other"),
+        ] {
+            let mut foreign = request.clone();
+            foreign.request_id = format!("{id}:{name}");
+            foreign.project_id = project.into();
+            foreign.session_id = session.into();
+            foreign.task_run_id = task.into();
+            let reject = command(name, &foreign.request_id, 1);
+            store.submit(foreign).unwrap();
+            apply(&mut controller, root, &reject, CommandStatus::Rejected);
+        }
+        let approved = store
+            .resolve(&id, ApprovalDecision::Approve(ApprovalScope::Once))
+            .unwrap();
+        let reject = command("approved", &id, 1);
+        apply(&mut controller, root, &reject, CommandStatus::Rejected);
+        assert_eq!(store.latest(&id), Some(approved));
+    }
+
+    #[test]
+    fn missing_store_does_not_fall_back_to_an_adjacent_approval_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("README.md"), "before").unwrap();
+        let mut first = controller(root);
+        let id = pending_id(edit(&mut first, root, &action(root)));
+        drop(first);
+        let inbox = UserCommandInbox::open(root.join("commands.jsonl"));
+        let mut next = controller_without_approvals(root).with_command_inbox(inbox);
+        let reject = command("no-store", &id, 1);
+        apply(&mut next, root, &reject, CommandStatus::Rejected);
+    }
 }
 
 mod pending_notice {

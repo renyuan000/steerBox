@@ -231,6 +231,140 @@ fn completed_loop_with_matching_state_needs_no_optional_stores() {
     assert_eq!(report["actions"]["recovery_alerts"], json!([]));
 }
 
+mod applied_rejection {
+    use super::*;
+    use chrono::{Duration, Utc};
+    use steerbox::approval_contract::{ApprovalDecision, ApprovalRequest, ApprovalStore};
+    use steerbox::domain::GoalContract;
+    use steerbox::loop_controller::ReadOnlyLoopController;
+
+    const REQUEST: &str = "private-rejection-target";
+
+    fn pending(project: &Project, id: &str) -> ApprovalStore {
+        let store = ApprovalStore::open(project.config.approvals_path());
+        let now = Utc::now();
+        store
+            .submit(
+                ApprovalRequest::at(
+                    id,
+                    &project.config.project_ref,
+                    LOOP_ID,
+                    TASK_ID,
+                    "edit_markdown",
+                    "workspace-edit",
+                    "metadata_only",
+                    "private-summary",
+                    now - Duration::minutes(1),
+                    now + Duration::hours(1),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        store
+    }
+
+    fn completed() -> Project {
+        let project = Project::new();
+        let config = &project.config;
+        let inbox = UserCommandInbox::open(config.commands_path());
+        inbox
+            .submit(
+                UserCommand::new(
+                    "private-command",
+                    "private-actor",
+                    &config.project_ref,
+                    "private-goal",
+                    TASK_ID,
+                    LOOP_ID,
+                    CommandKind::RejectAction,
+                    "private-correlation",
+                    json!({"approval_request_id": REQUEST}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        ReadOnlyLoopController::start(
+            EventLog::open(config.events_path()).unwrap(),
+            GoalContract::new(
+                "private-goal",
+                &config.project_ref,
+                "inspect",
+                vec![],
+                vec![],
+                vec![],
+            ),
+            LOOP_ID,
+            TASK_ID,
+            LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1),
+        )
+        .unwrap()
+        .with_command_inbox(inbox)
+        .with_approval_store(pending(&project, REQUEST))
+        .complete()
+        .unwrap();
+        let events = EventLog::read_existing(config.events_path()).unwrap();
+        assert_eq!(events[4].event_type, "user_command_applied");
+        StateStore::rebuild(&events)
+            .unwrap()
+            .persist(config.state_path())
+            .unwrap();
+        project
+    }
+
+    fn reviewed(project: &Project) -> Value {
+        let report = project.report_with_stores(&[], 2);
+        assert_eq!(report["sources"]["state"], "matches");
+        assert_eq!(report["sources"]["events"], "complete");
+        assert_eq!(report["sources"]["commands"], "complete");
+        assert_eq!(report["loops"][0]["status"], "completed");
+        let command = &report["commands"][0];
+        assert_eq!(command["kind"], "reject_action");
+        assert_eq!(command["status"], "applied");
+        assert_eq!(command["approval_ref"], reference(REQUEST));
+        report
+    }
+
+    #[test]
+    fn complete_chain_still_requires_review() {
+        let report = reviewed(&completed());
+        assert_eq!(report["approvals"][0]["status"], "rejected");
+        assert_eq!(report["approvals"][0]["request_ref"], reference(REQUEST));
+    }
+
+    #[test]
+    fn missing_receipt_requires_review() {
+        let project = completed();
+        rewrite_retry_history(&project, |events| {
+            assert_eq!(events.remove(4).event_type, "user_command_applied");
+        });
+        let report = reviewed(&project);
+        assert_eq!(report["approvals"][0]["status"], "rejected");
+    }
+
+    #[test]
+    fn missing_approval_requires_review() {
+        let project = completed();
+        fs::remove_file(project.config.approvals_path()).unwrap();
+        let report = reviewed(&project);
+        assert_eq!(report["sources"]["approvals"], "missing");
+        assert_eq!(report["approvals"], json!([]));
+    }
+
+    #[test]
+    fn unrelated_rejected_approval_requires_review() {
+        let project = completed();
+        fs::remove_file(project.config.approvals_path()).unwrap();
+        let other = "private-other-request";
+        pending(&project, other)
+            .resolve(other, ApprovalDecision::Reject)
+            .unwrap();
+        let report = reviewed(&project);
+        assert_eq!(report["sources"]["approvals"], "complete");
+        assert_eq!(report["approvals"][0]["status"], "rejected");
+        assert_eq!(report["approvals"][0]["request_ref"], reference(other));
+    }
+}
+
 #[test]
 fn completed_loop_cannot_hide_an_uncertain_action_without_a_journal() {
     for kind in [

@@ -756,6 +756,7 @@ fn publish_once(
     )
     .map_err(|_| ApplyError::History)?
     .with_command_inbox(UserCommandInbox::open(config.commands_path()))
+    .with_approval_store(ApprovalStore::open(config.approvals_path()))
     .with_tool_call_store(tools)
     .with_audit_stores(config.traces_path(), config.side_effects_path());
     controller.bind_workspace_root(publication.root.clone());
@@ -905,6 +906,7 @@ enum PublicationStage {
     Startup,
     Started,
     BeforeApproval,
+    PendingApproval,
     BeforeWrite,
     Completing,
 }
@@ -918,6 +920,7 @@ impl PublicationStage {
             Self::Startup => (10, 3, 2, 2),
             Self::Started => (9, 3, 2, 2),
             Self::BeforeApproval => (8, 3, 2, 2),
+            Self::PendingApproval => (7, 2, 2, 2),
             Self::BeforeWrite => (5, 0, 1, 1),
             Self::Completing => (2, 0, 0, 0),
         }
@@ -1035,7 +1038,10 @@ impl Publication<'_> {
             let encoded = serde_json::to_vec(entry).map_err(|_| refuse())?.len() as u64;
             // Interrupts add a request and an application to the transition and receipt.
             let command_events = match entry.command.command_kind {
-                CommandKind::Pause | CommandKind::Cancel | CommandKind::Takeover => 4,
+                CommandKind::Pause
+                | CommandKind::Cancel
+                | CommandKind::Takeover
+                | CommandKind::RejectAction => 4,
                 CommandKind::Resume => 2,
                 _ => 1,
             };
@@ -1112,7 +1118,9 @@ impl Publication<'_> {
         controller: &mut ReadOnlyLoopController,
         stage: PublicationStage,
     ) -> Result<(), LoopControllerError> {
-        controller.prepare_action_with_command_check(|controller, commands| {
+        let upcoming = matches!(stage, PublicationStage::Started)
+            .then(|| format!("{}:{STEP}:{TOOL}:approval", controller.loop_run.loop_run_id));
+        controller.prepare_action_with_command_check(upcoming.as_deref(), |controller, commands| {
             self.check_capacity_for_commands(
                 config,
                 &controller.event_log,
@@ -1471,14 +1479,21 @@ impl Publication<'_> {
             now,
             now + chrono::Duration::minutes(15),
         )?;
-        let approvals = ApprovalStore::open(config.approvals_path());
+        let approvals = c.approval_store.clone().ok_or_else(rejected)?;
         if approvals.submit(approval.clone())?.status != ApprovalStatus::Pending {
             return Err(rejected());
         }
-        approvals.resolve(
-            &approval.request_id,
-            ApprovalDecision::Approve(ApprovalScope::Once),
-        )?;
+        // A queued rejection must win before we use the operator's one-shot authorization.
+        self.prepare_action(config, c, PublicationStage::PendingApproval)?;
+        approvals
+            .resolve(
+                &approval.request_id,
+                ApprovalDecision::Approve(ApprovalScope::Once),
+            )
+            .map_err(|error| match error {
+                ApprovalError::Terminal => rejected(),
+                other => other.into(),
+            })?;
         if !approvals.consume(&approval)? {
             return Err(rejected());
         }
@@ -1875,6 +1890,72 @@ mod capacity_tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn queued_rejection_stops_source_publication_before_approval_consumption() {
+        struct RejectDuringDrain(RuntimeConfig);
+        impl ProgressSink for RejectDuringDrain {
+            fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+                if event.status == ProgressStatus::Paused {
+                    let command = UserCommand::new(
+                        "deny",
+                        "operator",
+                        &self.0.project_ref,
+                        "goal",
+                        "task",
+                        "loop",
+                        CommandKind::RejectAction,
+                        "deny",
+                        json!({"approval_request_id":format!("loop:{STEP}:{TOOL}:approval")}),
+                    )
+                    .unwrap();
+                    UserCommandInbox::open(self.0.commands_path())
+                        .submit(command)
+                        .unwrap();
+                }
+                Ok(())
+            }
+        }
+        with_publication(0, |p, config, c| {
+            submit(config, "pause", CommandKind::Pause);
+            submit(config, "resume", CommandKind::Resume);
+            c.progress_sink = Some(ProgressSinkHolder {
+                sink: Box::new(RejectDuringDrain(config.clone())),
+                started: std::time::Instant::now(),
+                action_started: false,
+            });
+            let mut started = false;
+            let mut incomplete = false;
+            assert!(matches!(
+                p.execute(config, c, &mut started, &mut incomplete),
+                Err(LoopControllerError::WorkspaceToolExecution(message)) if message == "source publication rejected"
+            ));
+            assert!(!started && !incomplete);
+            let grants = ApprovalStore::inspect(config.approvals_path()).unwrap();
+            assert_eq!(grants.len(), 1);
+            assert_eq!(grants[0].status, ApprovalStatus::Rejected);
+            assert_eq!(
+                UserCommandInbox::open(config.commands_path())
+                    .latest("deny")
+                    .unwrap()
+                    .status,
+                CommandStatus::Applied
+            );
+            assert_eq!(c.budget.tool_calls_used, 0);
+            assert!(!config.checkpoints_path().exists());
+            assert_eq!(
+                std::fs::read_to_string(p.workspace.join(p.relative)).unwrap(),
+                p.patch.source
+            );
+            let events = c.event_log.read_all().unwrap();
+            assert!(events.iter().any(|e| e.event_type == "policy_decision"));
+            assert!(events.iter().any(|e| e.event_type == "action_rejected"));
+            assert!(!events.iter().any(|e| matches!(
+                e.event_type.as_str(),
+                "source_patch_authorized" | "source_patch_started" | "file_change_recorded"
+            )));
+        });
     }
 
     struct SubmitDuringDrain(RuntimeConfig);

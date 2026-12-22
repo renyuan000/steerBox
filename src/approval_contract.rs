@@ -40,6 +40,13 @@ pub struct ApprovalRequest {
 }
 
 impl ApprovalRequest {
+    pub(crate) fn allows_action_rejection_at(&self, at: DateTime<Utc>) -> bool {
+        self.data_class == "metadata_only"
+            && self.created_at <= at
+            && at < self.expires_at
+            && reject_reserved_tool(self).is_ok()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn at(
         request_id: impl Into<String>,
@@ -321,14 +328,7 @@ impl ApprovalStore {
                 Ok(approved)
             }
             (ApprovalStatus::Pending, ApprovalDecision::Reject) => {
-                let mut rejected = current;
-                rejected.status = ApprovalStatus::Rejected;
-                rejected.resolved_at = Some(Utc::now());
-                append_snapshot(&state.parent, &rejected)?;
-                state
-                    .records
-                    .insert(request_id.to_owned(), rejected.clone());
-                Ok(rejected)
+                Self::reject_locked(&mut state, current, now)
             }
             (ApprovalStatus::Approved, ApprovalDecision::Approve(scope))
                 if current.scope == Some(scope) =>
@@ -340,6 +340,55 @@ impl ApprovalStore {
             | (ApprovalStatus::Expired, _) => Err(ApprovalError::Terminal),
             _ => Err(ApprovalError::Conflict),
         }
+    }
+
+    fn reject_locked(
+        state: &mut ApprovalStateGuard<'_>,
+        mut record: ApprovalRecord,
+        resolved_at: DateTime<Utc>,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        record.status = ApprovalStatus::Rejected;
+        record.resolved_at = Some(resolved_at);
+        append_snapshot(&state.parent, &record)?;
+        state
+            .records
+            .insert(record.request.request_id.clone(), record.clone());
+        Ok(record)
+    }
+
+    /// Keep a competing approval from winning between target validation and the interrupt.
+    pub(crate) fn reject_pending_action<E: From<ApprovalError>>(
+        &self,
+        request_id: &str,
+        project: &str,
+        session: &str,
+        task: &str,
+        before_reject: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut state = self.lock_state()?;
+        self.ensure_initialized(&state)?;
+        let Some(record) = state.records.get(request_id) else {
+            return Ok(false);
+        };
+        let request = &record.request;
+        let now = Utc::now();
+        if record.status != ApprovalStatus::Pending
+            || request.project_id != project
+            || request.session_id != session
+            || request.task_run_id != task
+            || !request.allows_action_rejection_at(now)
+        {
+            return Ok(false);
+        }
+        let current = record.clone();
+        ensure_sealed_ledger(&state.parent)?;
+        before_reject()?;
+        let resolved_at = Utc::now();
+        if !current.request.allows_action_rejection_at(resolved_at) {
+            return Err(ApprovalError::Terminal.into());
+        }
+        Self::reject_locked(&mut state, current, resolved_at)?;
+        Ok(true)
     }
 
     pub fn consume(&self, request: &ApprovalRequest) -> Result<bool, ApprovalError> {
@@ -797,6 +846,19 @@ fn load_records_at(
         return Ok(BTreeMap::new());
     };
     replay_records(file)
+}
+
+// A final JSON value without a delimiter is readable, but cannot be appended to.
+fn ensure_sealed_ledger(parent: &AuditParent) -> Result<(), ApprovalError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = parent.open_read()?.ok_or(ApprovalError::Conflict)?;
+    file.seek(SeekFrom::End(-1))?;
+    let mut tail = [0];
+    file.read_exact(&mut tail)?;
+    if tail[0] != b'\n' {
+        return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+    }
+    Ok(())
 }
 
 fn replay_records(file: File) -> Result<BTreeMap<String, ApprovalRecord>, ApprovalError> {

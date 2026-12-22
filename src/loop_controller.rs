@@ -350,7 +350,7 @@ pub struct ReadOnlyLoopController {
     draft_switch: Option<(RouteDecision, bool)>,
     snapshot_bindings: HashMap<String, SnapshotBinding>,
     model_call_store: Option<ModelCallStore>,
-    approval_store: Option<ApprovalStore>,
+    approval_store: Option<std::sync::Arc<ApprovalStore>>,
     progress_sink: Option<ProgressSinkHolder>,
     command_inbox: Option<UserCommandInbox>,
     interrupt_effect: interrupt::Effect,
@@ -1421,12 +1421,12 @@ impl ReadOnlyLoopController {
     }
 
     pub fn with_approval_store(mut self, store: ApprovalStore) -> Self {
-        self.approval_store = Some(store);
+        self.approval_store = Some(std::sync::Arc::new(store));
         self
     }
 
     pub fn approval_store(&self) -> Option<&ApprovalStore> {
-        self.approval_store.as_ref()
+        self.approval_store.as_deref()
     }
 
     pub fn with_progress_sink<S: ProgressSink + 'static>(mut self, sink: S) -> Self {
@@ -1695,7 +1695,7 @@ impl ReadOnlyLoopController {
             &[crate::user_command_inbox::UserCommandEntry],
         ) -> Result<(), LoopControllerError>,
     ) -> Result<LoopRun, LoopControllerError> {
-        self.prepare_action_with_command_check(command_check)?;
+        self.prepare_action_with_command_check(None, command_check)?;
         if let Some(plan) = &self.plan_execution {
             if plan.stage != PlanExecutionStage::Completed {
                 return Err(LoopControllerError::PlanNotCompleted(plan.stage));
@@ -6681,17 +6681,18 @@ impl ReadOnlyLoopController {
     }
 
     fn prepare_action(&mut self) -> Result<(), LoopControllerError> {
-        self.prepare_action_with_command_check(|_, _| Ok(()))
+        self.prepare_action_with_command_check(None, |_, _| Ok(()))
     }
 
     fn prepare_action_with_command_check(
         &mut self,
+        upcoming_approval: Option<&str>,
         check: impl FnOnce(
             &Self,
             &[crate::user_command_inbox::UserCommandEntry],
         ) -> Result<(), LoopControllerError>,
     ) -> Result<(), LoopControllerError> {
-        self.apply_pending_commands_with_check(check)?;
+        self.apply_pending_commands_with_check(upcoming_approval, check)?;
         match self.loop_run.status {
             LoopStatus::Running => {
                 if self
@@ -6840,11 +6841,12 @@ impl ReadOnlyLoopController {
     }
 
     fn apply_pending_commands(&mut self) -> Result<CommandApplyCounts, LoopControllerError> {
-        self.apply_pending_commands_with_check(|_, _| Ok(()))
+        self.apply_pending_commands_with_check(None, |_, _| Ok(()))
     }
 
     fn apply_pending_commands_with_check(
         &mut self,
+        upcoming_approval: Option<&str>,
         check: impl FnOnce(
             &Self,
             &[crate::user_command_inbox::UserCommandEntry],
@@ -6930,8 +6932,16 @@ impl ReadOnlyLoopController {
                 continue;
             }
 
+            // Only this request is not yet registered. Keep the command pending
+            // until the policy decision, without delaying pause or cancellation.
+            if upcoming_approval.is_some_and(|id| command.rejection_target() == Some(id)) {
+                continue;
+            }
             let interrupt = self.request_interrupt(&command, &inbox)?;
             let progress = match command.command_kind {
+                CommandKind::RejectAction if interrupt.is_some() => {
+                    Some((ProgressStatus::Progress, "pending action rejected"))
+                }
                 CommandKind::Takeover => {
                     self.append_model_event(
                         "human_takeover_requested",
@@ -7045,7 +7055,11 @@ impl ReadOnlyLoopController {
                     &format!("{}:rejected", command.command_id),
                     json!({
                         "command_id": command.command_id,
-                        "reason": "command kind is not implemented at this safe boundary",
+                        "reason": if command.command_kind == CommandKind::RejectAction {
+                            "action rejection target unavailable"
+                        } else {
+                            "command kind is not implemented at this safe boundary"
+                        },
                     }),
                 )?;
                 counts.rejected_count += 1;

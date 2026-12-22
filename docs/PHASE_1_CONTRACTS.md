@@ -628,6 +628,7 @@ InterruptRequest {
   target_type
   target_id
   kind                 # pause | cancel | takeover | reject_action
+  approval_request_id? # required only for reject_action
   requested_at
   safe_boundary        # next_boundary | immediate | human_required
   status               # requested | applied | waiting_human | rejected
@@ -669,6 +670,12 @@ LoopBudget {
 6. 有进展至少应体现为状态变化、新 evidence、文件边界变化、验证结果变化或明确的新失败原因；仅重新生成计划或重复相同失败不算进展。
 7. `InterruptRequest` 只在安全边界应用；应用前后必须写入 `interrupt_requested` / `interrupt_applied`，若副作用状态不确定则写入 `side_effect_uncertain` 并等待人工决定。
 8. `LoopBudget` 的计数属于 TaskRun/Attempt lineage；用户插话、plan revision、fallback、resume 或人工接管都不能清零。任一上限达到后必须停止继续动作，并写入 `loop_budget_exhausted` 或 `no_progress_detected`。
+
+`reject_action` 的命令载荷只有 `approval_request_id`。目标仍为 Loop，审批必须匹配项目、
+Loop 和 TaskRun，且为有效的 metadata-only 待审请求。固定构建、测试使用独立决策入口。
+审批锁内核对目标并写入 `interrupt_requested`，拒绝快照同步后才写 `action_rejected`、
+`interrupt_applied` 和命令回执。拒绝不改变 Loop 状态或版本；不撤销已决定的授权。
+拒绝链中断或副作用不确定时不能推定已拒绝或自动重放，恢复核对不得据此授权执行。
 
 ## 八、Verification、Artifact 与 Evidence
 

@@ -757,15 +757,12 @@ fn approval_source_requires_a_matching_store_and_does_not_create_missing_history
     assert_verdict("empty", &empty, &paths, RecoveryVerdict::InputsMatchOnly);
 }
 
-fn consumed_approval_store(path: &Path) -> steerbox::approval_contract::ApprovalStore {
+fn approval_request() -> steerbox::approval_contract::ApprovalRequest {
     use chrono::{Duration, Utc};
-    use steerbox::approval_contract::{
-        ApprovalDecision, ApprovalRequest, ApprovalScope, ApprovalStore,
-    };
+    use steerbox::approval_contract::ApprovalRequest;
 
-    let store = ApprovalStore::open(path);
     let now = Utc::now();
-    let request = ApprovalRequest::at(
+    ApprovalRequest::at(
         "approval-1",
         "project",
         "loop",
@@ -777,7 +774,14 @@ fn consumed_approval_store(path: &Path) -> steerbox::approval_contract::Approval
         now,
         now + Duration::minutes(15),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn consumed_approval_store(path: &Path) -> steerbox::approval_contract::ApprovalStore {
+    use steerbox::approval_contract::{ApprovalDecision, ApprovalScope, ApprovalStore};
+
+    let store = ApprovalStore::open(path);
+    let request = approval_request();
     store.submit(request.clone()).unwrap();
     store
         .resolve(
@@ -787,6 +791,245 @@ fn consumed_approval_store(path: &Path) -> steerbox::approval_contract::Approval
         .unwrap();
     assert!(store.consume(&request).unwrap());
     store
+}
+
+mod reject_action {
+    use super::*;
+    use serde_json::json;
+    use steerbox::approval_contract::{ApprovalDecision, ApprovalStore};
+    use steerbox::domain::LoopStatus::{Paused, Running};
+    use RecoveryVerdict::{AuditReconciliationRequired, InconsistentState, PendingAudit};
+
+    fn rejected(root: &Path, paused: bool) -> (ReadOnlyLoopController, RecoveryInputPaths) {
+        let (c, paths) = controller(root);
+        let commands = root.join("commands.jsonl");
+        let approvals = root.join("approvals.jsonl");
+        let inbox = UserCommandInbox::open(&commands);
+        let store = ApprovalStore::open(&approvals);
+        store.submit(approval_request()).unwrap();
+        let mut c = c
+            .with_command_inbox(inbox.clone())
+            .with_approval_store(store);
+        if paused {
+            inbox
+                .submit(control_command("pause", CommandKind::Pause))
+                .unwrap();
+            apply_pending(&mut c);
+        }
+        let mut command = control_command("deny", CommandKind::RejectAction);
+        command.payload = json!({"approval_request_id": "approval-1"});
+        let version = if paused { 2 } else { 1 };
+        command.expected_object_version = Some(version);
+        inbox.submit(command).unwrap();
+        apply_pending(&mut c);
+        assert_eq!(inbox.latest("deny").unwrap().status, CommandStatus::Applied);
+        let paths = paths
+            .with_source(RecoverySource::Commands, commands)
+            .with_source(RecoverySource::Approvals, approvals);
+        let input = c.capture_recovery_input(&paths).unwrap();
+        assert_eq!(input.state().loop_run().object_version, version);
+        assert_eq!(
+            input.state().loop_run().status,
+            if paused { Paused } else { Running }
+        );
+        assert_verdict("complete", &input, &paths, AuditReconciliationRequired);
+        (c, paths)
+    }
+
+    #[test]
+    fn approval_source_is_required_even_with_a_matching_inbox() {
+        let dir = private_dir();
+        let root = dir.path();
+        let (mut c, paths) = rejected(root, true);
+        let omitted = RecoveryInputPaths::events_only(root.join("events.jsonl"))
+            .with_source(RecoverySource::Commands, root.join("commands.jsonl"));
+        let input = c.capture_recovery_input(&omitted).unwrap();
+        assert_verdict("omitted", &input, &omitted, PendingAudit);
+        let ledger = root.join("approvals.jsonl");
+        fs::remove_file(&ledger).unwrap();
+        let input = c.capture_recovery_input(&paths).unwrap();
+        assert_verdict(
+            "missing",
+            &input,
+            &paths,
+            RecoveryVerdict::SourcesUnavailable,
+        );
+        fs::write(&ledger, []).unwrap();
+        let input = c.capture_recovery_input(&paths).unwrap();
+        assert_verdict("empty", &input, &paths, InconsistentState);
+    }
+
+    #[test]
+    fn approval_must_be_rejected_for_this_project_loop_and_task() {
+        let dir = private_dir();
+        let (mut c, paths) = rejected(dir.path(), false);
+        for case in ["project", "session", "task", "pending", "class", "expired"] {
+            let path = dir.path().join(format!("{case}.jsonl"));
+            let store = ApprovalStore::open(&path);
+            let mut request = approval_request();
+            match case {
+                "project" => request.project_id = "other".into(),
+                "session" => request.session_id = "other".into(),
+                "task" => request.task_run_id = "other".into(),
+                "class" => request.data_class = "other".into(),
+                "expired" => {
+                    request.created_at -= chrono::Duration::hours(1);
+                    request.expires_at -= chrono::Duration::hours(1);
+                }
+                _ => {}
+            }
+            store.submit(request).unwrap();
+            if case != "pending" {
+                store
+                    .resolve("approval-1", ApprovalDecision::Reject)
+                    .unwrap();
+            }
+            c = c.with_approval_store(store);
+            let paths = paths.clone().with_source(RecoverySource::Approvals, path);
+            let input = c.capture_recovery_input(&paths).unwrap();
+            assert_verdict(case, &input, &paths, InconsistentState);
+        }
+    }
+
+    #[test]
+    fn inbox_must_name_only_the_exact_approval_at_the_prior_version() {
+        let dir = private_dir();
+        let (mut c, paths) = rejected(dir.path(), false);
+        let original = UserCommandInbox::open(dir.path().join("commands.jsonl"))
+            .latest("deny")
+            .unwrap()
+            .command;
+        for case in ["other", "extra", "version"] {
+            let mut command = original.clone();
+            match case {
+                "other" => command.payload["approval_request_id"] = "other".into(),
+                "extra" => command.payload["extra"] = true.into(),
+                _ => command.expected_object_version = Some(2),
+            }
+            let path = dir.path().join(format!("{case}.jsonl"));
+            let inbox = UserCommandInbox::open(&path);
+            inbox.submit(command).unwrap();
+            inbox.update_status("deny", CommandStatus::Applied).unwrap();
+            c = c.with_command_inbox(inbox);
+            let paths = paths.clone().with_source(RecoverySource::Commands, path);
+            let input = c.capture_recovery_input(&paths).unwrap();
+            assert_verdict(case, &input, &paths, InconsistentState);
+        }
+    }
+
+    #[test]
+    fn chain_requires_one_ordered_rejection_per_approval_without_inbox() {
+        let dir = private_dir();
+        let (mut c, _) = rejected(dir.path(), false);
+        let path = dir.path().join("events.jsonl");
+        let paths = RecoveryInputPaths::events_only(&path).with_source(
+            RecoverySource::Approvals,
+            dir.path().join("approvals.jsonl"),
+        );
+        let mut start = EventLog::read_existing(&path).unwrap();
+        let chain = start.split_off(1);
+        assert_eq!(chain.len(), 4);
+        assert_eq!(chain[1].event_type, "action_rejected");
+        let mut check = |case: &str, events: &[EventEnvelope], expected| {
+            let mut history = start.clone();
+            history.extend_from_slice(events);
+            write_control_history(&path, &mut history);
+            let input = c.capture_recovery_input(&paths).unwrap();
+            assert_verdict(case, &input, &paths, expected);
+        };
+        check("complete", &chain, AuditReconciliationRequired);
+        for i in 0..3 {
+            check("prefix", &chain[..=i], PendingAudit);
+            let mut broken = chain.clone();
+            broken.remove(i);
+            check("missing", &broken, InconsistentState);
+            let mut broken = chain.clone();
+            broken.swap(i, i + 1);
+            check("order", &broken, InconsistentState);
+            let mut broken = chain.clone();
+            broken[i].payload["approval_request_id"] = "other".into();
+            check("approval", &broken, InconsistentState);
+        }
+        // Both interrupt snapshots agree; the action still matches the ledger.
+        let mut mismatched = chain.clone();
+        for i in [0, 2] {
+            mismatched[i].payload["approval_request_id"] = "other".into();
+        }
+        check("action vs interrupt", &mismatched, InconsistentState);
+        let mut legacy = vec![chain[1].clone(), chain[3].clone()];
+        legacy[0]
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("interrupt_id");
+        check("legacy pair", &legacy, InconsistentState);
+        let mut wrong = chain.clone();
+        wrong[1].event_id = "deny:other".into();
+        check("local id", &wrong, InconsistentState);
+        let mut duplicate = chain.clone();
+        for event in &mut duplicate {
+            let suffix = event.event_id.strip_prefix("deny:").unwrap();
+            event.event_id = format!("second:{suffix}");
+            event.payload["command_id"] = "second".into();
+            if event.payload.get("interrupt_id").is_some() {
+                event.payload["interrupt_id"] = "second:interrupt".into();
+            }
+        }
+        check("second alone", &duplicate, AuditReconciliationRequired);
+        check("reuse", &[chain, duplicate].concat(), InconsistentState);
+    }
+
+    #[test]
+    fn uncertain_rejection_waits_for_a_human_with_the_same_reference() {
+        let dir = private_dir();
+        let (mut c, _) = rejected(dir.path(), false);
+        let path = dir.path().join("events.jsonl");
+        let paths = RecoveryInputPaths::events_only(&path);
+        let mut events = EventLog::read_existing(&path).unwrap();
+        events.truncate(2);
+        events[1].payload["safe_boundary"] = "human_required".into();
+        events[1].payload["side_effect_state"] = "side_effect_uncertain".into();
+        let mut waiting = events[1].clone();
+        waiting.event_type = "side_effect_uncertain".into();
+        waiting.event_id = "deny:side_effect_uncertain".into();
+        waiting.payload["status"] = "waiting_human".into();
+        events.push(waiting);
+        for (target, expected) in [("approval-1", PendingAudit), ("other", InconsistentState)] {
+            events[2].payload["approval_request_id"] = target.into();
+            write_control_history(&path, &mut events);
+            let input = c.capture_recovery_input(&paths).unwrap();
+            assert_verdict(target, &input, &paths, expected);
+        }
+    }
+
+    #[test]
+    fn unavailable_target_has_only_a_fixed_rejection_receipt() {
+        for forged in [false, true] {
+            let expected = if forged {
+                InconsistentState
+            } else {
+                RecoveryVerdict::InputsMatchOnly
+            };
+            check_command_inbox("unavailable", expected, |c, inbox, path| {
+                let mut command = control_command("deny", CommandKind::RejectAction);
+                command.payload = json!({"approval_request_id": "approval-1"});
+                inbox.submit(command).unwrap();
+                apply_pending(c);
+                let path = path.with_file_name("events.jsonl");
+                let mut events = EventLog::read_existing(&path).unwrap();
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[1].event_type, "user_command_rejected");
+                assert_eq!(
+                    events[1].payload["reason"],
+                    "action rejection target unavailable"
+                );
+                if forged {
+                    events[1].payload["reason"] = "invalid loop transition".into();
+                    write_control_history(&path, &mut events);
+                }
+            });
+        }
+    }
 }
 
 #[test]

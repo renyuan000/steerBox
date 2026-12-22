@@ -309,7 +309,7 @@ Memory 最小实现：
 - [x] 实现 `UserCommandInbox` 持久化、command_id 幂等和按 loop 的 pending 读取；LoopController 已在安全边界应用 `pause` / `resume` / `cancel` / `takeover`，普通恢复不能解除人工接管
 - [x] 增加注入式完整行 `CommandPoller`，并提供 poll → validate → submit → 下一安全边界 apply 的 controller API；真实 OS stdin 和后台 polling 仍待完成
 - [x] 实现 `GoalRevision` / `PlanRevision` 的最小可序列化契约与旧 revision 失效（仅领域 metadata/stale-plan boundary；不接后台 takeover、自动重规划或审批恢复）
-- [ ] 实现 `InterruptRequest` 的安全边界和 `side_effect_uncertain` 分支（已验证[暂停与取消](PHASE_1_VALIDATION_PLAN.md#中断和拒绝引用复验)、[人工接管](PHASE_1_VALIDATION_PLAN.md#人工接管复验)和写入不确定时等待人工；拒绝高风险动作仍待接入）
+- [ ] 实现 `InterruptRequest` 的安全边界和 `side_effect_uncertain` 分支（已验证[暂停与取消](PHASE_1_VALIDATION_PLAN.md#中断和拒绝引用复验)、[人工接管](PHASE_1_VALIDATION_PLAN.md#人工接管复验)、[受限拒绝待审批动作](PHASE_1_VALIDATION_PLAN.md#拒绝待审批动作复验)和写入不确定时等待人工；通用高风险动作拒绝、完整后台控制面和跨进程续跑仍待接入）
 - [x] 实现 `LoopBudget` 与 `NoProgressObservation`，达到上限后停止自动重试（fixture/resolved model step 已接入基于 `model_id + goal_id + observation` fingerprint 的重复请求检测；完整 action payload、plan revision、失败分类和跨进程恢复仍待完成）
 
 验收：

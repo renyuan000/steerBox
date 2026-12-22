@@ -22,6 +22,39 @@ cargo test --locked --offline -j 2 --lib --bin steerbox --test approval_contract
   --test recovery_report_cli --quiet --no-fail-fast
 ~~~
 
+## 拒绝待审批动作复验
+
+2026-12-22：新增 `reject_action` 命令。离线合成覆盖 Markdown 待审动作、暂停中的
+版本冲突、错误项目/Loop/Task、已批准请求、未知目标、缺少或带额外字段的载荷、无审批账本、
+CLI 入队和终态幂等。有效拒绝写入 `interrupt_requested → action_rejected → interrupt_applied →
+user_command_applied`，不改变 Loop 状态、版本、预算或工作区；无效目标只写固定原因的拒绝收据。
+源码发布会保留精确匹配预定审批 ID 的预排队拒绝，并在登记审批后重新检查边界；拒绝成功时
+不消费一次性授权、不创建检查点、不写文件。取消和暂停仍在更早边界优先处理。
+恢复核验要求审批记录为匹配身份的有效 metadata-only Rejected 快照，拒绝链缺失、错序、错引用、
+旧两事件链和副作用不确定均不会授权恢复。审批末行未封口、首次审计同步失败和预算对账反例均有
+独立回归。另以事件 ID 冲突分别阻断 `action_rejected`、`interrupt_applied` 和最终命令回执：
+审批快照已拒绝，前两种命令仍待处理，最后一种收件箱已记应用；三种均保留原始错误、阻止下一步
+执行且停止条件为 `HumanRequired`。这不是断电或磁盘故障实测。
+冷启动报告另覆盖完整拒绝、缺最终回执、缺审批和错审批四种历史。即使状态投影一致也提示复核，
+输出目标审批的脱敏引用，不授予恢复权限。
+
+中途一次模型账本锁释放后取得 `WouldBlock`，重复描述符回归先失败，`93cd4a4` 后成功与失败
+账本均通过。另一次源码验证回放得到 `InconsistentState`，单独复跑与下列矩阵通过；已补失败时
+的合成时间线诊断。尚未捕获该次失败原因，未放宽时间顺序或审批校验。
+
+在 `72002b9` 加本次拒绝补丁的工作树执行下列默认并发矩阵：26 个目标共 1,113 项通过，
+0 失败、0 忽略；同目标严格 Clippy、全仓格式和差异检查通过。
+
+~~~bash
+cargo test --locked --offline -j 2 --lib --bin steerbox --test approval_contract --test approval_store_compat \
+  --test approval_store_paths --test approval_store_process --test event_log_paths --test event_log_recovery \
+  --test tool_call_store --test tool_call_store_paths --test tool_call_store_runtime --test source_patch_apply_cli \
+  --test recovery_report_cli --test recovery_input --test loop_approval --test loop_controller --test runtime_cli \
+  --test model_call_store --test user_command_inbox --test provider_readonly_cli --test provider_markdown_runner \
+  --test interrupt_capability_test --test execution_query --test recovery_inspector --test state_store \
+  --test progress_lifecycle --quiet --no-fail-fast
+~~~
+
 ## 安装版人工接管
 
 2026-12-22：在提交 `f395473` 再次执行下述安装脚本，退出 0，`local_install=passed`。
