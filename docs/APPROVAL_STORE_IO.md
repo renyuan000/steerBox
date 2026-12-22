@@ -24,8 +24,15 @@ hardlink/FIFO data 拒绝前可能创建普通 `.lock` sidecar，此行为由测
 `/tmp` 创建合成审批数据和锁。数据为 `0400` 时同意图提交可返回旧记录，新提交和消费失败；
 `0200`、`0000` 数据不可读。锁为上述任一模式时需读写锁的操作均拒绝，独立 `inspect` 只需读数据。
 恢复 `0600` 后检查字节、文件身份与条目数。两个入口均默认忽略，需单独授权。
-此前工作树报告一次 `1 passed; 0 failed`，执行前未收到该专项的单独确认，未复跑，不计入正式验收。
-本次常规 `approval_store_paths` 回归为 6 通过、2 忽略；不涉及真实运行目录或系统账户修改。
+此前工作树报告一次 `1 passed; 0 failed`，执行前未收到该专项的单独确认，不计入正式验收。
+常规 `approval_store_paths` 回归为 6 通过、2 忽略。其后获单独批准，基于 `5aaed31` 的工作树执行一次：
+
+```sh
+cargo test --locked --offline -j 2 --test approval_store_paths real_os_permissions_protect_approval_history_and_lock -- --exact --ignored --test-threads=1
+```
+
+结果为 1 通过、0 失败、7 过滤。未单独启动内部探针，不涉及真实运行目录或系统账户修改。
+该结果只验收上述 Linux 合成权限矩阵，不代表其余存储、跨平台权限或完整运行时验收通过。
 
 ## 单次操作的边界
 
