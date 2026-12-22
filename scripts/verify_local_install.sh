@@ -354,10 +354,10 @@ cancel=$(jq -nc --arg project "$project" '{
     requested_at:(now | todateiso8601), payload:{}
 }')
 check_command() {
-    jq -e --arg status "$1" --argjson request "$cancel" '
+    jq -e --arg status "$1" --argjson request "${2:-$cancel}" '
         . as $entry | .status == $status and .payload_omitted == true
         and all($request | del(.payload) | to_entries[]; $entry[.key] == .value)
-    ' >/dev/null || fail "expected cancellation command $1"
+    ' >/dev/null || fail "expected command receipt $1"
 }
 cli command submit "$config" "$cancel" | check_command pending
 cp -a -- "$tmp/workspace" "$tmp/original"
@@ -457,6 +457,61 @@ result=$(cli config token-limit "$import_config")
 diff -qr -- "$tmp/import-draft-before" "$import_runtime" || fail 'imported draft checks changed the project'
 diff -qr -- "$tmp/import-workspace-before" "$tmp/workspace" || fail 'imported draft checks changed the workspace'
 printf 'profile=imported model=relay-draft draft_model=checked reported_token_limit=4096\n'
+
+# The import checks are complete. Use their empty history, separate from cancellation and failure counts.
+# The shortcut needs an existing loop: queue JSON first, then replay the same intent after the hold.
+takeover=$(jq -nc --arg project "$import_project" '{
+    command_id:"take-preview", actor_ref:"install-check", project_id:$project,
+    goal_id:"goal-take", loop_run_id:"loop-take", task_run_id:"task-take",
+    command_kind:"takeover", correlation_id:"take-preview", expected_object_version:null,
+    requested_at:(now | todateiso8601), payload:{}
+}')
+cli command submit "$import_config" "$takeover" | check_command pending "$takeover"
+status=0
+cli loop provider-markdown "$import_config" "$import_project" goal-take loop-take task-take \
+    relay-chat "Add a heading" "The synthetic README.md is empty." \
+    --workspace "$tmp/workspace" --path README.md --authorize-markdown once \
+    >"$tmp/out" 2>"$tmp/err" || status=$?
+[[ $status == 1 ]] || fail 'unexpected exit status for pre-send takeover'
+grep -Fxq 'steerbox: provider-markdown execution failed; audit or workspace may have changed; no automatic rollback' "$tmp/err" || fail 'wrong takeover stop summary'
+if grep -Fq 'decision=' "$tmp/out"; then
+    fail 'unexpected decision after takeover'
+fi
+cli command show "$import_config" take-preview | check_command applied "$takeover"
+cp -a -- "$import_runtime" "$tmp/takeover-before-replay"
+cli command takeover "$import_config" loop-take take-preview install-check | check_command applied "$takeover"
+cli execution show "$import_config" loop-take | jq -e --slurpfile log "$import_runtime/.steerbox/events.jsonl" '
+    .execution.loop_run_id == "loop-take" and .execution.task_run_id == "task-take"
+    and .execution.status == "paused" and .execution.manual_takeover == true and .execution.finished_at == null
+    and ([.events[].event_type] == [$log[].event_type])
+    and all(.events[].event_type; test("^(model_call_|model_action_|tool_|task_run_model_|task_run_tool_|file_change_recorded$|loop_(paused|resumed|cancelled|completed|failed)$)") | not)
+    and ([$log[] | select(.event_type | test("^(interrupt_|human_takeover_requested$|user_command_)"))] as $chain
+        | [$chain[].event_type] == ["interrupt_requested", "human_takeover_requested", "interrupt_applied", "user_command_applied"]
+        and $chain[1].event_id == "take-preview:takeover"
+        and all($chain[]; .loop_run_id == "loop-take" and .payload.command_id == "take-preview")
+        and all($chain[:3][]; .payload.interrupt_id == "take-preview:interrupt")
+        and $chain[0].payload.kind == "takeover" and $chain[0].payload.status == "requested"
+        and $chain[2].payload.kind == "takeover" and $chain[2].payload.status == "applied"
+        and $chain[3].payload.command_kind == "takeover")
+' >/dev/null || fail 'unexpected takeover lifecycle or projection'
+status=0
+cli recovery report "$import_config" >"$tmp/takeover-report" || status=$?
+[[ $status == 2 ]] || fail 'expected manual review after takeover'
+jq -e '
+    .mode == "diagnostic_only" and .review_required == true and .sources.state == "matches"
+    and .execution_resumed == false and .resume_authorized == false
+    and (.loops | length == 1) and .loops[0].status == "paused" and .loops[0].manual_takeover == true
+    and (.commands | length == 1) and .commands[0].kind == "takeover" and .commands[0].status == "applied"
+' "$tmp/takeover-report" >/dev/null || fail 'takeover did not survive cold start'
+diff -qr -- "$tmp/takeover-before-replay" "$import_runtime" || fail 'takeover replay or inspection changed runtime'
+cli model-call coverage "$import_config" | jq -e '
+    type == "object" and length == 9 and all(.[]; . == 0)
+' >/dev/null || fail 'unexpected takeover call evidence'
+for ledger in model-calls.jsonl model-calls.failures.jsonl tool-calls.jsonl; do
+    [[ ! -s $import_runtime/.steerbox/$ledger ]] || fail "unexpected takeover evidence in $ledger"
+done
+diff -qr -- "$tmp/original" "$tmp/workspace" || fail 'takeover changed workspace'
+printf 'takeover_before_send=applied status=paused manual_takeover=true recorded_calls=0 tool_calls=0 workspace=unchanged\n'
 
 cli init "$draft_project" --template "$tmp/draft-template.json"
 validation=$(cli config validate "$draft_config")

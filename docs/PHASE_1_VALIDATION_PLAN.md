@@ -1,5 +1,19 @@
 # Phase 1 Validation Plan
 
+## 安装版人工接管
+
+2026-12-22：使用新增接管断言的工作树脚本执行 `bash scripts/verify_local_install.sh --committed`，
+程序、模板及回环测试来自 `2115a435e3d4dff262b6e2ec8329df16ed6756d1`，退出 0，`local_install=passed`。
+合成中转配置导入后，预提交接管命令，受控 Markdown 运行在发送前暂停；通过快捷命令重提、
+执行查询和冷启动报告核对四事件链、接管标记、未授权恢复、运行目录和工作区不变。
+
+~~~text
+takeover_before_send=applied status=paused manual_takeover=true recorded_calls=0 tool_calls=0 workspace=unchanged
+~~~
+
+三协议回环追加成功及断链失败不重试通过。`credentials_disabled=failed` 是禁用凭据时的预期负例，
+仅记录一次认证失败。未执行扩展构建和测试配方，不代表系统安装、真实中转或在途请求抢占验收。
+
 ## 人工接管复验
 
 2026-12-22：在 `3ef617b` 加人工接管补丁的工作树执行以下离线矩阵，18 个目标 968 项通过，
