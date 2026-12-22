@@ -331,8 +331,8 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     if bills_path.is_some() && !reconcile_events {
         return Err("--bills requires --by-task --reconcile".into());
     }
-    if deliveries_path.is_some() && bills_path.is_none() {
-        return Err("--deliveries requires --by-task --reconcile --bills".into());
+    if deliveries_path.is_some() && !reconcile_events {
+        return Err("--deliveries requires --by-task --reconcile".into());
     }
     let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
     let (calls, failures) = read_history(&config)?;
@@ -412,7 +412,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
             tasks.sort_by(|a, b| a.task_run_id.cmp(&b.task_run_id));
         }
         if let Some(path) = deliveries_path {
-            let report = deliveries::report(&path, &tasks)?;
+            let report = deliveries::report(&path, &tasks, bills_path.is_some())?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
             println!("{}", serde_json::to_string_pretty(&tasks)?);

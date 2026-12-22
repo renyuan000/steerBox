@@ -45,7 +45,7 @@ struct TokenRatio {
 #[derive(Serialize)]
 struct DeliveryCost {
     outcome_source: &'static str,
-    cost_basis: &'static str,
+    cost_basis: Option<&'static str>,
     deliveries: usize,
     accepted: usize,
     failed: usize,
@@ -63,7 +63,11 @@ struct CostRatio {
     divisor: usize,
 }
 
-pub(super) fn report<'a>(path: &str, tasks: &'a [TaskReport]) -> Result<Report<'a>, &'static str> {
+pub(super) fn report<'a>(
+    path: &str,
+    tasks: &'a [TaskReport],
+    has_bills: bool,
+) -> Result<Report<'a>, &'static str> {
     let rows: Vec<BillObject<Delivery>> =
         read_strict_jsonl(path).map_err(|_| "invalid delivery history")?;
     if rows.is_empty() {
@@ -74,7 +78,7 @@ pub(super) fn report<'a>(path: &str, tasks: &'a [TaskReport]) -> Result<Report<'
     // Model rows are breakdowns of the same charges.
     let mut remaining = BTreeMap::new();
     let mut total = 0_u64;
-    let mut complete = true;
+    let mut complete = has_bills;
     let mut tokens = DeliveryTokens::default();
     let mut events_complete = true;
     for task in tasks {
@@ -108,7 +112,7 @@ pub(super) fn report<'a>(path: &str, tasks: &'a [TaskReport]) -> Result<Report<'
 
     let mut cost = DeliveryCost {
         outcome_source: "external",
-        cost_basis: "submitted_model_call_bills",
+        cost_basis: has_bills.then_some("submitted_model_call_bills"),
         deliveries: rows.len(),
         accepted: 0,
         failed: 0,

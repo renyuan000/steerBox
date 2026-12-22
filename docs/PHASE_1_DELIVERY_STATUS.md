@@ -1,5 +1,12 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-22 成功交付成本报表边界
+
+`model-call usage --by-task --reconcile --deliveries` 现在允许没有外部账单时生成只读交付报表。
+它保留成功交付数、失败调用、Token 覆盖率和缓存命中率。没有 `--bills` 时，任务与模型行省略
+`billing`，交付总金额和每份合格交付的均摊费用为 `null`。`--prices` 只代表本地估算。
+离线 `task_usage_cli` 44 项通过，包含失败调用缓存样本和价目不能替代账单的回归。
+
 ## 2026-12-22 待审批动作拒绝
 
 已接入受限 `reject_action` 命令和 CLI。它只能拒绝当前项目、本 Loop、本 TaskRun 的有效

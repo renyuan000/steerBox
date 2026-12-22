@@ -935,6 +935,25 @@ mod reconcile {
             )
         }
 
+        fn delivery_query_without_bills(
+            fixture: &Fixture,
+            deliveries: &[Value],
+            prices: &[Value],
+        ) -> Output {
+            let path = fixture.dir.path().join("PRIVATE_FIXTURE-deliveries.jsonl");
+            fs::write(&path, jsonl(deliveries)).unwrap();
+            let prices_path = fixture.dir.path().join("PRIVATE_FIXTURE-prices.jsonl");
+            let mut args = vec!["--by-task", "--reconcile"];
+            let deliveries_path = path.to_str().unwrap();
+            let price_path = prices_path.to_str().unwrap();
+            if !prices.is_empty() {
+                fs::write(&prices_path, jsonl(prices)).unwrap();
+                args.extend(["--prices", price_path]);
+            }
+            args.extend(["--deliveries", deliveries_path]);
+            query(fixture, &args)
+        }
+
         #[track_caller]
         fn check_delivery_cost(
             fixture: &Fixture,
@@ -1394,7 +1413,7 @@ mod reconcile {
         }
 
         #[test]
-        fn deliveries_require_a_single_manifest_and_reconciled_bills() {
+        fn deliveries_require_a_single_manifest_and_reconciliation() {
             let fixture = covered();
             let bills = fixture.dir.path().join("PRIVATE_FIXTURE-bills.jsonl");
             let manifest = fixture.dir.path().join("PRIVATE_FIXTURE-deliveries.jsonl");
@@ -1409,15 +1428,101 @@ mod reconcile {
                 "--bills",
                 bills.to_str().unwrap(),
             ];
-            reject(
-                &fixture,
-                &["--by-task", "--reconcile", "--deliveries", path],
-            );
+            reject(&fixture, &["--reconcile", "--deliveries", path]);
+            reject(&fixture, &["--by-task", "--deliveries", path]);
             reject(&fixture, &[&base[..], &["--deliveries"]].concat());
             let args = [&base[..], &["--deliveries", path]].concat();
             reject(&fixture, &[&args[..], &["--deliveries", path]].concat());
             fs::write(&manifest, format!("{}\n", jsonl(&valid))).unwrap();
             reject(&fixture, &args);
+            reject(
+                &fixture,
+                &["--by-task", "--reconcile", "--deliveries", path],
+            );
+        }
+
+        #[test]
+        fn prices_cannot_replace_missing_delivery_bills() {
+            let fixture = covered();
+            let without_bills = delivery_query_without_bills(
+                &fixture,
+                &[
+                    delivery("a", &["run-a"], "accepted"),
+                    delivery("b", &["run-b"], "failed"),
+                ],
+                &[
+                    price("a-ok", "backup", 123),
+                    price("a-fail", "primary", 37),
+                    price("b-ok", "backup", 40),
+                ],
+            );
+            assert!(
+                without_bills.status.success(),
+                "{}",
+                String::from_utf8_lossy(&without_bills.stderr)
+            );
+            let report: Value = serde_json::from_slice(&without_bills.stdout).unwrap();
+            assert_eq!(report["delivery_cost"]["accepted"], 1);
+            assert_eq!(report["delivery_cost"]["failed"], 1);
+            for field in ["cost_basis", "complete_usd_nanos", "per_accepted_delivery"] {
+                assert_eq!(report["delivery_cost"].get(field), Some(&Value::Null));
+            }
+            assert_eq!(
+                report["delivery_cost"]["accepted_delivery_costs"],
+                json!([{"task_run_count":1,"complete_usd_nanos":null}])
+            );
+            assert_eq!(report["tasks"][0]["usage"]["successful_calls"], 1);
+            assert_eq!(report["tasks"][0]["usage"]["failed_calls"], 1);
+            assert_eq!(report["tasks"][0]["complete_estimate_usd"], 160.0);
+            assert!(report["tasks"][0].get("billing").is_none());
+            assert_eq!(report["tasks"][0]["usage"]["cache_measured_calls"], 0);
+            assert_eq!(report["delivery_tokens"]["complete"], true);
+            assert_eq!(
+                report["delivery_tokens"]["per_accepted_delivery"],
+                json!({
+                    "input_tokens":3_000_000, "output_tokens":0, "divisor":1
+                })
+            );
+        }
+
+        #[test]
+        fn unbilled_deliveries_keep_cache_samples_from_failed_calls() {
+            let fixture = covered();
+            let [ok, failed, ..] =
+                ModelCallStore::storage_paths_for(fixture.config.model_calls_path());
+            let mut hit = call("a-fail", "run-a", "primary", true);
+            hit["cache_read_tokens"] = json!(500_000);
+            let mut miss = call("a-ok", "run-a", "backup", false);
+            miss["cache_read_tokens"] = json!(0);
+            fs::write(failed, jsonl(&[hit])).unwrap();
+            fs::write(ok, jsonl(&[miss, call("b-ok", "run-b", "backup", false)])).unwrap();
+            let output = delivery_query_without_bills(
+                &fixture,
+                &[delivery("job", &["run-a", "run-b"], "accepted")],
+                &[],
+            );
+            assert!(output.status.success());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let first = &report["tasks"][0];
+            assert_eq!(first["usage"]["cache_measured_calls"], 2);
+            assert_eq!(first["usage"]["cache_hit_rate_by_call"], 0.5);
+            assert_eq!(first["usage"]["cache_hit_rate_by_input_token"], 0.25);
+            assert_eq!(
+                report["tasks"][1]["usage"]["cache_hit_rate_by_call"],
+                Value::Null
+            );
+            assert!(first["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|model| model.get("billing").is_none()));
+            assert_eq!(report["delivery_tokens"]["recorded_calls"], 3);
+            assert_eq!(report["delivery_cost"]["accepted"], 1);
+            assert_eq!(report["delivery_cost"]["complete_usd_nanos"], Value::Null);
+            assert_eq!(
+                report["delivery_cost"]["per_accepted_delivery"],
+                Value::Null
+            );
         }
 
         #[test]

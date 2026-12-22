@@ -67,6 +67,21 @@ cargo test --locked --offline -j 2 --lib --bin steerbox --test approval_contract
 回环核查获准原文确实进入请求，拒绝诊断、警告、查询和运行目录不含合成私有标记。
 该矩阵未访问真实中转，不证明实际供应商计费或全链路脱敏。
 
+## 安装版拒绝查询与无账单用量
+
+2026-12-22：`bash scripts/verify_local_install.sh --committed` 在 `a2cb39a` 退出 0，
+`local_install=passed`。三协议合成回环由测试进程驱动，安装版 `execution show` 分别核对失败状态、
+事件、脱敏和目录不变，取得三个 `installed_partial_refusal_redaction=passed`。另以同版源码精确
+运行一次高风险路由审批控制器测试，非安装版模型调用。未启用额外构建、测试授权或真实中转。
+
+随后在无账单报表工作树执行以下离线检查，272 项通过，0 失败、0 忽略，同目标严格 Clippy 通过。
+其中 44 项为任务用量测试；无账单时仍需完整交付清单和事件对账参数。合成缓存一命中一未命中，
+按请求计 50%，按输入 Token 计 25%；有价目也不生成实付金额。该改动未包含在上述安装快照内。
+
+~~~bash
+cargo test --locked --offline -j 2 --bin steerbox --test task_usage_cli --test model_coverage_cli --test cache_usage_protocols --quiet --no-fail-fast
+~~~
+
 ## 安装版人工接管
 
 2026-12-22：在提交 `f395473` 再次执行下述安装脚本，退出 0，`local_install=passed`。

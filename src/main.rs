@@ -1848,7 +1848,7 @@ fn print_usage() {
     eprintln!("  steerbox model-call failures <config.json> --by-task");
     eprintln!("  steerbox model-call coverage <config.json> [--by-task]");
     eprintln!(
-        "  steerbox model-call usage <config.json> [--by-task [--reconcile [--bills <call-bills.jsonl> [--deliveries <deliveries.jsonl>]]]] [--prices <call-prices.jsonl>]"
+        "  steerbox model-call usage <config.json> [--by-task [--reconcile [--bills <call-bills.jsonl>] [--deliveries <deliveries.jsonl>]]] [--prices <call-prices.jsonl>]"
     );
     eprintln!("  steerbox tool-call page <config.json> <offset> <limit>");
     eprintln!("  steerbox command submit <config.json> <command-json>");

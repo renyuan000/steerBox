@@ -384,13 +384,14 @@ Chat 已报命中量且提供非空 `prompt_cache_miss_tokens` 时，检查未�
 
 ### 每份验收合格交付的模型成本
 
-在项目停止写入后，使用按调用归并的账单和外部独立验收方准备的交付清单生成只读报表。
+在项目停止写入后，使用外部独立验收方准备的交付清单生成只读报表。核算实付金额时另提供按调用归并的账单。
 这是 JSON 增量扩展。原有模型列表和 `--by-task` 的任务及模型行也可能增加 `usage.tokens`，
 严格拒绝未知字段的消费者需要同步更新。仅对同时报告输入和输出且主计数无冲突的调用求和，包含失败调用。
 `measured_calls` 是配对样本数，`input_tokens` 和 `output_tokens` 是同批样本小计。
 零值参与统计，缺分项不补零，无配对样本时省略该对象。推理已包含在输出中，缓存读取已包含在输入中。
 
 ```bash
+steerbox model-call usage "$config" --by-task --reconcile --deliveries deliveries.jsonl
 steerbox model-call usage "$config" --by-task --reconcile --bills call-bills.jsonl --deliveries deliveries.jsonl
 ```
 
@@ -408,8 +409,11 @@ steerbox model-call usage "$config" --by-task --reconcile --bills call-bills.jso
 交付 ID 和证据标识使用项目的安全标识符格式，最长 128 字节，不含斜杠。仅有预取消等
 未进入调用对账的运行无法单独列入。全项目报表只适合比较任务范围和验收标准一致的样本。
 
-指定 `--deliveries` 时，输出为 JSON 对象。`tasks` 保留原任务数组，`delivery_cost` 汇总交付成本。
-`cost_basis` 固定为 `submitted_model_call_bills`，明确金额只代表调用方提交并与本地调用对账的模型账单。
+指定 `--deliveries` 时，输出为 JSON 对象。`tasks` 保留原任务数组，`delivery_cost` 汇总交付结果。
+有 `--bills` 时，`cost_basis` 为 `submitted_model_call_bills`，金额只代表调用方提交并与本地
+调用对账的模型账单。没有 `--bills` 时仍输出各类交付结果的数量、Token 和缓存
+测量结果；`cost_basis`、总实际费用、每成功交付实际成本及逐份实际金额均为 `null`。
+任务与模型行在无账单时省略 `billing`。`--prices` 只能提供本地价目估算，不能替代交付账单。
 `accepted_delivery_costs` 按清单输入顺序，仅列出 `accepted` 交付；每项提供其关联 TaskRun 数和自身完整模型账单金额。
 任一关联 TaskRun 缺少完整账单时，该项金额为 `null`。此金额包含关联运行中的失败调用与重试。
 假设三个运行的完整对账金额依次为 80、70、50 纳美元，失败委托的 50 纳美元也计入总额。
