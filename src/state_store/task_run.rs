@@ -476,6 +476,18 @@ impl<'a> Replay<'a> {
     ) -> Result<(), StateStoreError> {
         let kind = event.event_type.as_str();
         self.observe_publication(runs, event);
+        // The journal currently contains verification starts, not the verified
+        // receipt and artifact facts needed to bind terminal evidence. Reserve
+        // both the event type and schema until that evidence can be replayed.
+        if kind == "task_run_repair_verified"
+            || event.payload["schema"] == "empty-sum-v1:repair-terminal-evidence:1"
+        {
+            return Err(invalid_field(
+                event,
+                "repair_verified",
+                "repair terminal evidence is not yet replayable",
+            ));
+        }
         if kind == "task_run_repair_build_started"
             || event.payload["schema"] == "empty-sum-v1:repair-build-start:1"
         {

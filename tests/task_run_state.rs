@@ -68,6 +68,39 @@ fn history() -> Vec<EventEnvelope> {
 }
 
 #[test]
+fn proposed_repair_terminal_evidence_is_reserved_and_fails_closed() {
+    let prefix = &history()[..3];
+    let before = StateStore::rebuild(prefix).unwrap();
+    assert_eq!(
+        before.task_run("run").unwrap().status,
+        TaskRunStatus::Running
+    );
+    for (kind, payload) in [
+        ("task_run_repair_verified", json!({})),
+        (
+            "task_run_repair_verified",
+            json!({"schema":"empty-sum-v1:repair-terminal-evidence:1"}),
+        ),
+        (
+            "unrelated",
+            json!({"schema":"empty-sum-v1:repair-terminal-evidence:1"}),
+        ),
+        (
+            "attempt_finished",
+            json!({"schema":"empty-sum-v1:repair-terminal-evidence:1"}),
+        ),
+    ] {
+        let mut rows = prefix.to_vec();
+        rows.push(event(4, kind, Some("a"), payload));
+        assert!(StateStore::rebuild(&rows).is_err());
+        assert_eq!(StateStore::rebuild(prefix).unwrap(), before);
+    }
+    let mut ordinary = prefix.to_vec();
+    ordinary.push(event(4, "unrelated", Some("a"), json!({})));
+    assert_eq!(StateStore::rebuild(&ordinary).unwrap(), before);
+}
+
+#[test]
 fn replay_after_reopen_matches_direct_rebuild_and_persisted_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.jsonl");
