@@ -22,14 +22,42 @@ fn ordered_test_start(
         && started < expires
 }
 
-/// Reconcile existing records only. This neither closes the task nor runs code.
-pub fn inspect_recheck(
+// Constructed only after the locked inspection has reconciled both runs.
+// It does not by itself authorize closure or authenticate later snapshots.
+pub(super) struct VerifiedRepair {
+    task_run_id: String,
+    attempt_id: Option<String>,
+    failure_sequence: u64,
+    test_start_sequence: u64,
+    publication_sha256: String,
+    before: ProductRun,
+    after: ProductRun,
+}
+
+impl VerifiedRepair {
+    fn report(self) -> Value {
+        json!({
+            "schema":"empty-sum-v1:repair-verification:1",
+            "status":"repair_verified", "baseline_kind":"pre_publication_failure",
+            "task_run_id":self.task_run_id,
+            "attempt_id":self.attempt_id,
+            "failure_sequence":self.failure_sequence,
+            "test_start_sequence":self.test_start_sequence,
+            "publication_sha256":self.publication_sha256,
+            "before":self.before, "after":self.after, "task_closed":false,
+        })
+    }
+}
+
+/// Invoke the consumer before releasing the event and approval history locks.
+pub(super) fn with_verified_repair<T>(
     input: RepairReview<'_>,
     publication: &str,
     key: &str,
     build: &str,
     test: &str,
-) -> Option<Value> {
+    finish: impl FnOnce(&PinnedApprovalLedger<'_>, VerifiedRepair) -> Option<T>,
+) -> Option<T> {
     with_history(
         &input,
         publication,
@@ -116,24 +144,112 @@ pub fn inspect_recheck(
             {
                 return None;
             }
-            Some(json!({
-                "schema":"empty-sum-v1:repair-verification:1",
-                "status":"repair_verified", "baseline_kind":"pre_publication_failure",
-                "task_run_id":candidate.run.task_run_id,
-                "attempt_id":candidate.run.current_attempt_id,
-                "failure_sequence":candidate.run.repair_claim()?.failure_sequence,
-                "test_start_sequence":start.sequence,
-                "publication_sha256":publication,
-                "before":before, "after":after, "task_closed":false,
-            }))
+            let verified = VerifiedRepair {
+                task_run_id: candidate.run.task_run_id.clone(),
+                attempt_id: candidate.run.current_attempt_id.clone(),
+                failure_sequence: candidate.run.repair_claim()?.failure_sequence,
+                test_start_sequence: start.sequence,
+                publication_sha256: publication.to_owned(),
+                before,
+                after,
+            };
+            finish(ledger, verified)
         },
     )
+}
+
+/// Reconcile existing records only. This neither closes the task nor runs code.
+pub fn inspect_recheck(
+    input: RepairReview<'_>,
+    publication: &str,
+    key: &str,
+    build: &str,
+    test: &str,
+) -> Option<Value> {
+    with_verified_repair(input, publication, key, build, test, |_, verified| {
+        Some(verified.report())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::approval_contract::{ApprovalRecord, ApprovalStatus};
+    use crate::loop_controller::empty_sum::repair_pair::TestVerdict;
+
+    #[test]
+    fn typed_report_preserves_the_existing_inspection_output() {
+        let time = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let product = |after: bool| ProductRun {
+            project_id: "project".into(),
+            publication_task_run_id: "root".into(),
+            workspace_root_hash: digest(b"workspace"),
+            source_sha256: if after {
+                digest(b"after")
+            } else {
+                empty_sum::ORIGINAL.into()
+            },
+            test_definition_sha256: digest(b"definition"),
+            test_input_sha256: digest(b"inputs"),
+            oracle_sha256: digest(b"oracle"),
+            build_intent_sha256: digest(if after {
+                b"build-after"
+            } else {
+                b"build-before"
+            }),
+            build_receipt_sha256: digest(if after {
+                b"receipt-after"
+            } else {
+                b"receipt-before"
+            }),
+            artifact_sha256: digest(if after {
+                b"artifact-after"
+            } else {
+                b"artifact-before"
+            }),
+            test_intent_sha256: digest(if after { b"test-after" } else { b"test-before" }),
+            test_receipt_sha256: digest(if after {
+                b"result-after"
+            } else {
+                b"result-before"
+            }),
+            started_at: time,
+            completed_at: time,
+            verdict: if after {
+                TestVerdict::Passed
+            } else {
+                TestVerdict::Failed
+            },
+            test_exit: if after { 0 } else { 101 },
+        };
+        let before = product(false);
+        let after = product(true);
+        assert!(matches_repair(&before, &after));
+        let expected = json!({
+            "schema":"empty-sum-v1:repair-verification:1",
+            "status":"repair_verified", "baseline_kind":"pre_publication_failure",
+            "task_run_id":"root", "attempt_id":"attempt",
+            "failure_sequence":5, "test_start_sequence":21,
+            "publication_sha256":"publication",
+            "before":before, "after":after, "task_closed":false,
+        });
+        let report = VerifiedRepair {
+            task_run_id: "root".into(),
+            attempt_id: Some("attempt".into()),
+            failure_sequence: 5,
+            test_start_sequence: 21,
+            publication_sha256: "publication".into(),
+            before,
+            after,
+        }
+        .report();
+        assert_eq!(
+            serde_json::to_vec(&report).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    }
 
     #[test]
     fn full_recipe_comparison_rejects_runner_change_even_with_same_test_definition() {
