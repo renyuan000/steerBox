@@ -845,7 +845,11 @@ fn fixed_build_write_or_sync_failure_never_acknowledges_or_reauthorizes() {
                 &mut io,
             )
             .unwrap_err();
-            assert!(matches!(error, ApprovalError::Io(_)), "{fault:?}");
+            assert!(
+                matches!(error, ApprovalError::Io(_)),
+                "{fault:?}: error={error:?}, calls={:?}",
+                io.calls
+            );
             assert_eq!(guard.records[&grant.request.request_id], grant);
         }
         let calls: &[&str] = match fault {
