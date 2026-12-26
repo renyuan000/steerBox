@@ -267,7 +267,12 @@ fn markdown_path_drift_at_write_boundary_blocks_valid_action() {
             Ok(())
         }
     }
-    let fixture = Fixture::new(false);
+    let mut fixture = Fixture::new(false);
+    fixture.config.reported_token_limit = Some(100);
+    fixture
+        .config
+        .write_json(fixture.config.config_path())
+        .unwrap();
     let transport = SyntheticTransport::new(&fixture.workspace, "after\n");
     let sends = transport.sends.clone();
     let drifted = Rc::new(Cell::new(false));
@@ -313,6 +318,113 @@ fn markdown_path_drift_at_write_boundary_blocks_valid_action() {
     assert!(!events
         .iter()
         .any(|event| event.event_type == "file_change_recorded"));
+    let by_type = |kind: &str| {
+        events
+            .iter()
+            .filter(|event| event.event_type == kind)
+            .collect::<Vec<_>>()
+    };
+    let started = by_type("model_action_started");
+    let charges = by_type("task_run_tool_call_consumed");
+    let failed = by_type("model_action_failed");
+    let settlements = by_type("task_run_model_settled");
+    assert_eq!(started.len(), 1);
+    assert_eq!(charges.len(), 1);
+    assert_eq!(failed.len(), 2);
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(
+        charges[0].payload,
+        json!({"step_id":"step-1", "tool_id":"edit_markdown"})
+    );
+    assert_eq!(failed[0].payload["phase"], "execute");
+    assert_eq!(failed[1].payload["verification_status"], "not_run");
+    assert!(started[0].sequence_no < charges[0].sequence_no);
+    assert!(charges[0].sequence_no < failed[0].sequence_no);
+    assert!(failed[0].sequence_no < failed[1].sequence_no);
+    assert!(charges[0].sequence_no < settlements[0].sequence_no);
+
+    let checkpoints =
+        steerbox::audit_store::CheckpointStore::open(fixture.config.checkpoints_path())
+            .read_all()
+            .unwrap();
+    assert_eq!(checkpoints.len(), 2);
+    assert_eq!(
+        checkpoints[0].checkpoint_id,
+        "step-1:checkpoint:before-write"
+    );
+    assert_eq!(
+        checkpoints[1].checkpoint_id,
+        "step-1:checkpoint:write-failed"
+    );
+    for checkpoint in &checkpoints {
+        assert_eq!(checkpoint.loop_run_id, "loop");
+        assert_eq!(checkpoint.step_id.as_deref(), Some("step-1"));
+        assert_eq!(checkpoint.files, ["README.md"]);
+        assert_eq!(checkpoint.side_effect_refs, ["step-1:side-effect"]);
+    }
+    assert_eq!(
+        checkpoints[0].recoverability,
+        "local_workspace_restore_or_escalate"
+    );
+    assert_eq!(
+        checkpoints[1].recoverability,
+        "write_failed_local_workspace_restore_or_escalate"
+    );
+    let before = checkpoints[0]
+        .diff_boundary
+        .strip_prefix("before=")
+        .unwrap()
+        .strip_suffix(";after=pending")
+        .unwrap();
+    assert_eq!(
+        checkpoints[1].diff_boundary,
+        format!("before={before};after={before}")
+    );
+    let checkpoint_rows: Vec<Value> = fs::read_to_string(fixture.config.checkpoints_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    use sha2::{Digest, Sha256};
+    let expected_before = format!("sha256:{:x}", Sha256::digest(b"README.md\0before\n"));
+    assert_eq!(before, expected_before);
+    let expected_after = format!("sha256:{:x}", Sha256::digest(b"README.md\0after\n"));
+    assert_eq!(checkpoint_rows[0]["expected_after_hash"], expected_after);
+    assert!(checkpoint_rows[1].get("expected_after_hash").is_none());
+
+    let state = StateStore::rebuild(&events).unwrap();
+    let task = state.task_run("task").unwrap();
+    assert_eq!(task.status, steerbox::domain::TaskRunStatus::Failed);
+    assert_eq!(task.attempts.len(), 1);
+    assert_eq!(
+        task.attempts[0].status,
+        steerbox::domain::AttemptStatus::Failed
+    );
+    assert_eq!(task.budget.model_calls_used, 1);
+    assert_eq!(task.budget.tool_calls_used, 1);
+    let token_budget = task.reported_token_budget().unwrap();
+    assert_eq!(token_budget.limit(), 100);
+    assert_eq!(token_budget.known_input_tokens(), 3);
+    assert_eq!(token_budget.known_output_tokens(), 2);
+    assert_eq!(token_budget.known_total_tokens(), 5);
+    assert_eq!(token_budget.records().len(), 1);
+    let usage = &token_budget.records()[0];
+    assert_eq!(usage.model_call_id(), records[0].model_call_id);
+    assert_eq!(settlements[0].payload, json!(usage));
+    let tool_records = steerbox::tool_call_store::ToolCallRecordStore::open(
+        fixture
+            .config
+            .events_path()
+            .with_file_name("tool-calls.jsonl"),
+    )
+    .unwrap()
+    .read_page(0, 16)
+    .unwrap();
+    assert_eq!(tool_records.len(), 2);
+    assert_eq!(tool_records[0].tool_id, "edit_markdown");
+    assert_eq!(tool_records[0].status, "started");
+    assert_eq!(tool_records[1].tool_id, "edit_markdown");
+    assert_eq!(tool_records[1].status, "failed");
 }
 
 #[test]
