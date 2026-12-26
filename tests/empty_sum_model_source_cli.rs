@@ -58,14 +58,109 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 fn success(stage: &str, output: Output) -> Value {
-    assert!(
-        output.status.success(),
-        "stage={stage} exit={:?} stdout_bytes={} stderr_bytes={}",
-        output.status.code(),
-        output.stdout.len(),
-        output.stderr.len()
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    let stderr_class = match output.stderr.as_slice() {
+        b"" => "empty",
+        b"steerbox: fixed test unavailable; inspect approval and test records before retry\n" => {
+            "test_unavailable"
+        }
+        b"steerbox: fixed build unavailable; inspect approval and build records before retry\n" => {
+            "build_unavailable"
+        }
+        b"steerbox: fixed functional verification failed\n" => "functional_failed",
+        _ => "other",
+    };
+    let diagnostic = || {
+        format!(
+            "stage={stage} exit={:?} stdout_bytes={} stderr_bytes={} stderr_class={stderr_class}",
+            output.status.code(),
+            output.stdout.len(),
+            output.stderr.len()
+        )
+    };
+    assert!(output.status.success(), "{}", diagnostic());
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{} invalid_json", diagnostic()))
+}
+
+fn approval_diagnostic(
+    records: Result<Vec<steerbox::approval_contract::ApprovalRecord>, ()>,
+    id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Value {
+    let Ok(records) = records else {
+        return json!({"status":"unavailable","scope":"unknown","created_in_future":null,"expired":null,"resolved_in_future":null});
+    };
+    let Some(record) = records.iter().find(|row| row.request.request_id == id) else {
+        return json!({"status":"missing","scope":"unknown","created_in_future":null,"expired":null,"resolved_in_future":null});
+    };
+    json!({"status":record.status, "scope":record.scope,
+        "created_in_future":record.request.created_at > now,
+        "expired":record.request.expires_at <= now,
+        "resolved_in_future":record.resolved_at.map(|at| at > now)})
+}
+
+fn ledger_change(before: Option<&[u8]>, after: Option<&[u8]>) -> &'static str {
+    match (before, after) {
+        (Some(a), Some(b)) if a == b => "unchanged",
+        (Some(a), Some(b)) if b.starts_with(a) => "appended",
+        (Some(_), Some(_)) => "changed",
+        _ => "unavailable",
+    }
+}
+
+#[test]
+fn approval_diagnostic_redacts_untrusted_values() {
+    use std::os::unix::process::ExitStatusExt;
+    use steerbox::approval_contract::{ApprovalRecord, ApprovalRequest};
+    let now = chrono::Utc::now();
+    let request = ApprovalRequest::at(
+        "private-id",
+        "private-project",
+        "private-session",
+        "private-task",
+        "test_empty_sum_v1",
+        "private-capability",
+        "metadata_only",
+        "private-summary",
+        now,
+        now + chrono::Duration::minutes(15),
+    )
+    .unwrap();
+    let mut row = ApprovalRecord {
+        request,
+        status: ApprovalStatus::Pending,
+        scope: None,
+        resolved_at: None,
+    };
+    let pending = approval_diagnostic(Ok(vec![row.clone()]), "private-id", now);
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["resolved_in_future"], Value::Null);
+    row.status = ApprovalStatus::Approved;
+    row.scope = Some(ApprovalScope::Once);
+    row.resolved_at = Some(now);
+    let approved = approval_diagnostic(Ok(vec![row]), "private-id", now);
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["scope"], "once");
+    for value in [
+        pending,
+        approved,
+        approval_diagnostic(Err(()), "private-id", now),
+    ] {
+        assert!(!value.to_string().contains("private"));
+    }
+    assert_eq!(ledger_change(Some(b"a"), Some(b"a")), "unchanged");
+    assert_eq!(ledger_change(Some(b"a"), Some(b"ab")), "appended");
+    assert_eq!(ledger_change(Some(b"a"), Some(b"b")), "changed");
+    assert_eq!(ledger_change(None, Some(b"b")), "unavailable");
+    let output = Output {
+        status: std::process::ExitStatus::from_raw(1 << 8),
+        stdout: b"PRIVATE".to_vec(),
+        stderr: b"PRIVATE".to_vec(),
+    };
+    let failure = std::panic::catch_unwind(|| success("test_decide", output)).unwrap_err();
+    let text = failure.downcast_ref::<String>().unwrap();
+    assert!(text.contains("stderr_class=other"));
+    assert!(!text.contains("PRIVATE"));
 }
 
 struct Fixture {
@@ -450,13 +545,44 @@ impl Fixture {
         assert_eq!(pending["tests_run"], false);
         self.assert_grant(stage, key, intent, ApprovalStatus::Pending);
         self.verification_refused(&format!("{stage}-empty-sum"), key, intent);
-        let approved = success(
-            &format!("{stage}_decide"),
-            self.verification_command(&format!("decide-empty-sum-{stage}"), key, intent)
-                .arg("approve-once")
-                .output()
-                .unwrap(),
+        let ledger_path = self.config.approvals_path();
+        let id = format!("verify-{key}:{stage}:approval");
+        let before_bytes = fs::read(&ledger_path).ok();
+        let before = approval_diagnostic(
+            ApprovalStore::inspect(&ledger_path).map_err(|_| ()),
+            &id,
+            chrono::Utc::now(),
         );
+        let decision = self
+            .verification_command(&format!("decide-empty-sum-{stage}"), key, intent)
+            .arg("approve-once")
+            .output()
+            .unwrap_or_else(|_| panic!("stage=decision launch_failed"));
+        let after_bytes = fs::read(&ledger_path).ok();
+        let after = approval_diagnostic(
+            ApprovalStore::inspect(&ledger_path).map_err(|_| ()),
+            &id,
+            chrono::Utc::now(),
+        );
+        let diagnostic = json!({"before":before,"after":after,
+            "ledger":ledger_change(before_bytes.as_deref(), after_bytes.as_deref())});
+        if !decision.status.success() {
+            let stderr_class = match decision.stderr.as_slice() {
+                b"" => "empty",
+                b"steerbox: fixed test unavailable; inspect approval and test records before retry\n" => "test_unavailable",
+                b"steerbox: fixed build unavailable; inspect approval and build records before retry\n" => "build_unavailable",
+                _ => "other",
+            };
+            panic!(
+                "stage=decision exit={:?} stdout_bytes={} stderr_bytes={} stderr_class={} {}",
+                decision.status.code(),
+                decision.stdout.len(),
+                decision.stderr.len(),
+                stderr_class,
+                diagnostic
+            );
+        }
+        let approved = success(&format!("{stage}_decide"), decision);
         let mut expected = pending;
         expected["status"] = json!("approved");
         expected["scope"] = json!("once");
