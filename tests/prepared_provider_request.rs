@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use steerbox::provider_adapter::{
-    OpenAiCompatibleAdapter, ProviderErrorClass, ProviderMessage, ProviderRequest,
-    ProviderTransport, TransportError, TransportResponse, MAX_TIMEOUT_MS,
+    OpenAiCompatibleAdapter, OpenAiWireProtocol, ProviderErrorClass, ProviderMessage,
+    ProviderRequest, ProviderTransport, TransportError, TransportResponse, MAX_TIMEOUT_MS,
 };
 
 #[derive(Clone)]
@@ -37,6 +37,14 @@ impl ProviderTransport for FakeTransport {
             timeout,
             streaming,
         });
+        if endpoint.ends_with("/responses") {
+            return Ok(TransportResponse::body(
+                200,
+                r#"{"object":"response","id":"fixture-response","model":"fixture-model","status":"completed",
+                    "output":[{"type":"message","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"done"}]}]}"#,
+            ));
+        }
         Ok(TransportResponse::body(
             200,
             r#"{"id":"fixture-completion","model":"fixture-model","choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}"#,
@@ -98,6 +106,112 @@ fn prepared_hash_matches_exact_wire_bytes_sent() {
     assert!(body.get("auth_ref").is_none());
     assert!(body.get("timeout_ms").is_none());
     assert!(!captured.body.contains("STEERBOX_FIXTURE_KEY"));
+}
+
+const PROTOCOLS: [OpenAiWireProtocol; 2] = [
+    OpenAiWireProtocol::ChatCompletions,
+    OpenAiWireProtocol::Responses,
+];
+const LIMITS: [Option<u32>; 3] = [None, Some(1), Some(512)];
+
+fn fixture_adapter(
+    transport: &FakeTransport,
+    protocol: OpenAiWireProtocol,
+    limit: Option<u32>,
+) -> OpenAiCompatibleAdapter<FakeTransport> {
+    let adapter =
+        OpenAiCompatibleAdapter::new("provider-a", "https://example.test/v1", transport.clone())
+            .with_wire_protocol(protocol);
+    match limit {
+        Some(n) => adapter.with_max_output_tokens(n).unwrap(),
+        None => adapter,
+    }
+}
+
+#[test]
+fn zero_output_limit_is_rejected_before_transport() {
+    for protocol in PROTOCOLS {
+        let transport = FakeTransport::default();
+        let adapter = fixture_adapter(&transport, protocol, None);
+        let Err(error) = adapter.with_max_output_tokens(0) else {
+            panic!("{protocol:?} accepted a zero limit");
+        };
+        assert_eq!(error.class(), ProviderErrorClass::InvalidRequest);
+        assert!(transport.sends.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn prepared_output_limit_matches_wire_body_and_hash() {
+    use serde_json::json;
+
+    let request = fixture_request();
+    let chat = json!({"model":request.model, "messages":request.messages, "stream":false});
+    let responses = json!({
+        "model":request.model, "stream":false, "store":false,
+        "input":request.messages.iter().map(|message| json!({
+            "role":message.role, "content":[{"type":"input_text", "text":message.content}]
+        })).collect::<Vec<_>>()
+    });
+    for (protocol, path, field, base) in [
+        (
+            OpenAiWireProtocol::ChatCompletions,
+            "chat/completions",
+            "max_completion_tokens",
+            chat,
+        ),
+        (
+            OpenAiWireProtocol::Responses,
+            "responses",
+            "max_output_tokens",
+            responses,
+        ),
+    ] {
+        for limit in LIMITS {
+            let transport = FakeTransport::default();
+            let adapter = fixture_adapter(&transport, protocol, limit);
+            let mut expected = base.clone();
+            if let Some(limit) = limit {
+                expected[field] = json!(limit);
+            }
+            let prepared = adapter.prepare_complete(request.clone()).unwrap();
+            let hash = prepared.input_hash().to_owned();
+            adapter.complete_prepared(&prepared).unwrap();
+            let sends = transport.sends.lock().unwrap();
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0].endpoint, format!("https://example.test/v1/{path}"));
+            let body: serde_json::Value = serde_json::from_str(&sends[0].body).unwrap();
+            assert_eq!(body, expected);
+            let digest = format!("{:x}", Sha256::digest(sends[0].body.as_bytes()));
+            assert_eq!(hash.strip_prefix("sha256:").unwrap_or(&hash), digest);
+            assert_eq!(prepared.input_hash(), hash);
+        }
+    }
+}
+
+#[test]
+fn prepared_request_cannot_cross_output_limits_in_either_direction() {
+    for protocol in PROTOCOLS {
+        let transport = FakeTransport::default();
+        for from in LIMITS {
+            let prepared = fixture_adapter(&transport, protocol, from)
+                .prepare_complete(fixture_request())
+                .unwrap();
+            for to in LIMITS {
+                if from == to {
+                    continue;
+                }
+                let receiver = fixture_adapter(&transport, protocol, to);
+                let other = receiver.prepare_complete(fixture_request()).unwrap();
+                assert_ne!(prepared.input_hash(), other.input_hash());
+                let error = receiver
+                    .complete_prepared(&prepared)
+                    .expect_err("limit mismatch");
+                assert_eq!(error.class(), ProviderErrorClass::InvalidRequest);
+                assert!(transport.sends.lock().unwrap().is_empty());
+            }
+        }
+    }
 }
 
 #[test]

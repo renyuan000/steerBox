@@ -373,6 +373,7 @@ pub enum OpenAiWireProtocol {
 #[derive(Debug)]
 pub struct OpenAiCompatibleAdapter<T: ProviderTransport> {
     single_assistant_reply: bool,
+    max_output_tokens: Option<u32>,
     provider_id: String,
     base_url: String,
     transport: T,
@@ -389,6 +390,7 @@ impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
     pub fn new(provider_id: impl Into<String>, base_url: impl Into<String>, transport: T) -> Self {
         Self {
             single_assistant_reply: false,
+            max_output_tokens: None,
             provider_id: provider_id.into(),
             base_url: base_url.into(),
             transport,
@@ -405,6 +407,18 @@ impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
 
     pub fn wire_protocol(&self) -> OpenAiWireProtocol {
         self.wire_protocol
+    }
+
+    /// Include the host's output ceiling in the wire body and its frozen digest.
+    /// A relay can still report usage above the requested limit.
+    pub fn with_max_output_tokens(mut self, limit: u32) -> Result<Self, ProviderAdapterError> {
+        if limit == 0 {
+            return Err(ProviderAdapterError::InvalidRequest {
+                reason: "output token limit must be positive",
+            });
+        }
+        self.max_output_tokens = Some(limit);
+        Ok(self)
     }
 
     pub(crate) fn bound_endpoint<'a>(&self, endpoint: &'a str) -> &'a str {
@@ -489,7 +503,7 @@ impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
         // model/effort policy even if its provider and endpoint still match.
         if self.prepare_request(&prepared.request, false)? != prepared.body {
             return Err(ProviderAdapterError::InvalidRequest {
-                reason: "prepared request differs from the current effect policy",
+                reason: "prepared request differs from the current generation policy",
             });
         }
         let response = self.send(&prepared.request, &prepared.body, false)?;
@@ -564,13 +578,19 @@ impl<T: ProviderTransport> OpenAiCompatibleAdapter<T> {
             })
             .collect::<Result<Vec<_>, ProviderAdapterError>>()?;
         if self.wire_protocol == OpenAiWireProtocol::Responses {
-            return crate::responses_wire::encode(&messages, &request.model, reasoning_effort);
+            return crate::responses_wire::encode(
+                &messages,
+                &request.model,
+                reasoning_effort,
+                self.max_output_tokens,
+            );
         }
         let wire_request = WireRequest {
             model: &request.model,
             messages: &messages,
             stream,
             reasoning_effort,
+            max_completion_tokens: self.max_output_tokens,
         };
         serde_json::to_string(&wire_request).map_err(|_| ProviderAdapterError::ResponseParse)
     }
@@ -643,6 +663,8 @@ struct WireRequest<'a> {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]

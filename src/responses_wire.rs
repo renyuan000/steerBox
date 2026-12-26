@@ -11,6 +11,7 @@ pub(crate) fn encode(
     messages: &[ProviderMessage],
     model: &str,
     effort: Option<ReasoningEffort>,
+    max_output_tokens: Option<u32>,
 ) -> Result<String, ProviderAdapterError> {
     let input = messages
         .iter()
@@ -37,6 +38,9 @@ pub(crate) fn encode(
     let mut body = json!({"model": model, "input": input, "stream": false, "store": false});
     if let Some(effort) = effort {
         body["reasoning"] = json!({"effort": effort});
+    }
+    if let Some(limit) = max_output_tokens {
+        body["max_output_tokens"] = json!(limit);
     }
     serde_json::to_string(&body).map_err(|_| ProviderAdapterError::ResponseParse)
 }

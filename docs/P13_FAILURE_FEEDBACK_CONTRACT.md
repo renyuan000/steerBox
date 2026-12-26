@@ -114,6 +114,17 @@ lifecycle transitions until a separate authorized dispatch/reconciliation path e
 Neither a reservation nor a successful replay grants model, publication, build or test
 authority. Cross-store execution checks remain mandatory before any future send.
 
+### Output ceilings for prepared requests
+
+For OpenAI-compatible relays the host can set a positive `u32` output ceiling with
+`OpenAiCompatibleAdapter::with_max_output_tokens`. Chat Completions encodes
+`max_completion_tokens`, Responses encodes `max_output_tokens`. Omitting the
+setting preserves the existing request bytes. The exact serialized body enters
+the input digest. A receiver with a different ceiling rejects the prepared body
+before transport. Do not remove the ceiling and retry if a relay rejects the field.
+The provider can still return higher usage, which must be accounted for in full.
+The adapter setting alone does not bind the request to a TaskRun or grant a send.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

@@ -1,5 +1,13 @@
 # Phase 1 Validation Plan
 
+## 中转请求输出上限
+
+2026-12-26，`prepared_provider_request` 9 项、`provider_adapter` 20 项、
+`provider_model_adapter` 14 项、`resolved_provider_model_adapter` 17 项、
+`responses_protocol` 21 项通过。Chat 和 Responses 合成传输分别核对未设置、1 和 512
+的请求体及实际发送字节摘要，零上限被拒绝。12 组不同上限间的冻结请求复用全部零发送。
+这是适配器级证据，未验证真实中转商是否执行上限，不能将其视为实际费用保证。
+
 ## P13 领取后只读回查
 
 2026-12-26，在 `c449d8e` 上扩展固定原版回查。未领取时沿用顶层 `failed_parent`。
