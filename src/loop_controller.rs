@@ -538,8 +538,14 @@ pub(crate) struct StagedDecision {
 
 enum ResolvedModelActionRuntime<'a> {
     ReadOnly(&'a ModelActionRuntime<'a>, ReadOnlyCompletion<'a>),
-    WorkspaceEdit(&'a WorkspaceEditActionRuntime<'a>),
-    MarkdownDraft(&'a WorkspaceEditActionRuntime<'a>),
+    WorkspaceEdit(
+        &'a WorkspaceEditActionRuntime<'a>,
+        Option<&'a dyn Fn() -> Result<(), LoopControllerError>>,
+    ),
+    MarkdownDraft(
+        &'a WorkspaceEditActionRuntime<'a>,
+        Option<&'a dyn Fn() -> Result<(), LoopControllerError>>,
+    ),
 }
 
 impl<'a> ModelActionRuntime<'a> {
@@ -2920,13 +2926,34 @@ impl ReadOnlyLoopController {
         runtime: &WorkspaceEditActionRuntime<'_>,
         step_id: impl Into<String>,
     ) -> Result<ModelDecision, LoopControllerError> {
+        self.run_resolved_model_step_with_checked_workspace_edit(
+            adapter, request, pack, route, runtime, step_id, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_resolved_model_step_with_checked_workspace_edit<
+        A: ResolvedModelAdapter + ?Sized,
+    >(
+        &mut self,
+        adapter: &A,
+        request: ModelRequest,
+        pack: &ResolvedPromptPack,
+        route: &RouteDecision,
+        runtime: &WorkspaceEditActionRuntime<'_>,
+        step_id: impl Into<String>,
+        write_check: Option<&dyn Fn() -> Result<(), LoopControllerError>>,
+    ) -> Result<ModelDecision, LoopControllerError> {
         self.run_resolved_model_step_internal(
             adapter,
             request,
             pack,
             route,
             step_id,
-            Some(ResolvedModelActionRuntime::WorkspaceEdit(runtime)),
+            Some(ResolvedModelActionRuntime::WorkspaceEdit(
+                runtime,
+                write_check,
+            )),
             true,
         )
         .map(|outcome| outcome.decision)
@@ -3019,6 +3046,7 @@ impl ReadOnlyLoopController {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_markdown_draft<A: ResolvedModelAdapter + ?Sized>(
         &mut self,
         adapter: &A,
@@ -3027,6 +3055,7 @@ impl ReadOnlyLoopController {
         route: &RouteDecision,
         runtime: &WorkspaceEditActionRuntime<'_>,
         step_id: &str,
+        write_check: Option<&dyn Fn() -> Result<(), LoopControllerError>>,
     ) -> Result<ModelDecision, LoopControllerError> {
         if step_id == "step-2" && self.draft_switch.is_some() {
             return Err(ModelAdapterError::ResolvedBindingMismatch {
@@ -3040,7 +3069,10 @@ impl ReadOnlyLoopController {
             pack,
             route,
             step_id,
-            Some(ResolvedModelActionRuntime::MarkdownDraft(runtime)),
+            Some(ResolvedModelActionRuntime::MarkdownDraft(
+                runtime,
+                write_check,
+            )),
             // Draft correction is bounded by the shared step, model and verification budgets.
             false,
         );
@@ -3069,6 +3101,7 @@ impl ReadOnlyLoopController {
         pack: &ResolvedPromptPack,
         route: &RouteDecision,
         runtime: &WorkspaceEditActionRuntime<'_>,
+        write_check: Option<&dyn Fn() -> Result<(), LoopControllerError>>,
     ) -> Result<bool, LoopControllerError> {
         self.append_model_event(
             "markdown_feedback_authorized",
@@ -3081,7 +3114,10 @@ impl ReadOnlyLoopController {
             pack,
             route,
             "step-1",
-            Some(ResolvedModelActionRuntime::WorkspaceEdit(runtime)),
+            Some(ResolvedModelActionRuntime::WorkspaceEdit(
+                runtime,
+                write_check,
+            )),
             true,
             false,
         )?;
@@ -3251,12 +3287,12 @@ impl ReadOnlyLoopController {
         let failures = self.budget.consecutive_verification_failures;
         let draft = matches!(
             action_runtime,
-            Some(ResolvedModelActionRuntime::MarkdownDraft(_))
+            Some(ResolvedModelActionRuntime::MarkdownDraft(_, _))
         );
         let can_edit = draft
             || matches!(
                 action_runtime,
-                Some(ResolvedModelActionRuntime::WorkspaceEdit(_))
+                Some(ResolvedModelActionRuntime::WorkspaceEdit(_, _))
             );
         if can_edit {
             validate_workspace_step_id(&step_id)?;
@@ -3710,8 +3746,8 @@ impl ReadOnlyLoopController {
                     }
                     Err(failure) => Some(failure),
                 },
-                Some(ResolvedModelActionRuntime::WorkspaceEdit(runtime))
-                | Some(ResolvedModelActionRuntime::MarkdownDraft(runtime)) => {
+                Some(ResolvedModelActionRuntime::WorkspaceEdit(runtime, write_check))
+                | Some(ResolvedModelActionRuntime::MarkdownDraft(runtime, write_check)) => {
                     let mut progress = WorkspaceActionProgress::default();
                     let result = self.execute_workspace_edit_action_recorded(
                         runtime.registry,
@@ -3724,6 +3760,7 @@ impl ReadOnlyLoopController {
                         runtime.approved,
                         true,
                         draft,
+                        write_check,
                         &mut progress,
                     );
                     workspace_verification_passed = progress.verification_passed;
@@ -5133,6 +5170,7 @@ impl ReadOnlyLoopController {
             approved,
             false,
             false,
+            None,
             &mut WorkspaceActionProgress::default(),
         );
         self.finish_action_progress(result)
@@ -5201,6 +5239,7 @@ impl ReadOnlyLoopController {
         approved: bool,
         enforce_budget: bool,
         draft: bool,
+        write_check: Option<&dyn Fn() -> Result<(), LoopControllerError>>,
         progress: &mut WorkspaceActionProgress,
     ) -> Result<ToolCallOutput, LoopControllerError> {
         self.prepare_action()?;
@@ -5295,6 +5334,9 @@ impl ReadOnlyLoopController {
                 json!({"budget_kind": "ToolCalls", "required_calls": 2}),
             )?;
             return Err(LoopControllerError::BudgetExhausted(BudgetKind::ToolCalls));
+        }
+        if let Some(check) = write_check {
+            check()?;
         }
         let execution_approved = permitted;
         let replacement = action.parameters["replacement"].as_str().ok_or_else(|| {
@@ -5500,18 +5542,33 @@ impl ReadOnlyLoopController {
         progress.tool_calls += 1;
         let previous_effect = self.interrupt_effect;
         self.interrupt_effect = interrupt::Effect::Uncertain;
-        let action_output = match workspace_executor.execute(
-            registry,
-            workspace,
-            &self.goal,
-            ToolCallInput {
-                tool_id: action.tool_id.clone(),
-                arguments: action.parameters.clone(),
-            },
-            execution_approved,
-        ) {
+        let action_output = match write_check
+            .map_or(Ok(()), |check| check())
+            .map_err(|error| (error.to_string(), false))
+            .and_then(|()| {
+                workspace_executor
+                    .execute(
+                        registry,
+                        workspace,
+                        &self.goal,
+                        ToolCallInput {
+                            tool_id: action.tool_id.clone(),
+                            arguments: action.parameters.clone(),
+                        },
+                        execution_approved,
+                    )
+                    .map_err(|error| {
+                        let io_failure = matches!(
+                            error,
+                            crate::tool_executor::WorkspaceToolExecutionError::Edit(
+                                crate::workspace_edit::WorkspaceEditError::Io { .. }
+                            )
+                        );
+                        (error.to_string(), io_failure)
+                    })
+            }) {
             Ok(output) => output,
-            Err(error) => {
+            Err((error, io_failure)) => {
                 let _ = self.report_progress(
                     ProgressSubject::Tool,
                     format!("{step_id}:workspace_write"),
@@ -5523,13 +5580,7 @@ impl ReadOnlyLoopController {
                 // also change the target between the checkpoint and execution.
                 let after_boundary = workspace_file_hash(workspace, relative_path)
                     .unwrap_or_else(|_| "unavailable".into());
-                let uncertain = after_boundary != before_hash
-                    || matches!(
-                        error,
-                        crate::tool_executor::WorkspaceToolExecutionError::Edit(
-                            crate::workspace_edit::WorkspaceEditError::Io { .. }
-                        )
-                    );
+                let uncertain = after_boundary != before_hash || io_failure;
                 if uncertain {
                     self.append_workspace_recovery_required(
                         &step_id,
@@ -5578,9 +5629,7 @@ impl ReadOnlyLoopController {
                         created_at: chrono::Utc::now().to_rfc3339(),
                     })?;
                 }
-                return Err(LoopControllerError::WorkspaceToolExecution(
-                    error.to_string(),
-                ));
+                return Err(LoopControllerError::WorkspaceToolExecution(error));
             }
         };
         progress.changed = action_output.changed;

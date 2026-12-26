@@ -12,12 +12,14 @@ pub(super) struct MarkdownWorkspaceIdentity {
 
 /// Metadata-only frozen-scope check. This is not a write permit, content
 /// snapshot, history check or protection from concurrent OS-level replacement.
+#[derive(Clone)]
 pub struct MarkdownRuntimePathCheck {
     run: BoundedMarkdownRunConfig,
     identity: MarkdownWorkspaceIdentity,
     events: PathBuf,
     model_calls: PathBuf,
     projection: Option<PathBuf>,
+    separated_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MarkdownRuntimePathCheck {
@@ -91,6 +93,35 @@ impl MarkdownRuntimePathCheck {
         }
         Ok(())
     }
+
+    /// Recheck the CLI's additional workspace/runtime directory separation.
+    pub fn revalidate_separated(&self) -> Result<(), ProviderRunError> {
+        use std::sync::atomic::Ordering;
+        if self.separated_failed.load(Ordering::Acquire) {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let result = self.check_separated();
+        if result.is_err() {
+            self.separated_failed.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn check_separated(&self) -> Result<(), ProviderRunError> {
+        self.revalidate()?;
+        let workspace =
+            fs::canonicalize(&self.run.workspace).map_err(|_| ProviderRunError::InvalidRequest)?;
+        let runtime = fs::canonicalize(
+            self.events
+                .parent()
+                .ok_or(ProviderRunError::InvalidRequest)?,
+        )
+        .map_err(|_| ProviderRunError::InvalidRequest)?;
+        if workspace.starts_with(&runtime) || runtime.starts_with(&workspace) {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        Ok(())
+    }
 }
 
 impl BoundedMarkdownProviderRun {
@@ -108,6 +139,7 @@ impl BoundedMarkdownProviderRun {
             events: events.to_owned(),
             model_calls: model_calls.to_owned(),
             projection: projection.map(Path::to_owned),
+            separated_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         check.revalidate()?;
         Ok(check)

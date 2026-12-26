@@ -90,6 +90,347 @@ struct SyntheticTransport {
     sends: Rc<Cell<usize>>,
 }
 
+#[test]
+fn running_projection_rechecks_markdown_scope_and_keeps_progress_private() {
+    struct Capture(Rc<RefCell<Vec<ProgressEvent>>>);
+    impl ProgressSink for Capture {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            self.0.borrow_mut().push(event);
+            Ok(())
+        }
+    }
+    struct Observe {
+        state: PathBuf,
+        workspace: PathBuf,
+        drifted: bool,
+        calls: Rc<Cell<usize>>,
+    }
+    impl ProviderTransport for Observe {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: Duration,
+            _: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            self.calls.set(self.calls.get() + 1);
+            if self.drifted {
+                assert!(fs::symlink_metadata(&self.state)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert_eq!(
+                    fs::read(self.workspace.join("README.md")).unwrap(),
+                    b"before\n"
+                );
+                Err(TransportError::Timeout)
+            } else {
+                let state = StateStore::load(&self.state).unwrap();
+                assert_eq!(state.loop_run("loop").unwrap().status, LoopStatus::Running);
+                assert_eq!(
+                    state.task_run("task").unwrap().status,
+                    steerbox::domain::TaskRunStatus::Running
+                );
+                let relay = SyntheticTransport::new(&self.workspace, "after\n");
+                Ok(relay.response(false))
+            }
+        }
+    }
+
+    for drift in 0..=2 {
+        let fixture = Fixture::new(false);
+        let calls = Rc::new(Cell::new(0));
+        let captured = Rc::new(RefCell::new(Vec::new()));
+        let result = run_with_checked(
+            fixture.args().into_iter(),
+            |prepared, _, events, store, paths, workspace, event_path| {
+                let state = fixture.config.state_path();
+                let target = workspace.join("README.md");
+                if drift == 1 {
+                    std::os::unix::fs::symlink(&target, &state).unwrap();
+                }
+                let checks = Cell::new(0);
+                let progress = crate::provider_cli::ProviderProgress::observation_checked(
+                    MetadataProgress(Capture(captured.clone())),
+                    Vec::new(),
+                    &events,
+                    move || {
+                        checks.set(checks.get() + 1);
+                        if drift == 2 && checks.get() == 2 {
+                            std::os::unix::fs::symlink(&target, &state).unwrap();
+                        }
+                        revalidate(&paths, &workspace, &event_path)
+                            .map_err(|_| ProviderRunError::InvalidRequest)
+                    },
+                );
+                prepared.run_with_transport(
+                    Observe {
+                        state: fixture.config.state_path(),
+                        workspace: fixture.workspace.clone(),
+                        drifted: drift != 0,
+                        calls: calls.clone(),
+                    },
+                    events,
+                    store,
+                    progress,
+                )
+            },
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(captured
+            .borrow()
+            .iter()
+            .any(|event| event.subject == ProgressSubject::Loop
+                && event.status == ProgressStatus::Started));
+        assert!(captured
+            .borrow()
+            .iter()
+            .all(|event| event.subject_id == "bounded-markdown"
+                && event.summary.is_none()
+                && event.progress.is_none()));
+        if drift == 0 {
+            assert!(result.unwrap().contains("scope=markdown"));
+            assert_eq!(fixture.contents("README.md"), "after\n");
+            let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+            assert_eq!(
+                StateStore::load(fixture.config.state_path()).unwrap(),
+                StateStore::rebuild(&events).unwrap()
+            );
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("cause=execution"), "{error}");
+            assert!(error.contains("projection_failed=true"), "{error}");
+            assert_eq!(fixture.contents("README.md"), "before\n");
+        }
+    }
+}
+
+#[test]
+fn markdown_path_drift_before_running_projection_cannot_write_valid_action() {
+    let fixture = Fixture::new(false);
+    let transport = SyntheticTransport::new(&fixture.workspace, "after\n");
+    let sends = transport.sends.clone();
+    let result = run_with_checked(
+        fixture.args().into_iter(),
+        |prepared, _, events, calls, paths, workspace, event_path| {
+            let target = workspace.join("README.md");
+            let state = fixture.config.state_path();
+            let checks = Cell::new(0);
+            let progress = crate::provider_cli::ProviderProgress::observation_checked(
+                MetadataProgress(StreamReporter::new(Vec::new())),
+                Vec::new(),
+                &events,
+                move || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        std::os::unix::fs::symlink(&target, &state).unwrap();
+                    }
+                    revalidate(&paths, &workspace, &event_path)
+                        .map_err(|_| ProviderRunError::InvalidRequest)
+                },
+            );
+            prepared.run_with_transport(transport, events, calls, progress)
+        },
+    );
+    assert_eq!(sends.get(), 1);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("cause=workspace_action"), "{error}");
+    assert!(error.contains("projection_failed=true"), "{error}");
+    assert_eq!(fixture.contents("README.md"), "before\n");
+    let records = ModelCallStore::open(fixture.config.model_calls_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].verification_status, "not_run");
+    assert_eq!(records[0].finish_reason, "stop");
+    assert_eq!(records[0].input_tokens, Some(3));
+    assert_eq!(records[0].output_tokens, Some(2));
+    assert_eq!(records[0].error_class.as_deref(), Some("action_execution"));
+}
+
+#[test]
+fn markdown_path_drift_at_write_boundary_blocks_valid_action() {
+    struct DriftAtWrite {
+        state: PathBuf,
+        target: PathBuf,
+        drifted: Rc<Cell<bool>>,
+    }
+    impl ProgressSink for DriftAtWrite {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Tool && event.status == ProgressStatus::Started {
+                fs::remove_file(&self.state)?;
+                std::os::unix::fs::symlink(&self.target, &self.state)?;
+                self.drifted.set(true);
+            }
+            Ok(())
+        }
+    }
+    let fixture = Fixture::new(false);
+    let transport = SyntheticTransport::new(&fixture.workspace, "after\n");
+    let sends = transport.sends.clone();
+    let drifted = Rc::new(Cell::new(false));
+    let result = run_with_checked(
+        fixture.args().into_iter(),
+        |prepared, _, events, calls, paths, workspace, event_path| {
+            let progress = crate::provider_cli::ProviderProgress::observation_checked(
+                MetadataProgress(DriftAtWrite {
+                    state: fixture.config.state_path(),
+                    target: workspace.join("README.md"),
+                    drifted: drifted.clone(),
+                }),
+                Vec::new(),
+                &events,
+                move || {
+                    revalidate(&paths, &workspace, &event_path)
+                        .map_err(|_| ProviderRunError::InvalidRequest)
+                },
+            );
+            prepared.run_with_transport(transport, events, calls, progress)
+        },
+    );
+    assert!(drifted.get());
+    assert_eq!(sends.get(), 1);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("cause=workspace_action"), "{error}");
+    assert!(error.contains("projection_failed=true"), "{error}");
+    assert_eq!(fixture.contents("README.md"), "before\n");
+    let records = ModelCallStore::open(fixture.config.model_calls_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].verification_status, "not_run");
+    assert_eq!(records[0].finish_reason, "stop");
+    assert_eq!(records[0].input_tokens, Some(3));
+    assert_eq!(records[0].output_tokens, Some(2));
+    assert_eq!(records[0].error_class.as_deref(), Some("action_execution"));
+    let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "model_action_failed"));
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "file_change_recorded"));
+}
+
+#[test]
+fn markdown_path_drift_prevents_feedback_second_send() {
+    let fixture = Fixture::new(false);
+    let transport = SyntheticTransport::new(&fixture.workspace, "after\n");
+    let sends = transport.sends.clone();
+    let mut args = fixture.args();
+    args.extend(["--authorize-feedback".into(), "once".into()]);
+    let result = run_with_checked(
+        args.into_iter(),
+        |prepared, _, events, calls, paths, workspace, event_path| {
+            let target = workspace.join("README.md");
+            let state = fixture.config.state_path();
+            let checks = Cell::new(0);
+            let progress = crate::provider_cli::ProviderProgress::observation_checked(
+                MetadataProgress(StreamReporter::new(Vec::new())),
+                Vec::new(),
+                &events,
+                move || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        std::os::unix::fs::symlink(&target, &state).unwrap();
+                    }
+                    revalidate(&paths, &workspace, &event_path)
+                        .map_err(|_| ProviderRunError::InvalidRequest)
+                },
+            );
+            prepared.run_with_transport(transport, events, calls, progress)
+        },
+    );
+    assert_eq!(sends.get(), 1);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("cause=workspace_action"), "{error}");
+    assert!(error.contains("projection_failed=true"), "{error}");
+    assert_eq!(fixture.contents("README.md"), "before\n");
+    assert_eq!(
+        ModelCallStore::open(fixture.config.model_calls_path())
+            .unwrap()
+            .read_all()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn markdown_path_drift_then_recovery_still_blocks_valid_action() {
+    struct RestoreBeforeResponse {
+        state: PathBuf,
+        inner: SyntheticTransport,
+    }
+    impl ProviderTransport for RestoreBeforeResponse {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: Duration,
+            _: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert!(fs::symlink_metadata(&self.state)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            fs::remove_file(&self.state).unwrap();
+            Ok(self.inner.response(false))
+        }
+    }
+    let fixture = Fixture::new(false);
+    let transport = SyntheticTransport::new(&fixture.workspace, "after\n");
+    let sends = transport.sends.clone();
+    let result = run_with_checked(
+        fixture.args().into_iter(),
+        |prepared, _, events, calls, paths, workspace, event_path| {
+            let state = fixture.config.state_path();
+            let state_for_projection = state.clone();
+            let target = workspace.join("README.md");
+            let checks = Cell::new(0);
+            let progress = crate::provider_cli::ProviderProgress::observation_checked(
+                MetadataProgress(StreamReporter::new(Vec::new())),
+                Vec::new(),
+                &events,
+                move || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        std::os::unix::fs::symlink(&target, &state_for_projection).unwrap();
+                    }
+                    revalidate(&paths, &workspace, &event_path)
+                        .map_err(|_| ProviderRunError::InvalidRequest)
+                },
+            );
+            prepared.run_with_transport(
+                RestoreBeforeResponse {
+                    state,
+                    inner: transport,
+                },
+                events,
+                calls,
+                progress,
+            )
+        },
+    );
+    assert_eq!(sends.get(), 1);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("cause=workspace_action"), "{error}");
+    assert!(error.contains("projection_failed=true"), "{error}");
+    assert_eq!(fixture.contents("README.md"), "before\n");
+    let records = ModelCallStore::open(fixture.config.model_calls_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].error_class.as_deref(), Some("action_execution"));
+    assert_eq!(records[0].input_tokens, Some(3));
+    assert_eq!(records[0].output_tokens, Some(2));
+}
+
 impl SyntheticTransport {
     fn new(workspace: &Path, replacement: &str) -> Self {
         Self {

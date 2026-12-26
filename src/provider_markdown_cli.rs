@@ -321,11 +321,11 @@ fn validate_separation(workspace: &Path, events_path: &Path) -> Result<(), Box<d
 
 fn revalidate(
     paths: &MarkdownRuntimePathCheck,
-    workspace: &Path,
-    events: &Path,
+    _workspace: &Path,
+    _events: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    paths.revalidate()?;
-    validate_separation(workspace, events)
+    paths.revalidate_separated()?;
+    Ok(())
 }
 
 /// Keep lifecycle feedback without echoing user IDs, model text or tool payloads.
@@ -341,19 +341,24 @@ impl<S: ProgressSink> ProgressSink for MetadataProgress<S> {
 }
 
 pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>> {
-    run_with(args, |prepared, credentials, events, calls| {
-        prepared.run_with_resolver(
-            credentials,
-            events,
-            calls,
-            crate::provider_cli::ProviderProgress::new(
+    run_with_checked(
+        args,
+        |prepared, credentials, events, calls, paths, workspace, event_path| {
+            let progress = crate::provider_cli::ProviderProgress::observation_checked(
                 MetadataProgress(StreamReporter::stdout()),
                 std::io::stderr(),
-            ),
-        )
-    })
+                &events,
+                move || {
+                    revalidate(&paths, &workspace, &event_path)
+                        .map_err(|_| ProviderRunError::InvalidRequest)
+                },
+            );
+            prepared.run_with_resolver(credentials, events, calls, progress)
+        },
+    )
 }
 
+#[cfg(all(test, unix))]
 fn run_with(
     args: impl Iterator<Item = String>,
     execute: impl FnOnce(
@@ -361,6 +366,23 @@ fn run_with(
         CliCredentialResolver,
         EventLog,
         ModelCallStore,
+    ) -> Result<ProviderRunOutcome, ProviderRunError>,
+) -> Result<String, Box<dyn Error>> {
+    run_with_checked(args, |prepared, credentials, events, calls, _, _, _| {
+        execute(prepared, credentials, events, calls)
+    })
+}
+
+fn run_with_checked(
+    args: impl Iterator<Item = String>,
+    execute: impl FnOnce(
+        BoundedMarkdownProviderRun,
+        CliCredentialResolver,
+        EventLog,
+        ModelCallStore,
+        std::rc::Rc<MarkdownRuntimePathCheck>,
+        PathBuf,
+        PathBuf,
     ) -> Result<ProviderRunOutcome, ProviderRunError>,
 ) -> Result<String, Box<dyn Error>> {
     const SCOPE_FAILED: &str = "provider-markdown scope or runtime check failed";
@@ -410,13 +432,15 @@ fn run_with(
         prepared
     };
     let events_path = config.events_path();
-    let paths = prepared
-        .validate_runtime_paths(
-            &events_path,
-            &config.model_calls_path(),
-            Some(&config.state_path()),
-        )
-        .map_err(|_| SCOPE_FAILED)?;
+    let paths = std::rc::Rc::new(
+        prepared
+            .validate_runtime_paths(
+                &events_path,
+                &config.model_calls_path(),
+                Some(&config.state_path()),
+            )
+            .map_err(|_| SCOPE_FAILED)?,
+    );
     validate_separation(&args.workspace, &events_path).map_err(|_| SCOPE_FAILED)?;
     let mut events = EventLog::open(&events_path).map_err(|_| EXECUTION_FAILED)?;
     let _writer = events.try_run_writer().map_err(|error| match error {
@@ -432,7 +456,16 @@ fn run_with(
     } else {
         prepared
     };
-    let result = execute(prepared, args.credentials, events, calls);
+    let prepared = prepared.with_write_path_check((*paths).clone());
+    let result = execute(
+        prepared,
+        args.credentials,
+        events,
+        calls,
+        paths.clone(),
+        args.workspace.clone(),
+        events_path.clone(),
+    );
     // Project actual events even on execution failure. Never retry the mutation.
     let projection = (|| -> Result<bool, Box<dyn Error>> {
         revalidate(&paths, &args.workspace, &events_path)?;

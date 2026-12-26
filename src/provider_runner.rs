@@ -194,6 +194,7 @@ pub struct BoundedMarkdownProviderRun {
     binding: MarkdownBinding,
     snapshot_once: bool,
     repair: Option<(RuntimeConfig, String, String)>,
+    write_path_check: Option<MarkdownRuntimePathCheck>,
 }
 
 enum MarkdownBinding {
@@ -353,6 +354,7 @@ impl ForegroundProviderRun {
             binding,
             snapshot_once: false,
             repair: None,
+            write_path_check: None,
         })
     }
 
@@ -1219,6 +1221,12 @@ impl<A: ResolvedModelAdapter> ResolvedModelAdapter for FeedbackAdapter<'_, A> {
 }
 
 impl BoundedMarkdownProviderRun {
+    /// Include the caller's state projection in checks immediately before writes.
+    pub fn with_write_path_check(mut self, check: MarkdownRuntimePathCheck) -> Self {
+        self.write_path_check = Some(check);
+        self
+    }
+
     pub fn with_repair_once(
         mut self,
         config: &RuntimeConfig,
@@ -1531,6 +1539,7 @@ impl BoundedMarkdownProviderRun {
             correction,
             snapshot_once,
             repair,
+            write_path_check,
             ..
         } = self;
         let tool_calls_path = tool_call_store_path(events.path());
@@ -1651,6 +1660,16 @@ impl BoundedMarkdownProviderRun {
         };
         let registry = ToolRegistry::baseline().map_err(|_| ProviderRunError::InvalidRequest)?;
         let gate = PolicyGate::new();
+        let check_projection_paths = || {
+            write_path_check
+                .as_ref()
+                .map_or(Ok(()), |paths| paths.revalidate_separated())
+                .map_err(|_| {
+                    LoopControllerError::WorkspaceToolExecution(
+                        "runtime paths changed before workspace edit".into(),
+                    )
+                })
+        };
         let runtime = WorkspaceEditActionRuntime::new(
             &registry,
             &gate,
@@ -1672,7 +1691,7 @@ impl BoundedMarkdownProviderRun {
         } else if let Some(correction) = correction {
             controller.authorize_markdown_draft_correction(&correction.route, switched).and_then(|()| {
                 match controller.run_markdown_draft(
-                    &adapter, edit_request, &inner.prompt, &inner.route, &runtime, "step-1",
+                    &adapter, edit_request, &inner.prompt, &inner.route, &runtime, "step-1", Some(&check_projection_paths),
                 ) {
                     Err(LoopControllerError::MarkdownDraftRejected { missing, sequence }) => {
                         let observation = serde_json::json!({
@@ -1696,7 +1715,7 @@ impl BoundedMarkdownProviderRun {
                                 step_id: "step-2".into(),
                                 objective: correction.request.objective,
                                 observation,
-                            }, &pack, &correction.route, &runtime, "step-2",
+                            }, &pack, &correction.route, &runtime, "step-2", Some(&check_projection_paths),
                         )
                     }
                     result => result,
@@ -1710,6 +1729,7 @@ impl BoundedMarkdownProviderRun {
                     &inner.prompt,
                     &inner.route,
                     &runtime,
+                    Some(&check_projection_paths),
                 )
                 .and_then(|changed| {
                     // Only this successful checkpoint can produce the fixed, path-free report.
@@ -1741,13 +1761,14 @@ impl BoundedMarkdownProviderRun {
                     )
                 })
         } else {
-            controller.run_resolved_model_step_with_workspace_edit(
+            controller.run_resolved_model_step_with_checked_workspace_edit(
                 &adapter,
                 edit_request,
                 &inner.prompt,
                 &inner.route,
                 &runtime,
                 "step-1",
+                Some(&check_projection_paths),
             )
         };
         let (original_error, summary) = match decision {
