@@ -533,6 +533,22 @@ ordinary fixed test inputs and binds `task_run_id`, `attempt_id`,
 `publication_sha256` and `build_start_sequence`. The digest is over the
 canonical serialized intent. This result does not close the task.
 
+### Repair test decision v1
+
+Linux `dev request-empty-sum-recheck-test` takes the ten build selectors
+and the exact reviewed test digest. `dev decide-empty-sum-recheck-test`
+adds only `approve-once` or `reject`. Reconstruct the verified build and
+test intent under the same locks on each action. A separate
+`verify-<key>:test:approval` binds the fixed test tool to
+`empty-sum-recheck-test-v1:<test digest>`. The request must follow build
+completion and lasts 15 minutes. Its session may contain the exact consumed
+build record. Reject conflicting requests or a second key for the same test.
+Require a pending request for a new decision. A repeated matching decision
+cannot extend the deadline. Check command vetoes before approval, including
+rejections of the test itself. Leave rejection possible under a pause.
+No consumption, program execution, task advance or retry is authorized by
+the request operation.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

@@ -21,9 +21,9 @@ mod lineage;
 pub use inspection::{
     baseline_inspect, begin_reproduction, build_recheck, disclosure_approval, inspect,
     inspect_pair, inspect_repair_proposal, plan_repair, preflight_recheck, preflight_recheck_test,
-    preflight_repair, publication_approval, publish_repair, recheck_build_approval, record_failure,
-    reproduce_inspect, request_repair_proposal, reserve_repair, start_repair_dispatch,
-    RepairFeeOnce, RepairProposalRequest, RepairReview,
+    preflight_repair, publication_approval, publish_repair, recheck_build_approval,
+    recheck_test_approval, record_failure, reproduce_inspect, request_repair_proposal,
+    reserve_repair, start_repair_dispatch, RepairFeeOnce, RepairProposalRequest, RepairReview,
 };
 
 pub enum TestAction {
@@ -389,6 +389,10 @@ fn test_request(build: &BuildIntent, key: &str, expected: &str) -> Option<Approv
     let now = Utc::now();
     let session = format!("verify-{key}");
     let (capability, summary) = match build.mode {
+        Mode::Published if build.metadata["schema"] == "empty-sum-v1:repair-build:1" => (
+            "empty-sum-recheck-test-v1",
+            "Run the fixed test suite and numerical probe on the published empty-sum repair in isolation",
+        ),
         Mode::Published => (
             "empty-sum-test-v1",
             "Run the fixed empty-sum test suite and numerical probe in isolation",

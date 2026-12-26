@@ -474,6 +474,20 @@ steerbox dev preflight-empty-sum-recheck-test "${recheck_args[@]}"
 构建启动序号和程序摘要。保存完整的 `test_intent_sha256` 供独立审批。
 预检不登记审批，也不执行程序。若构建不完整、产物有变化或测试已启动，请先核对现场。
 
+### 审批修后测试
+
+将已经核对的独立测试摘要赋给 `recheck_test_sha256`，继续使用原来的修后构建参数。
+
+```bash
+test_args=("${recheck_args[@]}" "$recheck_test_sha256")
+steerbox dev request-empty-sum-recheck-test "${test_args[@]}"
+# 确认只运行一次固定检查器和探针后才批准。拒绝时换成 reject。
+steerbox dev decide-empty-sum-recheck-test "${test_args[@]}" approve-once
+```
+
+测试请求单独占用一个审批 ID，15 分钟内有效，重复决定不续期。
+暂停期间仍可拒绝待审请求。上述操作不会运行产物或消费测试许可。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

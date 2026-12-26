@@ -982,7 +982,7 @@ pub(in super::super::super) fn check_invocation(
                         assert_eq!(dir.join("started.json").is_file(), !before_consumption);
                         assert!(!dir.join("built.json").exists());
                         eprintln!("repair build stopped before compiler, before_consumption={before_consumption}, rebuilt from sequence 20");
-                        source_patch::with_existing_inputs(
+                        let reviewed = source_patch::with_existing_inputs(
                             &staged,
                             workspace.path(),
                             &workspace_ref,
@@ -1030,13 +1030,86 @@ pub(in super::super::super) fn check_invocation(
                                 check_build_tail(&config.project_ref, &root, ledger);
                                 assert!(super::super::recheck::test_review(&candidate, ledger)
                                     .is_none());
-                                if !before_consumption {
-                                    check_test_preflight(&dir, &candidate, ledger);
-                                }
-                                Some(())
+                                Some(
+                                    (!before_consumption)
+                                        .then(|| check_test_preflight(&dir, &candidate, ledger)),
+                                )
                             },
                         )
                         .unwrap();
+                        if let Some(test_hash) = reviewed {
+                            let decide = |hash: &str, decision| {
+                                source_patch::with_existing_inputs(
+                                    &staged,
+                                    workspace.path(),
+                                    &workspace_ref,
+                                    |ledger| {
+                                        let candidate = super::super::recheck::candidate(
+                                            &staged,
+                                            build,
+                                            ledger,
+                                            &report,
+                                            &input,
+                                            &publication,
+                                            Some((key, build_hash)),
+                                        )?;
+                                        super::super::recheck::record_test(
+                                            &staged, ledger, &candidate, hash, decision,
+                                        )
+                                    },
+                                )
+                            };
+                            let approvals = || fs::read(staged.approvals_path()).unwrap();
+                            let before = approvals();
+                            assert!(decide(build_hash, None).is_none());
+                            assert!(decide(&test_hash, once()).is_none());
+                            assert_eq!(approvals(), before);
+                            let pending = decide(&test_hash, None).unwrap();
+                            assert_eq!(pending["status"], "pending");
+                            assert_eq!(pending["tests_run"], false);
+                            assert_eq!(
+                                pending["approval_request_id"],
+                                "verify-after-repair:test:approval"
+                            );
+                            let requested = approvals();
+                            assert!(requested.starts_with(&before));
+                            assert_eq!(decide(&test_hash, None).unwrap(), pending);
+                            assert!(decide(
+                                &test_hash,
+                                Some(ApprovalDecision::Approve(ApprovalScope::Task))
+                            )
+                            .is_none());
+                            let artifact = dir.join("probe/program");
+                            let original = fs::read(&artifact).unwrap();
+                            fs::write(&artifact, b"altered").unwrap();
+                            assert!(decide(&test_hash, once()).is_none());
+                            fs::write(artifact, original).unwrap();
+                            assert_eq!(approvals(), requested);
+                            let granted = decide(&test_hash, once()).unwrap();
+                            assert_eq!(granted["status"], "approved");
+                            assert_eq!(granted["scope"], "once");
+                            assert_eq!(granted["expires_at"], pending["expires_at"]);
+                            let approved = approvals();
+                            assert_eq!(decide(&test_hash, once()).unwrap(), granted);
+                            assert_eq!(approvals(), approved);
+                            assert!(decide(&test_hash, Some(ApprovalDecision::Reject)).is_none());
+                            // Fork the synthetic request to check pause and idempotent rejection.
+                            fs::write(staged.approvals_path(), requested).unwrap();
+                            pause(&staged, &root);
+                            assert!(decide(&test_hash, once()).is_none());
+                            let reject = || decide(&test_hash, Some(ApprovalDecision::Reject));
+                            let rejected = reject().unwrap();
+                            let denied = approvals();
+                            assert_eq!(rejected["status"], "rejected");
+                            assert_eq!(reject().unwrap(), rejected);
+                            assert!(decide(&test_hash, None).is_none());
+                            assert_eq!(approvals(), denied);
+                            assert!(!dir.join("test").exists());
+                            assert_eq!(
+                                EventLog::read_existing(staged.events_path()).unwrap().len(),
+                                21
+                            );
+                        }
                     } else {
                         assert_eq!(journal, after);
                         assert_eq!(
@@ -1106,7 +1179,7 @@ fn check_test_preflight(
     dir: &Path,
     candidate: &super::super::recheck::Candidate,
     ledger: &PinnedApprovalLedger<'_>,
-) {
+) -> String {
     let review = || super::super::recheck::test_review(candidate, ledger);
     let metadata = &candidate.intent.metadata;
     assert_eq!(metadata["artifact_policy"], "local_build_receipt");
@@ -1168,6 +1241,11 @@ fn check_test_preflight(
     assert_eq!(review().unwrap(), review_result);
     fs::create_dir(dir.join("test")).unwrap();
     assert!(review().is_none());
+    fs::remove_dir(dir.join("test")).unwrap();
+    review_result["test_intent_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 fn check_test_decisions(build: &BuildIntent, hash: &str) {
@@ -1175,13 +1253,16 @@ fn check_test_decisions(build: &BuildIntent, hash: &str) {
     let key = "after-repair";
     let request = build_request(build, key, &build.sha256).unwrap();
     let test = test_request(build, key, hash).unwrap();
+    assert_eq!(test.capability, format!("empty-sum-recheck-test-v1:{hash}"));
     let now = test.created_at;
     let earlier = now - FIXED_BUILD_TTL - FIXED_BUILD_TTL;
     let accepts = |row: &ApprovalRecord| {
         let records =
             std::collections::BTreeMap::from([(row.request.request_id.clone(), row.clone())]);
-        super::super::recheck::check_test_requests(&records, &request, &test, earlier, earlier)
-            .is_some()
+        super::super::recheck::check_test_requests(
+            &records, &request, &test, earlier, earlier, false,
+        )
+        .is_some()
     };
     let pending = ApprovalRecord {
         request: test.clone(),

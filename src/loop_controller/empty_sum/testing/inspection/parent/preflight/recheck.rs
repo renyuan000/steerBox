@@ -39,12 +39,81 @@ pub(super) fn test_review(
     candidate: &Candidate,
     ledger: &PinnedApprovalLedger<'_>,
 ) -> Option<Value> {
+    let (verified, _) = reviewed_test(candidate, ledger, false)?;
+    Some(json!({
+        "status":"ready_for_test_approval", "tests_run":false,
+        "test_intent":verified.intent, "test_intent_sha256":verified.sha256,
+    }))
+}
+
+pub fn recheck_test_approval(
+    input: RepairReview<'_>,
+    expected_publication: &str,
+    key: &str,
+    expected_build: &str,
+    expected_test: &str,
+    decision: Option<ApprovalDecision>,
+) -> Option<Value> {
+    with_candidate(
+        &input,
+        expected_publication,
+        Some((key, expected_build)),
+        |config, ledger, candidate| {
+            record_test(config, ledger, &candidate, expected_test, decision)
+        },
+    )
+}
+
+pub(super) fn record_test(
+    config: &RuntimeConfig,
+    ledger: &PinnedApprovalLedger<'_>,
+    candidate: &Candidate,
+    expected: &str,
+    decision: Option<ApprovalDecision>,
+) -> Option<Value> {
+    let (verified, request) = reviewed_test(
+        candidate,
+        ledger,
+        matches!(decision, Some(ApprovalDecision::Reject)),
+    )?;
+    let run = &candidate.run;
+    let key = &run.repair_build()?.verification_key;
+    if verified.sha256 != expected
+        || (matches!(decision, Some(ApprovalDecision::Approve(_)))
+            && !control::recheck_test_clear(config, &run.task_run_id, key))
+    {
+        return None;
+    }
+    let row = record_fixed_test(
+        ledger.parent,
+        ledger.metadata,
+        ledger.raw_lines,
+        ledger.records,
+        request,
+        decision,
+    )
+    .ok()?;
+    Some(json!({
+        "status":row.status, "scope":row.scope, "approval_request_id":row.request.request_id,
+        "expires_at":row.request.expires_at, "test_intent_sha256":verified.sha256,
+        "task_run_id":run.task_run_id, "attempt_id":run.current_attempt_id, "tests_run":false,
+    }))
+}
+
+fn reviewed_test(
+    candidate: &Candidate,
+    ledger: &PinnedApprovalLedger<'_>,
+    repeat_rejection: bool,
+) -> Option<(VerifiedBuild, ApprovalRequest)> {
     let build = &candidate.intent;
     let start = candidate.run.repair_build()?;
     let key = &start.verification_key;
     let verified = verify(build, ledger, key)?;
     let request = build_request(build, key, &start.build_intent_sha256)?;
     let test = test_request(build, key, &verified.sha256)?;
+    if test.created_at < verified.completed_at {
+        return None;
+    }
     let completion = build.metadata["completion_sequence"].as_u64()?;
     let publication_end = ledger
         .events
@@ -56,11 +125,9 @@ pub(super) fn test_review(
         &test,
         completed,
         verified.completed_at,
+        repeat_rejection,
     )?;
-    Some(json!({
-        "status":"ready_for_test_approval", "tests_run":false,
-        "test_intent":verified.intent, "test_intent_sha256":verified.sha256,
-    }))
+    Some((verified, test))
 }
 
 pub(super) fn check_test_requests(
@@ -69,6 +136,7 @@ pub(super) fn check_test_requests(
     test: &ApprovalRequest,
     completed: DateTime<Utc>,
     built: DateTime<Utc>,
+    repeat_rejection: bool,
 ) -> Option<()> {
     // Only the exact matching test decision may share the build's session.
     for row in records.values() {
@@ -91,6 +159,12 @@ pub(super) fn check_test_requests(
                 ApprovalStatus::Approved => {
                     live_fixed_test(records, test).ok()?;
                 }
+                ApprovalStatus::Rejected
+                    if repeat_rejection
+                        && row.scope.is_none()
+                        && row
+                            .resolved_at
+                            .is_some_and(|at| prior.created_at <= at && at <= test.created_at) => {}
                 _ => return None,
             }
         } else if prior.session_id == request.session_id

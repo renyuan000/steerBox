@@ -629,6 +629,8 @@ mod reproduction_history {
     const DECIDE_RECHECK_BUILD: &str = "decide-empty-sum-recheck-build";
     const BUILD_RECHECK: &str = "build-empty-sum-recheck";
     const PREFLIGHT_RECHECK_TEST: &str = "preflight-empty-sum-recheck-test";
+    const REQUEST_RECHECK_TEST: &str = "request-empty-sum-recheck-test";
+    const DECIDE_RECHECK_TEST: &str = "decide-empty-sum-recheck-test";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -895,6 +897,14 @@ mod reproduction_history {
                 PREFLIGHT_RECHECK_TEST,
                 "<publication-sha256> <new-verification-key> <recheck-build-sha256> (read-only, no approval, build or test execution)",
             ),
+            (
+                REQUEST_RECHECK_TEST,
+                "<publication-sha256> <new-verification-key> <recheck-build-sha256> <recheck-test-sha256>",
+            ),
+            (
+                DECIDE_RECHECK_TEST,
+                "<publication-sha256> <new-verification-key> <recheck-build-sha256> <recheck-test-sha256> <approve-once|reject>",
+            ),
         ] {
             let expected = format!("steerbox dev {stage} {selectors} {suffix}");
             assert!(help.lines().any(|line| line.trim() == expected));
@@ -983,19 +993,28 @@ mod reproduction_history {
             "approve-once",
             "private-extra",
         ];
-        let invalid = "invalid fixed recheck build arguments";
         for (stage, count) in [
             (REQUEST_RECHECK_BUILD, 10),
             (DECIDE_RECHECK_BUILD, 11),
             (BUILD_RECHECK, 10),
             (PREFLIGHT_RECHECK_TEST, 10),
+            (REQUEST_RECHECK_TEST, 11),
+            (DECIDE_RECHECK_TEST, 12),
         ] {
+            let mut values = values.to_vec();
+            let test_approval = matches!(stage, REQUEST_RECHECK_TEST | DECIDE_RECHECK_TEST);
+            let invalid = if test_approval {
+                values.insert(10, ORIGINAL);
+                "invalid fixed recheck test arguments"
+            } else {
+                "invalid fixed recheck build arguments"
+            };
             let refuse = |args: &[&str]| repair_plan_refused(&f, stage, args, invalid);
             refuse(&values[..7]);
             refuse(&values[..count - 1]);
             refuse(&values[..=count]);
             let bad_value = |index: usize, value: &str| {
-                let mut bad = values;
+                let mut bad = values.clone();
                 bad[index] = value;
                 refuse(&bad[..count]);
             };
@@ -1019,9 +1038,19 @@ mod reproduction_history {
             ] {
                 bad_value(8, key);
             }
-            if stage == DECIDE_RECHECK_BUILD {
+            if test_approval {
+                for digest in [
+                    "",
+                    "--reproduce",
+                    "sha256:abcd",
+                    &format!("sha256:{}", "A".repeat(64)),
+                ] {
+                    bad_value(10, digest);
+                }
+            }
+            if matches!(stage, DECIDE_RECHECK_BUILD | DECIDE_RECHECK_TEST) {
                 for action in ["approve-task", "approve-session", "once", "private-action"] {
-                    bad_value(10, action);
+                    bad_value(count - 1, action);
                 }
             }
         }
@@ -1087,6 +1116,16 @@ mod reproduction_history {
             let mut decision = request.clone();
             decision.push(action);
             repair_plan_refused(&f, DECIDE_RECHECK_BUILD, &decision, unconfirmed);
+        }
+        assert_eq!(snapshot(private.path()), before);
+        let test = format!("sha256:{:x}", Sha256::digest(b"absent recheck test"));
+        request.push(&test);
+        let unconfirmed_test = "fixed recheck test approval unconfirmed, inspect approval history";
+        repair_plan_refused(&f, REQUEST_RECHECK_TEST, &request, unconfirmed_test);
+        for action in ["approve-once", "reject"] {
+            let mut decision = request.clone();
+            decision.push(action);
+            repair_plan_refused(&f, DECIDE_RECHECK_TEST, &decision, unconfirmed_test);
         }
         assert_eq!(snapshot(private.path()), before);
         repair_plan_refused(&f, REQUEST_PUBLICATION, &args, unavailable);

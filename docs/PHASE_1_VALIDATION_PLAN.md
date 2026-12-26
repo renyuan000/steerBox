@@ -1,5 +1,17 @@
 # Phase 1 Validation Plan
 
+## P13 修后测试独立审批
+
+2026-12-26，库内合成回执与临时审批账本验证摘要错配、产物变化、宽范围批准、
+同键幂等、暂停时拒绝、重复拒绝和审批容量。人工拒绝覆盖披露、发布、构建与测试四种目标。
+CLI 核对帮助、参数、缺证据拒绝与目录不变。未消费测试审批，未执行修后程序。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test approval_contract --test approval_store_paths --test empty_sum_reproduce_cli --test recovery_input --test task_run_state -- --quiet --test-threads=1
+```
+
+427 + 30 + 6 + 29 + 58 + 35 共 585 项通过，6 项默认忽略。格式、严格 Clippy 和 diff 检查通过。
+
 ## P13 只读核对修后测试输入
 
 2026-12-26，在临时副本上用合成回执和不含程序的占位字节核对测试意图。

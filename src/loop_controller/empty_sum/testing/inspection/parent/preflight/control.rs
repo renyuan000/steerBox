@@ -7,15 +7,24 @@ use std::collections::HashMap;
 use std::path::Path;
 
 pub(super) fn clear(config: &RuntimeConfig, root: &str, approval_id: &str) -> bool {
-    clear_for(config, root, approval_id, None, None)
+    clear_for(config, root, approval_id, None, None, None)
 }
 
 pub(crate) fn publication_clear(config: &RuntimeConfig, root: &str, approval_id: &str) -> bool {
     let disclosure_id = format!("disclose-{root}:model:approval");
-    clear_for(config, root, &disclosure_id, Some(approval_id), None)
+    clear_for(config, root, &disclosure_id, Some(approval_id), None, None)
 }
 
 pub(super) fn recheck_clear(config: &RuntimeConfig, root: &str, key: &str) -> bool {
+    recheck_for(config, root, key, None)
+}
+
+pub(super) fn recheck_test_clear(config: &RuntimeConfig, root: &str, key: &str) -> bool {
+    let test_id = format!("verify-{key}:test:approval");
+    recheck_for(config, root, key, Some(&test_id))
+}
+
+fn recheck_for(config: &RuntimeConfig, root: &str, key: &str, test_id: Option<&str>) -> bool {
     let disclosure_id = format!("disclose-{root}:model:approval");
     let publication_id = format!("publish-{root}:source:approval");
     clear_for(
@@ -24,6 +33,7 @@ pub(super) fn recheck_clear(config: &RuntimeConfig, root: &str, key: &str) -> bo
         &disclosure_id,
         Some(&publication_id),
         Some(key),
+        test_id,
     )
 }
 
@@ -33,6 +43,7 @@ fn clear_for(
     disclosure_id: &str,
     publication_id: Option<&str>,
     verification_key: Option<&str>,
+    test_id: Option<&str>,
 ) -> bool {
     let Some(commands) = snapshot(&config.commands_path()) else {
         return false;
@@ -67,6 +78,7 @@ fn clear_for(
                         target == disclosure_id
                             || Some(target) == publication_id
                             || Some(target) == build_id.as_deref()
+                            || Some(target) == test_id
                     }),
                     _ => false,
                 }
@@ -128,6 +140,7 @@ mod tests {
     const PUBLICATION: &str = "publish-p13-fixture:source:approval";
     const KEY: &str = "candidate";
     const BUILD: &str = "verify-candidate:build:approval";
+    const TEST: &str = "verify-candidate:test:approval";
 
     fn fixture() -> (tempfile::TempDir, RuntimeConfig, UserCommandInbox) {
         let temp = tempfile::tempdir().unwrap();
@@ -306,6 +319,61 @@ mod tests {
             .update_status("reject", CommandStatus::Rejected)
             .unwrap();
         assert!(recheck_clear(&config, ROOT, KEY));
+    }
+
+    #[test]
+    fn recheck_test_control_checks_all_four_rejection_targets_on_the_root() {
+        for target in [APPROVAL, PUBLICATION, BUILD, TEST] {
+            let (_temp, config, inbox) = fixture();
+            assert!(recheck_test_clear(&config, ROOT, KEY));
+            assert!(!config.commands_path().try_exists().unwrap());
+            let mut reject = command("reject", CommandKind::RejectAction);
+            reject.payload = json!({"approval_request_id": target});
+            inbox.submit(reject).unwrap();
+            assert!(!recheck_test_clear(&config, ROOT, KEY), "{target}");
+            assert_eq!(
+                recheck_test_clear(&config, ROOT, "candidate-other"),
+                target == BUILD || target == TEST,
+                "{target}"
+            );
+            assert_eq!(recheck_clear(&config, ROOT, KEY), target == TEST);
+            inbox
+                .update_status("reject", CommandStatus::Rejected)
+                .unwrap();
+            assert!(recheck_test_clear(&config, ROOT, KEY));
+        }
+    }
+
+    #[test]
+    fn recheck_test_rejection_is_scoped_to_the_test_and_selected_session() {
+        let session = format!("verify-{KEY}");
+        let repair_loop = format!("{ROOT}-repair");
+        for (task, by_loop) in [
+            (session.as_str(), "other"),
+            ("other", session.as_str()),
+            ("other", repair_loop.as_str()),
+        ] {
+            let (_temp, config, inbox) = fixture();
+            let mut reject = command("reject", CommandKind::RejectAction);
+            reject.task_run_id = task.into();
+            reject.loop_run_id = by_loop.into();
+            reject.payload = json!({"approval_request_id": TEST});
+            let mut unrelated = reject.clone();
+            unrelated.command_id = "other-session".into();
+            unrelated.task_run_id = "other".into();
+            unrelated.loop_run_id = "verify-candidate-other".into();
+            inbox.submit(unrelated).unwrap();
+            assert!(recheck_test_clear(&config, ROOT, KEY));
+
+            inbox.submit(reject).unwrap();
+            let before = fs::read(config.commands_path()).unwrap();
+            assert!(!recheck_test_clear(&config, ROOT, KEY));
+            assert!(recheck_test_clear(&config, ROOT, "candidate-other"));
+            assert!(recheck_clear(&config, ROOT, KEY));
+            assert!(publication_clear(&config, ROOT, PUBLICATION));
+            assert!(clear(&config, ROOT, APPROVAL));
+            assert_eq!(fs::read(config.commands_path()).unwrap(), before);
+        }
     }
 
     #[test]

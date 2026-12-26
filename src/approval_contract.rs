@@ -746,6 +746,63 @@ fn fixed_publication_reserves_capacity_and_rejects_generic_policy_actions() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn only_recheck_tests_reserve_capacity_for_decision_and_consumption() {
+    for (capability, recheck) in [
+        ("empty-sum-recheck-test-v1", true),
+        ("empty-sum-test-v1", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.jsonl");
+        let store = ApprovalStore::open(&path);
+        let now = Utc::now();
+        let request = ApprovalRequest::at(
+            "verify-key:test:approval",
+            "project",
+            "verify-key",
+            "verify-key",
+            FIXED_TEST_TOOL,
+            format!("{capability}:sha256:{}", "a".repeat(64)),
+            "metadata_only",
+            "Run the fixed test suite once",
+            now,
+            now + FIXED_BUILD_TTL,
+        )
+        .unwrap();
+        let record = |lines, decision| {
+            let guard = store.lock_state().unwrap();
+            let file = guard.parent.open_read().unwrap().unwrap();
+            record_fixed_test(
+                &guard.parent,
+                &file.metadata().unwrap(),
+                lines,
+                &guard.records,
+                request.clone(),
+                decision,
+            )
+        };
+        let once = Some(ApprovalDecision::Approve(ApprovalScope::Once));
+        let approved = if recheck {
+            assert!(matches!(record(9_998, None), Err(ApprovalError::Conflict)));
+            assert!(std::fs::read(&path).unwrap().is_empty());
+            assert_eq!(record(9_997, None).unwrap().status, ApprovalStatus::Pending);
+            let before = std::fs::read(&path).unwrap();
+            assert!(matches!(
+                record(9_999, once.clone()),
+                Err(ApprovalError::Conflict)
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            record(9_998, once).unwrap()
+        } else {
+            assert_eq!(record(9_998, None).unwrap().status, ApprovalStatus::Pending);
+            record(9_999, once).unwrap()
+        };
+        assert_eq!(approved.status, ApprovalStatus::Approved);
+        assert_eq!(approved.scope, Some(ApprovalScope::Once));
+    }
+}
+
 fn record_fixed(
     tool: &str,
     parent: &AuditParent,
@@ -834,7 +891,12 @@ fn record_fixed(
             && record
                 .request
                 .capability
-                .starts_with("empty-sum-recheck-build-v1:")))
+                .starts_with("empty-sum-recheck-build-v1:"))
+        || (tool == FIXED_TEST_TOOL
+            && record
+                .request
+                .capability
+                .starts_with("empty-sum-recheck-test-v1:")))
         && !disclosure_fits(verified.len(), raw_lines, &record)?
     {
         return Err(ApprovalError::Conflict);

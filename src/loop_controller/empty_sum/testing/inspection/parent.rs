@@ -8,8 +8,8 @@ mod reservation;
 pub use preflight::{
     build_recheck, disclosure_approval, inspect_repair_proposal, preflight_recheck,
     preflight_recheck_test, preflight_repair, publication_approval, publish_repair,
-    recheck_build_approval, request_repair_proposal, start_repair_dispatch, RepairFeeOnce,
-    RepairProposalRequest, RepairReview,
+    recheck_build_approval, recheck_test_approval, request_repair_proposal, start_repair_dispatch,
+    RepairFeeOnce, RepairProposalRequest, RepairReview,
 };
 pub use recording::{begin_reproduction, record_failure};
 pub(super) use reservation::inspect_reservation;
