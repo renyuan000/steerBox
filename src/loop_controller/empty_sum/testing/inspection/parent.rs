@@ -5,6 +5,7 @@ use crate::{domain::EventEnvelope, state_store::StateStore};
 mod recording;
 mod reservation;
 pub use recording::{begin_reproduction, record_failure};
+pub(super) use reservation::inspect_reservation;
 pub use reservation::reserve_repair;
 
 fn root_id(build: &BuildIntent) -> Option<String> {
@@ -311,10 +312,14 @@ mod tests {
             assert!(check(&changed).is_none());
         }
         assert_eq!(fs::read(path).unwrap(), bytes);
-        check_repair_reservation(&build, &events);
+        check_repair_reservation(&build, &events, &diagnostic);
     }
 
-    fn check_repair_reservation(build: &BuildIntent, history: &[EventEnvelope]) {
+    fn check_repair_reservation(
+        build: &BuildIntent,
+        history: &[EventEnvelope],
+        diagnostic: &Value,
+    ) {
         use crate::model_economics::{reservation::CallReservation, ModelIdentity};
         let quote = CallReservation {
             identity: ModelIdentity {
@@ -386,6 +391,76 @@ mod tests {
         let mut rows = history.to_vec();
         rows.push(event.clone());
         let root = root_id(build).unwrap();
+        let read = |rows: &[EventEnvelope], key: &str, projection: &Value| {
+            inspect_reservation(
+                build,
+                rows,
+                key,
+                projection,
+                "2026-01-01T00:01:10Z".parse().unwrap(),
+                "2026-01-01T00:01:50Z".parse().unwrap(),
+            )
+        };
+        let expected = json!({
+            "schema":"empty-sum-v1:reservation-inspection:1", "status":"reserved",
+            "failed_parent":{
+                "schema":"empty-sum-v1:failed-parent:1", "task_run_id":root,
+                "attempt_id":format!("{root}:attempt:1"), "failure_sequence":5,
+                "repair_authorized":false,
+            },
+            "attempt_id":format!("{root}:attempt:2"), "claim_sequence":6,
+            "reserved_nusd":1600, "review_required":true, "repair_authorized":false,
+        });
+        let original = fs::read(log.path()).unwrap();
+        let reopened = EventLog::read_existing(log.path()).unwrap();
+        assert_eq!(read(&reopened, "second", diagnostic).unwrap(), expected);
+        assert_eq!(fs::read(log.path()).unwrap(), original);
+        assert!(read(history, "second", diagnostic).is_none());
+        assert!(read(&rows, "first", diagnostic).is_none());
+        let mut mismatch = diagnostic.clone();
+        mismatch["projection"]["receipt_sha256"] = json!(digest(b"other"));
+        assert!(read(&rows, "second", &mismatch).is_none());
+        let mut extra = busy.pop().unwrap();
+        extra.sequence_no = Some(7);
+        extra.loop_run_id = Some("unrelated".into());
+        let mut extended = rows.clone();
+        extended.push(extra);
+        assert_eq!(read(&extended, "second", diagnostic).unwrap(), expected);
+        let mut unrelated = extended[6].clone();
+        unrelated.task_id = history[0].task_id.clone();
+        unrelated.task_run_id = Some("other-run".into());
+        unrelated.payload = json!({"step_id":"step-1"});
+        unrelated.event_id = "interleaved".into();
+        unrelated.sequence_no = Some(3);
+        let mut interleaved = history.to_vec();
+        interleaved.insert(2, unrelated.clone());
+        for (i, row) in interleaved.iter_mut().enumerate().skip(3) {
+            row.sequence_no = Some(i as u64 + 1);
+        }
+        unrelated.event_id = "before-hold".into();
+        unrelated.sequence_no = Some(7);
+        interleaved.push(unrelated);
+        let (hold, _) =
+            reservation::prepare(build, &interleaved, "second", 6, 500, &quote).unwrap();
+        interleaved.push(hold);
+        let mut shifted = expected.clone();
+        shifted["failed_parent"]["failure_sequence"] = json!(6);
+        shifted["claim_sequence"] = json!(8);
+        assert_eq!(read(&interleaved, "second", diagnostic).unwrap(), shifted);
+        extended[6].loop_run_id = Some(reserved_loop.clone());
+        assert!(read(&extended, "second", diagnostic).is_none());
+        extended[6].loop_run_id = Some(root.clone());
+        extended[6].payload = json!({"step_id":"repair-step-1"});
+        assert!(read(&extended, "second", diagnostic).is_none());
+        extended[6].loop_run_id = None;
+        extended[6].payload["model_call_id"] = json!(claim.model_call_id);
+        assert!(read(&extended, "second", diagnostic).is_none());
+        extended[6].payload = json!({});
+        extended[6].task_run_id = Some(root.clone());
+        assert!(read(&extended, "second", diagnostic).is_none());
+        extended[6].task_run_id = None;
+        extended[6].attempt_id = event.attempt_id.clone();
+        assert!(read(&extended, "second", diagnostic).is_none());
         let rebuilt = StateStore::rebuild(&rows).unwrap();
         let run = rebuilt.task_run(&root).unwrap();
         assert_eq!(run.repair_claim(), Some(&claim));
@@ -466,6 +541,10 @@ mod tests {
         for (index, change) in changes.iter().enumerate() {
             let mut invalid = rows.clone();
             change(&mut invalid);
+            assert!(
+                read(&invalid, "second", diagnostic).is_none(),
+                "change {index}"
+            );
             if StateStore::rebuild(&invalid).is_ok() {
                 accepted.push(index);
             }

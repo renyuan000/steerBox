@@ -90,18 +90,10 @@ pub(super) fn prepare(
     }
     let claim = RepairClaim::derive(run, &build.project_id, sequence, key, reservation)?;
     let repair_loop = format!("{root}-repair");
-    if events.iter().any(|e| {
-        e.attempt_id.as_ref() == Some(&child)
-            || e.loop_run_id.as_ref() == Some(&repair_loop)
-            || (e.aggregate_type == "loop_run" && e.aggregate_id == repair_loop)
-            || (e.event_type == "model_call_started"
-                && e.loop_run_id
-                    .as_deref()
-                    .zip(e.payload["step_id"].as_str())
-                    .is_some_and(|(id, step)| format!("call-{id}-{step}") == claim.model_call_id))
-            || e.payload["model_call_id"].as_str() == Some(&claim.model_call_id)
-            || e.payload["repair_claim"]["model_call_id"].as_str() == Some(&claim.model_call_id)
-    }) {
+    if events
+        .iter()
+        .any(|e| conflicts(e, &child, &repair_loop, &claim.model_call_id))
+    {
         return None;
     }
     let mut event = EventEnvelope::new(
@@ -122,4 +114,58 @@ pub(super) fn prepare(
     combined.push(event.clone());
     let rebuilt = StateStore::rebuild(&combined).ok()?;
     (rebuilt.task_run(&root)?.repair_claim() == Some(&claim)).then_some((event, claim))
+}
+
+fn conflicts(e: &EventEnvelope, child: &str, repair_loop: &str, call: &str) -> bool {
+    e.attempt_id.as_deref() == Some(child)
+        || e.loop_run_id.as_deref() == Some(repair_loop)
+        || (e.aggregate_type == "loop_run" && e.aggregate_id == repair_loop)
+        || (e.event_type == "model_call_started"
+            && e.loop_run_id
+                .as_deref()
+                .zip(e.payload["step_id"].as_str())
+                .is_some_and(|(id, step)| format!("call-{id}-{step}") == call))
+        || e.payload["model_call_id"].as_str() == Some(call)
+        || e.payload["repair_claim"]["model_call_id"].as_str() == Some(call)
+}
+
+// The diagnostic comes from the original test receipt, never from the claim.
+pub(in super::super) fn inspect_reservation(
+    build: &BuildIntent,
+    events: &[EventEnvelope],
+    key: &str,
+    diagnostic: &Value,
+    requested: DateTime<Utc>,
+    completed: DateTime<Utc>,
+) -> Option<Value> {
+    let root = root_id(build)?;
+    let claim_id = format!("{root}:repair-claim:1");
+    let index = events.iter().position(|e| e.event_id == claim_id)?;
+    let row = &events[index];
+    let parent = super::inspect(build, &events[..index], diagnostic, requested, completed)?;
+    let state = StateStore::rebuild(events).ok()?;
+    let run = state.task_run(&root)?;
+    let claim = run.repair_claim()?;
+    let child = run.current_attempt_id.as_deref()?;
+    let initial = parent["attempt_id"].as_str()?;
+    let repair_loop = format!("{root}-repair");
+    if claim.verification_key != key
+        || claim.failure_sequence != parent["failure_sequence"].as_u64()?
+        || row.sequence_no? != index as u64 + 1
+        || row.attempt_id.as_deref() != Some(child)
+        || row.recorded_at.parse::<DateTime<Utc>>().ok()? > Utc::now()
+        || events.iter().enumerate().any(|(i, e)| {
+            i != index
+                && (e.event_id == claim_id
+                    || conflicts(e, child, &repair_loop, &claim.model_call_id)
+                    || (i > index && belongs(e, &root, initial)))
+        })
+    {
+        return None;
+    }
+    Some(json!({
+        "schema":"empty-sum-v1:reservation-inspection:1", "status":"reserved",
+        "failed_parent":parent, "attempt_id":child, "claim_sequence":row.sequence_no?,
+        "reserved_nusd":claim.reserved_nusd, "review_required":true, "repair_authorized":false,
+    }))
 }

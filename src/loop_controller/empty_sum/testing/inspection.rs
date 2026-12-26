@@ -94,11 +94,22 @@ fn inspect_for(
                     "defect_reproduced":reproduced,
                     "test_exit":result.test_exit,
                 });
-                if let Some(diagnostic) = result.test_diagnostic {
-                    report["test_diagnostic"] = diagnostic;
-                }
                 if let Some(parent) = result.failed_parent {
                     report["failed_parent"] = parent;
+                } else if let Some(hold) = result.test_diagnostic.as_ref().and_then(|diagnostic| {
+                    parent::inspect_reservation(
+                        &build,
+                        ledger.events,
+                        key,
+                        diagnostic,
+                        parent::first_request(&build, ledger.records.values().map(|r| &r.request))?,
+                        result.completed_at?,
+                    )
+                }) {
+                    report["repair_reservation"] = hold;
+                }
+                if let Some(diagnostic) = result.test_diagnostic {
+                    report["test_diagnostic"] = diagnostic;
                 }
                 return Some(report);
             }

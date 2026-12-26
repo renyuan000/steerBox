@@ -384,6 +384,48 @@ fn check_single_repair_hold(
     assert_eq!(run.reported_token_budget().unwrap().known_total_tokens(), 0);
     assert!(!f.config.model_calls_path().exists());
     let before = snapshot(f.project.path());
+    let output = f
+        .reproduce("inspect-empty-sum")
+        .args([VERIFY, build])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(snapshot(f.project.path()), before);
+    let inspection: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(inspection.get("failed_parent").is_none());
+    assert_eq!(
+        inspection["repair_reservation"],
+        json!({
+            "schema":"empty-sum-v1:reservation-inspection:1",
+            "status":"reserved",
+            "failed_parent":{
+                "schema":"empty-sum-v1:failed-parent:1", "task_run_id":root,
+                "attempt_id":format!("{root}:attempt:1"), "failure_sequence":5,
+                "repair_authorized":false,
+            },
+            "attempt_id":format!("{root}:attempt:2"), "claim_sequence":6,
+            "reserved_nusd":16384, "review_required":true, "repair_authorized":false,
+        })
+    );
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        for private in [
+            claim.model_call_id.as_str(),
+            quote.identity.provider_id.as_str(),
+            quote.identity.endpoint_id.as_str(),
+            quote.identity.model_id.as_str(),
+            quote.price_revision.as_str(),
+            "max_input_tokens",
+            "max_output_tokens",
+            "_nusd_per_token",
+            "max_cost_nusd",
+        ] {
+            assert!(
+                !text.contains(private),
+                "inspection exposed private metadata"
+            );
+        }
+    }
     assert!(reserve(VERIFY, &quote).is_none());
     assert_eq!(snapshot(f.project.path()), before);
 }

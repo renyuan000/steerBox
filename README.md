@@ -274,6 +274,11 @@ steerbox dev inspect-empty-sum "${repro[@]}" "$verify_key" "$build_intent_sha256
    `steerbox dev record-empty-sum-failure "$config" sum-original "$workspace" "$verify_key" "$build_intent_sha256"`。
    再次只读查询应能看到 `failed_parent`，包含任务、尝试、失败事件序号及 `repair_authorized=false`。
 
+若可信宿主已通过库接口领取修复尝试，同一查询会将父引用放在
+`repair_reservation.failed_parent`，并显示子尝试、预留事件序号和纳美元金额。
+该金额只代表本地预留。查询不核对中转账单，也不授权重发。若两个引用均缺失，
+请保留现场并核对审批及事件历史，不能据此推断修复机会仍可使用。
+
 这两条命令只追加事件，不批准或执行构建、测试、模型请求或修复。中断或报错时保留现场并
 核对事件与回执，不自动补写或重新执行。详见[失败反馈合同](docs/P13_FAILURE_FEEDBACK_CONTRACT.md#pre-fix-parent-reference-v1)。
 

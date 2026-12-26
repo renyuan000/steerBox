@@ -114,6 +114,18 @@ lifecycle transitions until a separate authorized dispatch/reconciliation path e
 Neither a reservation nor a successful replay grants model, publication, build or test
 authority. Cross-store execution checks remain mandatory before any future send.
 
+### Read-only reservation inspection v1
+
+After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.
+An optional `repair_reservation` (schema `empty-sum-v1:reservation-inspection:1`)
+contains the original `failed_parent` rechecked against the event prefix, child
+`attempt_id`, `claim_sequence`, `reserved_nusd`, `status="reserved"`,
+`review_required=true` and `repair_authorized=false`. Match the verification key
+and re-derive the claim from the complete lifecycle. Unrelated events may follow
+the hold. Conflicting task, attempt, loop or call evidence suppresses this field.
+The projection describes the local event history only. It neither opens model
+journals nor establishes delivery, external costs, or authority to act.
+
 ## Action Order
 
 1. Create or load the root TaskRun and initial Attempt from trusted local state. Confirm the run is active, its lineage is unambiguous, and remaining step/model-call/token/Attempt/build/test/cost budgets permit the work. The authoritative state must be reconstructable from validated versioned TaskRun/Attempt events and reconciled call/usage ledgers; the existing caller-supplied `RecoveryInput` snapshot alone is insufficient and currently grants no resume authority. If the fixed CLI cannot persist and recover that state with cumulative budgets intact, stop this slice as unsupported; do not emulate continuity with unrelated CLI records.

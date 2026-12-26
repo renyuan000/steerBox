@@ -1,5 +1,17 @@
 # Phase 1 Validation Plan
 
+## P13 领取后只读回查
+
+2026-12-26，在 `c449d8e` 上扩展固定原版回查。未领取时沿用顶层 `failed_parent`。
+领取后，先核对首次审批申请时间、原版诊断与父事件前缀，再用完整历史重建唯一子尝试。
+只对匹配的验证键输出 `repair_reservation.failed_parent`，不增加授权或改变原版结论。
+合成日志重开前后字节一致。插入同名但不同运行的事件后，父失败序号和预留序号从 5、6
+变为 6、8。错配的回执、金额、序号、验证键和关联活动均不能产生可信预留引用。
+
+`cargo test --locked --offline -j 2 --lib --test empty_sum_reproduce_cli --test empty_sum_model_source_cli -- --quiet --test-threads=1`
+通过 372 + 13 + 20 项，3 项按原规则忽略。格式和严格 Clippy 通过。新增的领取后 CLI
+端到端断言已编译，尚未执行。该检查仅确认本地事件与原版回执，仍须独立核对模型账本和实际费用。
+
 ## 跨协议缓存计量与拒绝引用
 
 2026-12-22：`bash scripts/verify_local_install.sh --committed` 固定在
