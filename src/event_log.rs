@@ -52,10 +52,7 @@ fn repair_conflict<'a>(
                 .or_else(|| id.strip_suffix(":attempt:2"))
         })
         .filter(|id| RepairClaim::is_root(id));
-    let call_root = call
-        .strip_prefix("call-")
-        .and_then(|id| id.strip_suffix("-repair-step-1"))
-        .filter(|id| RepairClaim::is_root(id));
+    let call_root = RepairClaim::call_root(call);
     let task_root = RepairClaim::is_root(task).then_some(task);
     let roots = [task_root, attempt_root, call_root];
     if roots.iter().all(Option::is_none) {

@@ -186,6 +186,83 @@ fn failure_identical_retry_repeats_failed_directory_barrier() {
     uncertain_retry(true, "directory");
 }
 
+fn append_repair_outcome(
+    store: &ModelCallStore,
+    failure: bool,
+    io: &mut FaultIo,
+) -> Result<(), ModelCallStoreError> {
+    let task_run_id = format!("p13-{}", "ab12".repeat(16));
+    let model_call_id = format!("call-{task_run_id}-repair-step-1");
+    if failure {
+        let mut record = failure_record();
+        record.task_run_id = task_run_id;
+        record.model_call_id = model_call_id;
+        store.append_failure_with_io(&record, io)
+    } else {
+        let mut record = success_record();
+        record.task_run_id = task_run_id;
+        record.model_call_id = model_call_id;
+        store.append_with_io(&record, io)
+    }
+}
+
+#[test]
+fn repair_outcome_visible_after_sync_failure_excludes_opposite_and_allows_confirmation() {
+    for failure in [false, true] {
+        for stage in ["file", "directory"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("calls.jsonl");
+            let store = ModelCallStore::open(&path).unwrap();
+            let paths = store.storage_paths();
+            let written = &paths[usize::from(failure)];
+            let opposite = &paths[usize::from(!failure)];
+            let mut first = FaultIo::at(stage);
+            assert_io_error(append_repair_outcome(&store, failure, &mut first).unwrap_err());
+            assert_eq!(first.events.last(), Some(&stage));
+            let bytes = fs::read(written).unwrap();
+            assert!(bytes.ends_with(b"\n"));
+            assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
+            let store = ModelCallStore::open(&path).unwrap();
+            let mut rejected = FaultIo::default();
+            assert!(matches!(
+                append_repair_outcome(&store, !failure, &mut rejected),
+                Err(ModelCallStoreError::DuplicateModelCallId)
+            ));
+            assert!(!opposite.try_exists().unwrap());
+            assert_eq!(fs::read(written).unwrap(), bytes);
+
+            let mut confirm = FaultIo {
+                expected_file: first.expected_file,
+                ..FaultIo::default()
+            };
+            append_repair_outcome(&store, failure, &mut confirm).unwrap();
+            assert_eq!(confirm.events, ["locked", "file", "directory"]);
+            assert_eq!(fs::read(written).unwrap(), bytes);
+            assert!(!opposite.try_exists().unwrap());
+        }
+    }
+}
+
+#[test]
+fn repair_outcome_rejects_unterminated_other_ledger_even_for_an_unrelated_call() {
+    for failure in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+        let paths = store.storage_paths();
+        let other = &paths[usize::from(!failure)];
+        let mut bytes = b"\n".to_vec();
+        bytes.extend(first_record_bytes(!failure));
+        fs::write(other, &bytes).unwrap();
+        let mut io = FaultIo::default();
+        assert!(matches!(
+            append_repair_outcome(&store, failure, &mut io),
+            Err(ModelCallStoreError::UnterminatedRecord { line: 2 })
+        ));
+        assert!(!paths[usize::from(failure)].try_exists().unwrap());
+        assert_eq!(fs::read(other).unwrap(), bytes);
+    }
+}
+
 #[test]
 fn complete_append_orders_both_barriers_for_both_channels() {
     for failure in [false, true] {

@@ -117,6 +117,17 @@ lifecycle transitions except the single bound dispatch charge specified below.
 Neither a reservation nor a successful replay grants model, publication, build or test
 authority. Cross-store execution checks remain mandatory before any future send.
 
+### One model outcome per repair call
+
+For the canonical call ID `call-p13-<64 lowercase hex>-repair-step-1`,
+lock both model journals in success then failure order. Keep both locks through
+the write and durability confirmation. Check the ID independently of the task
+field. Reject an opposite outcome, differing content, repeated physical matches
+or an unsealed journal. A single identical sealed record may be confirmed again
+without adding another line. An uncertain write never justifies recording the
+opposite result. Other call IDs keep their per-journal append behavior.
+This store check does not establish lineage or authorize model execution.
+
 ### Output ceilings for prepared requests
 
 For OpenAI-compatible relays the host can set a positive `u32` output ceiling with

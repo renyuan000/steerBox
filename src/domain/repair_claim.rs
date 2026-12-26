@@ -33,6 +33,12 @@ impl RepairClaim {
         id.strip_prefix("p13-").is_some_and(hex_digest)
     }
 
+    pub(crate) fn call_root(id: &str) -> Option<&str> {
+        id.strip_prefix("call-")?
+            .strip_suffix("-repair-step-1")
+            .filter(|root| Self::is_root(root))
+    }
+
     pub(crate) fn derive(
         run: &TaskRun,
         project: &str,

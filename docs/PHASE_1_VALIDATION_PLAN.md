@@ -1,5 +1,21 @@
 # Phase 1 Validation Plan
 
+## P13 两本模型账的结果互斥
+
+2026-12-26，修复前定向集成测试 1 项通过、2 项失败。同一固定修复调用的成功和
+失败并发追加均返回 `Ok`，先写成功再写失败也未被拒绝。改动后 `repair_outcome`
+定向测试 6 项通过。覆盖相反顺序、跨任务同调用 ID、并发竞争、文件和目录同步故障、
+两本账缺末尾换行、相同内容重复落盘、原样确认和普通调用兼容。仅在固定调用编号上
+按成功账、失败账顺序加锁。检查不证明实际发送、结果来源或已结算。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test model_call_store --test model_call_controller_audit --test recovery_report_cli --test task_run_state -- --quiet --test-threads=1
+```
+
+按上述目标顺序通过 385 + 36 + 132 + 42 + 35 项，共 630 项。格式及严格 Clippy 通过。
+同轮用内置离线检查核对既有 Chat 配置，结果为 `environment_missing`、
+`network_used=false`。未执行真实服务验收。
+
 ## P13 调用扣账重放
 
 2026-12-26，合成事件在重开后区分 `reserved` 和 `dispatch_pending`。后者只扣一步和

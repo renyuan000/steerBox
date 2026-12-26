@@ -78,13 +78,16 @@ impl ModelCallStore {
         io: &mut impl ModelStoreIo,
     ) -> Result<(), ModelCallStoreError> {
         record.validate()?;
-        let (parent, _lock) = self.acquire_lock(false)?;
+        let (parent, _lock, opposite) = self.acquire_append(false, &record.model_call_id)?;
         io.after_lock()
             .map_err(|error| model_io_error("locked operation", error))?;
         let history = parent.open_read()?;
-        if matching_history(history.as_ref(), parse_success, |existing| {
-            (existing.model_call_id == record.model_call_id).then(|| existing == record)
-        })? {
+        if matching_history(
+            history.as_ref(),
+            opposite.is_some(),
+            parse_success,
+            |existing| (existing.model_call_id == record.model_call_id).then(|| existing == record),
+        )? {
             // Sync the exact history fd that was validated, including on a
             // retry after readable bytes were left by an uncertain append.
             return confirm_durable(
@@ -121,13 +124,16 @@ impl ModelCallStore {
         io: &mut impl ModelStoreIo,
     ) -> Result<(), ModelCallStoreError> {
         record.validate()?;
-        let (parent, _lock) = self.acquire_lock(true)?;
+        let (parent, _lock, opposite) = self.acquire_append(true, &record.model_call_id)?;
         io.after_lock()
             .map_err(|error| model_io_error("locked operation", error))?;
         let history = parent.open_read()?;
-        if matching_history(history.as_ref(), parse_failure, |existing| {
-            (existing.model_call_id == record.model_call_id).then(|| existing == record)
-        })? {
+        if matching_history(
+            history.as_ref(),
+            opposite.is_some(),
+            parse_failure,
+            |existing| (existing.model_call_id == record.model_call_id).then(|| existing == record),
+        )? {
             return confirm_durable(
                 history.as_ref().expect("matching history was opened"),
                 &parent,
@@ -278,6 +284,32 @@ impl ModelCallStore {
         Ok(records)
     }
 
+    // Keep both locks through confirmation for a fixed repair call. Check the
+    // opposite journal even on a retry of a previously readable outcome.
+    fn acquire_append(
+        &self,
+        failure: bool,
+        call: &str,
+    ) -> Result<(AuditParent, AuditLock, Option<AuditLock>), ModelCallStoreError> {
+        if crate::domain::repair_claim::RepairClaim::call_root(call).is_none() {
+            let (parent, lock) = self.acquire_lock(failure)?;
+            return Ok((parent, lock, None));
+        }
+        let (success, success_lock) = self.acquire_lock(false)?;
+        let (failed, failure_lock) = self.acquire_failure_lock(&success)?;
+        if failure {
+            matching_history(success.open_read()?.as_ref(), true, parse_success, |row| {
+                (row.model_call_id == call).then_some(false)
+            })?;
+            Ok((failed, failure_lock, Some(success_lock)))
+        } else {
+            matching_history(failed.open_read()?.as_ref(), true, parse_failure, |row| {
+                (row.model_call_id == call).then_some(false)
+            })?;
+            Ok((success, success_lock, Some(failure_lock)))
+        }
+    }
+
     fn acquire_lock(&self, failure: bool) -> Result<(AuditParent, AuditLock), ModelCallStoreError> {
         // Missing parents remain errors after construction. Each operation
         // pins once, then opens both the real lock and its data as siblings.
@@ -386,6 +418,7 @@ fn parse_failure(line: usize, text: &str) -> Result<ModelCallFailureRecord, Mode
 
 fn matching_history<T>(
     file: Option<&File>,
+    require_single_sealed: bool,
     parse: impl Fn(usize, &str) -> Result<T, ModelCallStoreError>,
     same_id: impl Fn(&T) -> Option<bool>,
 ) -> Result<bool, ModelCallStoreError> {
@@ -395,6 +428,7 @@ fn matching_history<T>(
     let mut conflict = false;
     let tail = scan_history(file, |line, text| {
         match same_id(&parse(line, text)?) {
+            Some(true) if require_single_sealed && identical => conflict = true,
             Some(true) => identical = true,
             Some(false) => conflict = true,
             None => {}
@@ -404,7 +438,7 @@ fn matching_history<T>(
     if conflict {
         return Err(ModelCallStoreError::DuplicateModelCallId);
     }
-    if !identical {
+    if require_single_sealed || !identical {
         if let Some(line) = tail {
             return Err(ModelCallStoreError::UnterminatedRecord { line });
         }

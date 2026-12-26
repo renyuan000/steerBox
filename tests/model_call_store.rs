@@ -248,6 +248,133 @@ fn concurrent_stores_with_same_id_and_different_content_have_one_winner() {
 }
 
 #[test]
+fn repair_outcome_rejects_opposite_result_in_both_orders() {
+    for success_first in [true, false] {
+        for change_task in [false, true] {
+            let directory = TestDirectory::new();
+            let store = ModelCallStore::open(directory.file()).unwrap();
+            let (mut success, mut failure) = repair_outcome_records();
+            if success_first {
+                store.append(&success).unwrap();
+                store.append(&success).unwrap();
+                if change_task {
+                    failure.task_run_id = "other-run".into();
+                }
+                assert!(matches!(
+                    store.append_failure(&failure),
+                    Err(ModelCallStoreError::DuplicateModelCallId)
+                ));
+                assert_eq!(
+                    store.read_sealed_history().unwrap(),
+                    (vec![success], vec![])
+                );
+            } else {
+                store.append_failure(&failure).unwrap();
+                store.append_failure(&failure).unwrap();
+                if change_task {
+                    success.task_run_id = "other-run".into();
+                }
+                assert!(matches!(
+                    store.append(&success),
+                    Err(ModelCallStoreError::DuplicateModelCallId)
+                ));
+                assert_eq!(
+                    store.read_sealed_history().unwrap(),
+                    (vec![], vec![failure])
+                );
+            }
+        }
+    }
+}
+
+fn repair_outcome_records() -> (ModelCallRecord, ModelCallFailureRecord) {
+    let root = format!("p13-{}", "0123456789abcdef".repeat(4));
+    let call = format!("call-{root}-repair-step-1");
+    let mut success = record(&call);
+    let mut failure = failure_record(&call);
+    success.task_run_id = root.clone();
+    failure.task_run_id = root;
+    (success, failure)
+}
+
+#[test]
+fn repair_outcome_never_confirms_an_unsealed_or_duplicated_record() {
+    let (success, failure) = repair_outcome_records();
+    for failed in [false, true] {
+        let directory = TestDirectory::new();
+        let store = ModelCallStore::open(directory.file()).unwrap();
+        let path = &store.storage_paths()[usize::from(failed)];
+        let confirm = || {
+            if failed {
+                store.append_failure(&failure)
+            } else {
+                store.append(&success)
+            }
+        };
+        confirm().unwrap();
+        let line = fs::read(path).unwrap();
+        let unsealed = line.strip_suffix(b"\n").unwrap();
+        fs::write(path, unsealed).unwrap();
+        assert!(matches!(
+            confirm(),
+            Err(ModelCallStoreError::UnterminatedRecord { line: 1 })
+        ));
+        assert_eq!(fs::read(path).unwrap(), unsealed);
+        let repeated = line.repeat(2);
+        fs::write(path, &repeated).unwrap();
+        assert!(matches!(
+            confirm(),
+            Err(ModelCallStoreError::DuplicateModelCallId)
+        ));
+        assert_eq!(fs::read(path).unwrap(), repeated);
+    }
+}
+
+#[test]
+fn repair_outcome_concurrent_stores_allow_only_one_result() {
+    let directory = TestDirectory::new();
+    let first = ModelCallStore::open(directory.file()).unwrap();
+    let second = ModelCallStore::open(directory.file()).unwrap();
+    let (success, failure) = repair_outcome_records();
+    let barrier = Arc::new(Barrier::new(2));
+    let ready = Arc::clone(&barrier);
+    let candidate = success.clone();
+    let writer = thread::spawn(move || {
+        ready.wait();
+        first.append(&candidate)
+    });
+    barrier.wait();
+    let failed = second.append_failure(&failure);
+    let succeeded = writer.join().unwrap();
+    let expected = match (succeeded, failed) {
+        (Ok(()), Err(ModelCallStoreError::DuplicateModelCallId)) => (vec![success], vec![]),
+        (Err(ModelCallStoreError::DuplicateModelCallId), Ok(())) => (vec![], vec![failure]),
+        results => panic!("expected one durable outcome and one duplicate: {results:?}"),
+    };
+    let reopened = ModelCallStore::open(directory.file()).unwrap();
+    assert_eq!(reopened.read_sealed_history().unwrap(), expected);
+}
+
+#[test]
+fn repair_outcome_allows_other_calls_on_a_lookalike_task() {
+    let directory = TestDirectory::new();
+    let store = ModelCallStore::open(directory.file()).unwrap();
+    let (repair, _) = repair_outcome_records();
+    let root = &repair.task_run_id;
+    let mut ordinary = record(&format!("call-{root}-step-1"));
+    ordinary.task_run_id = root.clone();
+    let mut other = failure_record(&format!("call-{root}-repair-step-2"));
+    other.task_run_id = root.clone();
+    store.append(&ordinary).unwrap();
+    store.append_failure(&other).unwrap();
+    store.append(&repair).unwrap();
+    assert_eq!(
+        store.read_sealed_history().unwrap(),
+        (vec![ordinary, repair], vec![other])
+    );
+}
+
+#[test]
 fn read_page_returns_a_bounded_slice_of_non_blank_records() {
     let directory = TestDirectory::new();
     let file = directory.file();
