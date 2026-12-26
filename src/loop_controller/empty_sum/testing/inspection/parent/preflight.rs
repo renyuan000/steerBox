@@ -1,15 +1,25 @@
-//! Local review of one request. No send capability or permission leaves this module.
+//! Reconstruct one reviewed request. A preview alone never grants permission.
 use super::*;
 use crate::domain::repair_claim::{ORIGINAL, TARGET};
 use crate::model_call_store::ModelCallStore;
 use crate::provider_adapter::ProviderRequest;
 use crate::runtime_config::RuntimeConfig;
 
+mod control;
 mod disclosure;
 pub(super) mod dispatch;
+pub(super) mod invocation;
 mod messages;
+mod outcome;
 pub use disclosure::disclosure_approval;
 pub use dispatch::{start_repair_dispatch, RepairFeeOnce};
+pub use invocation::{request_repair_proposal, RepairProposalRequest};
+
+struct Reviewed<'a> {
+    config: &'a RuntimeConfig,
+    report: Value,
+    request: ProviderRequest,
+}
 
 pub fn preflight_repair(
     config: &Path,
@@ -26,7 +36,7 @@ pub fn preflight_repair(
         key,
         expected_build,
         Some(expected_claim),
-        |_, _, report| Some(report),
+        |_, _, reviewed| Some(reviewed.report),
     )
 }
 
@@ -37,7 +47,7 @@ fn with_preview<T>(
     key: &str,
     expected_build: &str,
     expected_claim: Option<&str>,
-    finish: impl FnOnce(&BuildIntent, &PinnedApprovalLedger<'_>, Value) -> Option<T>,
+    finish: impl FnOnce(&BuildIntent, &PinnedApprovalLedger<'_>, Reviewed<'_>) -> Option<T>,
 ) -> Option<T> {
     reservation::with_repair_inputs(
         config,
@@ -61,8 +71,8 @@ fn with_preview<T>(
             ModelCallStore::open(config.model_calls_path())
                 .ok()?
                 .with_unused_run_identity(&root_id(build)?, &hold.claim.model_call_id, || {
-                    let report = preview(config, &hold, source, &diagnostic)?;
-                    finish(build, ledger, report)
+                    let reviewed = reviewed_request(config, &hold, source, &diagnostic)?;
+                    finish(build, ledger, reviewed)
                 })
                 .ok()?
         },
@@ -75,6 +85,15 @@ pub(super) fn preview(
     source: &str,
     diagnostic: &Value,
 ) -> Option<Value> {
+    Some(reviewed_request(config, hold, source, diagnostic)?.report)
+}
+
+fn reviewed_request<'a>(
+    config: &'a RuntimeConfig,
+    hold: &reservation::VerifiedReservation,
+    source: &str,
+    diagnostic: &Value,
+) -> Option<Reviewed<'a>> {
     let claim = &hold.claim;
     let quote = &claim.reservation;
     let identity = &quote.identity;
@@ -103,15 +122,20 @@ pub(super) fn preview(
     };
     let input_hash = config.preview_input_hash(
         &profile.model_id,
-        request,
+        request.clone(),
         u32::try_from(quote.max_output_tokens).ok()?,
     )?;
     // The body alone cannot distinguish relays, endpoint modes or local aliases.
-    claim.review(
+    let report = claim.review(
         hold.sequence,
         diagnostic["projection_sha256"].as_str()?,
         &digest(&serde_json::to_vec(profile).ok()?),
         &input_hash,
         &profile.endpoint_protocol,
-    )
+    )?;
+    Some(Reviewed {
+        config,
+        report,
+        request,
+    })
 }

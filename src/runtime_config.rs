@@ -22,6 +22,8 @@ use thiserror::Error;
 mod import;
 #[cfg(any(target_os = "linux", test))]
 mod preview;
+#[cfg(target_os = "linux")]
+pub(crate) use preview::FrozenRepair;
 
 const DATA_ROOT_PREFIX: &str = "/temp/steerbox";
 

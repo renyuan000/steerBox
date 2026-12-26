@@ -370,10 +370,46 @@ pub(super) struct PinnedApprovalLedger<'a> {
 
 impl PinnedApprovalLedger<'_> {
     pub(super) fn can_append_original_event(&self) -> bool {
+        self.can_append_original_events(1)
+    }
+
+    pub(super) fn can_append_original_events(&self, count: u32) -> bool {
         crate::recovery_input::memory_events_fit(
             self.event_metadata.len(),
             self.events.len() as u64,
-            1,
+            count,
+        )
+    }
+
+    /// The original file remains locked. Confirm the charge on the same inode
+    /// and the complete prior history before recording a transport attempt.
+    #[cfg(target_os = "linux")]
+    pub(super) fn append_after_charge(
+        &self,
+        charge: &EventEnvelope,
+        start: &EventEnvelope,
+    ) -> Option<()> {
+        use std::os::unix::fs::MetadataExt;
+        let mut file = crate::audit_store::AuditParent::open(self.event_path, false)
+            .ok()??
+            .open_read()
+            .ok()??;
+        let current = file.metadata().ok()?;
+        if current.dev() != self.event_metadata.dev() || current.ino() != self.event_metadata.ino()
+        {
+            return None;
+        }
+        let history = crate::recovery_input::read_memory_events(&mut file).ok()?;
+        if !history.iter().eq(self.events.iter().chain([charge])) {
+            return None;
+        }
+        crate::state_store::StateStore::replay(history.iter().chain([start])).ok()?;
+        append_original_events(
+            self.event_path,
+            &current,
+            &history,
+            charge.project_id.as_deref()?,
+            std::slice::from_ref(start),
         )
     }
 

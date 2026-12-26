@@ -21,8 +21,8 @@ pub fn disclosure_approval(
         key,
         expected_build,
         None,
-        |build, ledger, report| {
-            let request = bound_request(build, ledger, &report, expected_review)?;
+        |build, ledger, reviewed| {
+            let request = bound_request(build, ledger, &reviewed.report, expected_review)?;
             let record = record_fixed_disclosure(
                 ledger.parent,
                 ledger.metadata,

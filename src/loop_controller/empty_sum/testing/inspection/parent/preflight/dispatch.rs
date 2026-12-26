@@ -32,16 +32,25 @@ pub fn start_repair_dispatch(
         key,
         expected_build,
         None,
-        |build, ledger, report| commit_start(build, ledger, &report, fee),
+        |build, ledger, reviewed| {
+            let root = root_id(build)?;
+            control::clear(
+                reviewed.config,
+                &root,
+                &format!("disclose-{root}:model:approval"),
+            )
+            .then_some(())?;
+            commit_start(build, ledger, &reviewed.report, fee)?.sequence_no
+        },
     )
 }
 
-fn commit_start(
+pub(super) fn commit_start(
     build: &BuildIntent,
     ledger: &PinnedApprovalLedger<'_>,
     report: &Value,
     fee: RepairFeeOnce,
-) -> Option<u64> {
+) -> Option<EventEnvelope> {
     let request = disclosure::bound_request(build, ledger, report, &fee.review_sha256)?;
     let grant = live_fixed_disclosure(ledger.records, &request).ok()?;
     let mut consumed = grant.clone();
@@ -52,7 +61,6 @@ fn commit_start(
         return None;
     }
     let row = charge(build, ledger.events, report, &fee)?;
-    let sequence = row.sequence_no?;
     // Avoid spending the sole slot on an already unavailable or replaced
     // approval file. Consumption still reopens and checks the pinned identity.
     let writable = ledger.parent.open_existing_append().ok()?;
@@ -63,7 +71,7 @@ fn commit_start(
         return None;
     }
     // A visible charge fences even an interrupted or unconfirmed consumption.
-    ledger.append_original_events(&build.project_id, &[row])?;
+    ledger.append_original_events(&build.project_id, std::slice::from_ref(&row))?;
     let confirmed = consume_fixed_disclosure(
         ledger.parent,
         ledger.metadata,
@@ -72,7 +80,7 @@ fn commit_start(
         &request,
     )
     .ok()?;
-    (confirmed == consumed && Utc::now() < grant.request.expires_at).then_some(sequence)
+    (confirmed == consumed && Utc::now() < grant.request.expires_at).then_some(row)
 }
 
 pub(in super::super) fn charge(
@@ -197,7 +205,12 @@ pub(in super::super) fn check_locked_start(
                     .append_original_events(&build.project_id, &[row])
                     .unwrap();
             } else {
-                assert_eq!(commit_start(build, ledger, report, fee()), Some(7));
+                assert_eq!(
+                    commit_start(build, ledger, report, fee())
+                        .unwrap()
+                        .sequence_no,
+                    Some(7)
+                );
             }
         });
         let before = fs::read(config.events_path()).unwrap();

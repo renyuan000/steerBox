@@ -345,6 +345,16 @@ Linux 可信宿主库入口 `empty_sum::start_repair_dispatch` 还要求单独�
 请勿用它做预检。中断或结果不明时，使用 `steerbox recovery report` 核对
 `dispatch_pending`，不能根据历史审批再次发送。
 
+要向中转请求一次修复提案，Linux 可信宿主可直接调用
+[`empty_sum::request_repair_proposal`](src/loop_controller/empty_sum/testing/inspection/parent/preflight/invocation.rs)。
+它和本地启动共用唯一调用额度，**只能选一个入口**。宿主传入相同的原版任务、复验键、
+构建摘要、独立费用确认、凭据解析器和自有的 0700 私有目录。目录必须与工作区及运行数据分离。
+调用可能产生费用，返回 `None` 也可能已经发送。请先查看恢复报告和 `model-call coverage`，不要重试。
+
+返回值中的 `local_charge_nusd` 是本地估算，`actual_cost` 仍为 `unknown`。
+只有 `proposal_sha256` 非空时才有已确认的私有 `proposal.json`，内容是待审核的模型决策。
+此入口不改工作区、不运行构建或测试。现有 CLI 的披露决定不会触发这次调用。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

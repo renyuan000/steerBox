@@ -1,0 +1,242 @@
+//! A read-only veto at one action boundary. A clear snapshot says nothing
+//! about worker liveness and cannot resume an interrupted repair.
+use crate::audit_store::AuditParent;
+use crate::runtime_config::RuntimeConfig;
+use crate::user_command_inbox::{CommandKind, CommandStatus, UserCommandEntry};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub(super) fn clear(config: &RuntimeConfig, root: &str, approval_id: &str) -> bool {
+    let Some(commands) = snapshot(&config.commands_path()) else {
+        return false;
+    };
+    let repair_loop = format!("{root}-repair");
+    let disclosure = format!("disclose-{root}");
+    !commands.values().any(|entry| {
+        let command = &entry.command;
+        if command.project_id != config.project_ref
+            || (command.task_run_id != root
+                && command.loop_run_id != repair_loop
+                && command.task_run_id != disclosure
+                && command.loop_run_id != disclosure)
+        {
+            return false;
+        }
+        match entry.status {
+            CommandStatus::WaitingHuman => true,
+            CommandStatus::Pending | CommandStatus::Classified | CommandStatus::Applied => {
+                match command.command_kind {
+                    CommandKind::Pause | CommandKind::Cancel | CommandKind::Takeover => true,
+                    CommandKind::RejectAction => command
+                        .rejection_target()
+                        .is_none_or(|target| target == approval_id),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    })
+}
+
+fn snapshot(path: &Path) -> Option<HashMap<String, UserCommandEntry>> {
+    let mut latest = HashMap::<String, UserCommandEntry>::new();
+    let parent = AuditParent::open(path, false).ok()??;
+    let Some(mut file) = parent.open_read().ok()? else {
+        return Some(latest);
+    };
+    // The inbox locks the history itself. Never re-enter it or wait on a
+    // writer while the caller may hold event, approval and model locks.
+    file.try_lock().ok()?;
+    let pinned = file.metadata().ok()?;
+    if pinned.len() >= 4 * 1024 * 1024 {
+        return None;
+    }
+    let rows = crate::recovery_input::read_memory_records::<UserCommandEntry>(&mut file).ok()?;
+    // Match recovery's command replay before filtering by target. A changed
+    // target on a later receipt must not erase an earlier veto.
+    for row in rows {
+        row.command.validate().ok()?;
+        let id = &row.command.command_id;
+        let valid = match latest.get(id) {
+            None => row.status == CommandStatus::Pending,
+            Some(prev) => {
+                prev.command == row.command
+                    && (prev.status == row.status
+                        || matches!(
+                            prev.status,
+                            CommandStatus::Pending | CommandStatus::Classified
+                        ))
+            }
+        };
+        if !valid {
+            return None;
+        }
+        latest.insert(id.clone(), row);
+    }
+    let current = AuditParent::open(path, false).ok()??.open_read().ok()??;
+    (!crate::recovery_inspector::metadata_changed(&pinned, &current.metadata().ok()?))
+        .then_some(latest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::user_command_inbox::{UserCommand, UserCommandInbox};
+    use serde_json::json;
+    use std::fs;
+
+    const ROOT: &str = "p13-fixture";
+    const APPROVAL: &str = "disclose-p13-fixture:model:approval";
+
+    fn fixture() -> (tempfile::TempDir, RuntimeConfig, UserCommandInbox) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::default_for_project("fixture").unwrap();
+        config.data_root = temp.path().into();
+        fs::create_dir(config.commands_path().parent().unwrap()).unwrap();
+        let inbox = UserCommandInbox::open(config.commands_path());
+        (temp, config, inbox)
+    }
+
+    fn command(id: &str, kind: CommandKind) -> UserCommand {
+        UserCommand::new(
+            id,
+            "operator",
+            "fixture",
+            "goal",
+            ROOT,
+            "other",
+            kind,
+            id,
+            json!({}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn repair_control_holds_by_task_or_loop_without_applying_or_resuming() {
+        for kind in [
+            CommandKind::Pause,
+            CommandKind::Cancel,
+            CommandKind::Takeover,
+        ] {
+            for by_loop in [false, true] {
+                let (_temp, config, inbox) = fixture();
+                let mut stop = command("stop", kind);
+                if by_loop {
+                    stop.task_run_id = "other".into();
+                    stop.loop_run_id = format!("{ROOT}-repair");
+                }
+                inbox.submit(stop).unwrap();
+                assert!(!clear(&config, ROOT, APPROVAL));
+                inbox
+                    .update_status("stop", CommandStatus::Classified)
+                    .unwrap();
+                assert!(!clear(&config, ROOT, APPROVAL));
+                inbox.update_status("stop", CommandStatus::Applied).unwrap();
+                inbox
+                    .submit(command("resume", CommandKind::Resume))
+                    .unwrap();
+                let before = fs::read(config.commands_path()).unwrap();
+                assert!(!clear(&config, ROOT, APPROVAL));
+                assert_eq!(fs::read(config.commands_path()).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn repair_control_honors_the_disclosure_task_and_session() {
+        let disclosure = format!("disclose-{ROOT}");
+        let other = format!("{disclosure}-other");
+        for kind in [
+            CommandKind::Pause,
+            CommandKind::Cancel,
+            CommandKind::Takeover,
+            CommandKind::RejectAction,
+        ] {
+            for (task, session) in [
+                (&disclosure, &disclosure),
+                (&disclosure, &other),
+                (&other, &disclosure),
+            ] {
+                let (_temp, config, inbox) = fixture();
+                let mut stop = command("stop", kind);
+                stop.task_run_id = task.clone();
+                stop.loop_run_id = session.clone();
+                if kind == CommandKind::RejectAction {
+                    stop.payload = json!({"approval_request_id":APPROVAL});
+                }
+                let mut unrelated = stop.clone();
+                unrelated.command_id = "unrelated".into();
+                unrelated.task_run_id = other.clone();
+                unrelated.loop_run_id = other.clone();
+                inbox.submit(unrelated).unwrap();
+                assert!(clear(&config, ROOT, APPROVAL));
+                inbox.submit(stop).unwrap();
+                assert!(!clear(&config, ROOT, APPROVAL));
+            }
+        }
+    }
+
+    #[test]
+    fn repair_control_scopes_rejections_and_uses_latest_receipts() {
+        let (_temp, config, inbox) = fixture();
+        assert!(clear(&config, ROOT, APPROVAL));
+        assert!(!config.commands_path().try_exists().unwrap());
+        let mut foreign = command("foreign", CommandKind::Cancel);
+        foreign.project_id = "other".into();
+        inbox.submit(foreign).unwrap();
+        let mut unrelated = command("other", CommandKind::Pause);
+        unrelated.task_run_id = "other".into();
+        inbox.submit(unrelated).unwrap();
+        let mut reject = command("reject-other", CommandKind::RejectAction);
+        reject.payload = json!({"approval_request_id":"other"});
+        inbox.submit(reject).unwrap();
+        let mut disclosure = command("disclose-other", CommandKind::RejectAction);
+        disclosure.task_run_id = format!("disclose-{ROOT}");
+        disclosure.loop_run_id = disclosure.task_run_id.clone();
+        disclosure.payload = json!({"approval_request_id":format!("{APPROVAL}-other")});
+        inbox.submit(disclosure).unwrap();
+        assert!(clear(&config, ROOT, APPROVAL));
+
+        let mut reject = command("reject", CommandKind::RejectAction);
+        reject.payload = json!({"approval_request_id":APPROVAL});
+        inbox.submit(reject).unwrap();
+        assert!(!clear(&config, ROOT, APPROVAL));
+        inbox
+            .update_status("reject", CommandStatus::Rejected)
+            .unwrap();
+        assert!(clear(&config, ROOT, APPROVAL));
+        inbox.submit(command("hold", CommandKind::Steer)).unwrap();
+        inbox
+            .update_status("hold", CommandStatus::WaitingHuman)
+            .unwrap();
+        assert!(!clear(&config, ROOT, APPROVAL));
+    }
+
+    #[test]
+    fn repair_control_fails_closed_on_busy_damaged_or_retargeted_history() {
+        let (_temp, config, inbox) = fixture();
+        let mut row = inbox
+            .submit(command("resume", CommandKind::Resume))
+            .unwrap();
+        let path = config.commands_path();
+        let file = fs::File::open(&path).unwrap();
+        file.try_lock().unwrap();
+        assert!(!clear(&config, ROOT, APPROVAL));
+        drop(file);
+        assert!(clear(&config, ROOT, APPROVAL));
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, original.strip_suffix(b"\n").unwrap()).unwrap();
+        assert!(!clear(&config, ROOT, APPROVAL));
+        fs::write(&path, b"{broken}\n").unwrap();
+        assert!(!clear(&config, ROOT, APPROVAL));
+        let mut changed = original;
+        row.command.task_run_id = "other".into();
+        row.status = CommandStatus::Rejected;
+        serde_json::to_writer(&mut changed, &row).unwrap();
+        changed.push(b'\n');
+        fs::write(&path, &changed).unwrap();
+        assert!(!clear(&config, ROOT, APPROVAL));
+        assert_eq!(fs::read(&path).unwrap(), changed);
+    }
+}

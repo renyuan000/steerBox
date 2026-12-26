@@ -5,7 +5,10 @@ use crate::{domain::EventEnvelope, state_store::StateStore};
 mod preflight;
 mod recording;
 mod reservation;
-pub use preflight::{disclosure_approval, preflight_repair, start_repair_dispatch, RepairFeeOnce};
+pub use preflight::{
+    disclosure_approval, preflight_repair, request_repair_proposal, start_repair_dispatch,
+    RepairFeeOnce, RepairProposalRequest,
+};
 pub use recording::{begin_reproduction, record_failure};
 pub(super) use reservation::inspect_reservation;
 pub use reservation::{plan_repair, reserve_repair};
@@ -507,6 +510,39 @@ mod tests {
             preview["review_sha256"]
         );
         assert!(run.reported_token_budget().unwrap().records().is_empty());
+        let make = |kind, sequence| {
+            run.repair_call_event(&build.project_id, kind, sequence)
+                .unwrap()
+        };
+        let start = make("model_call_started", 8);
+        let replay = |tail: &[EventEnvelope]| StateStore::replay(rows.iter().chain(tail));
+        replay(std::slice::from_ref(&start)).unwrap();
+        let mut wrong_charge = rows.clone();
+        wrong_charge[6].correlation_id.push('x');
+        assert!(StateStore::replay(wrong_charge.iter().chain([&start])).is_err());
+        assert!(replay(&[start.clone(), make("model_call_started", 9)]).is_err());
+        for terminal in ["model_call_failed", "model_call_completed"] {
+            let end = make(terminal, 9);
+            assert!(replay(std::slice::from_ref(&end)).is_err());
+            replay(&[start.clone(), end.clone()]).unwrap();
+            assert!(replay(&[start.clone(), end.clone(), make(terminal, 10)]).is_err());
+            let mutations: &[fn(&mut EventEnvelope)] = &[
+                |e| e.sequence_no = Some(8),
+                |e| e.attempt_id = None,
+                |e| e.correlation_id.push('x'),
+                |e| e.payload["input_hash"] = json!(digest(b"different body")),
+                |e| e.payload["dispatch_sequence"] = json!(6),
+                |e| e.payload["provider_id"] = json!("other"),
+                |e| e.payload["extra"] = Value::Null,
+                |e| e.payload["schema"] = Value::Null,
+                |e| e.occurred_at = "2000-01-01T00:00:00Z".into(),
+            ];
+            for change in mutations {
+                let mut bad = end.clone();
+                change(&mut bad);
+                assert!(replay(&[start.clone(), bad]).is_err());
+            }
+        }
         let changes: &[fn(&mut EventEnvelope)] = &[
             |e| e.sequence_no = None,
             |e| e.event_id.push('x'),
@@ -652,6 +688,7 @@ mod tests {
         )
         .unwrap();
         let preview = check_request_preview(&verified, diagnostic);
+        preflight::invocation::check_invocation(build, &reopened, &verified, diagnostic);
         let pending = check_pending_dispatch(build, &reopened, preview);
         assert!(read(&pending, "second", diagnostic).is_none());
         assert_eq!(fs::read(log.path()).unwrap(), original);

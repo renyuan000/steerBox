@@ -1,5 +1,26 @@
 # Phase 1 Validation Plan
 
+## P13 单次调用与私有提案
+
+2026-12-26，Linux 合成历史与临时账本覆盖第二次 Attempt 的单次调用。
+在原有父任务重开用例内使用内存中转，核对实际发送体摘要、扣账与消费先于发送、
+许可沿用原截止时间、重开拒绝、工作区原文不变及私有提案与成功账本的摘要一致。
+超时、模型错配、越界路径、用量缺失和超额均不交付提案。
+扣账后暂停或过期时零发送；三种固定审计事件 ID 被占用时零扣账、零消费。
+合成价目下正常响应估算 270 纳美元，用量缺失保留 1600，超额样例计 2150。
+Chat 覆盖这条组合路径，Responses 和 Messages 在适配器层核对请求、结束原因和用量。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test approval_contract --test approval_store_paths --test empty_sum_reproduce_cli --test recovery_report_cli --test task_run_state --test model_coverage_cli --test model_call_store --test model_call_controller_audit --test source_patch_apply_cli -- --quiet --test-threads=1
+cargo test --locked --offline -j 2 --lib --test audit_store --test model_coverage_cli --test recovery_report_cli --test task_run_state -- --quiet --test-threads=1
+```
+
+首轮 821 项通过、6 项默认忽略。补齐专用历史末尾换行检查后，第二轮
+400 + 14 + 35 + 53 + 35 项通过。覆盖事件与账本缺尾换行、同时改写两条事件为普通
+Loop、路由和时间错配、成功与失败两本账的核对。普通旧日志保留原规则。
+格式与严格 Clippy 通过。未执行隔离编译原版的忽略用例，未调用外部模型。
+此轮没有验证真实费用、持久结算、源码发布及同任务修后复验。
+
 ## P13 本地启动与披露消费
 
 2026-12-26，使用合成历史、真实临时事件和审批文件验证内部启动步骤。

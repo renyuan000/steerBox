@@ -188,6 +188,19 @@ impl<T: AnthropicTransport> AnthropicAdapter<T> {
         Ok(response)
     }
 
+    /// Preserve reported components without the public completion's convenience sum.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn complete_with_reported_usage(
+        &self,
+        request: ProviderRequest,
+    ) -> Result<ProviderResponse, (AnthropicAdapterError, Option<Box<ProviderUsage>>)> {
+        let body = self.send_message(request).map_err(|error| (error, None))?;
+        Self::parse_message(&body).map_err(|error| {
+            let usage = parse_failure_usage(&error, &body);
+            (error, usage.map(Box::new))
+        })
+    }
+
     fn send_message(&self, request: ProviderRequest) -> Result<String, AnthropicAdapterError> {
         let auth_ref = request.auth_ref.clone().or_else(|| self.auth_ref.clone());
         let body = self.prepare_request(&request)?;
@@ -589,6 +602,14 @@ struct DecisionEnvelopeWithAction {
     action: Option<ModelActionEnvelope>,
 }
 
+fn parse_failure_usage(error: &AnthropicAdapterError, body: &str) -> Option<ProviderUsage> {
+    if matches!(error, AnthropicAdapterError::ResponseParse) {
+        crate::provider_adapter::failed_response_usage::<AnthropicUsage>(body)
+    } else {
+        None
+    }
+}
+
 fn resolved_failure(
     error: AnthropicAdapterError,
     input_hash: &str,
@@ -600,10 +621,7 @@ fn resolved_failure(
     let cause = ModelAdapterError::Provider {
         class: error.class(),
     };
-    if let Some(usage) = body
-        .filter(|_| error == AnthropicAdapterError::ResponseParse)
-        .and_then(crate::provider_adapter::failed_response_usage::<AnthropicUsage>)
-    {
+    if let Some(usage) = body.and_then(|body| parse_failure_usage(&error, body)) {
         return ResolvedCallFailure::after_parse_error(input_hash, usage);
     }
     ResolvedCallFailure::new(cause)
