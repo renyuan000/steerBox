@@ -17,7 +17,14 @@ CLI 检查了参数、仅有构建审批时的拒绝和目录快照。缺少真�
 2026-12-26，`--lib` 381 项通过，`empty_sum_reproduce_cli`、`model_call_store`、
 `task_run_state` 分别通过 17、32、35 项，3 项隔离验收默认忽略。覆盖严格报价文件读取、
 重复键、越界、链接、参数错配、缺父失败拒绝、预览不写入、确认摘要漂移拒绝和追加失败。
-尚未执行 `execution::original_failure_supports_reviewed_cli_reservation_once`。
+2026-12-26 在 `ed268ab` 上按独立单次授权执行新版 CLI 联合离线验收，
+1 项通过、21 项过滤，耗时 36.52 秒。临时项目固定原版编译、检查器和五项探针之后，
+使用合成中转配置验证报价、拒绝错配摘要、唯一预留和重开预检。
+未重跑旧父任务，未发送请求、发布源码或验证后续披露消费。下列命令仅记录已用授权。
+
+```sh
+cargo test --locked --offline -j 2 --test empty_sum_reproduce_cli execution::original_failure_supports_reviewed_cli_reservation_once -- --exact --ignored --test-threads=1
+```
 
 同轮 `empty_sum_model_source_cli` 初次运行 19 项通过、1 项忽略、1 项失败。
 `candidate::compilable_noncalibrated_candidate_can_fail_independent_functional_tests`
