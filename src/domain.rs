@@ -5,6 +5,7 @@ use thiserror::Error;
 
 pub mod project;
 pub mod repair_claim;
+pub mod repair_terminal;
 pub mod side_effect;
 
 fn now() -> String {
