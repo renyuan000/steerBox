@@ -892,24 +892,62 @@ fn model_fixed_and_comment_run_isolated_build_and_test_once() {
             .verification_command("test-empty-sum", VERIFY, test_hash)
             .output()
             .unwrap_or_else(|_| panic!("test launch failed: {}", test_diagnostics(&test_dir)));
+        let diagnostics = || {
+            use std::os::unix::process::ExitStatusExt;
+
+            let stderr_class = match output.stderr.as_slice() {
+                b"" => "empty",
+                b"steerbox: fixed functional verification failed\n" => "functional_failed",
+                b"steerbox: fixed test unavailable; inspect approval and test records before retry\n" => {
+                    "verification_unavailable"
+                }
+                _ => "unknown",
+            };
+            let dir_class = match fs::symlink_metadata(&test_dir) {
+                Ok(meta) if meta.is_dir() => "directory",
+                Ok(_) => "other_type",
+                Err(error) if error.kind() == ErrorKind::NotFound => "missing",
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => "permission_denied",
+                Err(_) => "metadata_error",
+            };
+            let id = format!("verify-{VERIFY}:test:approval");
+            let (approval_status, approval_scope) =
+                match ApprovalStore::inspect(fixture.config.approvals_path()) {
+                    Ok(records) => match records.iter().find(|row| row.request.request_id == id) {
+                        Some(row) => (json!(row.status), json!(row.scope)),
+                        None => (json!("missing"), Value::Null),
+                    },
+                    Err(_) => (json!("unavailable"), Value::Null),
+                };
+            let mut details = test_diagnostics(&test_dir);
+            details["directory_class"] = json!(dir_class);
+            details["exit_code"] = json!(output.status.code());
+            details["signal"] = json!(output.status.signal());
+            details["stderr_class"] = json!(stderr_class);
+            details["stdout_bytes"] = json!(output.stdout.len());
+            details["stderr_bytes"] = json!(output.stderr.len());
+            details["test_approval"] = approval_status;
+            details["test_scope"] = approval_scope;
+            details
+        };
         assert_eq!(
             output.status.code(),
             Some(if verdict == "passed" { 0 } else { 1 }),
             "{}",
-            test_diagnostics(&test_dir)
+            diagnostics()
         );
         if verdict == "passed" {
-            assert!(output.stderr.is_empty(), "{}", test_diagnostics(&test_dir));
+            assert!(output.stderr.is_empty(), "{}", diagnostics());
         } else {
             assert!(
                 String::from_utf8_lossy(&output.stderr).lines().next()
                     == Some("steerbox: fixed functional verification failed"),
                 "{}",
-                test_diagnostics(&test_dir)
+                diagnostics()
             );
         }
         let tested: Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|_| panic!("invalid test result: {}", test_diagnostics(&test_dir)));
+            .unwrap_or_else(|_| panic!("invalid test result: {}", diagnostics()));
         assert_eq!(tested, read_receipt(&test_dir, "tested.json"));
         assert_receipt_stages(&test_dir, &tested);
         assert_eq!(tested["schema"], "empty-sum-v1:test-run:1");
