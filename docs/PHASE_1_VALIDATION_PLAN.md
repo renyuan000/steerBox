@@ -1,5 +1,20 @@
 # Phase 1 Validation Plan
 
+## P13 已结算提案只读核对
+
+2026-12-26，合成成功调用重开后，将当前私有文件与审批、账本和原始文件重新比对。
+验证当前候选摘要、无发布授权、事件字节内容及模型次数不变。分别改审核摘要、提案字节或
+缓存读计数均拒绝。另测私有目录、暂存与最终文件并存、审查期间替换、CLI 参数错误
+以及缺少已结算证据时无写入。完整原版复现到正向 CLI 核对尚待单独联合验收。
+对账式 `usage` 和 `coverage` 共用专用历史封口检查，旧普通历史保持兼容。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test empty_sum_reproduce_cli --test recovery_report_cli --test model_coverage_cli --test task_usage_cli --test source_proposal_cli --test source_patch_apply_cli -- --quiet --test-threads=1
+```
+
+404 + 21 + 59 + 35 + 44 + 5 + 78 项通过，4 项默认忽略。格式及严格 Clippy 通过。
+无外网、无真实模型、无新原版隔离执行。
+
 ## P13 本地结算重建
 
 2026-12-26，合成历史新增第 10 条结算事件。原断言仅允许 9 条，接入结算后曾失败；

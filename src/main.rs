@@ -1039,6 +1039,36 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{result}");
         }
         #[cfg(target_os = "linux")]
+        (Some("dev"), Some("inspect-empty-sum-repair")) => {
+            use std::path::Path;
+            const INVALID: &str = "invalid fixed repair inspection arguments";
+            let values: Vec<_> = args.collect();
+            let [config, task, workspace, verification, build, review, directory] =
+                values.as_slice()
+            else {
+                return Err(INVALID.into());
+            };
+            if values
+                .iter()
+                .any(|v| v.is_empty() || v.trim() != v || v.starts_with('-'))
+                || !Path::new(workspace).is_absolute()
+                || !Path::new(directory).is_absolute()
+            {
+                return Err(INVALID.into());
+            }
+            let result = steerbox::loop_controller::empty_sum::inspect_repair_proposal(
+                config.as_ref(),
+                task,
+                workspace.as_ref(),
+                verification,
+                build,
+                review,
+                directory.as_ref(),
+            )
+            .ok_or("fixed repair proposal evidence unavailable")?;
+            println!("{result}");
+        }
+        #[cfg(target_os = "linux")]
         (Some("dev"), Some("inspect-empty-sum-pair")) => {
             const INVALID: &str = "fixed repair pair evidence unavailable";
             let [config, publication, workspace, baseline_key, candidate_key, candidate_digest] =
@@ -2019,6 +2049,7 @@ fn print_usage() {
         eprintln!("  steerbox dev quote-empty-sum-repair <config.json> <task> <absolute-workspace> <verification-key> <build-intent-sha256> <quote.json> (absolute quote path, read-only plan)");
         eprintln!("  steerbox dev reserve-empty-sum-repair <config.json> <task> <absolute-workspace> <verification-key> <build-intent-sha256> <quote.json> <review-sha256> (absolute quote path, reserve once without sending)");
         eprintln!("  steerbox dev preflight-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> <claim-intent-sha256> (offline preview)");
+        eprintln!("  steerbox dev inspect-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> <review-sha256> <absolute-private-directory> (read-only)");
         eprintln!("  steerbox dev request-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256>");
         eprintln!("  steerbox dev decide-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256> <approve-once|reject>");
         eprintln!("  steerbox dev preflight-empty-sum-test {empty_sum_args} <verification-key> <build_intent_sha256>");

@@ -25,9 +25,9 @@ use std::{collections::BTreeMap, path::Path};
 #[cfg(target_os = "linux")]
 pub use testing::{
     baseline_inspect, baseline_test_stage, begin_reproduction, disclosure_approval, inspect,
-    inspect_pair, plan_repair, preflight_repair, record_failure, reproduce_inspect,
-    reproduce_test_stage, request_repair_proposal, reserve_repair, start_repair_dispatch,
-    test_stage, RepairFeeOnce, RepairProposalRequest, TestAction,
+    inspect_pair, inspect_repair_proposal, plan_repair, preflight_repair, record_failure,
+    reproduce_inspect, reproduce_test_stage, request_repair_proposal, reserve_repair,
+    start_repair_dispatch, test_stage, RepairFeeOnce, RepairProposalRequest, TestAction,
 };
 
 const ORIGINAL_BYTES: &[u8] = include_bytes!("../../docs/fixtures/empty-sum-v1/src/totals.rs");

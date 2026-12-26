@@ -402,9 +402,54 @@ pub(in super::super::super) fn check_invocation(
         }
         match case {
             "ok" => {
-                let artifact = digest(&fs::read(file).unwrap());
+                let bytes = fs::read(&file).unwrap();
+                let artifact = digest(&bytes);
                 assert_eq!(result["proposal_sha256"], artifact);
                 assert_eq!(receipts[0].output_artifact_ref, artifact);
+                let inspect = |expected: &str| {
+                    source_patch::with_original_inputs(
+                        &config,
+                        workspace.path(),
+                        &workspace_ref,
+                        TARGET,
+                        false,
+                        || Some(()),
+                        |ledger, ()| {
+                            super::super::review::compare(
+                                build,
+                                &ledger,
+                                &config,
+                                &report,
+                                expected,
+                                workspace.path(),
+                                directory.path(),
+                            )
+                        },
+                    )
+                };
+                let evidence = inspect(hash).unwrap();
+                assert_eq!(evidence["proposal_sha256"], artifact);
+                assert_eq!(evidence["publication_authorized"], false);
+                assert_eq!(evidence["before_sha256"], ORIGINAL);
+                assert_ne!(evidence["after_sha256"], ORIGINAL);
+                assert_eq!(evidence["settlement_sequence"], 10);
+                assert!(!evidence.to_string().contains("values"));
+                assert!(inspect(&digest(b"other")).is_none());
+                assert_eq!(fs::read(&file).unwrap(), bytes);
+                assert_eq!(
+                    EventLog::read_existing(config.events_path()).unwrap(),
+                    events
+                );
+                fs::write(&file, b"{}").unwrap();
+                assert!(inspect(hash).is_none());
+                fs::write(&file, bytes).unwrap();
+                let mut changed = receipts[0].clone();
+                changed.cache_read_tokens = Some(1);
+                let mut journal = serde_json::to_vec(&changed).unwrap();
+                journal.push(b'\n');
+                fs::write(config.model_calls_path(), journal).unwrap();
+                assert!(inspect(hash).is_none());
+                assert_eq!(relay.calls.load(Ordering::SeqCst), 1);
                 assert_eq!(result["local_charge_nusd"], 270);
             }
             "unknown" | "timeout" => assert_eq!(result["local_charge_nusd"], 1600),

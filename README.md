@@ -358,6 +358,19 @@ Linux 可信宿主库入口 `empty_sum::start_repair_dispatch` 还要求单独�
 缺少可靠用量时保留至少整笔预留，`usage_uncertain` 为真。超额时保留完整估算，
 `overrun` 为真。即使已有本地结算，也须人工复核，不能据此重发或发布源码。
 
+### 只读核对已结算的修复提案
+
+在原版工作区保持不变时，使用预检时的 `args`、审核摘要和私有目录绝对路径。
+
+```bash
+steerbox dev inspect-empty-sum-repair "${args[@]}" "$review_sha256" "$proposal_dir"
+```
+
+`status=matched` 表示当前私有文件与已结算调用的响应摘要相符，并且能在原版上计算出
+单文件候选。核对 `before_sha256`、`after_sha256` 和 `proposal_sha256`。
+命令只输出摘要、事件序号和本地估算，不返回源码，不调用模型。未结算、超额、
+审批或账本不符、目录中仅有暂存文件时拒绝。匹配不证明当初的落盘过程，也不授权发布或测试。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

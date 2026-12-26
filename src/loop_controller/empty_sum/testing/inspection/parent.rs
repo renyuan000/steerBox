@@ -6,8 +6,8 @@ mod preflight;
 mod recording;
 mod reservation;
 pub use preflight::{
-    disclosure_approval, preflight_repair, request_repair_proposal, start_repair_dispatch,
-    RepairFeeOnce, RepairProposalRequest,
+    disclosure_approval, inspect_repair_proposal, preflight_repair, request_repair_proposal,
+    start_repair_dispatch, RepairFeeOnce, RepairProposalRequest,
 };
 pub use recording::{begin_reproduction, record_failure};
 pub(super) use reservation::inspect_reservation;

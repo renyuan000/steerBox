@@ -326,6 +326,20 @@ second settlement or ordinary settlement on the repair. A settled local
 estimate cannot authorize publication, retry or resumption. The actual
 invoice remains unknown, including when reported usage is complete.
 
+### Read-only inspection of a settled proposal v1
+
+Linux `dev inspect-empty-sum-repair` takes the same original, verification
+and build selectors, the reviewed digest and the absolute private directory.
+Revalidate the original receipts, reservation prefix, exact request, consumed
+disclosure and its original deadline. Require the dedicated charge, start,
+successful response and settlement in that order. Refuse competing evidence,
+uncertain usage or an overrun. Check the unique, sealed model journal outcome
+and the final-only private file against the same response digest. Review the
+single replacement against the original source in memory and recheck the
+file and directory identities. Return metadata only. This compares current
+bytes, without certifying how they arrived. Recheck provenance independently
+at any later publication boundary. Never reuse inspection as permission.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

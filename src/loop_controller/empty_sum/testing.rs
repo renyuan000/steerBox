@@ -19,9 +19,10 @@ use std::path::{Path, PathBuf};
 mod inspection;
 mod lineage;
 pub use inspection::{
-    baseline_inspect, begin_reproduction, disclosure_approval, inspect, inspect_pair, plan_repair,
-    preflight_repair, record_failure, reproduce_inspect, request_repair_proposal, reserve_repair,
-    start_repair_dispatch, RepairFeeOnce, RepairProposalRequest,
+    baseline_inspect, begin_reproduction, disclosure_approval, inspect, inspect_pair,
+    inspect_repair_proposal, plan_repair, preflight_repair, record_failure, reproduce_inspect,
+    request_repair_proposal, reserve_repair, start_repair_dispatch, RepairFeeOnce,
+    RepairProposalRequest,
 };
 
 pub enum TestAction {

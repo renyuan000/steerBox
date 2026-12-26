@@ -208,7 +208,7 @@ pub(super) fn prepare(
     (rebuilt.task_run(&root)?.repair_claim() == Some(&claim)).then_some((event, claim))
 }
 
-fn conflicts(e: &EventEnvelope, child: &str, repair_loop: &str, call: &str) -> bool {
+pub(super) fn conflicts(e: &EventEnvelope, child: &str, repair_loop: &str, call: &str) -> bool {
     e.attempt_id.as_deref() == Some(child)
         || e.loop_run_id.as_deref() == Some(repair_loop)
         || (e.aggregate_type == "loop_run" && e.aggregate_id == repair_loop)

@@ -4,6 +4,8 @@ use crate::domain::EventEnvelope;
 use std::path::Path;
 
 mod inspect;
+#[cfg(target_os = "linux")]
+pub(crate) use inspect::review_final_proposal;
 pub use inspect::{inspect_proposal, ProposalInspection};
 
 /// Compare the bytes with one run's staging receipt. A match is not delivery.
@@ -370,22 +372,48 @@ mod unix {
     }
 
     impl ProposalDestination {
+        fn pin_directories(
+            directory: &Path,
+            workspace: &Path,
+            data_root: &Path,
+        ) -> Result<Self, RecoveryInputError> {
+            Ok(Self {
+                authorization_ref: None,
+                output: Directory::pin(directory)?,
+                excluded: [Directory::pin(workspace)?, Directory::pin(data_root)?],
+                staged: Default::default(),
+            })
+        }
+
         pub fn prepare(
             directory: &Path,
             workspace: &Path,
             data_root: &Path,
         ) -> Result<Self, RecoveryInputError> {
-            let destination = Self {
-                authorization_ref: None,
-                output: Directory::pin(directory)?,
-                excluded: [Directory::pin(workspace)?, Directory::pin(data_root)?],
-                staged: Default::default(),
-            };
+            let destination = Self::pin_directories(directory, workspace, data_root)?;
             destination.revalidate()?;
             Ok(destination)
         }
 
-        fn check_directories(&self) -> Result<(), RecoveryInputError> {
+        #[cfg(target_os = "linux")]
+        pub(super) fn pin_for_review(
+            directory: &Path,
+            workspace: &Path,
+            data_root: &Path,
+        ) -> Result<Self, RecoveryInputError> {
+            if workspace.starts_with(data_root) || data_root.starts_with(workspace) {
+                return Err(UnsafeOrUnavailable);
+            }
+            let pinned = Self::pin_directories(directory, workspace, data_root)?;
+            let [work, data] = &pinned.excluded;
+            if identity(&work.check()?) == identity(&data.check()?) {
+                return Err(UnsafeOrUnavailable);
+            }
+            pinned.check_directories()?;
+            Ok(pinned)
+        }
+
+        pub(super) fn check_directories(&self) -> Result<(), RecoveryInputError> {
             let path = &self.output.path;
             let meta = self.output.check()?;
             if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o700 {

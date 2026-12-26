@@ -112,7 +112,51 @@ mod unix {
             }
             Ok(())
         }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn unchanged(&mut self, directory: &Path, bytes: &[u8]) -> Option<()> {
+            use std::io::Seek;
+
+            // Compare bytes on the same descriptor even on coarse timestamp filesystems.
+            self.file.rewind().ok()?;
+            if self.read().ok()? != bytes {
+                return None;
+            }
+            self.recheck(directory, bytes.len()).ok()
+        }
     }
+}
+
+/// Review the exact final decision. A successful review grants no publication authority.
+#[cfg(target_os = "linux")]
+pub(crate) fn review_final_proposal<T>(
+    directory: &Path,
+    workspace: &Path,
+    data_root: &Path,
+    expected_sha256: &str,
+    review: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
+    use super::ProposalDestination;
+    use crate::recovery_input::decode_strict;
+    use sha2::{Digest, Sha256};
+
+    let roots = ProposalDestination::pin_for_review(directory, workspace, data_root).ok()?;
+    let mut snapshot = unix::Snapshot::open(directory).ok()?;
+    if snapshot.state != "final_only" {
+        return None;
+    }
+    let bytes = snapshot.read().ok()?;
+    if format!("sha256:{:x}", Sha256::digest(&bytes)) != expected_sha256
+        || !decode_strict::<serde_json::Value>(&bytes).ok()?.is_object()
+    {
+        return None;
+    }
+    snapshot.recheck(directory, bytes.len()).ok()?;
+    roots.check_directories().ok()?;
+    let result = review(&bytes);
+    snapshot.unchanged(directory, &bytes)?;
+    roots.check_directories().ok()?;
+    result
 }
 
 /// Inspect the original decision without creating, publishing or removing either name.
@@ -163,6 +207,134 @@ mod tests {
     fn write(path: &Path, bytes: &[u8]) {
         fs::write(path, bytes).unwrap();
         fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    mod final_review {
+        use super::*;
+        use crate::recovery_input::proposal::review_final_proposal;
+        use sha2::{Digest, Sha256};
+
+        fn roots() -> (TempDir, PathBuf, PathBuf, PathBuf) {
+            let (temp, dir) = setup();
+            let work = dir.with_extension("work");
+            let data = dir.with_extension("data");
+            fs::create_dir(&work).unwrap();
+            fs::create_dir(&data).unwrap();
+            (temp, dir, work, data)
+        }
+
+        fn hash(raw: &[u8]) -> String {
+            format!("sha256:{:x}", Sha256::digest(raw))
+        }
+
+        fn reject(dir: &Path, work: &Path, data: &Path, raw: &[u8]) {
+            let result = review_final_proposal(dir, work, data, &hash(raw), |_| -> Option<()> {
+                panic!("unexpected proposal review")
+            });
+            assert!(result.is_none());
+        }
+
+        #[test]
+        fn only_reviews_the_final_original_bytes_without_writing() {
+            let (_temp, dir, work, data) = roots();
+            let pending = dir.join(PENDING);
+            let target = dir.join(FINAL);
+            reject(&dir, &work, &data, RAW);
+            write(&pending, RAW);
+            reject(&dir, &work, &data, RAW);
+            fs::hard_link(&pending, &target).unwrap();
+            reject(&dir, &work, &data, RAW);
+            fs::remove_file(&pending).unwrap();
+            let before = Snapshot::open(&dir).unwrap();
+            reject(&dir, &work, &data, br#"{"x":1}"#);
+            let digest = hash(RAW);
+            let reviewed = review_final_proposal(&dir, &work, &data, &digest, |bytes| {
+                assert_eq!(bytes, RAW);
+                Some(bytes.len())
+            });
+            assert_eq!(reviewed, Some(RAW.len()));
+            assert_eq!(
+                review_final_proposal(&dir, &work, &data, &digest, |_| None::<()>),
+                None
+            );
+            before.recheck(&dir, RAW.len()).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), RAW);
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(data).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn rejects_invalid_objects_and_nonprivate_or_overlapping_paths_before_review() {
+            let (_temp, dir, work, data) = roots();
+            let target = dir.join(FINAL);
+            for invalid in ["[]", "null", "{} {}", r#"{"a":{"k":1,"k":2}}"#] {
+                write(&target, invalid.as_bytes());
+                reject(&dir, &work, &data, invalid.as_bytes());
+            }
+            write(&target, RAW);
+            let alias = dir.with_extension("alias");
+            symlink(&dir, &alias).unwrap();
+            reject(&alias, &work, &data, RAW);
+            reject(&dir, &dir, &data, RAW);
+            reject(&dir, &work, &dir, RAW);
+            reject(&dir, &work, &work, RAW);
+            let child = dir.join("child");
+            fs::create_dir(&child).unwrap();
+            reject(&dir, &child, &data, RAW);
+            reject(&dir, &work, &child, RAW);
+            let nested = work.join("inside");
+            fs::create_dir(&nested).unwrap();
+            fs::set_permissions(&nested, Permissions::from_mode(0o700)).unwrap();
+            write(&nested.join(FINAL), RAW);
+            reject(&nested, &work, &data, RAW);
+            reject(&nested, &data, &work, RAW);
+            reject(&dir, &work, &nested, RAW);
+            reject(&dir, &nested, &work, RAW);
+            fs::set_permissions(&target, Permissions::from_mode(0o640)).unwrap();
+            reject(&dir, &work, &data, RAW);
+            fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&dir, Permissions::from_mode(0o750)).unwrap();
+            reject(&dir, &work, &data, RAW);
+        }
+
+        #[test]
+        fn discards_review_after_content_name_or_directory_drift() {
+            for change in ["rewrite", "replace", "pending", "output", "work", "data"] {
+                let (_temp, dir, work, data) = roots();
+                let target = dir.join(FINAL);
+                write(&target, RAW);
+                let mut called = false;
+                let result = review_final_proposal(&dir, &work, &data, &hash(RAW), |_| {
+                    called = true;
+                    match change {
+                        "rewrite" => write(&target, b" { \"x\": 2 }\n"),
+                        "replace" => {
+                            let other = dir.with_extension("other");
+                            write(&other, RAW);
+                            fs::rename(other, &target).unwrap();
+                        }
+                        "pending" => fs::hard_link(&target, dir.join(PENDING)).unwrap(),
+                        _ => {
+                            let path = match change {
+                                "work" => &work,
+                                "data" => &data,
+                                _ => &dir,
+                            };
+                            fs::rename(path, dir.with_extension("old")).unwrap();
+                            fs::create_dir(path).unwrap();
+                            fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+                            if change == "output" {
+                                write(&target, RAW);
+                            }
+                        }
+                    }
+                    Some(())
+                });
+                assert!(called && result.is_none(), "{change}");
+            }
+        }
     }
 
     #[test]

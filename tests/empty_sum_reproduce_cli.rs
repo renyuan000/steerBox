@@ -415,6 +415,7 @@ mod reproduction_history {
     const RECORD: &str = "record-empty-sum-failure";
     const QUOTE: &str = "quote-empty-sum-repair";
     const RESERVE: &str = "reserve-empty-sum-repair";
+    const INSPECT_REPAIR: &str = "inspect-empty-sum-repair";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -571,6 +572,79 @@ mod reproduction_history {
         ] {
             repair_preflight_refused(&f, args);
         }
+    }
+
+    #[test]
+    fn repair_inspection_rejects_invalid_arguments_without_echoing_or_writing() {
+        let f = Fixture::new();
+        let private = tempfile::tempdir().unwrap();
+        let config = f.config.config_path();
+        let args = [
+            config.to_str().unwrap(),
+            TASK,
+            f.work.path().to_str().unwrap(),
+            VERIFY,
+            ORIGINAL,
+            ORIGINAL,
+            private.path().to_str().unwrap(),
+        ];
+        let invalid = |values: &[&str]| {
+            repair_plan_refused(
+                &f,
+                INSPECT_REPAIR,
+                values,
+                "invalid fixed repair inspection arguments",
+            );
+            assert!(snapshot(private.path()).is_empty());
+        };
+        invalid(&args[..6]);
+        let mut extra = args.to_vec();
+        extra.push("private-extra");
+        invalid(&extra);
+        for index in 0..args.len() {
+            for value in ["", " \t ", "--private-flag", "-x"] {
+                let mut bad = args;
+                bad[index] = value;
+                invalid(&bad);
+            }
+        }
+        for index in [2, 6] {
+            let mut bad = args;
+            bad[index] = "private-relative-directory";
+            invalid(&bad);
+        }
+    }
+
+    #[test]
+    fn repair_inspection_requires_settled_evidence_and_preserves_private_files() {
+        let mut f = Fixture::new();
+        set_limit(&mut f, LIMIT);
+        let build = f.preflight();
+        assert!(begin(&f, &build).output().unwrap().status.success());
+        let private = tempfile::tempdir().unwrap();
+        fs::write(
+            private.path().join("proposal.json"),
+            br#"{"decision":"private-proposal-marker"}"#,
+        )
+        .unwrap();
+        let before = snapshot(private.path());
+        let config = f.config.config_path();
+        let review = format!("sha256:{:x}", Sha256::digest(b"absent review"));
+        repair_plan_refused(
+            &f,
+            INSPECT_REPAIR,
+            &[
+                config.to_str().unwrap(),
+                TASK,
+                f.work.path().to_str().unwrap(),
+                VERIFY,
+                &build,
+                &review,
+                private.path().to_str().unwrap(),
+            ],
+            "fixed repair proposal evidence unavailable",
+        );
+        assert_eq!(snapshot(private.path()), before);
     }
 
     #[test]
