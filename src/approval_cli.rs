@@ -76,15 +76,12 @@ fn pending(config: &RuntimeConfig, id: &str) -> Result<ApprovalRecord, Box<dyn E
 
 pub fn run(args: impl Iterator<Item = String>, offline: bool) -> Result<String, Box<dyn Error>> {
     run_with(args, offline, |prepared, events, calls| {
-        prepared.run_with_resolver(
-            CliCredentialResolver::Environment,
-            events,
-            calls,
-            crate::provider_cli::ProviderProgress::new(
-                StreamReporter::new(std::io::stdout()),
-                std::io::stderr(),
-            ),
-        )
+        let progress = crate::provider_cli::ProviderProgress::observation(
+            StreamReporter::new(std::io::stdout()),
+            std::io::stderr(),
+            &events,
+        );
+        prepared.run_with_resolver(CliCredentialResolver::Environment, events, calls, progress)
     })
 }
 
@@ -401,6 +398,204 @@ mod tests {
         held_lock.unlock().unwrap();
         drop(held_lock);
         assert_eq!(pending(&config, "local-request").unwrap(), record);
+    }
+
+    #[test]
+    fn review_projects_running_task_during_synthetic_call() {
+        use steerbox::domain::{LoopStatus, TaskRunStatus};
+
+        struct ObserveDuringCall<'a> {
+            state_path: std::path::PathBuf,
+            relay: Relay<'a>,
+        }
+
+        impl ProviderTransport for ObserveDuringCall<'_> {
+            fn send(
+                &self,
+                endpoint: &str,
+                token: Option<&str>,
+                body: &str,
+                timeout: Duration,
+                streaming: bool,
+            ) -> Result<TransportResponse, TransportError> {
+                let state = StateStore::load(&self.state_path).unwrap();
+                assert_eq!(
+                    state.loop_run("approval-review:running").unwrap().status,
+                    LoopStatus::Running
+                );
+                assert_eq!(
+                    state
+                        .task_run("approval-review-task:running")
+                        .unwrap()
+                        .status,
+                    TaskRunStatus::Running
+                );
+                self.relay.send(endpoint, token, body, timeout, streaming)
+            }
+        }
+
+        let (_root, config, _) = fixture();
+        approval_model::select(&config, Some("review-c")).unwrap();
+        let sent = Cell::new(0);
+        let args = [
+            config.config_path().display().to_string(),
+            "local-request".into(),
+            "running".into(),
+            "--credential-source".into(),
+            "env".into(),
+        ];
+        let output = run_with(args.into_iter(), false, |prepared, events, calls| {
+            let progress = crate::provider_cli::ProviderProgress::observation(
+                StreamReporter::new(Vec::new()),
+                Vec::new(),
+                &events,
+            );
+            prepared.run_with_transport(
+                ObserveDuringCall {
+                    state_path: config.state_path(),
+                    relay: Relay {
+                        suffix: "c",
+                        calls: &sent,
+                    },
+                },
+                events,
+                calls,
+                progress,
+            )
+        })
+        .unwrap();
+        assert!(output.contains("risk=LOW_RISK authorization=unchanged"));
+        assert_eq!(sent.get(), 1);
+        let events = EventLog::read_existing(config.events_path()).unwrap();
+        let state = StateStore::load(config.state_path()).unwrap();
+        assert_eq!(state, StateStore::rebuild(&events).unwrap());
+        assert_eq!(
+            pending(&config, "local-request").unwrap().status,
+            ApprovalStatus::Pending
+        );
+    }
+
+    #[test]
+    fn review_repairs_temporarily_unavailable_start_projection() {
+        struct RestoreStatePath<'a> {
+            path: std::path::PathBuf,
+            relay: Relay<'a>,
+        }
+
+        impl ProviderTransport for RestoreStatePath<'_> {
+            fn send(
+                &self,
+                endpoint: &str,
+                token: Option<&str>,
+                body: &str,
+                timeout: Duration,
+                streaming: bool,
+            ) -> Result<TransportResponse, TransportError> {
+                assert!(self.path.is_dir());
+                std::fs::rename(&self.path, self.path.with_extension("blocked")).unwrap();
+                self.relay.send(endpoint, token, body, timeout, streaming)
+            }
+        }
+
+        let (_root, config, record) = fixture();
+        approval_model::select(&config, Some("review-c")).unwrap();
+        std::fs::create_dir(config.state_path()).unwrap();
+        let calls = Cell::new(0);
+        let args = [
+            config.config_path().display().to_string(),
+            "local-request".into(),
+            "restore-projection".into(),
+            "--credential-source".into(),
+            "env".into(),
+        ];
+        let result = run_with(args.into_iter(), false, |prepared, events, store| {
+            let progress = crate::provider_cli::ProviderProgress::observation(
+                StreamReporter::new(Vec::new()),
+                Vec::new(),
+                &events,
+            );
+            prepared.run_with_transport(
+                RestoreStatePath {
+                    path: config.state_path(),
+                    relay: Relay {
+                        suffix: "c",
+                        calls: &calls,
+                    },
+                },
+                events,
+                store,
+                progress,
+            )
+        })
+        .unwrap();
+        assert!(result.contains("risk=LOW_RISK authorization=unchanged"));
+        assert_eq!(calls.get(), 1);
+        let events = EventLog::read_existing(config.events_path()).unwrap();
+        assert_eq!(
+            events.last().unwrap().event_type,
+            "approval_review_completed"
+        );
+        assert_eq!(
+            StateStore::load(config.state_path()).unwrap(),
+            StateStore::rebuild(&events).unwrap()
+        );
+        assert_eq!(pending(&config, "local-request").unwrap(), record);
+    }
+
+    #[test]
+    fn review_preserves_model_failure_when_closing_projection_fails() {
+        struct Timeout<'a>(&'a Cell<usize>);
+        impl ProviderTransport for Timeout<'_> {
+            fn send(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+                _: Duration,
+                _: bool,
+            ) -> Result<TransportResponse, TransportError> {
+                self.0.set(self.0.get() + 1);
+                Err(TransportError::Timeout)
+            }
+        }
+
+        let (_root, config, record) = fixture();
+        approval_model::select(&config, Some("review-c")).unwrap();
+        std::fs::create_dir(config.state_path()).unwrap();
+        let calls = Cell::new(0);
+        let args = [
+            config.config_path().display().to_string(),
+            "local-request".into(),
+            "failed-projection".into(),
+            "--credential-source".into(),
+            "env".into(),
+        ];
+        let error = run_with(args.into_iter(), false, |prepared, events, store| {
+            let progress = crate::provider_cli::ProviderProgress::observation(
+                StreamReporter::new(Vec::new()),
+                Vec::new(),
+                &events,
+            );
+            prepared.run_with_transport(Timeout(&calls), events, store, progress)
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(calls.get(), 1);
+        assert!(error.contains("provider call failed: Timeout"), "{error}");
+        assert!(
+            error.contains("approval review projection failed"),
+            "{error}"
+        );
+        let events = EventLog::read_existing(config.events_path()).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.event_type == "model_call_failed"));
+        assert_eq!(events.last().unwrap().event_type, "approval_review_failed");
+        let store = ModelCallStore::open(config.model_calls_path()).unwrap();
+        assert!(store.read_all().unwrap().is_empty());
+        assert_eq!(store.read_failures().unwrap().len(), 1);
+        assert_eq!(pending(&config, "local-request").unwrap(), record);
+        assert!(config.state_path().is_dir());
     }
 
     #[test]

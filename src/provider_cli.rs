@@ -33,7 +33,7 @@ impl<S, W> ProviderProgress<S, W> {
         }
     }
 
-    fn observation(inner: S, warnings: W, events: &EventLog) -> Self {
+    pub(super) fn observation(inner: S, warnings: W, events: &EventLog) -> Self {
         Self {
             observation_history: Some(events.path().to_owned()),
             ..Self::new(inner, warnings)
