@@ -17,6 +17,7 @@ pub(crate) fn read_build_file(path: &Path) -> Result<Vec<u8>, RecoveryInputError
 pub mod markdown;
 pub mod proposal;
 mod reconcile;
+pub mod restore_evidence;
 mod validation;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use reconcile::check_repair_start;
