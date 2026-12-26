@@ -362,6 +362,473 @@ fn reported_token_budget_legacy_api_is_rejected_without_send_or_usage() {
         .is_empty());
 }
 
+#[test]
+fn ordinary_adapter_quality_records_only_observed_latency_and_typed_truncation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use steerbox::model_adapter::{ModelAdapter, ModelResponse};
+
+    struct Adapter {
+        calls: Arc<AtomicUsize>,
+        failure: Option<DecisionOutputRejection>,
+    }
+    impl ModelAdapter for Adapter {
+        fn complete(&self, _: ModelRequest) -> Result<ModelResponse, ModelAdapterError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.failure {
+                Some(reason) => Err(ModelAdapterError::DecisionOutputRejected { reason }),
+                None => Ok(ModelResponse {
+                    decision: ModelDecision::ContinueObservation,
+                    summary: "fixture".into(),
+                }),
+            }
+        }
+    }
+    for failure in [
+        None,
+        Some(DecisionOutputRejection::OutputTruncated),
+        Some(DecisionOutputRejection::TerminationUnconfirmed),
+    ] {
+        let directory = TestDirectory::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let adapter = Adapter {
+            calls: calls.clone(),
+            failure,
+        };
+        let mut controller = controller(&directory);
+        let result =
+            controller.run_model_step(&adapter, "logical-model", "ordinary", "observation");
+        assert_eq!(result.is_ok(), failure.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(controller.budget().model_calls_used, 1);
+        let events = EventLog::open(directory.events())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let quality: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "model_quality_assessed")
+            .collect();
+        assert_eq!(quality.len(), 1);
+        let measurement = &quality[0].payload["adapter_measurements"];
+        assert!(measurement["latency_ms"].as_u64().is_some());
+        assert_eq!(
+            measurement["output_truncated"],
+            if failure == Some(DecisionOutputRejection::OutputTruncated) {
+                json!(true)
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(measurement["no_progress_steps"], 1);
+        assert_eq!(measurement["same_action_repetitions"], 1);
+        assert_eq!(measurement.as_object().unwrap().len(), 4);
+        assert!(quality[0].payload.get("measurements").is_none());
+        assert!(!events
+            .iter()
+            .any(|e| e.event_type == "task_run_model_settled"
+                || e.event_type == "model_effect_upgraded"));
+    }
+}
+
+#[test]
+fn ordinary_quality_audit_failure_preserves_adapter_error_and_never_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use steerbox::domain::EventEnvelope;
+    use steerbox::event_log::EventLogError;
+    use steerbox::model_adapter::{ModelAdapter, ModelResponse};
+    struct Fail(Arc<AtomicUsize>);
+    impl ModelAdapter for Fail {
+        fn complete(&self, _: ModelRequest) -> Result<ModelResponse, ModelAdapterError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ModelAdapterError::EmptyObjective)
+        }
+    }
+    let directory = TestDirectory::new();
+    let mut reserved = EventEnvelope::new(
+        "loop_run",
+        "ordinary:quality_assessed",
+        "fixture_reserved",
+        "loop-model-audit",
+        "loop-model-audit",
+        json!({}),
+    )
+    .unwrap();
+    reserved.loop_run_id = Some("loop-model-audit".into());
+    EventLog::open(directory.events())
+        .unwrap()
+        .append(reserved)
+        .unwrap();
+    let mut controller = controller(&directory);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let error = controller
+        .run_model_step(
+            &Fail(calls.clone()),
+            "logical-model",
+            "ordinary",
+            "observation",
+        )
+        .unwrap_err();
+    let LoopControllerError::QualityAuditFailed {
+        original_error,
+        audit_error,
+    } = error
+    else {
+        panic!("missing combined error")
+    };
+    assert!(matches!(
+        *original_error,
+        LoopControllerError::ModelAdapter(ModelAdapterError::EmptyObjective)
+    ));
+    assert!(matches!(
+        *audit_error,
+        LoopControllerError::EventLog(EventLogError::DuplicateId)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(controller.status(), steerbox::domain::LoopStatus::Failed);
+    let events = EventLog::open(directory.events())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "model_call_started")
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(
+        |e| e.event_type == "model_quality_assessed" || e.event_type == "model_route_fallback"
+    ));
+}
+
+#[test]
+fn ordinary_quality_audit_failure_preserves_action_and_progress_errors() {
+    use steerbox::model_adapter::{ModelAdapter, ModelResponse, ModelResponseWithAction};
+    struct ActionAdapter(steerbox::model_contracts::ModelActionEnvelope);
+    impl ModelAdapter for ActionAdapter {
+        fn complete(&self, _: ModelRequest) -> Result<ModelResponse, ModelAdapterError> {
+            unreachable!()
+        }
+        fn complete_with_action(
+            &self,
+            _: ModelRequest,
+        ) -> Result<ModelResponseWithAction, ModelAdapterError> {
+            Ok(ModelResponseWithAction {
+                decision: ModelDecision::ContinueObservation,
+                summary: "fixture".into(),
+                action: Some(self.0.clone()),
+            })
+        }
+    }
+    struct FailActionProgress;
+    impl ProgressSink for FailActionProgress {
+        fn report(&mut self, event: ProgressEvent) -> std::io::Result<()> {
+            if event.subject == ProgressSubject::Action && event.status == ProgressStatus::Completed
+            {
+                return Err(std::io::Error::other("fixture progress"));
+            }
+            Ok(())
+        }
+    }
+    for progress_failure in [false, true] {
+        let directory = TestDirectory::new();
+        let workspace = tempfile::tempdir().unwrap();
+        fs::write(workspace.path().join("README.md"), "fixture").unwrap();
+        let action = serde_json::from_value(json!({
+            "schema_version":1,"action_id":"read","tool_id":"read_file",
+            "parameters":{"path":if progress_failure {"README.md"} else {"missing.md"}},
+            "path_scope":{"root":workspace.path(),"allowed_paths":["README.md","missing.md"]},
+            "verification":{"verifier_tool_id":"markdown_link_check","parameters":{"path":"README.md"}}
+        })).unwrap();
+        let mut reserved = steerbox::domain::EventEnvelope::new(
+            "loop_run",
+            "ordinary:quality_assessed",
+            "fixture_reserved",
+            "loop-model-audit",
+            "loop-model-audit",
+            json!({}),
+        )
+        .unwrap();
+        reserved.loop_run_id = Some("loop-model-audit".into());
+        EventLog::open(directory.events())
+            .unwrap()
+            .append(reserved)
+            .unwrap();
+        let mut controller = controller_with_budget(
+            &directory,
+            vec!["read_file".into(), "markdown_link_check".into()],
+            LoopBudget::new(2, 0, 1, 1, 0, 2, 1, 1),
+        );
+        if progress_failure {
+            controller = controller.with_progress_sink(FailActionProgress);
+        }
+        let registry = ToolRegistry::baseline().unwrap();
+        let gate = PolicyGate::new();
+        let executor = ReadOnlyToolExecutor;
+        let runtime = ModelActionRuntime::new(&registry, &gate, &executor, workspace.path());
+        let error = controller
+            .run_model_step_with_action(
+                &ActionAdapter(action),
+                &runtime,
+                "logical-model",
+                "ordinary",
+                "observation",
+            )
+            .unwrap_err();
+        let LoopControllerError::QualityAuditFailed {
+            original_error,
+            audit_error,
+        } = error
+        else {
+            panic!("missing quality audit failure")
+        };
+        assert!(matches!(
+            *audit_error,
+            LoopControllerError::EventLog(steerbox::event_log::EventLogError::DuplicateId)
+        ));
+        if progress_failure {
+            assert!(matches!(
+                *original_error,
+                LoopControllerError::ProgressReport(_)
+            ));
+        } else {
+            assert!(matches!(
+                *original_error,
+                LoopControllerError::ToolExecution(_)
+            ));
+        }
+        assert_eq!(controller.status(), steerbox::domain::LoopStatus::Failed);
+    }
+}
+
+#[test]
+fn ordinary_success_terminal_is_not_reversed_by_quality_audit_failure() {
+    for decision in [
+        ModelDecision::CompleteLoop,
+        ModelDecision::ContinueObservation,
+    ] {
+        let directory = TestDirectory::new();
+        let mut reserved = steerbox::domain::EventEnvelope::new(
+            "loop_run",
+            "ordinary:quality_assessed",
+            "fixture_reserved",
+            "loop-model-audit",
+            "loop-model-audit",
+            json!({}),
+        )
+        .unwrap();
+        reserved.loop_run_id = Some("loop-model-audit".into());
+        EventLog::open(directory.events())
+            .unwrap()
+            .append(reserved)
+            .unwrap();
+        let mut controller = controller(&directory);
+        let adapter = steerbox::model_adapter::LocalFixtureModelAdapter::new(decision, "fixture");
+        assert!(matches!(
+            controller.run_model_step(&adapter, "logical-model", "ordinary", "observation"),
+            Err(LoopControllerError::EventLog(
+                steerbox::event_log::EventLogError::DuplicateId
+            ))
+        ));
+        assert_eq!(
+            controller.status(),
+            if decision == ModelDecision::CompleteLoop {
+                steerbox::domain::LoopStatus::Completed
+            } else {
+                steerbox::domain::LoopStatus::Failed
+            }
+        );
+        assert!(controller
+            .run_model_step(&adapter, "logical-model", "again", "observation")
+            .is_err());
+    }
+}
+
+#[test]
+fn ordinary_fallback_quality_does_not_fabricate_progress_counters() {
+    check_ordinary_fallback_quality(None);
+}
+
+#[test]
+fn ordinary_routed_quality_audit_failure_closes_primary_and_fallback() {
+    check_ordinary_fallback_quality(Some(false));
+    check_ordinary_fallback_quality(Some(true));
+}
+
+fn check_ordinary_fallback_quality(fail_backup: Option<bool>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use steerbox::model_adapter::{ModelAdapter, ModelAdapterRegistry, ModelResponse};
+    use steerbox::model_router::{
+        ModelRouteProfile, ModelRouter, PrivacyRequirement, RiskLevel, RouteRequest,
+    };
+    use steerbox::provider_adapter::ProviderErrorClass;
+    struct Adapter {
+        calls: Arc<AtomicUsize>,
+        fail: bool,
+    }
+    impl ModelAdapter for Adapter {
+        fn complete(&self, _: ModelRequest) -> Result<ModelResponse, ModelAdapterError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                Err(ModelAdapterError::Provider {
+                    class: ProviderErrorClass::RateLimit,
+                })
+            } else {
+                Ok(ModelResponse {
+                    decision: ModelDecision::CompleteLoop,
+                    summary: "fixture".into(),
+                })
+            }
+        }
+    }
+    let directory = TestDirectory::new();
+    let mut registry = ModelRegistry::default();
+    registry
+        .register_provider(ProviderProfile::new("fixture", "Fixture", None).unwrap())
+        .unwrap();
+    registry
+        .register_endpoint(
+            EndpointProfile::new("endpoint", "fixture", "local://fixture", "fixture").unwrap(),
+        )
+        .unwrap();
+    let mut profiles = Vec::new();
+    let mut adapters = ModelAdapterRegistry::default();
+    let primary = Arc::new(AtomicUsize::new(0));
+    let backup = Arc::new(AtomicUsize::new(0));
+    for (id, rank, calls, fail) in [
+        ("primary", 0, primary.clone(), true),
+        ("backup", -1, backup.clone(), fail_backup == Some(true)),
+    ] {
+        registry
+            .register_model(
+                ModelProfile::new(id, "fixture", "endpoint", id, vec!["text".into()]).unwrap(),
+            )
+            .unwrap();
+        profiles.push(ModelRouteProfile {
+            model_id: id.into(),
+            supported_task_types: vec!["review".into()],
+            supported_agent_roles: vec!["reviewer".into()],
+            max_risk_level: RiskLevel::Critical,
+            privacy_clearance: PrivacyRequirement::Restricted,
+            estimated_cost: if id == "primary" { 0.01 } else { 0.02 },
+            estimated_latency_ms: 50,
+            quality_score: 80,
+            reliability_score: 90,
+            preferred_for_high_risk: false,
+            fallback_priority: rank,
+        });
+        adapters
+            .register(id, Box::new(Adapter { calls, fail }))
+            .unwrap();
+    }
+    let router = ModelRouter::new(&registry, profiles).unwrap();
+    let request = RouteRequest {
+        task_id: "task-routing".into(),
+        task_type: "review".into(),
+        agent_role: "reviewer".into(),
+        risk_level: RiskLevel::Low,
+        required_capabilities: vec!["text".into()],
+        privacy_requirement: PrivacyRequirement::Internal,
+        budget_limit: None,
+        latency_target_ms: None,
+        prompt_profile_id: "inspect".into(),
+        prompt_profile_version: "1".into(),
+    };
+    if let Some(backup) = fail_backup {
+        let id = if backup {
+            "fallback:fallback:1:quality_assessed"
+        } else {
+            "fallback:quality_assessed"
+        };
+        let mut reserved = steerbox::domain::EventEnvelope::new(
+            "loop_run",
+            id,
+            "fixture_reserved",
+            "loop-model-audit",
+            "loop-model-audit",
+            json!({}),
+        )
+        .unwrap();
+        reserved.loop_run_id = Some("loop-model-audit".into());
+        EventLog::open(directory.events())
+            .unwrap()
+            .append(reserved)
+            .unwrap();
+    }
+    let mut controller = controller_with_budget(
+        &directory,
+        vec![".".into()],
+        LoopBudget::new(3, 0, 3, 3, 0, 3, 3, 2),
+    );
+    let result = controller.run_routed_model_step(
+        &router,
+        &adapters,
+        request.clone(),
+        "fallback",
+        "observation",
+    );
+    if let Some(is_backup) = fail_backup {
+        let LoopControllerError::QualityAuditFailed {
+            original_error,
+            audit_error,
+        } = result.unwrap_err()
+        else {
+            panic!("missing quality audit failure")
+        };
+        assert!(matches!(
+            *original_error,
+            LoopControllerError::ModelAdapter(ModelAdapterError::Provider {
+                class: ProviderErrorClass::RateLimit
+            })
+        ));
+        assert!(matches!(
+            *audit_error,
+            LoopControllerError::EventLog(steerbox::event_log::EventLogError::DuplicateId)
+        ));
+        assert_eq!(controller.status(), steerbox::domain::LoopStatus::Failed);
+        assert_eq!(
+            controller.task_run().status,
+            steerbox::domain::TaskRunStatus::Failed
+        );
+        assert!(controller
+            .run_routed_model_step(&router, &adapters, request, "again", "observation")
+            .is_err());
+        assert_eq!(
+            (
+                primary.load(Ordering::SeqCst),
+                backup.load(Ordering::SeqCst)
+            ),
+            (1, usize::from(is_backup))
+        );
+        return;
+    }
+    result.unwrap();
+    assert_eq!(
+        (
+            primary.load(Ordering::SeqCst),
+            backup.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
+    let events = EventLog::open(directory.events())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let rows: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "model_quality_assessed")
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[1].payload["adapter_measurements"]["no_progress_steps"],
+        Value::Null
+    );
+    assert_eq!(
+        rows[1].payload["adapter_measurements"]["same_action_repetitions"],
+        Value::Null
+    );
+}
+
 fn mixed_budget_run() -> (TestDirectory, ReadOnlyLoopController) {
     let directory = TestDirectory::new();
     let (pack, route) = resolved_fixture();

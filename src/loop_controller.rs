@@ -91,6 +91,14 @@ struct CallMeasurements<'a> {
     same_action_repetitions: Option<u32>,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+struct OrdinaryMeasurements {
+    latency_ms: Option<u64>,
+    output_truncated: Option<bool>,
+    no_progress_steps: Option<u32>,
+    same_action_repetitions: Option<u32>,
+}
+
 #[derive(Debug, Error)]
 pub enum LoopControllerError {
     #[error("interrupt waiting for human review: side_effect_uncertain")]
@@ -125,6 +133,12 @@ pub enum LoopControllerError {
         .audit_error.stop_audit_summary()
     )]
     StopConditionAuditFailed {
+        original_error: Box<LoopControllerError>,
+        #[source]
+        audit_error: Box<LoopControllerError>,
+    },
+    #[error("model quality audit failed: original={}; audit={}", .original_error.stop_audit_summary(), .audit_error.stop_audit_summary())]
+    QualityAuditFailed {
         original_error: Box<LoopControllerError>,
         #[source]
         audit_error: Box<LoopControllerError>,
@@ -286,6 +300,7 @@ impl LoopControllerError {
             Self::ProgressReport(_) => "progress reporting failed",
             Self::EventEnvelope(_) => "loop event rejected",
             Self::StopConditionAuditFailed { .. } => "loop stop audit failed",
+            Self::QualityAuditFailed { .. } => "model quality audit failed",
             _ => "loop controller error",
         }
     }
@@ -4248,20 +4263,39 @@ impl ReadOnlyLoopController {
             Some("model call started"),
             None,
         )?;
-        let response = match complete(request) {
+        let adapter_started = std::time::Instant::now();
+        let result = complete(request);
+        let mut adapter_measurements = OrdinaryMeasurements {
+            latency_ms: u64::try_from(adapter_started.elapsed().as_millis()).ok(),
+            output_truncated: None,
+            no_progress_steps: check_no_progress.then_some(self.no_progress.no_progress_steps),
+            same_action_repetitions: check_no_progress
+                .then_some(self.no_progress.same_action_repetitions),
+        };
+        let response = match result {
             Ok(response) => response,
             Err(error) => {
+                adapter_measurements.output_truncated = matches!(
+                    error,
+                    ModelAdapterError::DecisionOutputRejected {
+                        reason: DecisionOutputRejection::OutputTruncated
+                    }
+                )
+                .then_some(true);
                 self.append_model_event(
                     "model_call_failed",
                     &format!("{step_id}:model_failed"),
                     json!({"error": redact_audit_text(&error.to_string()), "route_decision_id": route_decision_id}),
                 )?;
-                self.append_quality_assessment(
+                if let Err(audit_error) = self.append_ordinary_quality_assessment(
                     &step_id,
                     route_decision_id,
                     quality_assessment_for_adapter_error(&error),
                     "model_adapter_failure",
-                )?;
+                    adapter_measurements,
+                ) {
+                    return Err(self.close_quality_audit_failure(error.into(), audit_error));
+                }
                 append_step_event(
                     &mut self.event_log,
                     &self.goal,
@@ -4321,7 +4355,7 @@ impl ReadOnlyLoopController {
                 let verification_failed =
                     matches!(error, LoopControllerError::ReadOnlyVerificationFailed);
                 let error = self.finish_failed_action(error);
-                self.append_quality_assessment(
+                if let Err(audit_error) = self.append_ordinary_quality_assessment(
                     &step_id,
                     route_decision_id,
                     QualityAssessment::from_observation(QualityObservation {
@@ -4331,7 +4365,10 @@ impl ReadOnlyLoopController {
                         ..QualityObservation::default()
                     }),
                     "model_action_failure",
-                )?;
+                    adapter_measurements,
+                ) {
+                    return Err(self.close_quality_audit_failure(error, audit_error));
+                }
                 self.append_model_event(
                     "model_action_failed",
                     &format!("{step_id}:action_failed"),
@@ -4367,7 +4404,7 @@ impl ReadOnlyLoopController {
             }
             // A display failure after verification must not invent an action failure.
             if let Err(error) = self.finish_action_progress(Ok(())) {
-                self.append_quality_assessment(
+                if let Err(audit_error) = self.append_ordinary_quality_assessment(
                     &step_id,
                     route_decision_id,
                     QualityAssessment::from_observation(QualityObservation {
@@ -4377,7 +4414,10 @@ impl ReadOnlyLoopController {
                         ..QualityObservation::default()
                     }),
                     "tool_or_verification_result",
-                )?;
+                    adapter_measurements,
+                ) {
+                    return Err(self.close_quality_audit_failure(error, audit_error));
+                }
                 return Err(self.close_failed_action_report(&step, error));
             }
             verification_passed = true;
@@ -4410,7 +4450,7 @@ impl ReadOnlyLoopController {
         if decision == ModelDecision::CompleteLoop {
             self.complete()?;
         }
-        self.append_quality_assessment(
+        if let Err(audit_error) = self.append_ordinary_quality_assessment(
             &step_id,
             route_decision_id,
             QualityAssessment::from_observation(QualityObservation {
@@ -4424,7 +4464,16 @@ impl ReadOnlyLoopController {
             } else {
                 "structured_model_response"
             },
-        )?;
+            adapter_measurements,
+        ) {
+            return Err(match self.close_failed_routed_state() {
+                Ok(()) => audit_error,
+                Err(close_error) => LoopControllerError::ObservationAndCloseFailed {
+                    original_error: Box::new(audit_error),
+                    close_error: Box::new(close_error),
+                },
+            });
+        }
         Ok(decision)
     }
 
@@ -4706,6 +4755,24 @@ impl ReadOnlyLoopController {
             self.close_failed_routed_run()
         };
         Self::with_stop_audit_error(Self::with_stop_audit_error(cause, audit.map(|_| ())), close)
+    }
+
+    fn close_quality_audit_failure(
+        &mut self,
+        original_error: LoopControllerError,
+        audit_error: LoopControllerError,
+    ) -> LoopControllerError {
+        let error = LoopControllerError::QualityAuditFailed {
+            original_error: Box::new(original_error),
+            audit_error: Box::new(audit_error),
+        };
+        match self.close_failed_routed_state() {
+            Ok(()) => error,
+            Err(close_error) => LoopControllerError::ObservationAndCloseFailed {
+                original_error: Box::new(error),
+                close_error: Box::new(close_error),
+            },
+        }
     }
 
     fn close_failed_routed_run(&mut self) -> Result<(), LoopControllerError> {
@@ -6042,6 +6109,29 @@ impl ReadOnlyLoopController {
             evidence_kind,
             false,
             None,
+        )
+    }
+
+    // Ordinary adapters have no call ledger or provider usage contract.
+    fn append_ordinary_quality_assessment(
+        &mut self,
+        step_id: &str,
+        route_decision_id: Option<&str>,
+        assessment: QualityAssessment,
+        evidence_kind: &str,
+        measurements: OrdinaryMeasurements,
+    ) -> Result<u64, LoopControllerError> {
+        self.append_model_event(
+            "model_quality_assessed",
+            &format!("{step_id}:quality_assessed"),
+            json!({
+                "route_decision_id": route_decision_id,
+                "schema_version": assessment.schema_version,
+                "status": assessment.status,
+                "signal": assessment.signal,
+                "evidence_kind": evidence_kind,
+                "adapter_measurements": measurements,
+            }),
         )
     }
 
