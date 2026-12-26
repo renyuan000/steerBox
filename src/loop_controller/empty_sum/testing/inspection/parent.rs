@@ -317,7 +317,7 @@ mod tests {
         check_repair_reservation(&build, &events, &diagnostic);
     }
 
-    fn check_request_preview(hold: &reservation::VerifiedReservation, diagnostic: &Value) {
+    fn check_request_preview(hold: &reservation::VerifiedReservation, diagnostic: &Value) -> Value {
         use crate::{loop_controller::empty_sum::ORIGINAL_BYTES, runtime_config::RuntimeConfig};
         let source = std::str::from_utf8(ORIGINAL_BYTES).unwrap();
         let mut config = RuntimeConfig::default_for_project("project").unwrap();
@@ -414,6 +414,69 @@ mod tests {
             query.model_profiles[0].endpoint_mode = EndpointMode::FullUrl;
             assert!(preview(&query).is_some());
         }
+        first
+    }
+
+    fn check_pending_dispatch(history: &[EventEnvelope], preview: Value) -> Vec<EventEnvelope> {
+        let mut charge = history.last().unwrap().clone();
+        let root = charge.aggregate_id.clone();
+        charge.event_id = format!("{root}:repair-dispatch:1");
+        charge.event_type = "task_run_model_step_consumed".into();
+        charge.sequence_no = Some(7);
+        charge.occurred_at.clone_from(&charge.recorded_at);
+        charge.payload = json!({
+            "model_call_id":charge.payload["repair_claim"]["model_call_id"],
+            "repair_dispatch":{
+                "schema":"empty-sum-v1:repair-dispatch:1",
+                "approval_request_id":format!("disclose-{root}:model:approval"),
+                "preview":preview,
+            },
+        });
+        let mut rows = history.to_vec();
+        rows.push(charge.clone());
+        let state = StateStore::rebuild(&rows).unwrap();
+        let run = state.task_run(&root).unwrap();
+        assert_eq!(run.budget.model_calls_used, 1);
+        assert_eq!(run.budget.steps_used, 1);
+        assert_eq!(
+            run.repair_dispatch().unwrap().review_sha256,
+            preview["review_sha256"]
+        );
+        assert!(run.reported_token_budget().unwrap().records().is_empty());
+        let changes: &[fn(&mut EventEnvelope)] = &[
+            |e| e.sequence_no = None,
+            |e| e.event_id.push('x'),
+            |e| e.loop_run_id = Some("unexpected".into()),
+            |e| e.attempt_id = Some(format!("{}:attempt:1", e.aggregate_id)),
+            |e| e.occurred_at = "2000-01-01T00:00:00Z".into(),
+            |e| e.recorded_at = "2000-01-01T00:00:00Z".into(),
+            |e| e.payload["model_call_id"] = json!("other"),
+            |e| {
+                e.payload.as_object_mut().unwrap().remove("repair_dispatch");
+            },
+            |e| e.payload["repair_dispatch"]["approval_request_id"] = json!("other"),
+            |e| e.payload["repair_dispatch"]["schema"] = json!("unknown"),
+            |e| e.payload["repair_dispatch"]["preview"]["send_authorized"] = json!(true),
+            |e| e.payload["repair_dispatch"]["preview"]["claim_sequence"] = json!(5),
+            |e| e.payload["repair_dispatch"]["preview"]["input_hash"] = json!(digest(b"other")),
+            |e| e.payload["repair_dispatch"]["preview"]["extra"] = Value::Null,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut bad = rows.clone();
+            change(&mut bad[6]);
+            assert!(StateStore::rebuild(&bad).is_err(), "accepted change {i}");
+        }
+        let mut repeated = rows.clone();
+        charge.sequence_no = Some(8);
+        charge.event_id.push('x');
+        repeated.push(charge.clone());
+        assert!(StateStore::rebuild(&repeated).is_err());
+        charge.event_type = "task_run_model_settled".into();
+        charge.payload = json!({"model_call_id":charge.payload["model_call_id"],
+                                "input_tokens":1, "output_tokens":1});
+        repeated[7] = charge;
+        assert!(StateStore::rebuild(&repeated).is_err());
+        rows
     }
 
     fn check_repair_reservation(
@@ -524,7 +587,9 @@ mod tests {
             "2026-01-01T00:01:50Z".parse().unwrap(),
         )
         .unwrap();
-        check_request_preview(&verified, diagnostic);
+        let preview = check_request_preview(&verified, diagnostic);
+        let pending = check_pending_dispatch(&reopened, preview);
+        assert!(read(&pending, "second", diagnostic).is_none());
         assert_eq!(fs::read(log.path()).unwrap(), original);
         assert!(read(history, "second", diagnostic).is_none());
         assert!(read(&rows, "first", diagnostic).is_none());

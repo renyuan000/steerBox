@@ -113,7 +113,7 @@ The amount holds the most expensive input bucket plus maximum output. Reject ove
 insufficient headroom or missing rates. One reservation occupies the sole call slot; it
 is not a sent call, usage report or actual invoice. An interrupted append is uncertain;
 never resend or replace on recovery. Replay must retain the hold and reject downstream
-lifecycle transitions until a separate authorized dispatch/reconciliation path exists.
+lifecycle transitions except the single bound dispatch charge specified below.
 Neither a reservation nor a successful replay grants model, publication, build or test
 authority. Cross-store execution checks remain mandatory before any future send.
 
@@ -175,6 +175,26 @@ bound remains unverified. Request bytes alone cannot establish a relay's token
 count. Recheck all bindings, approvals and budget before any future dispatch.
 The preview adds no lifecycle or accounting events and consumes no approvals.
 Model store locking may initialize missing lock files.
+
+### Repair dispatch accounting v1
+
+After a verified claim, allow exactly one v1 `task_run_model_step_consumed`
+for the same root, scope and second Attempt, without a loop. Require event ID
+`<root>:repair-dispatch:1`, a later sequence, occurrence at or after claim
+recording and recording no earlier than occurrence. The closed payload is
+`{model_call_id, repair_dispatch: {schema, approval_request_id, preview}}`.
+Use the reserved call ID, schema `empty-sum-v1:repair-dispatch:1`, disclosure ID
+`disclose-<root>:model:approval` and the entire preflight v1 object above.
+Replay must reconstruct the preview from the claim, its sequence, the original
+diagnostic reference, protocol and profile and input hashes, including its
+review digest. Ordinary runs retain their original closed payload.
+
+This charges one step and one model call before transport. Cold start reports
+`dispatch_pending` and requires review, retaining the reservation. An event
+alone proves neither approval consumption, delivery, billing nor settlement.
+Never infer permission to resend. Reject further lifecycle records pending a
+separate settlement contract. A writer must recheck the actual profile, request,
+disclosure and fee authority before recording this event.
 
 ### Dedicated source disclosure decision v1
 

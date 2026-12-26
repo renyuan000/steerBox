@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+pub(crate) const TARGET: &str = "src/totals.rs";
+pub(crate) const ORIGINAL: &str =
+    "sha256:b4e2df7be1472b3ae67c4c13c781df7d861cd77de9e363a22715222f84f40ed5";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepairClaim {
@@ -105,6 +109,48 @@ impl RepairClaim {
             reserved_nusd,
             intent_sha256: format!("sha256:{:x}", Sha256::digest(bytes)),
         })
+    }
+
+    /// Reconstruct the v1 preflight from a verified claim without loading a profile.
+    pub(crate) fn review(
+        &self,
+        claim_sequence: u64,
+        diagnostic_sha256: &str,
+        profile_sha256: &str,
+        input_hash: &str,
+        protocol: &str,
+    ) -> Option<serde_json::Value> {
+        let quote = &self.reservation;
+        let identity = &quote.identity;
+        if ![diagnostic_sha256, profile_sha256, input_hash]
+            .iter()
+            .all(|hash| hash.strip_prefix("sha256:").is_some_and(hex_digest))
+            || !matches!(
+                protocol,
+                "openai-compatible-chat" | "openai-responses" | "anthropic-messages"
+            )
+            || identity.endpoint_id != format!("foreground:{}", identity.model_id)
+            || u32::try_from(quote.max_output_tokens).ok()? == 0
+        {
+            return None;
+        }
+
+        // Hash the original v1 fields before adding the review digest itself.
+        let mut report = json!({
+            "schema":"empty-sum-v1:repair-preflight:1",
+            "status":"review_required", "send_authorized":false, "disclosure_authorized":false,
+            "input_bound_verified":false,
+            "claim_intent_sha256":self.intent_sha256, "claim_sequence":claim_sequence,
+            "diagnostic_sha256":diagnostic_sha256,
+            "source_path":TARGET, "source_sha256":ORIGINAL,
+            "profile_sha256":profile_sha256,
+            "protocol":protocol, "input_hash":input_hash,
+            "max_input_tokens":quote.max_input_tokens, "max_output_tokens":quote.max_output_tokens,
+            "reserved_nusd":self.reserved_nusd,
+        });
+        let bytes = serde_json::to_vec(&report).ok()?;
+        report["review_sha256"] = json!(format!("sha256:{:x}", Sha256::digest(bytes)));
+        Some(report)
     }
 
     pub(crate) fn payload(&self, root: &str) -> serde_json::Value {

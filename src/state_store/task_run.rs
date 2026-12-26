@@ -1,7 +1,7 @@
 use super::{check_identity, invalid_field, StateStoreError};
 use crate::domain::repair_claim::RepairClaim;
 use crate::domain::{
-    AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, TaskRun, TaskRunStatus,
+    AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, RepairDispatch, TaskRun, TaskRunStatus,
 };
 use crate::reported_token_budget::{
     ReportedTokenBudget, ReportedTokenBudgetError, ReportedTokenUsage,
@@ -31,6 +31,54 @@ struct RepairStarted {
 #[serde(deny_unknown_fields)]
 struct ModelStep<'a> {
     model_call_id: &'a str,
+}
+
+fn repair_dispatch(
+    run: &TaskRun,
+    held: &EventEnvelope,
+    event: &EventEnvelope,
+) -> Option<RepairDispatch> {
+    let claim = run.repair_claim()?;
+    let root = &run.task_run_id;
+    let sequence = event.sequence_no?;
+    let occurred = utc(&event.occurred_at)?;
+    if event.event_id != format!("{root}:repair-dispatch:1")
+        || event.loop_run_id.is_some()
+        || sequence <= held.sequence_no?
+        || occurred < utc(&held.recorded_at)?
+        || occurred > utc(&event.recorded_at)?
+    {
+        return None;
+    }
+    let diagnostic = run
+        .attempts
+        .first()?
+        .evidence_refs
+        .get(3)?
+        .strip_prefix("p13:v1:diagnostic:")?;
+    let wire = &event.payload["repair_dispatch"]["preview"];
+    let profile = wire["profile_sha256"].as_str()?;
+    let input = wire["input_hash"].as_str()?;
+    let protocol = wire["protocol"].as_str()?;
+    let preview = claim.review(held.sequence_no?, diagnostic, profile, input, protocol)?;
+    let expected = serde_json::json!({
+        "model_call_id":claim.model_call_id,
+        "repair_dispatch":{
+            "schema":"empty-sum-v1:repair-dispatch:1",
+            "approval_request_id":format!("disclose-{root}:model:approval"),
+            "preview":preview,
+        },
+    });
+    if event.payload != expected {
+        return None;
+    }
+    Some(RepairDispatch {
+        sequence,
+        review_sha256: preview["review_sha256"].as_str()?.into(),
+        profile_sha256: profile.into(),
+        input_hash: input.into(),
+        protocol: protocol.into(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -274,7 +322,17 @@ impl<'a> Replay<'a> {
             return Err(invalid("run already closed"));
         }
         if run.repair_claim.is_some() {
-            return Err(invalid("repair reservation requires reconciliation"));
+            if kind != "task_run_model_step_consumed" || run.repair_dispatch.is_some() {
+                return Err(invalid("repair reservation requires reconciliation"));
+            }
+            let held = self
+                .claimed_runs
+                .get(id)
+                .ok_or_else(|| invalid("missing repair claim"))?;
+            run.repair_dispatch = Some(
+                repair_dispatch(run, held, event)
+                    .ok_or_else(|| invalid("invalid repair dispatch"))?,
+            );
         }
         let attempt = required_id(event, "attempt_id", event.attempt_id.as_deref())?;
         let payload = event
@@ -386,8 +444,17 @@ impl<'a> Replay<'a> {
         }
         match (kind, current.status) {
             ("task_run_model_step_consumed", AttemptStatus::Running) => {
-                let step = ModelStep::deserialize(&event.payload)
-                    .map_err(|_| invalid("invalid model step payload"))?;
+                let step = if run.repair_dispatch.is_some() {
+                    // The entire closed repair payload was checked against the hold above.
+                    ModelStep {
+                        model_call_id: event.payload["model_call_id"]
+                            .as_str()
+                            .ok_or_else(|| invalid("missing repair call"))?,
+                    }
+                } else {
+                    ModelStep::deserialize(&event.payload)
+                        .map_err(|_| invalid("invalid model step payload"))?
+                };
                 if step.model_call_id.trim().is_empty()
                     || current.route_decision_id.is_none()
                     || current.resolved_prompt_pack_id.is_none()

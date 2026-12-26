@@ -960,6 +960,17 @@ pub enum AttemptLineageError {
     NonTerminalFinish,
 }
 
+/// Replayed local charge. This binding does not certify delivery or payment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RepairDispatch {
+    pub sequence: u64,
+    pub review_sha256: String,
+    pub profile_sha256: String,
+    pub input_hash: String,
+    pub protocol: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskRun {
     pub task_run_id: String,
@@ -973,6 +984,8 @@ pub struct TaskRun {
     pub(crate) reported_token_budget: Option<crate::reported_token_budget::ReportedTokenBudget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) repair_claim: Option<repair_claim::RepairClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repair_dispatch: Option<RepairDispatch>,
     pub status: TaskRunStatus,
     pub verification_status: String,
     pub artifact_refs: Vec<String>,
@@ -1005,6 +1018,7 @@ impl TaskRun {
             budget,
             reported_token_budget: None,
             repair_claim: None,
+            repair_dispatch: None,
             status: TaskRunStatus::Running,
             verification_status: "not_run".into(),
             artifact_refs: Vec::new(),
@@ -1020,6 +1034,10 @@ impl TaskRun {
 
     pub fn repair_claim(&self) -> Option<&repair_claim::RepairClaim> {
         self.repair_claim.as_ref()
+    }
+
+    pub fn repair_dispatch(&self) -> Option<&RepairDispatch> {
+        self.repair_dispatch.as_ref()
     }
 
     pub fn reported_token_budget(

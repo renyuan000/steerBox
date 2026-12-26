@@ -735,6 +735,8 @@ fn model_payloads_are_closed_and_settlement_requires_one_pending_call() {
         json!({"model_call_id":" "}),
         json!({"model_call_id":1}),
         json!({"model_call_id":"call","steps_used":1}),
+        json!({"model_call_id":"call","repair_dispatch":null}),
+        json!({"model_call_id":"call","repair_dispatch":{}}),
         json!(["call"]),
     ] {
         reject_next(&rows[..2], MODEL_STEP, payload);

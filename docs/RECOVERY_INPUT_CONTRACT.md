@@ -130,6 +130,11 @@ hashed `model_call_ref`, parent `failure_sequence` and local `reserved_nusd`.
 The hold and the report require review. A hold does not establish whether a
 request reached a provider, particularly if a model journal is unavailable.
 It contributes no model charge, token settlement, actual bill or resume grant.
+After a verified v1 repair dispatch charge, the same report changes the status
+to `dispatch_pending` and keeps `review_required=true`. A local charge uses one
+step and one model call. Without separate start, settlement and model evidence,
+each corresponding missing count is one. Preserve the full reservation and
+unknown cost. Do not send again or infer delivery from this record.
 An invalid lifecycle yields no task projection even if saved State looks valid.
 
 For the original edit, a valid `model_call_verification_failed` closes the

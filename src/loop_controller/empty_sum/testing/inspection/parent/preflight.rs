@@ -1,6 +1,6 @@
 //! Local review of one request. No send capability or permission leaves this module.
 use super::*;
-use crate::loop_controller::empty_sum::{ORIGINAL, TARGET};
+use crate::domain::repair_claim::{ORIGINAL, TARGET};
 use crate::model_call_store::ModelCallStore;
 use crate::provider_adapter::ProviderRequest;
 use crate::runtime_config::RuntimeConfig;
@@ -82,7 +82,6 @@ pub(super) fn preview(
         .find(|p| p.model_id == identity.model_id)?;
     let url = reqwest::Url::parse(&profile.endpoint).ok()?;
     if profile.provider != identity.provider_id
-        || identity.endpoint_id != format!("foreground:{}", profile.model_id)
         || url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -106,18 +105,11 @@ pub(super) fn preview(
         u32::try_from(quote.max_output_tokens).ok()?,
     )?;
     // The body alone cannot distinguish relays, endpoint modes or local aliases.
-    let mut report = json!({
-        "schema":"empty-sum-v1:repair-preflight:1",
-        "status":"review_required", "send_authorized":false, "disclosure_authorized":false,
-        "input_bound_verified":false,
-        "claim_intent_sha256":claim.intent_sha256, "claim_sequence":hold.sequence,
-        "diagnostic_sha256":diagnostic["projection_sha256"].as_str()?,
-        "source_path":TARGET, "source_sha256":ORIGINAL,
-        "profile_sha256":digest(&serde_json::to_vec(profile).ok()?),
-        "protocol":profile.endpoint_protocol, "input_hash":input_hash,
-        "max_input_tokens":quote.max_input_tokens, "max_output_tokens":quote.max_output_tokens,
-        "reserved_nusd":claim.reserved_nusd,
-    });
-    report["review_sha256"] = json!(digest(&serde_json::to_vec(&report).ok()?));
-    Some(report)
+    claim.review(
+        hold.sequence,
+        diagnostic["projection_sha256"].as_str()?,
+        &digest(&serde_json::to_vec(profile).ok()?),
+        &input_hash,
+        &profile.endpoint_protocol,
+    )
 }

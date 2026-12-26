@@ -1,5 +1,20 @@
 # Phase 1 Validation Plan
 
+## P13 调用扣账重放
+
+2026-12-26，合成事件在重开后区分 `reserved` 和 `dispatch_pending`。后者只扣一步和
+一次调用，使用量未结算，实际费用未知。复核父诊断、预检摘要、披露请求 ID、时间和子尝试。
+重复扣账、通用结算、伪造诊断后重算摘要均被拒绝，已保存的正确投影不能覆盖无效事件。
+测试只验证重建与报告，未消费审批或发送请求。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test task_run_state --test empty_sum_reproduce_cli --test recovery_input -- --quiet --test-threads=1
+cargo test --locked --offline -j 2 --test recovery_report_cli -- --quiet --test-threads=1
+```
+
+分别通过 383 + 35 + 19 + 58 和 42 项，共 537 项。3 项隔离测试默认忽略。
+最终格式检查和库及测试目标的严格 Clippy 通过。
+
 ## P13 独立披露审批
 
 2026-12-26，`cargo test --locked --offline -j 2 --lib -- --quiet --test-threads=1`

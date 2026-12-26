@@ -5,6 +5,7 @@ use super::source_patch::{
 use crate::approval_contract::{
     record_fixed_build, ApprovalDecision, ApprovalRequest, FIXED_BUILD_TOOL, FIXED_BUILD_TTL,
 };
+use crate::domain::repair_claim::{ORIGINAL, TARGET};
 use crate::workspace_read::read_verified_published_files;
 #[cfg(target_os = "linux")]
 mod compiler;
@@ -28,9 +29,7 @@ pub use testing::{
     reproduce_test_stage, reserve_repair, test_stage, TestAction,
 };
 
-const TARGET: &str = "src/totals.rs";
 const ORIGINAL_BYTES: &[u8] = include_bytes!("../../docs/fixtures/empty-sum-v1/src/totals.rs");
-const ORIGINAL: &str = "sha256:b4e2df7be1472b3ae67c4c13c781df7d861cd77de9e363a22715222f84f40ed5";
 const COMMENT: &str = "sha256:23d9eca3ea10366e65e07ccca7ffa419619c4cebe859797e45813f93a13b3b65";
 const FIXED: &str = "sha256:1c1e7306578c35e6517eb861f3478a13319b40368ab93e73f75dcc28731c8980";
 const INTERFACE: &str = "sha256:7e7d116607bd088c29699dd06ee6b3e43f2247966844a392a205baed82464746";

@@ -725,7 +725,7 @@ fn repair_parent_and_claim() -> (Project, EventEnvelope) {
     }
     let quote = json!({
         "identity": {
-            "provider_id":"private-provider", "endpoint_id":"private-endpoint",
+            "provider_id":"private-provider", "endpoint_id":"foreground:private-model",
             "model_id":"private-model",
         },
         "price_revision":"private-rate", "max_input_tokens":400, "max_output_tokens":100,
@@ -756,6 +756,39 @@ fn repair_parent_and_claim() -> (Project, EventEnvelope) {
     );
     claim.event_id = format!("{root}:repair-claim:1");
     (project, claim)
+}
+
+fn repair_claim_and_dispatch() -> (Project, EventEnvelope) {
+    let (project, mut dispatch) = repair_parent_and_claim();
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    let sequence = log.append(dispatch.clone()).unwrap();
+    assert_eq!(sequence, 6);
+    let root = &dispatch.aggregate_id;
+    let claim = &dispatch.payload["repair_claim"];
+    let mut preview = json!({
+        "schema":"empty-sum-v1:repair-preflight:1",
+        "status":"review_required", "send_authorized":false, "disclosure_authorized":false,
+        "input_bound_verified":false,
+        "claim_intent_sha256":claim["intent_sha256"], "claim_sequence":sequence,
+        "diagnostic_sha256":reference("private-diagnostic"),
+        "source_path":"src/totals.rs",
+        "source_sha256":"sha256:b4e2df7be1472b3ae67c4c13c781df7d861cd77de9e363a22715222f84f40ed5",
+        "profile_sha256":reference("private-profile"),
+        "protocol":"openai-compatible-chat", "input_hash":reference("private-input"),
+        "max_input_tokens":400, "max_output_tokens":100, "reserved_nusd":1600,
+    });
+    preview["review_sha256"] = json!(reference(&preview.to_string()));
+    dispatch.event_type = "task_run_model_step_consumed".into();
+    dispatch.event_id = format!("{root}:repair-dispatch:1");
+    dispatch.payload = json!({
+        "model_call_id":claim["model_call_id"],
+        "repair_dispatch":{
+            "schema":"empty-sum-v1:repair-dispatch:1",
+            "approval_request_id":format!("disclose-{root}:model:approval"),
+            "preview":preview,
+        },
+    });
+    (project, dispatch)
 }
 
 #[test]
@@ -812,6 +845,137 @@ fn cold_start_reports_repair_reservation_without_a_send_or_charge() {
         row["model_accounting"].get("without_evidence"),
         Some(&Value::Null)
     );
+}
+
+#[test]
+fn cold_start_reports_repair_dispatch_pending_without_delivery_or_authority() {
+    let (project, dispatch) = repair_claim_and_dispatch();
+    let held = project.report(&[], 2);
+    let before = &held["task_runs"][0];
+    let mut budget = before["budget"].clone();
+    budget["steps_used"] = json!(1);
+    budget["model_calls_used"] = json!(1);
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    assert_eq!(log.append(dispatch.clone()).unwrap(), 7);
+    let state = StateStore::rebuild(&log.read_all().unwrap()).unwrap();
+    drop(log);
+
+    for saved in [false, true] {
+        if saved {
+            state.persist(project.config.state_path()).unwrap();
+        }
+        let report = project.report(&[], 2);
+        assert_eq!(report["sources"]["events"], "complete");
+        assert_eq!(
+            report["sources"]["state"],
+            if saved { "matches" } else { "missing" }
+        );
+        assert_eq!(report["loops"], json!([]));
+        assert_eq!(report["approvals"], json!([]));
+        assert_eq!(report["models"]["status"], "no_evidence");
+        assert_eq!(report["models"]["actual_cost"], "unknown");
+        assert_eq!(report["task_runs"].as_array().unwrap().len(), 1);
+        let run = &report["task_runs"][0];
+        assert_eq!(run["current_attempt_ref"], before["current_attempt_ref"]);
+        assert_eq!(run["attempt_status"], "running");
+        assert_eq!(run["budget"], budget);
+        assert_eq!(
+            run["reported_token_budget"],
+            before["reported_token_budget"]
+        );
+        assert_eq!(run["reported_token_budget"]["settled_calls"], 0);
+        assert_eq!(run["reported_token_budget"]["known_total_tokens"], 0);
+        assert_eq!(
+            run["repair_reservation"],
+            json!({
+                "status":"dispatch_pending", "review_required":true,
+                "model_call_ref":reference(dispatch.payload["model_call_id"].as_str().unwrap()),
+                "failure_sequence":5, "reserved_nusd":1600,
+            })
+        );
+        assert_eq!(
+            run["model_accounting"],
+            json!({
+                "charged_calls":1, "without_start":1, "without_settlement":1,
+                "without_evidence":1, "conflict":false, "review_required":true,
+            })
+        );
+        let text = report.to_string();
+        let preview = &dispatch.payload["repair_dispatch"]["preview"];
+        for marker in [
+            dispatch.aggregate_id.as_str(),
+            "src/totals.rs",
+            "openai-compatible-chat",
+            r#""send_authorized":true"#,
+            r#""disclosure_authorized":true"#,
+            preview["review_sha256"].as_str().unwrap(),
+            preview["input_hash"].as_str().unwrap(),
+            preview["profile_sha256"].as_str().unwrap(),
+        ] {
+            assert!(!text.contains(marker), "report leaked dispatch data");
+        }
+    }
+}
+
+#[test]
+fn cold_start_rejects_forged_repair_dispatch_even_with_a_valid_snapshot() {
+    for (field, forged) in [
+        (
+            "diagnostic_sha256",
+            json!(reference("private-other-diagnostic")),
+        ),
+        ("send_authorized", json!(true)),
+        ("review_sha256", json!(reference("private-other-review"))),
+    ] {
+        let (project, mut dispatch) = repair_claim_and_dispatch();
+        let mut log = EventLog::open(project.config.events_path()).unwrap();
+        let mut valid = log.read_all().unwrap();
+        dispatch.sequence_no = Some(7);
+        valid.push(dispatch.clone());
+        let state = StateStore::rebuild(&valid).unwrap();
+
+        let preview = &mut dispatch.payload["repair_dispatch"]["preview"];
+        preview[field] = forged;
+        if field != "review_sha256" {
+            // A self-consistent digest cannot replace reconstruction from the claim.
+            preview.as_object_mut().unwrap().remove("review_sha256");
+            preview["review_sha256"] = json!(reference(&preview.to_string()));
+        }
+        log.append(dispatch).unwrap();
+        drop(log);
+        for saved in [false, true] {
+            if saved {
+                state.persist(project.config.state_path()).unwrap();
+            }
+            let report = project.report(&[], 2);
+            assert_eq!(report["sources"]["events"], "invalid_lifecycle", "{field}");
+            assert_eq!(
+                report["sources"]["state"],
+                if saved { "not_compared" } else { "missing" }
+            );
+            assert_eq!(report["task_runs"], json!([]));
+            assert_eq!(report["approvals"], json!([]));
+            assert_eq!(report["models"]["actual_cost"], "unknown");
+        }
+    }
+}
+
+#[test]
+fn cold_start_rejects_settlement_after_pending_repair_dispatch() {
+    let (project, mut settlement) = repair_claim_and_dispatch();
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    assert_eq!(log.append(settlement.clone()).unwrap(), 7);
+    settlement.event_id = "private-settlement".into();
+    settlement.event_type = "task_run_model_settled".into();
+    settlement.payload = json!({
+        "model_call_id":settlement.payload["model_call_id"], "input_tokens":3, "output_tokens":2,
+    });
+    assert_eq!(log.append(settlement).unwrap(), 8);
+    drop(log);
+    let report = project.report(&[], 2);
+    assert_eq!(report["sources"]["events"], "invalid_lifecycle");
+    assert_eq!(report["task_runs"], json!([]));
+    assert_eq!(report["models"]["actual_cost"], "unknown");
 }
 
 #[test]

@@ -175,11 +175,16 @@ impl Sources {
                     "max_attempts": run.budget.max_attempts,
                     "liveness": "unknown",
                 });
-                // A replayed hold is neither a dispatched call nor a measured cost.
+                // A dispatch charge does not establish delivery or actual cost.
                 if let Some(claim) = run.repair_claim() {
                     self.review = true;
+                    let status = if run.repair_dispatch().is_some() {
+                        "dispatch_pending"
+                    } else {
+                        "reserved"
+                    };
                     row["repair_reservation"] = json!({
-                        "status": "reserved",
+                        "status": status,
                         "model_call_ref": reference(&claim.model_call_id),
                         "failure_sequence": claim.failure_sequence,
                         "reserved_nusd": claim.reserved_nusd,
