@@ -122,6 +122,8 @@ For OpenAI-compatible relays the host can set a positive `u32` output ceiling wi
 setting preserves the existing request bytes. The exact serialized body enters
 the input digest. A receiver with a different ceiling rejects the prepared body
 before transport. Do not remove the ceiling and retry if a relay rejects the field.
+Anthropic Messages uses `max_tokens`. The adapter rejects zero before hashing
+or sending and includes the positive ceiling in the serialized input digest.
 The provider can still return higher usage, which must be accounted for in full.
 The adapter setting alone does not bind the request to a TaskRun or grant a send.
 

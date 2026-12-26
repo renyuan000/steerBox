@@ -1,4 +1,5 @@
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use steerbox::anthropic_adapter::{
@@ -258,6 +259,59 @@ fn oversized_anthropic_message_fails_before_transport() {
         AnthropicAdapterError::InvalidRequest { .. }
     ));
     assert!(captured.lock().expect("capture lock").is_none());
+}
+
+#[test]
+fn zero_max_tokens_rejects_hash_and_completion_before_transport() {
+    let transport = FakeTransport::response(&response_body("unused"));
+    let captured = transport.captured.clone();
+    let adapter = AnthropicAdapter::new(
+        "anthropic",
+        "https://fixture.example.test/v1",
+        transport,
+        None,
+    )
+    .with_max_tokens(0);
+    let request = request();
+    assert!(matches!(
+        adapter.input_hash(&request),
+        Err(AnthropicAdapterError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        adapter.complete(request),
+        Err(AnthropicAdapterError::InvalidRequest { .. })
+    ));
+    assert!(captured.lock().expect("capture lock").is_none());
+}
+
+#[test]
+fn max_tokens_changes_input_hash_and_matches_sent_bytes() {
+    let mut response: Value = serde_json::from_str(&response_body("ok")).unwrap();
+    response["usage"]["output_tokens"] = 1.into();
+    let [one, larger] = [1, 512].map(|limit| {
+        let transport = FakeTransport::response(&response.to_string());
+        let captured = transport.captured.clone();
+        let adapter = AnthropicAdapter::new(
+            "anthropic",
+            "https://fixture.example.test/v1",
+            transport,
+            None,
+        )
+        .with_max_tokens(limit);
+        let request = request();
+        let hash = adapter.input_hash(&request).unwrap();
+        assert!(captured.lock().expect("capture lock").is_none());
+        adapter.complete(request).unwrap();
+        let sent = captured.lock().expect("capture lock").take().unwrap();
+        let body: Value = serde_json::from_str(&sent.body).unwrap();
+        assert_eq!(body["max_tokens"], limit);
+        assert_eq!(
+            hash,
+            format!("sha256:{:x}", Sha256::digest(sent.body.as_bytes()))
+        );
+        hash
+    });
+    assert_ne!(one, larger);
 }
 
 #[test]

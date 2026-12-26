@@ -287,6 +287,11 @@ impl<T: AnthropicTransport> AnthropicAdapter<T> {
                 reason: "timeout_ms is outside the allowed boundary",
             });
         }
+        if self.max_tokens == 0 {
+            return Err(AnthropicAdapterError::InvalidRequest {
+                reason: "max_tokens must be positive",
+            });
+        }
         validate_auth_ref(self.auth_ref.as_deref())?;
         validate_auth_ref(request.auth_ref.as_deref())?;
 
