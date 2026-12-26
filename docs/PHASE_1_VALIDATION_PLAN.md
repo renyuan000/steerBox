@@ -1,5 +1,25 @@
 # Phase 1 Validation Plan
 
+## P13 修后构建启动与中断
+
+2026-12-26，合成中转完成发布后在临时副本上验证。构建启动前否决不改日志。
+第 20 条事件后分别在消费前和消费后阻止编译。两种现场都能从旧快照重建，
+保留两次尝试、三步、两次工具和一次模型调用。重开拒绝重复构建，报告要求复核。
+删除回读结果、改动策略、路径、工具、审批引用或伪造启动均被拒绝。
+后续无关任务不影响前缀核验。定向复验输出两条中断分支，均未编译修复提案。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test empty_sum_reproduce_cli --test empty_sum_model_source_cli --test approval_contract --test approval_store_paths --test recovery_input --test task_run_state --test recovery_report_cli --test recovery_rebuild_cli --test source_patch_apply_cli --test state_store -- --quiet --test-threads=1
+cargo test --locked --offline -j 2 --lib reopened_history_requires_the_exact_preexisting_parent_and_failure -- --test-threads=1 --nocapture
+```
+
+分组累计通过 770 项，7 项默认忽略。首次普通 `empty_sum_model_source_cli` 为
+19 通过、1 失败、1 忽略，参考修复版通过后注释版在 `test_preflight` 退出 1。
+添加回执时间顺序断言后，单项和整组复验分别通过 1 项、20 项，安装校准仍忽略。
+本机另一次 120 秒采样观测到系统时间倒退 4 次，最大约 1.31 秒。首次失败缺少
+对应时间戳，根因待查。保留严格时间校验。普通套件含固定合成源码的离线隔离编译和探针，
+不能代替这条同任务修复路径的实际隔离验收。格式、严格 Clippy、diff 检查通过。
+
 ## P13 修后构建申请和决定
 
 2026-12-26，合成中转发布后核对新键、独立构建摘要和 Once 决定。覆盖重复决定不续期、

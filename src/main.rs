@@ -21,7 +21,8 @@ use steerbox::http_transport::{
 };
 #[cfg(target_os = "linux")]
 use steerbox::loop_controller::empty_sum::{
-    preflight_recheck, publication_approval, publish_repair, recheck_build_approval, RepairReview,
+    build_recheck, preflight_recheck, publication_approval, publish_repair, recheck_build_approval,
+    RepairReview,
 };
 use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
 use steerbox::model_adapter::{LocalFixtureModelAdapter, ModelDecision};
@@ -158,6 +159,26 @@ fn empty_sum_publication_args(values: &[String]) -> Option<(RepairReview<'_>, &s
     let input = empty_sum_review_args(selectors)?;
     repair_request_cli::sha256_hex(publication)?;
     Some((input, publication))
+}
+
+#[cfg(target_os = "linux")]
+fn empty_sum_recheck_build_args(values: &[String]) -> Option<(RepairReview<'_>, &str, &str, &str)> {
+    let [selectors @ .., key, digest] = values else {
+        return None;
+    };
+    let (input, publication) = empty_sum_publication_args(selectors)?;
+    if !(1..=64).contains(&key.len())
+        || key.starts_with('-')
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || key == input.key
+        || key == input.task
+    {
+        return None;
+    }
+    repair_request_cli::sha256_hex(digest)?;
+    Some((input, publication, key, digest))
 }
 
 fn proposal_source_selector<I: Iterator<Item = String>>(
@@ -1157,22 +1178,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             use steerbox::approval_contract::{ApprovalDecision, ApprovalScope};
             const INVALID: &str = "invalid fixed recheck build arguments";
             let values: Vec<_> = args.collect();
-            let (selectors, tail) = values.split_at_checked(8).ok_or(INVALID)?;
-            let (input, publication) = empty_sum_publication_args(selectors).ok_or(INVALID)?;
-            let [key, digest, action @ ..] = tail else {
-                return Err(INVALID.into());
-            };
-            if !(1..=64).contains(&key.len())
-                || key.starts_with('-')
-                || !key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                || key == input.key
-                || key == input.task
-            {
-                return Err(INVALID.into());
-            }
-            repair_request_cli::sha256_hex(digest).ok_or(INVALID)?;
+            let (selectors, action) = values.split_at_checked(10).ok_or(INVALID)?;
+            let (input, publication, key, digest) =
+                empty_sum_recheck_build_args(selectors).ok_or(INVALID)?;
             let decision = match (command, action) {
                 ("request-empty-sum-recheck-build", []) => None,
                 ("decide-empty-sum-recheck-build", [value]) => Some(match value.as_str() {
@@ -1184,6 +1192,15 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             };
             let result = recheck_build_approval(input, publication, key, digest, decision)
                 .ok_or("fixed recheck build approval unconfirmed, inspect approval history")?;
+            println!("{result}");
+        }
+        #[cfg(target_os = "linux")]
+        (Some("dev"), Some("build-empty-sum-recheck")) => {
+            let values: Vec<_> = args.collect();
+            let (input, publication, key, digest) = empty_sum_recheck_build_args(&values)
+                .ok_or("invalid fixed recheck build arguments")?;
+            let result = build_recheck(input, publication, key, digest)
+                .ok_or("fixed recheck build unconfirmed, inspect receipts and do not retry")?;
             println!("{result}");
         }
         #[cfg(target_os = "linux")]
@@ -2180,6 +2197,7 @@ fn print_usage() {
         );
         eprintln!("  steerbox dev request-empty-sum-recheck-build {recheck_build_args}");
         eprintln!("  steerbox dev decide-empty-sum-recheck-build {recheck_build_args} <approve-once|reject>");
+        eprintln!("  steerbox dev build-empty-sum-recheck {recheck_build_args}");
         eprintln!("  steerbox dev request-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256>");
         eprintln!("  steerbox dev decide-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256> <approve-once|reject>");
         eprintln!("  steerbox dev request-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> --proposal-dir <absolute-private-directory> --credential-source env --authorize-fee-once <review-sha256> --model-call-id <exact-call-id> --confirmed-tariff-json <CallReservation-json> --local-limit-nusd <positive-integer> --accept-unverified-input once --accept-actual-invoice once (one potentially billable request, never retry)");

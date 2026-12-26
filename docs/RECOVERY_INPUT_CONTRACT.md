@@ -155,6 +155,13 @@ and one tool slot even if the process died before the write. Reopening a
 snapshot cannot authorize a retry or prove that the file changed.
 An invalid lifecycle yields no task projection even if saved State looks valid.
 
+A [repair build start](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-build-start-v1)
+adds `task_runs[].repair_build` with `status="started"`, `start_sequence`,
+`review_required=true` and `outcome="unknown"`. Preserve the model and
+publication entries. Replaying this fence counts one more step and tool
+call. Inspect the approval ledger and build receipts separately. The event
+alone establishes neither consumption nor a compiler result.
+
 For private recovery inputs, a replayed P13 publication binds the earlier
 loop-free model receipt to the same root and second attempt. Check the
 settled response, including the six usage counters and proposal reference.

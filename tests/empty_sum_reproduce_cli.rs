@@ -627,6 +627,7 @@ mod reproduction_history {
     const PREFLIGHT_RECHECK: &str = "preflight-empty-sum-recheck";
     const REQUEST_RECHECK_BUILD: &str = "request-empty-sum-recheck-build";
     const DECIDE_RECHECK_BUILD: &str = "decide-empty-sum-recheck-build";
+    const BUILD_RECHECK: &str = "build-empty-sum-recheck";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -885,6 +886,10 @@ mod reproduction_history {
                 DECIDE_RECHECK_BUILD,
                 "<publication-sha256> <new-verification-key> <recheck-build-sha256> <approve-once|reject>",
             ),
+            (
+                BUILD_RECHECK,
+                "<publication-sha256> <new-verification-key> <recheck-build-sha256>",
+            ),
         ] {
             let expected = format!("steerbox dev {stage} {selectors} {suffix}");
             assert!(help.lines().any(|line| line.trim() == expected));
@@ -974,7 +979,11 @@ mod reproduction_history {
             "private-extra",
         ];
         let invalid = "invalid fixed recheck build arguments";
-        for (stage, count) in [(REQUEST_RECHECK_BUILD, 10), (DECIDE_RECHECK_BUILD, 11)] {
+        for (stage, count) in [
+            (REQUEST_RECHECK_BUILD, 10),
+            (DECIDE_RECHECK_BUILD, 11),
+            (BUILD_RECHECK, 10),
+        ] {
             let refuse = |args: &[&str]| repair_plan_refused(&f, stage, args, invalid);
             refuse(&values[..7]);
             refuse(&values[..count - 1]);
@@ -1053,6 +1062,13 @@ mod reproduction_history {
         let mut request = args.to_vec();
         let new_key = "v".repeat(64);
         request.extend([new_key.as_str(), recheck.as_str()]);
+        repair_plan_refused(
+            &f,
+            BUILD_RECHECK,
+            &request,
+            "fixed recheck build unconfirmed, inspect receipts and do not retry",
+        );
+        assert_eq!(snapshot(private.path()), before);
         repair_plan_refused(&f, REQUEST_RECHECK_BUILD, &request, unconfirmed);
         for action in ["approve-once", "reject"] {
             let mut decision = request.clone();

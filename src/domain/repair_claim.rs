@@ -130,6 +130,70 @@ impl TaskRun {
         Some(event)
     }
 
+    /// Replay checks the completed publication in the journal and charges the budget.
+    pub(crate) fn repair_build_start(
+        &self,
+        project: &str,
+        key: &str,
+        digest: &str,
+        sequence: u64,
+    ) -> Option<EventEnvelope> {
+        let root = &self.task_run_id;
+        let claim = self.repair_claim()?;
+        let publication = self.repair_publication()?;
+        let [_, child] = self.attempts.as_slice() else {
+            return None;
+        };
+        let verification = publication.sequence.checked_add(6)?;
+        let completion = publication.sequence.checked_add(8)?;
+        if self.repair_build().is_some()
+            || self.status != TaskRunStatus::Running
+            || child.status != AttemptStatus::Running
+            || child.attempt_no != 2
+            || child.task_run_id != *root
+            || child.attempt_id != format!("{root}:attempt:2")
+            || self.current_attempt_id.as_ref()? != &child.attempt_id
+            || project.trim().is_empty()
+            || publication.sequence == 0
+            || sequence <= completion
+            || !hex_digest(publication.publication_sha256.strip_prefix("sha256:")?)
+            || !hex_digest(digest.strip_prefix("sha256:")?)
+            || !(1..=64).contains(&key.len())
+            || key.starts_with('-')
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || key == self.task_id
+            || key == claim.verification_key
+        {
+            return None;
+        }
+        let mut event = EventEnvelope::new(
+            "task_run",
+            format!("{root}:repair:build_started"),
+            "task_run_repair_build_started",
+            root,
+            root,
+            json!({
+                "schema":"empty-sum-v1:repair-build-start:1",
+                "build_intent_sha256":digest,
+                "publication_sha256":publication.publication_sha256,
+                "publication_sequence":publication.sequence,
+                "verification_sequence":verification,
+                "completion_sequence":completion,
+                "verification_key":key,
+                "approval_request_id":format!("verify-{key}:build:approval"),
+            }),
+        )
+        .ok()?;
+        event.project_id = Some(project.into());
+        event.task_id = Some(self.task_id.clone());
+        event.task_run_id = Some(root.clone());
+        event.attempt_id = Some(child.attempt_id.clone());
+        event.sequence_no = Some(sequence);
+        Some(event)
+    }
+
     pub(crate) fn repair_settlement_event(
         &self,
         terminal: &EventEnvelope,

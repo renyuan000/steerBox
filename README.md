@@ -447,6 +447,21 @@ steerbox dev decide-empty-sum-recheck-build "${recheck_args[@]}" approve-once
 申请和决定时都重新核对已发布的候选。单次批准从申请时起 15 分钟内有效，
 重复相同决定不续期。两个命令均不消费许可、不运行编译器、不授权测试。
 
+### 运行一次修后构建
+
+确认单次构建批准仍有效，候选文件与复核时一致，再运行一次以下命令。
+
+```bash
+steerbox dev build-empty-sum-recheck "${recheck_args[@]}"
+```
+
+启动记录先占用当前修复尝试的一步和一次工具调用，随后暂存输入并消费许可。
+构建仅编译，不运行产物。中断或返回未确认时，停止重试，用
+`steerbox recovery report "$config"` 查找 `repair_build`，并核对审批历史和
+`.steerbox/build-<构建摘要的十六进制部分>/` 中的回执。仅有启动记录不能证明已经编译。
+固定配方包含构建器源码摘要。请用同一版本完成一轮修复，版本变化时保留旧证据，
+不要把旧摘要或批准移到新版本。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

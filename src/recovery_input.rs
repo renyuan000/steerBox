@@ -4,6 +4,7 @@ mod effects;
 pub(crate) use effects::source_patch::verified_publication;
 #[cfg(target_os = "linux")]
 pub(crate) use effects::source_patch::verified_repair_publication;
+pub(crate) use effects::source_patch::verified_repair_publication_block;
 mod io;
 #[cfg(target_os = "linux")]
 pub(crate) fn persist_build_file(path: &Path, bytes: &[u8]) -> Result<(), RecoveryInputError> {

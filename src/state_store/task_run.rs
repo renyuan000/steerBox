@@ -172,6 +172,10 @@ pub(super) struct Replay<'a> {
     repair_history: BTreeMap<&'a str, Vec<&'a EventEnvelope>>,
     claimed_runs: BTreeMap<&'a str, &'a EventEnvelope>,
     repair_calls: BTreeMap<&'a str, &'a EventEnvelope>,
+    // Publication holds the journal lock for nine consecutive events. An
+    // interrupted prefix is replayable but cannot support a build start.
+    publication_progress: Vec<&'a EventEnvelope>,
+    publication_ends: BTreeMap<&'a str, &'a EventEnvelope>,
     // Keep these even after settlement. Only an actual claim makes the alias exclusive.
     ordinary_repair_aliases: BTreeSet<&'a str>,
     // Run -> pending call -> owning attempt. Settled IDs are guarded by check_send.
@@ -194,6 +198,7 @@ pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
         | "task_run_verification_failures_reset"
         | "task_run_model_step_consumed"
         | "task_run_model_settled"
+        | "task_run_repair_build_started"
         | "task_run_audit_blocked"
         | "task_run_evidence"
         | "task_run_cancelled"
@@ -326,6 +331,76 @@ impl<'a> Replay<'a> {
         run.heartbeat_at = Some(event.occurred_at.clone());
         run.object_version += 1;
         self.loop_bindings.insert(id, event);
+        self.publication_progress.clear();
+        self.publication_progress.reserve_exact(9);
+        self.publication_progress.push(event);
+        self.last_sequence = Some(sequence);
+        Some(())
+    }
+
+    fn observe_publication(&mut self, runs: &BTreeMap<String, TaskRun>, event: &'a EventEnvelope) {
+        if self.publication_progress.is_empty() {
+            return;
+        }
+        // Include every intervening event, even one owned by another task.
+        self.publication_progress.push(event);
+        let Some(&block) = self.publication_progress.first_chunk::<9>() else {
+            return;
+        };
+        self.publication_progress.clear();
+        let (Some(id), Some(project)) = (
+            block[0].task_run_id.as_deref(),
+            block[0].project_id.as_deref(),
+        ) else {
+            return;
+        };
+        let Some(task) = runs.get(id) else {
+            return;
+        };
+        if let Some((_, end)) =
+            crate::recovery_input::verified_repair_publication_block(project, task, block)
+        {
+            self.publication_ends.insert(id, end);
+        }
+    }
+
+    fn repair_build(
+        &mut self,
+        runs: &mut BTreeMap<String, TaskRun>,
+        event: &'a EventEnvelope,
+    ) -> Option<()> {
+        let id = event.task_run_id.as_deref()?;
+        let run = runs.get_mut(id)?;
+        let end = self.publication_ends.get(id)?;
+        let sequence = event.sequence_no?;
+        let at = utc(&event.occurred_at)?;
+        if sequence <= self.last_sequence?
+            || sequence <= end.sequence_no?
+            || at < utc(&end.recorded_at)?
+            || at > utc(&event.recorded_at)?
+        {
+            return None;
+        }
+        let key = event.payload["verification_key"].as_str()?;
+        let digest = event.payload["build_intent_sha256"].as_str()?;
+        let mut expected =
+            run.repair_build_start(end.project_id.as_deref()?, key, digest, sequence)?;
+        expected.occurred_at.clone_from(&event.occurred_at);
+        expected.recorded_at.clone_from(&event.recorded_at);
+        if expected != *event || !self.seen.insert(&event.event_id) {
+            return None;
+        }
+        let mut next = run.budget.clone();
+        next.consume_step().ok()?;
+        next.consume_tool_call().ok()?;
+        run.repair_build = Some(crate::domain::RepairBuildStart {
+            sequence,
+            build_intent_sha256: digest.into(),
+            verification_key: key.into(),
+        });
+        run.budget = next;
+        run.heartbeat_at = Some(event.occurred_at.clone());
+        run.object_version += 1;
         self.last_sequence = Some(sequence);
         Some(())
     }
@@ -379,6 +454,14 @@ impl<'a> Replay<'a> {
         event: &'a EventEnvelope,
     ) -> Result<(), StateStoreError> {
         let kind = event.event_type.as_str();
+        self.observe_publication(runs, event);
+        if kind == "task_run_repair_build_started"
+            || event.payload["schema"] == "empty-sum-v1:repair-build-start:1"
+        {
+            return self
+                .repair_build(runs, event)
+                .ok_or_else(|| invalid_field(event, "repair_build", "invalid repair build start"));
+        }
         // Publication owns no model traffic. Remember earlier ordinary calls
         // too, so switching task and call IDs cannot hide a loop collision.
         if matches!(

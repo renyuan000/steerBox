@@ -24,9 +24,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 #[cfg(target_os = "linux")]
 pub use testing::{
-    baseline_inspect, baseline_test_stage, begin_reproduction, disclosure_approval, inspect,
-    inspect_pair, inspect_repair_proposal, plan_repair, preflight_recheck, preflight_repair,
-    publication_approval, publish_repair, recheck_build_approval, record_failure,
+    baseline_inspect, baseline_test_stage, begin_reproduction, build_recheck, disclosure_approval,
+    inspect, inspect_pair, inspect_repair_proposal, plan_repair, preflight_recheck,
+    preflight_repair, publication_approval, publish_repair, recheck_build_approval, record_failure,
     reproduce_inspect, reproduce_test_stage, request_repair_proposal, reserve_repair,
     start_repair_dispatch, test_stage, RepairFeeOnce, RepairProposalRequest, RepairReview,
     TestAction,

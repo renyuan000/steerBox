@@ -1,14 +1,22 @@
 //! Reconstruct the candidate from the original receipt and a completed write.
 use super::*;
+use crate::approval_contract::{disclosure_fits, live_fixed_build, ApprovalStatus};
 use crate::loop_controller::{empty_sum, source_patch};
 use crate::recovery_input::{proposal::review_final_proposal, verified_repair_publication};
 use crate::tool_executor::source_patch::replay_candidate_digest;
 use crate::workspace_read::read_verified_published_files;
+use empty_sum::runner::{run_staged, stage_build, RepairGuard};
+
+pub(super) struct Candidate {
+    pub(super) intent: BuildIntent,
+    run: crate::domain::TaskRun,
+    pub(super) sources: std::collections::BTreeMap<String, String>,
+}
 
 /// Review only. The digest cannot be passed to an ordinary publication build.
 pub fn preflight_recheck(input: RepairReview<'_>, expected_publication: &str) -> Option<Value> {
-    with_candidate(&input, expected_publication, |_, _, intent| {
-        Some(summary(&intent))
+    with_candidate(&input, expected_publication, |_, _, candidate| {
+        Some(summary(&candidate.intent))
     })
 }
 
@@ -19,11 +27,11 @@ pub fn recheck_build_approval(
     expected_build: &str,
     decision: Option<ApprovalDecision>,
 ) -> Option<Value> {
-    with_candidate(&input, expected_publication, |config, ledger, intent| {
+    with_candidate(&input, expected_publication, |config, ledger, candidate| {
         record(
             config,
             ledger,
-            &intent,
+            &candidate.intent,
             &input,
             verification_key,
             expected_build,
@@ -32,10 +40,83 @@ pub fn recheck_build_approval(
     })
 }
 
+/// Start at most one build. An unconfirmed result requires receipt review.
+pub fn build_recheck(
+    input: RepairReview<'_>,
+    expected_publication: &str,
+    verification_key: &str,
+    expected_build: &str,
+) -> Option<Value> {
+    let (staged, config, root, deadline) =
+        with_candidate(&input, expected_publication, |config, ledger, candidate| {
+            let (start, deadline) = prepare_start(
+                config,
+                ledger,
+                &candidate,
+                &input,
+                verification_key,
+                expected_build,
+            )?;
+            let root = candidate.run.task_run_id;
+            let clear =
+                || control::recheck_clear(config, &root, verification_key) && Utc::now() < deadline;
+            let staged = stage_build(
+                candidate.intent,
+                ledger,
+                candidate.sources,
+                verification_key,
+                expected_build,
+                Some(RepairGuard {
+                    start: &start,
+                    clear: &clear,
+                }),
+            )?;
+            Some((staged, config.clone(), root, deadline))
+        })?;
+    run_staged(staged, || {
+        control::recheck_clear(&config, &root, verification_key) && Utc::now() < deadline
+    })
+}
+
+pub(super) fn prepare_start(
+    config: &RuntimeConfig,
+    ledger: &PinnedApprovalLedger<'_>,
+    candidate: &Candidate,
+    input: &RepairReview<'_>,
+    key: &str,
+    expected: &str,
+) -> Option<(EventEnvelope, DateTime<Utc>)> {
+    let request = bound_request(ledger, &candidate.intent, input, key, expected)?;
+    let grant = live_fixed_build(ledger.records, &request).ok()?;
+    let mut consumed = grant.clone();
+    consumed.status = ApprovalStatus::Consumed;
+    if !ledger.can_append_original_event()
+        || !disclosure_fits(ledger.metadata.len(), ledger.raw_lines, &consumed).ok()?
+        || !control::recheck_clear(config, &candidate.run.task_run_id, key)
+    {
+        return None;
+    }
+    let writable = ledger.parent.open_existing_append().ok()?;
+    let sequence = u64::try_from(ledger.events.len()).ok()?.checked_add(1)?;
+    let start = candidate
+        .run
+        .repair_build_start(&config.project_ref, key, expected, sequence)?;
+    let at = start.occurred_at.parse::<DateTime<Utc>>().ok()?;
+    if crate::recovery_inspector::metadata_changed(ledger.metadata, &writable.metadata().ok()?)
+        || at < grant.resolved_at?
+        || at >= grant.request.expires_at
+        || ledger.events.iter().any(|e| e.event_id == start.event_id)
+    {
+        return None;
+    }
+    StateStore::replay(ledger.events.iter().chain([&start])).ok()?;
+    Some((start, grant.request.expires_at))
+}
+
 fn with_candidate<T>(
     input: &RepairReview<'_>,
     expected_publication: &str,
-    finish: impl FnOnce(&RuntimeConfig, &PinnedApprovalLedger<'_>, BuildIntent) -> Option<T>,
+    finish: impl FnOnce(&RuntimeConfig, &PinnedApprovalLedger<'_>, Candidate) -> Option<T>,
 ) -> Option<T> {
     if input.task == input.key || !source_patch::valid_key(input.key) {
         return None;
@@ -63,7 +144,7 @@ fn with_candidate<T>(
         let receipt = inspect_run(&original, ledger, input.key, source)?;
         let report =
             review::original_report(&config, &original, ledger, input.key, receipt, source)?;
-        let intent = candidate(
+        let verified = candidate(
             &config,
             &original,
             ledger,
@@ -71,7 +152,7 @@ fn with_candidate<T>(
             input,
             expected_publication,
         )?;
-        finish(&config, ledger, intent)
+        finish(&config, ledger, verified)
     })
 }
 
@@ -82,7 +163,7 @@ pub(super) fn candidate(
     report: &Value,
     input: &RepairReview<'_>,
     expected_publication: &str,
-) -> Option<BuildIntent> {
+) -> Option<Candidate> {
     let root = root_id(original)?;
     let state = StateStore::rebuild(ledger.events).ok()?;
     let run = state.task_run(&root)?;
@@ -121,7 +202,13 @@ pub(super) fn candidate(
         return None;
     }
     let fixed = empty_sum::fixed_inputs();
-    read_verified_published_files(input.workspace, TARGET, &after, Some(&fixed), workspace_ref)?;
+    let sources = read_verified_published_files(
+        input.workspace,
+        TARGET,
+        &after,
+        Some(&fixed),
+        workspace_ref,
+    )?;
     if source_patch::identity(config, input.workspace).ok()? != workspace_ref {
         return None;
     }
@@ -143,12 +230,17 @@ pub(super) fn candidate(
         "completion_sequence":completion, "path":TARGET, "before_sha256":ORIGINAL, "after_sha256":after,
         "fixed_inputs":fixed, "artifact_policy":policy, "recipe":empty_sum::recipe(),
     });
-    Some(BuildIntent {
+    let intent = BuildIntent {
         sha256: digest(&serde_json::to_vec(&intent).ok()?),
         metadata: intent,
         project_id: original.project_id.clone(),
         artifact_policy,
         mode: Mode::Published,
+    };
+    Some(Candidate {
+        intent,
+        run: run.clone(),
+        sources,
     })
 }
 
@@ -161,15 +253,13 @@ pub(super) fn summary(intent: &BuildIntent) -> Value {
     })
 }
 
-pub(super) fn record(
-    config: &RuntimeConfig,
+fn bound_request(
     ledger: &PinnedApprovalLedger<'_>,
     intent: &BuildIntent,
     input: &RepairReview<'_>,
     key: &str,
     expected: &str,
-    decision: Option<ApprovalDecision>,
-) -> Option<Value> {
+) -> Option<ApprovalRequest> {
     let request = build_request(intent, key, expected)?;
     let root = intent.metadata["task_run_id"].as_str()?;
     let sequence = intent.metadata["completion_sequence"].as_u64()?;
@@ -200,6 +290,20 @@ pub(super) fn record(
             return None;
         }
     }
+    Some(request)
+}
+
+pub(super) fn record(
+    config: &RuntimeConfig,
+    ledger: &PinnedApprovalLedger<'_>,
+    intent: &BuildIntent,
+    input: &RepairReview<'_>,
+    key: &str,
+    expected: &str,
+    decision: Option<ApprovalDecision>,
+) -> Option<Value> {
+    let request = bound_request(ledger, intent, input, key, expected)?;
+    let root = intent.metadata["task_run_id"].as_str()?;
     if matches!(decision, Some(ApprovalDecision::Approve(_)))
         && !control::recheck_clear(config, root, key)
     {

@@ -134,6 +134,122 @@ pub(crate) struct VerifiedPublicationHistory {
     pub(crate) events: Vec<EventEnvelope>,
 }
 
+/// Replay the contiguous publication against the projected start. This checks
+/// event evidence only, never a live approval or the current workspace.
+pub(crate) fn verified_repair_publication_block<'a>(
+    project: &str,
+    task: &TaskRun,
+    block: [&'a EventEnvelope; 9],
+) -> Option<(&'a EventEnvelope, &'a EventEnvelope)> {
+    use crate::recovery_input::reconcile;
+    use chrono::{DateTime, Utc};
+
+    let publication = task.repair_publication()?;
+    let root = &task.task_run_id;
+    let run = format!("{root}-repair");
+    let goal = format!("goal-{run}");
+    let attempt = task.current_attempt_id.as_deref()?;
+    let [begin, step, policy, auth, start, change, verified, done, end] = block;
+    let binding = &begin.payload["repair_publication"];
+    let settlement = binding["settlement_sequence"].as_u64()?;
+    if begin.event_type != "loop_started"
+        || begin.event_id != format!("{run}:started")
+        || begin.aggregate_type != "loop_run"
+        || begin.aggregate_id != run
+        || begin.project_id.as_deref() != Some(project)
+        || begin.goal_id.as_ref() != Some(&goal)
+        || begin.task_run_id.as_ref() != Some(root)
+        || begin.loop_run_id.as_ref() != Some(&run)
+        || begin.correlation_id != run
+        || begin.task_id.as_ref() != Some(&task.task_id)
+        || begin.attempt_id.as_deref() != Some(attempt)
+        || begin.step_id.is_some()
+        || begin.payload["status"] != "running"
+        || binding["schema"] != "empty-sum-v1:publication-start:1"
+        || binding["approval_request_id"] != format!("publish-{root}:source:approval")
+        || binding["publication_sha256"] != publication.publication_sha256
+        || binding["after_sha256"] != publication.after_sha256
+        || settlement >= publication.sequence
+        || task.publication_digest(project, settlement, &publication.after_sha256)?
+            != publication.publication_sha256
+        || step.event_type != "step_started"
+        || step.local_event_id() != "step-1:started"
+        || step.payload["step_no"] != 1
+        || step.payload["phase"] != "act"
+        || policy.event_type != "policy_decision"
+        || policy.payload["tool_id"] != "edit_source"
+        || policy.payload["risk_level"] != "high"
+        || policy.payload["decision"] != "require_human_approval"
+        || policy.payload["side_effect_class"] != "workspace_write"
+        || auth.event_type != "source_patch_authorized"
+        || auth.payload["approval_request_id"] != binding["approval_request_id"]
+        || start.event_type != "source_patch_started"
+        || start.payload["side_effect_class"] != "workspace_write"
+        || change.event_type != "file_change_recorded"
+        || change.payload["tool_id"] != "edit_source"
+        || change.payload["recipe_ref"] != "source-patch-workspace"
+        || verified.event_type != "source_bytes_verified"
+        || done.event_type != "step_completed"
+        || done.local_event_id() != "step-1:completed"
+        || end.event_type != "loop_completed"
+        || end.local_event_id() != format!("{run}:completed")
+        || end.payload["status"] != "completed"
+    {
+        return None;
+    }
+    let utc = |value: &str| {
+        DateTime::parse_from_rfc3339(value)
+            .ok()
+            .filter(|time| time.offset().local_minus_utc() == 0)
+    };
+    let mut previous = None;
+    for (index, event) in block.into_iter().enumerate() {
+        let occurred = utc(&event.occurred_at)?;
+        let recorded = utc(&event.recorded_at)?;
+        if event.sequence_no? != publication.sequence.checked_add(index as u64)?
+            || event.schema_version != 1
+            || event.portfolio_id.is_some()
+            || event.causation_id.is_some()
+            || previous.is_some_and(|at| at > occurred)
+            || occurred > recorded
+            || !reconcile::run_identity_matches(event, &run, project, &goal, root)
+            // Only the projected P13 start carries the original task_id.
+            || (index != 0 && !publication_identity_matches(event, &run, &task.task_id, attempt))
+        {
+            return None;
+        }
+        previous = Some(recorded);
+    }
+    let read_at = verified.payload["verification_result"]["started_at"]
+        .as_str()?
+        .parse::<DateTime<Utc>>()
+        .ok()?;
+    let context = PublicationContext {
+        project_id: project,
+        recovery_goal: None,
+        run: &run,
+        task_id: &task.task_id,
+        task_run_id: root,
+        attempt: Some(attempt),
+        repair: Some((task, publication)),
+    };
+    // For a settled repair the projected task supplies the intent. Approval
+    // consumption is checked separately against the full locked history.
+    if utc(&change.recorded_at)? > read_at
+        || !valid_intent(&context, auth, None, &[])
+        || ![policy, auth, start, change, verified]
+            .into_iter()
+            .all(valid_source_local_id)
+        || ![start, change, verified]
+            .into_iter()
+            .all(|event| matches_source_action(auth, event))
+        || !valid_readback(&context, auth, change, verified)
+    {
+        return None;
+    }
+    Some((verified, end))
+}
+
 /// The caller rebuilt this task from the locked history and checks the original
 /// failure and settled proposal separately. The returned references grant no authority.
 #[cfg(target_os = "linux")]
@@ -155,72 +271,11 @@ pub(crate) fn verified_repair_publication<'a>(
     let (prefix, rest) = events.split_at_checked(offset)?;
     // The publisher holds the event lock across the entire step. Do not
     // filter out interleaved events to manufacture a complete publication.
-    let (block, tail) = rest.split_at_checked(9)?;
-    let [begin, step, policy, auth, start, change, verified, done, end] = block else {
-        return None;
-    };
-    let binding = &begin.payload["repair_publication"];
-    if begin.event_type != "loop_started"
-        || begin.event_id != format!("{run}:started")
-        || begin.aggregate_type != "loop_run"
-        || begin.correlation_id != run
-        || begin.task_id.as_ref() != Some(&task.task_id)
-        || begin.attempt_id.as_deref() != Some(attempt)
-        || begin.step_id.is_some()
-        || begin.payload["status"] != "running"
-        || binding["schema"] != "empty-sum-v1:publication-start:1"
-        || binding["after_sha256"] != publication.after_sha256
-        || task.publication_digest(
-            project,
-            binding["settlement_sequence"].as_u64()?,
-            &publication.after_sha256,
-        )? != publication.publication_sha256
-        || step.event_type != "step_started"
-        || step.local_event_id() != "step-1:started"
-        || step.payload["step_no"] != 1
-        || step.payload["phase"] != "act"
-        || policy.event_type != "policy_decision"
-        || policy.payload["tool_id"] != "edit_source"
-        || policy.payload["risk_level"] != "high"
-        || auth.event_type != "source_patch_authorized"
-        || start.event_type != "source_patch_started"
-        || change.event_type != "file_change_recorded"
-        || change.payload["tool_id"] != "edit_source"
-        || change.payload["recipe_ref"] != "source-patch-workspace"
-        || verified.event_type != "source_bytes_verified"
-        || done.event_type != "step_completed"
-        || done.local_event_id() != "step-1:completed"
-        || end.event_type != "loop_completed"
-        || end.local_event_id() != format!("{run}:completed")
-        || end.payload["status"] != "completed"
-    {
-        return None;
-    }
-    let mut previous = None;
-    for (index, event) in block.iter().enumerate() {
-        let occurred = event.occurred_at.parse::<DateTime<Utc>>().ok()?;
-        let recorded = event.recorded_at.parse::<DateTime<Utc>>().ok()?;
-        if event.sequence_no? != publication.sequence.checked_add(index as u64)?
-            || event.schema_version != 1
-            || event.portfolio_id.is_some()
-            || event.causation_id.is_some()
-            || previous.is_some_and(|at| at > occurred)
-            || occurred > recorded
-            || !reconcile::run_identity_matches(event, &run, project, &goal, root)
-            // Only the projected P13 start carries the original task_id.
-            || (index != 0 && !publication_identity_matches(event, &run, &task.task_id, attempt))
-        {
-            return None;
-        }
-        previous = Some(recorded);
-    }
-    let read_at = verified.payload["verification_result"]["started_at"]
-        .as_str()?
-        .parse::<DateTime<Utc>>()
-        .ok()?;
+    let (block, tail) = rest.split_first_chunk::<9>()?;
+    let (verified, end) = verified_repair_publication_block(project, task, block.each_ref())?;
+    let [_, _, _, auth, start, ..] = block;
     let grant = approvals.get(auth.payload["approval_request_id"].as_str()?)?;
-    if previous? > Utc::now()
-        || change.recorded_at.parse::<DateTime<Utc>>().ok()? > read_at
+    if end.recorded_at.parse::<DateTime<Utc>>().ok()? > Utc::now()
         || start.recorded_at.parse::<DateTime<Utc>>().ok()? >= grant.request.expires_at
         || competing_publication(prefix, tail, task.workspace_ref.as_deref()?)
     {
@@ -349,6 +404,29 @@ fn publication_identity_matches(
             .is_none_or(|id| attempt.is_some_and(|expected| id == expected))
 }
 
+fn valid_source_local_id(event: &EventEnvelope) -> bool {
+    let expected = match event.event_type.as_str() {
+        "policy_decision" => "step-1:policy",
+        "source_patch_authorized" => "step-1:authorized",
+        "source_patch_started" => "step-1:publish",
+        "file_change_recorded" => "step-1:file_change_recorded",
+        "source_bytes_verified" => "step-1:bytes_verified",
+        _ => return false,
+    };
+    event.local_event_id() == expected
+}
+
+fn matches_source_action(auth: &EventEnvelope, event: &EventEnvelope) -> bool {
+    same_call_context(auth, event)
+        && event.payload["tool_id"] == "edit_source"
+        && event.payload["action_id"] == "source-step-1"
+        && event.payload["path"] == auth.payload["path"]
+        && event.payload["workspace_root_hash"] == auth.payload["workspace_root_hash"]
+        && event.payload.get("source_binding") == auth.payload.get("source_binding")
+        && event.payload.get("proposal_source") == auth.payload.get("proposal_source")
+        && event.payload.get("publication_sha256") == auth.payload.get("publication_sha256")
+}
+
 fn check_history(
     context: &PublicationContext<'_>,
     events: &[EventEnvelope],
@@ -369,7 +447,7 @@ fn check_history(
         .filter(|e| e.loop_run_id.as_deref() == Some(run))
     {
         let source = event.payload["tool_id"] == "edit_source";
-        let (slot, id) = match event.event_type.as_str() {
+        let slot = match event.event_type.as_str() {
             "step_started" if event.step_id.as_deref() == Some("step-1") => {
                 step_start = Some(event);
                 continue;
@@ -386,14 +464,14 @@ fn check_history(
             {
                 return false
             }
-            "policy_decision" if source => (&mut policy, "step-1:policy"),
-            "source_patch_authorized" => (&mut authorization, "step-1:authorized"),
-            "source_patch_started" => (&mut start, "step-1:publish"),
-            "file_change_recorded" if source => (&mut change, "step-1:file_change_recorded"),
-            "source_bytes_verified" => (&mut verified, "step-1:bytes_verified"),
+            "policy_decision" if source => &mut policy,
+            "source_patch_authorized" => &mut authorization,
+            "source_patch_started" => &mut start,
+            "file_change_recorded" if source => &mut change,
+            "source_bytes_verified" => &mut verified,
             _ => continue,
         };
-        if event.local_event_id() != id || slot.replace(event).is_some() {
+        if !valid_source_local_id(event) || slot.replace(event).is_some() {
             return false;
         }
     }
@@ -455,16 +533,7 @@ fn check_history(
     };
     let mut previous = auth;
     for event in [Some(start), change, verified].into_iter().flatten() {
-        if event.sequence_no <= previous.sequence_no
-            || !same_call_context(auth, event)
-            || event.payload["tool_id"] != "edit_source"
-            || event.payload["action_id"] != "source-step-1"
-            || event.payload["path"] != auth.payload["path"]
-            || event.payload["workspace_root_hash"] != auth.payload["workspace_root_hash"]
-            || event.payload.get("source_binding") != auth.payload.get("source_binding")
-            || event.payload.get("proposal_source") != auth.payload.get("proposal_source")
-            || event.payload.get("publication_sha256") != auth.payload.get("publication_sha256")
-        {
+        if event.sequence_no <= previous.sequence_no || !matches_source_action(auth, event) {
             return false;
         }
         previous = event;
@@ -481,8 +550,6 @@ fn check_history(
     };
     change.is_some_and(|change| valid_readback(context, auth, change, end))
         && status.is_none_or(|s| s == "completed")
-        && end.payload["tests_run"] == false
-        && end.payload["after_sha256"] == auth.payload["after_sha256"]
 }
 
 // StateStore has already reconstructed the start and its digest from the settlement.
@@ -574,6 +641,11 @@ fn valid_readback(
     change: &EventEnvelope,
     end: &EventEnvelope,
 ) -> bool {
+    if end.payload["tests_run"] != false
+        || end.payload["after_sha256"] != auth.payload["after_sha256"]
+    {
+        return false;
+    }
     let Some(value) = end.payload.get("verification_result") else {
         // Legacy publishers recorded neither the requirement nor a structured result.
         return auth.payload.get("verification_required").is_none();

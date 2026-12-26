@@ -980,6 +980,15 @@ pub struct RepairPublication {
     pub after_sha256: String,
 }
 
+/// A recorded start prevents retries but does not prove compilation or approval consumption.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RepairBuildStart {
+    pub sequence: u64,
+    pub build_intent_sha256: String,
+    pub verification_key: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskRun {
     pub task_run_id: String,
@@ -999,6 +1008,8 @@ pub struct TaskRun {
     pub(crate) repair_settlement: Option<repair_claim::RepairSettlement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) repair_publication: Option<RepairPublication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repair_build: Option<RepairBuildStart>,
     pub status: TaskRunStatus,
     pub verification_status: String,
     pub artifact_refs: Vec<String>,
@@ -1034,6 +1045,7 @@ impl TaskRun {
             repair_dispatch: None,
             repair_settlement: None,
             repair_publication: None,
+            repair_build: None,
             status: TaskRunStatus::Running,
             verification_status: "not_run".into(),
             artifact_refs: Vec::new(),
@@ -1061,6 +1073,10 @@ impl TaskRun {
 
     pub fn repair_publication(&self) -> Option<&RepairPublication> {
         self.repair_publication.as_ref()
+    }
+
+    pub fn repair_build(&self) -> Option<&RepairBuildStart> {
+        self.repair_build.as_ref()
     }
 
     pub fn reported_token_budget(

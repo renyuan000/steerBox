@@ -1,7 +1,8 @@
 //! One exclusive build directory per intent. A partial directory is
 //! reconciliation evidence, never permission to resume or start another build.
 use super::{
-    build_request, compiler, digest, with_mode_intent, ArtifactPolicy, Mode, ORIGINAL_BYTES, TARGET,
+    build_request, compiler, digest, with_mode_intent, ArtifactPolicy, BuildIntent, Mode,
+    PinnedApprovalLedger, ORIGINAL_BYTES, TARGET,
 };
 use crate::approval_contract::{
     consume_fixed_build, live_fixed_build, ApprovalStatus, FIXED_BUILD_TOOL,
@@ -175,87 +176,151 @@ fn build_for_mode(
     if publication_key == verification_key {
         return None;
     }
-    let (dir, mut evidence, version, artifact_policy, store, stage) = with_mode_intent(
+    let staged = with_mode_intent(
         config,
         publication_key,
         workspace,
         mode,
         None,
         |intent, ledger, sources| {
-            let request = build_request(&intent, verification_key, expected)?;
-            live_fixed_build(ledger.records, &request).ok()?;
-            // Also catch an orphaned consumption if the build directory was lost.
-            if ledger.records.values().any(|record| {
-                record.status == ApprovalStatus::Consumed
-                    && record.request.tool_id == FIXED_BUILD_TOOL
-                    && record.request.capability == request.capability
-            }) || !compiler::tools_match()
-            {
-                return None;
-            }
-            let dir = ledger
-                .runtime
-                .join(".steerbox")
-                .join(format!("build-{}", expected.strip_prefix("sha256:")?));
-            let version = intent.source_sha256()?.to_owned();
-            let mut evidence = json!({
-                "schema": "empty-sum-v1:build-run:1",
-                "verification_key": verification_key,
-                "approval_request_id": request.request_id,
-                "build_intent_sha256": expected,
-                "build_intent": intent.metadata,
-                "tests_authorized": false,
-                "tests_run": false,
-                "planned_at": chrono::Utc::now(),
-                "status": "planned",
-            });
-            let store = ledger.parent.directory_metadata().ok()?;
-            same_directory(dir.parent()?, &store)?;
-            create_private(&dir)?;
-            let stage = fs::symlink_metadata(&dir).ok()?;
-            same_directory(dir.parent()?, &store)?;
-            same_directory(&dir, &stage)?;
-            save(&dir, "planned.json", &evidence)?;
-            for (path, name) in [
-                (TARGET, "totals.rs"),
-                ("src/lib.rs", "lib.rs"),
-                ("checks.rs", "checks.rs"),
-            ] {
-                let bytes = match (mode, path) {
-                    (Mode::Baseline, TARGET) => ORIGINAL_BYTES,
-                    _ => sources.get(path)?.as_bytes(),
-                };
-                persist_build_file(&dir.join(name), bytes).ok()?;
-            }
-            persist_build_file(
-                &dir.join("probe.rs"),
-                include_bytes!("../../../scripts/empty_sum_probe.rs"),
-            )
-            .ok()?;
-            for driver in ["checks", "probe"] {
-                create_private(&dir.join(driver))?;
-            }
-            same_directory(dir.parent()?, &store)?;
-            same_directory(&dir, &stage)?;
-            consume_fixed_build(
-                ledger.parent,
-                ledger.metadata,
-                ledger.raw_lines,
-                ledger.records,
-                &request,
-            )
-            .ok()?;
-            evidence["started_at"] = json!(chrono::Utc::now());
-            evidence["status"] = json!("started");
-            save(&dir, "started.json", &evidence)?;
-            Some((dir, evidence, version, intent.artifact_policy, store, stage))
+            stage_build(intent, &ledger, sources, verification_key, expected, None)
         },
     )?;
+    run_staged(staged, || true)
+}
 
+pub(super) struct RepairGuard<'a> {
+    pub(super) start: &'a crate::domain::EventEnvelope,
+    pub(super) clear: &'a dyn Fn() -> bool,
+}
+
+pub(super) struct StagedBuild {
+    dir: std::path::PathBuf,
+    evidence: Value,
+    version: String,
+    mode: Mode,
+    artifact_policy: ArtifactPolicy,
+    store: fs::Metadata,
+    stage: fs::Metadata,
+}
+
+pub(super) fn stage_build(
+    intent: BuildIntent,
+    ledger: &PinnedApprovalLedger<'_>,
+    sources: std::collections::BTreeMap<String, String>,
+    verification_key: &str,
+    expected: &str,
+    guard: Option<RepairGuard<'_>>,
+) -> Option<StagedBuild> {
+    let mode = intent.mode;
+    if guard.is_some() != (intent.metadata["schema"] == "empty-sum-v1:repair-build:1") {
+        return None;
+    }
+    let request = build_request(&intent, verification_key, expected)?;
+    live_fixed_build(ledger.records, &request).ok()?;
+    // Also catch an orphaned consumption if the build directory was lost.
+    if ledger.records.values().any(|record| {
+        record.status == ApprovalStatus::Consumed
+            && record.request.tool_id == FIXED_BUILD_TOOL
+            && record.request.capability == request.capability
+    }) || !compiler::tools_match()
+    {
+        return None;
+    }
+    let dir = ledger
+        .runtime
+        .join(".steerbox")
+        .join(format!("build-{}", expected.strip_prefix("sha256:")?));
+    let version = intent.source_sha256()?.to_owned();
+    let store = ledger.parent.directory_metadata().ok()?;
+    same_directory(dir.parent()?, &store)?;
+    if let Some(guard) = &guard {
+        if !fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            || !(guard.clear)()
+        {
+            return None;
+        }
+        ledger.append_original_events(&intent.project_id, std::slice::from_ref(guard.start))?;
+    }
+    let mut evidence = json!({
+        "schema": "empty-sum-v1:build-run:1",
+        "verification_key": verification_key,
+        "approval_request_id": request.request_id,
+        "build_intent_sha256": expected,
+        "build_intent": intent.metadata,
+        "tests_authorized": false,
+        "tests_run": false,
+        "planned_at": chrono::Utc::now(),
+        "status": "planned",
+    });
+    create_private(&dir)?;
+    let stage = fs::symlink_metadata(&dir).ok()?;
+    same_directory(dir.parent()?, &store)?;
+    same_directory(&dir, &stage)?;
+    save(&dir, "planned.json", &evidence)?;
+    for (path, name) in [
+        (TARGET, "totals.rs"),
+        ("src/lib.rs", "lib.rs"),
+        ("checks.rs", "checks.rs"),
+    ] {
+        let bytes = match (mode, path) {
+            (Mode::Baseline, TARGET) => ORIGINAL_BYTES,
+            _ => sources.get(path)?.as_bytes(),
+        };
+        persist_build_file(&dir.join(name), bytes).ok()?;
+    }
+    persist_build_file(
+        &dir.join("probe.rs"),
+        include_bytes!("../../../scripts/empty_sum_probe.rs"),
+    )
+    .ok()?;
+    for driver in ["checks", "probe"] {
+        create_private(&dir.join(driver))?;
+    }
+    same_directory(dir.parent()?, &store)?;
+    same_directory(&dir, &stage)?;
+    if guard.is_some_and(|guard| !(guard.clear)()) {
+        return None;
+    }
+    consume_fixed_build(
+        ledger.parent,
+        ledger.metadata,
+        ledger.raw_lines,
+        ledger.records,
+        &request,
+    )
+    .ok()?;
+    evidence["started_at"] = json!(chrono::Utc::now());
+    evidence["status"] = json!("started");
+    save(&dir, "started.json", &evidence)?;
+    Some(StagedBuild {
+        dir,
+        evidence,
+        version,
+        mode,
+        artifact_policy: intent.artifact_policy,
+        store,
+        stage,
+    })
+}
+
+pub(super) fn run_staged(staged: StagedBuild, clear: impl FnOnce() -> bool) -> Option<Value> {
+    let StagedBuild {
+        dir,
+        mut evidence,
+        version,
+        mode,
+        artifact_policy,
+        store,
+        stage,
+    } = staged;
     // The exclusive intent directory and durable consumption fence replays
     // after releasing the project locks, including across process restarts.
     same_directory(dir.parent()?, &store)?;
     same_directory(&dir, &stage)?;
+    if !clear() {
+        return None;
+    }
     let result = match (mode, artifact_policy) {
         (Mode::Baseline | Mode::Reproduce, _) => compiler::compile_baseline(&dir, &version),
         (Mode::Published, ArtifactPolicy::Calibrated) => compiler::compile(&dir, &version),

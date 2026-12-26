@@ -740,9 +740,10 @@ pub(in super::super::super) fn check_invocation(
                             workspace.path(),
                             &workspace_ref,
                             |ledger| {
-                                let intent = super::super::recheck::candidate(
+                                let candidate = super::super::recheck::candidate(
                                     &config, build, ledger, &report, &input, expected,
                                 )?;
+                                let intent = candidate.intent;
                                 if let Some((key, digest, decision)) = action {
                                     super::super::recheck::record(
                                         &config, ledger, &intent, &input, key, digest, decision,
@@ -848,10 +849,177 @@ pub(in super::super::super) fn check_invocation(
                 assert!(request("other-check", build_hash, None).is_none());
                 assert_eq!(approvals(), decided);
                 assert_eq!(recheck(&publication).unwrap(), preflight);
+                let input = RepairReview {
+                    config: &config.config_path(),
+                    task: &run.task_id,
+                    workspace: workspace.path(),
+                    key: &hold.claim.verification_key,
+                    expected_build: &build.sha256,
+                    expected_review: hash,
+                    directory: directory.path(),
+                };
+                let trial = |key: &str, digest: &str| {
+                    source_patch::with_existing_inputs(
+                        &config,
+                        workspace.path(),
+                        &workspace_ref,
+                        |ledger| {
+                            let candidate = super::super::recheck::candidate(
+                                &config,
+                                build,
+                                ledger,
+                                &report,
+                                &input,
+                                &publication,
+                            )?;
+                            super::super::recheck::prepare_start(
+                                &config, ledger, &candidate, &input, key, digest,
+                            )
+                        },
+                    )
+                };
+                assert!(trial("other-check", build_hash).is_none());
+                assert!(trial(key, &publication).is_none());
+                let (start, deadline) = trial(key, build_hash).expect("trial build start");
+                assert_eq!(approved["expires_at"], json!(deadline));
+                check_build_start(&after, start, &root, key, build_hash);
+                // Fork only synthetic inputs. Stop at durable staging without
+                // invoking the compiler or executing any candidate program.
+                for before_consumption in [true, false] {
+                    let fork = tempfile::tempdir().unwrap();
+                    let mut staged = config.clone();
+                    staged.data_root = fork.path().into();
+                    let store = staged.data_root.join(".steerbox");
+                    fs::create_dir(&store).unwrap();
+                    for (from, to) in [
+                        (config.events_path(), staged.events_path()),
+                        (config.approvals_path(), staged.approvals_path()),
+                        (config.model_calls_path(), staged.model_calls_path()),
+                        (config.state_path(), staged.state_path()),
+                    ] {
+                        fs::copy(from, to).unwrap();
+                    }
+                    fs::write(store.join("approvals.jsonl.lock"), b"").unwrap();
+                    let stage = |clear: &dyn Fn() -> bool| {
+                        source_patch::with_existing_inputs(
+                            &staged,
+                            workspace.path(),
+                            &workspace_ref,
+                            |ledger| {
+                                let candidate = super::super::recheck::candidate(
+                                    &staged,
+                                    build,
+                                    ledger,
+                                    &report,
+                                    &input,
+                                    &publication,
+                                )
+                                .expect("rebuild candidate from synthetic fork");
+                                let (start, _) = super::super::recheck::prepare_start(
+                                    &staged, ledger, &candidate, &input, key, build_hash,
+                                )
+                                .unwrap();
+                                use crate::loop_controller::empty_sum::runner::{
+                                    stage_build, RepairGuard,
+                                };
+                                stage_build(
+                                    candidate.intent,
+                                    ledger,
+                                    candidate.sources,
+                                    key,
+                                    build_hash,
+                                    Some(RepairGuard {
+                                        start: &start,
+                                        clear,
+                                    }),
+                                )
+                            },
+                        )
+                    };
+                    let pinned_tools = crate::loop_controller::empty_sum::compiler::tools_match();
+                    assert!(stage(&|| false).is_none());
+                    assert_eq!(
+                        EventLog::read_existing(staged.events_path()).unwrap(),
+                        after
+                    );
+                    assert_eq!(
+                        fs::read_to_string(staged.approvals_path()).unwrap(),
+                        decided
+                    );
+                    let first = std::cell::Cell::new(true);
+                    let ticket = stage(&|| first.replace(false) || !before_consumption);
+                    assert_eq!(ticket.is_some(), pinned_tools && !before_consumption);
+                    let journal = EventLog::read_existing(staged.events_path()).unwrap();
+                    if pinned_tools {
+                        assert_eq!(journal.len(), 20);
+                        if let Some(ticket) = ticket {
+                            let vetoed = std::cell::Cell::new(false);
+                            assert!(crate::loop_controller::empty_sum::runner::run_staged(
+                                ticket,
+                                || {
+                                    vetoed.set(true);
+                                    false
+                                }
+                            )
+                            .is_none());
+                            assert!(vetoed.get());
+                        }
+                        crate::recovery_input::cold_start::check_build_projection(
+                            &staged, &journal,
+                        );
+                        crate::recovery_rebuild::check_build_rebuild(&staged);
+                        crate::recovery_input::cold_start::check_build_projection(
+                            &staged, &journal,
+                        );
+                        let dir = store.join(format!(
+                            "build-{}",
+                            build_hash.strip_prefix("sha256:").unwrap()
+                        ));
+                        assert_eq!(fs::read(dir.join("totals.rs")).unwrap(), actual);
+                        assert!(dir.join("planned.json").is_file());
+                        assert_eq!(dir.join("started.json").is_file(), !before_consumption);
+                        assert!(!dir.join("built.json").exists());
+                        eprintln!("repair build stopped before compiler, before_consumption={before_consumption}, rebuilt from sequence 20");
+                        source_patch::with_existing_inputs(
+                            &staged,
+                            workspace.path(),
+                            &workspace_ref,
+                            |ledger| {
+                                assert_eq!(
+                                    ledger.records["verify-after-repair:build:approval"].status,
+                                    if before_consumption {
+                                        ApprovalStatus::Approved
+                                    } else {
+                                        ApprovalStatus::Consumed
+                                    }
+                                );
+                                assert!(super::super::recheck::candidate(
+                                    &staged,
+                                    build,
+                                    ledger,
+                                    &report,
+                                    &input,
+                                    &publication,
+                                )
+                                .is_none());
+                                Some(())
+                            },
+                        )
+                        .unwrap();
+                    } else {
+                        assert_eq!(journal, after);
+                        assert_eq!(
+                            fs::read_to_string(staged.approvals_path()).unwrap(),
+                            decided
+                        );
+                    }
+                }
+                assert_eq!(approvals(), decided);
                 // Fork the synthetic pending ledger to exercise the veto and
                 // rejection path independently from the approved decision.
                 fs::write(config.approvals_path(), &requested).unwrap();
                 pause(&config, "verify-after-repair");
+                assert!(trial(key, build_hash).is_none());
                 assert!(request(key, build_hash, once()).is_none());
                 assert_eq!(approvals(), requested);
                 let reject = || Some(ApprovalDecision::Reject);
@@ -874,6 +1042,85 @@ pub(in super::super::super) fn check_invocation(
             _ => {}
         }
     }
+}
+
+fn check_build_start(
+    history: &[EventEnvelope],
+    start: EventEnvelope,
+    root: &str,
+    key: &str,
+    digest: &str,
+) {
+    let mut events = history.to_vec();
+    events.push(start.clone());
+    let state = StateStore::rebuild(&events).unwrap();
+    let run = state.task_run(root).unwrap();
+    let build = run.repair_build().unwrap();
+    assert_eq!(build.sequence, 20);
+    assert_eq!(build.verification_key, key);
+    assert_eq!(build.build_intent_sha256, digest);
+    assert_eq!(run.attempts.len(), 2);
+    assert_eq!(run.budget.steps_used, 3);
+    assert_eq!(run.budget.tool_calls_used, 2);
+    assert_eq!(run.budget.model_calls_used, 1);
+    assert_eq!(run.status, crate::domain::TaskRunStatus::Running);
+    assert_eq!(run.repair_publication().unwrap().sequence, 11);
+    assert!(run.repair_settlement().is_some());
+    let mut duplicate = start.clone();
+    duplicate.sequence_no = Some(21);
+    assert!(StateStore::replay(events.iter().chain([&duplicate])).is_err());
+    let mut unrelated = EventEnvelope::new(
+        "loop_run",
+        "future",
+        "future_event",
+        "other",
+        "other",
+        json!({"schema":"unrelated:future:1"}),
+    )
+    .unwrap();
+    unrelated.sequence_no = Some(20);
+    assert!(StateStore::replay(history.iter().chain([&unrelated])).is_ok());
+    unrelated.payload["schema"] = start.payload["schema"].clone();
+    assert!(StateStore::replay(history.iter().chain([&unrelated])).is_err());
+    for index in 11..19 {
+        let mut changed = events.clone();
+        changed[index].event_type = "unrelated".into();
+        assert!(
+            StateStore::rebuild(&changed).is_err(),
+            "publication index {index}"
+        );
+    }
+    for (index, field) in [
+        (12, "risk_level"),
+        (13, "path"),
+        (14, "tool_id"),
+        (16, "verification_result"),
+    ] {
+        let mut changed = events.clone();
+        changed[index].payload[field] = Value::Null;
+        assert!(
+            StateStore::rebuild(&changed).is_err(),
+            "publication {field}"
+        );
+    }
+    for field in [
+        "approval_request_id",
+        "verification_key",
+        "completion_sequence",
+        "publication_sha256",
+        "build_intent_sha256",
+        "extra",
+    ] {
+        let mut changed = start.clone();
+        changed.payload[field] = json!("invalid");
+        assert!(
+            StateStore::replay(history.iter().chain([&changed])).is_err(),
+            "{field}"
+        );
+    }
+    let mut early = start;
+    early.occurred_at.clone_from(&history[0].occurred_at);
+    assert!(StateStore::replay(history.iter().chain([&early])).is_err());
 }
 
 fn check_publication_history(

@@ -577,9 +577,19 @@ fn test_diagnostics_only_display_known_labels_and_numeric_metadata() {
 
 #[cfg(target_os = "linux")]
 fn assert_receipt_stages(dir: &Path, receipt: &Value) {
-    for field in ["planned_at", "started_at", "completed_at"] {
-        assert!(!receipt[field].as_str().unwrap().is_empty(), "{field}");
-    }
+    let [planned, started_at, completed] =
+        ["planned_at", "started_at", "completed_at"].map(|field| {
+            receipt[field]
+                .as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+        });
+    let observed = chrono::Utc::now();
+    assert!(
+        planned <= started_at && started_at <= completed && completed <= observed,
+        "invalid receipt chronology: {planned} / {started_at} / {completed} / {observed}"
+    );
     let mut started = receipt.clone();
     let object = started.as_object_mut().unwrap();
     if receipt["verdict"] == "failed" {
@@ -780,6 +790,22 @@ fn model_fixed_and_comment_run_isolated_build_and_test_once() {
         assert_eq!(built["tests_authorized"], false);
         assert_eq!(built["tests_run"], false);
         assert_receipt_stages(&dir, &built);
+        let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+        let consumed = approvals
+            .iter()
+            .find(|row| row.request.request_id == built["approval_request_id"])
+            .unwrap();
+        let resolved = consumed.resolved_at.unwrap();
+        let planned = built["planned_at"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        assert!(
+            resolved <= planned && planned < consumed.request.expires_at,
+            "build grant and receipt out of order: {resolved} / {planned} / {}",
+            consumed.request.expires_at
+        );
         for (role, calibrated) in ["checks", "probe"].into_iter().zip(hashes) {
             let path = format!("{role}/program");
             let bytes = fs::read(dir.join(&path)).unwrap();

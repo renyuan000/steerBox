@@ -8,6 +8,10 @@ pub fn rebuild_state(
     config_path: impl AsRef<std::path::Path>,
 ) -> Result<&'static str, &'static str> {
     let config = RuntimeConfig::load(config_path).map_err(|_| "invalid runtime configuration")?;
+    rebuild_config(&config)
+}
+
+fn rebuild_config(config: &RuntimeConfig) -> Result<&'static str, &'static str> {
     let path = config.events_path();
     const UNAVAILABLE: &str = "event history unavailable";
     let parent = AuditParent::open(&path, false)
@@ -43,11 +47,14 @@ pub fn rebuild_state(
                 None
             }
         });
-        // Each accepted run lifecycle event advances its version exactly once.
+        // Full replay above validated the publication start. It advances the
+        // task version once, unlike an ordinary loop start.
         // This only locates a candidate prefix; equality below verifies all fields.
         let mut versions = std::collections::BTreeMap::new();
         let run_sequences = events.iter().filter_map(|event| {
-            if !crate::state_store::is_lifecycle_event(event) {
+            let publication_start = event.event_type == "loop_started"
+                && event.payload["repair_publication"].is_object();
+            if !publication_start && !crate::state_store::is_lifecycle_event(event) {
                 return None;
             }
             let id = event.task_run_id.as_deref()?;
@@ -96,4 +103,43 @@ pub fn rebuild_state(
         return Err("state verification failed");
     }
     Ok("rebuilt")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn check_build_rebuild(config: &RuntimeConfig) {
+    let before = StateStore::load(config.state_path()).unwrap();
+    let run = before.task_runs().next().unwrap();
+    assert_eq!(run.repair_publication().unwrap().sequence, 11);
+    assert!(run.repair_build().is_none());
+
+    assert_eq!(rebuild_config(config), Ok("rebuilt"));
+    let after = StateStore::load(config.state_path()).unwrap();
+    let updated = after.task_run(&run.task_run_id).unwrap();
+    assert_eq!(updated.repair_build().unwrap().sequence, 20);
+    assert_eq!(updated.object_version, run.object_version + 1);
+    assert_eq!(rebuild_config(config), Ok("unchanged"));
+
+    // The saved run version now includes both the publication and the
+    // build. A later independent task forces prefix location by version.
+    let mut unrelated = crate::domain::EventEnvelope::new(
+        "task_run",
+        "unrelated-start",
+        "task_run_started",
+        "unrelated-run",
+        "unrelated",
+        serde_json::json!({"budget":crate::domain::LoopBudget::new(1,2,1,1,0,1,1,1)}),
+    )
+    .unwrap();
+    unrelated.project_id = Some(config.project_ref.clone());
+    unrelated.task_id = Some("unrelated-task".into());
+    unrelated.task_run_id = Some("unrelated-run".into());
+    unrelated.sequence_no = Some(21);
+    crate::event_log::EventLog::open_for_append(config.events_path())
+        .unwrap()
+        .append(unrelated)
+        .unwrap();
+    assert_eq!(rebuild_config(config), Ok("rebuilt"));
+    let later = StateStore::load(config.state_path()).unwrap();
+    assert_eq!(later.task_run(&run.task_run_id), Some(updated));
+    assert!(later.task_run("unrelated-run").is_some());
 }

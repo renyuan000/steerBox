@@ -485,6 +485,35 @@ approval. Repeating an identical live decision cannot extend the grant.
 This stage does not consume the grant, launch a build, authorize tests,
 charge another step or close the task.
 
+### Repair build start v1
+
+Use one v1 `task_run_repair_build_started` envelope. Aggregate type is
+`task_run`, aggregate, correlation and task-run IDs are the original root,
+event ID is `<root>:repair:build_started`. Preserve the project, task and
+second attempt. No goal, loop, step or other optional binding. Closed payload:
+
+```text
+{"schema":"empty-sum-v1:repair-build-start:1",
+ "build_intent_sha256":<digest>, "publication_sha256":<digest>,
+ "publication_sequence":<start>, "verification_sequence":<start+6>,
+ "completion_sequence":<start+8>, "verification_key":<new key>,
+ "approval_request_id":"verify-<new key>:build:approval"}
+```
+
+The nine publication events must precede this start. Require a completed
+publication loop and a running second attempt. Replay charges one step and
+one tool slot once, preserves the model settlement and increments the root
+version. The start schema is reserved and must not appear on another event
+type. The start is a fence against a second build even after a crash.
+It cannot prove that compilation ran, succeeded, or that the approval was
+consumed. Cold reports retain the approval and receipt review requirement.
+
+Under the event and approval locks recheck the candidate, publication,
+command vetoes and the live Once grant. Trial replay before appending the
+fence. Stage only the verified fixed inputs and candidate in the existing
+exclusive build directory. Consume the exact grant before starting the
+existing isolated compiler. No retry, model request, test or task completion.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

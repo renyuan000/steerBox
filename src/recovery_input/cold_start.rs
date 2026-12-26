@@ -222,6 +222,15 @@ impl Sources {
                         "outcome": "unknown",
                     });
                 }
+                if let Some(build) = run.repair_build() {
+                    self.review = true;
+                    row["repair_build"] = json!({
+                        "status": "started",
+                        "start_sequence": build.sequence,
+                        "review_required": true,
+                        "outcome": "unknown",
+                    });
+                }
                 row
             })
             .collect();
@@ -322,6 +331,32 @@ impl Sources {
             })
         }).collect()
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn check_build_projection(config: &RuntimeConfig, events: &[EventEnvelope]) {
+    let mut sources = Sources::default();
+    let (_, runs) = sources.projection(
+        &config.state_path(),
+        Some(events),
+        Some(&[]),
+        Some(&[]),
+        &json!({"status": "no_evidence", "by_task": []}),
+    );
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(
+        run["repair_build"],
+        json!({
+            "status": "started", "start_sequence": 20,
+            "outcome": "unknown", "review_required": true,
+        })
+    );
+    assert!(sources.review);
+    assert_eq!(run["repair_publication"]["status"], "started");
+    assert_eq!(run["repair_publication"]["start_sequence"], 11);
+    assert_eq!(run["repair_reservation"]["status"], "dispatch_pending");
+    assert_eq!(run["repair_reservation"]["review_required"], true);
 }
 
 /// The model summarizer receives private evidence and must emit only safe diagnostic metadata.
