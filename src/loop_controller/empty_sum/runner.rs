@@ -5,7 +5,7 @@ use super::{
     PinnedApprovalLedger, ORIGINAL_BYTES, TARGET,
 };
 use crate::approval_contract::{
-    consume_fixed_build, live_fixed_build, ApprovalStatus, FIXED_BUILD_TOOL,
+    consume_fixed_build, live_fixed_build, ApprovalStatus, ApprovalWindow, FIXED_BUILD_TOOL,
 };
 use crate::audit_store::AuditParent;
 use crate::recovery_input::persist_build_file;
@@ -204,6 +204,12 @@ pub(super) struct StagedBuild {
     stage: fs::Metadata,
 }
 
+impl StagedBuild {
+    pub(super) fn started_at(&self) -> Option<&str> {
+        self.evidence["started_at"].as_str()
+    }
+}
+
 pub(super) fn stage_build(
     intent: BuildIntent,
     ledger: &PinnedApprovalLedger<'_>,
@@ -212,12 +218,37 @@ pub(super) fn stage_build(
     expected: &str,
     guard: Option<RepairGuard<'_>>,
 ) -> Option<StagedBuild> {
+    stage_build_with_clock(
+        intent,
+        ledger,
+        sources,
+        verification_key,
+        expected,
+        guard,
+        chrono::Utc::now,
+    )
+}
+
+pub(super) fn stage_build_with_clock(
+    intent: BuildIntent,
+    ledger: &PinnedApprovalLedger<'_>,
+    sources: std::collections::BTreeMap<String, String>,
+    verification_key: &str,
+    expected: &str,
+    guard: Option<RepairGuard<'_>>,
+    mut now: impl FnMut() -> chrono::DateTime<chrono::Utc>,
+) -> Option<StagedBuild> {
     let mode = intent.mode;
     if guard.is_some() != (intent.metadata["schema"] == "empty-sum-v1:repair-build:1") {
         return None;
     }
     let request = build_request(&intent, verification_key, expected)?;
-    live_fixed_build(ledger.records, &request).ok()?;
+    let grant = live_fixed_build(ledger.records, &request).ok()?;
+    let window = if guard.is_some() {
+        Some(ApprovalWindow::from_live(grant)?)
+    } else {
+        None
+    };
     // Also catch an orphaned consumption if the build directory was lost.
     if ledger.records.values().any(|record| {
         record.status == ApprovalStatus::Consumed
@@ -242,6 +273,17 @@ pub(super) fn stage_build(
         }
         ledger.append_original_events(&intent.project_id, std::slice::from_ref(guard.start))?;
     }
+    let planned = now();
+    if let Some(guard) = &guard {
+        let recorded = guard
+            .start
+            .recorded_at
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .ok()?;
+        if planned < recorded || !window?.contains(planned) {
+            return None;
+        }
+    }
     let mut evidence = json!({
         "schema": "empty-sum-v1:build-run:1",
         "verification_key": verification_key,
@@ -250,7 +292,7 @@ pub(super) fn stage_build(
         "build_intent": intent.metadata,
         "tests_authorized": false,
         "tests_run": false,
-        "planned_at": chrono::Utc::now(),
+        "planned_at": planned,
         "status": "planned",
     });
     create_private(&dir)?;
@@ -279,7 +321,7 @@ pub(super) fn stage_build(
     }
     same_directory(dir.parent()?, &store)?;
     same_directory(&dir, &stage)?;
-    if guard.is_some_and(|guard| !(guard.clear)()) {
+    if guard.as_ref().is_some_and(|guard| !(guard.clear)()) {
         return None;
     }
     consume_fixed_build(
@@ -290,7 +332,11 @@ pub(super) fn stage_build(
         &request,
     )
     .ok()?;
-    evidence["started_at"] = json!(chrono::Utc::now());
+    let started = now();
+    if window.is_some_and(|window| started < planned || !window.contains(started)) {
+        return None;
+    }
+    evidence["started_at"] = json!(started);
     evidence["status"] = json!("started");
     save(&dir, "started.json", &evidence)?;
     Some(StagedBuild {

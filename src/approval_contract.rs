@@ -168,6 +168,53 @@ pub struct ApprovalRecord {
     pub resolved_at: Option<DateTime<Utc>>,
 }
 
+/// Time bounds copied from a verified live grant while its ledger is locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ApprovalWindow {
+    pub(crate) created: DateTime<Utc>,
+    pub(crate) resolved: DateTime<Utc>,
+    pub(crate) expires: DateTime<Utc>,
+}
+
+impl ApprovalWindow {
+    pub(crate) fn from_live(grant: &ApprovalRecord) -> Option<Self> {
+        Some(Self {
+            created: grant.request.created_at,
+            resolved: grant.resolved_at?,
+            expires: grant.request.expires_at,
+        })
+    }
+
+    pub(crate) fn contains(self, now: DateTime<Utc>) -> bool {
+        self.created <= self.resolved && self.resolved <= now && now < self.expires
+    }
+}
+
+#[cfg(test)]
+mod approval_window_tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    #[test]
+    fn window_requires_ordered_creation_decision_and_exclusive_expiry() {
+        let created = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let window = ApprovalWindow {
+            created,
+            resolved: created + Duration::seconds(1),
+            expires: created + Duration::seconds(2),
+        };
+        assert!(!window.contains(window.resolved - Duration::nanoseconds(1)));
+        assert!(window.contains(window.resolved));
+        assert!(window.contains(window.expires - Duration::nanoseconds(1)));
+        assert!(!window.contains(window.expires));
+        assert!(!ApprovalWindow {
+            created: window.resolved + Duration::nanoseconds(1),
+            ..window
+        }
+        .contains(window.resolved));
+    }
+}
+
 impl ApprovalRecord {
     fn pending(request: ApprovalRequest) -> Self {
         Self {

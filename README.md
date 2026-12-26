@@ -502,6 +502,17 @@ steerbox dev test-empty-sum-recheck "${test_args[@]}"
 不要重新执行。即使 `tested.json` 为 `passed`，任务仍需单独核验和收尾。
 测试意图包含执行器源码摘要，升级后不能沿用旧版测试批准。
 
+### 只读核对修前修后结果
+
+```bash
+steerbox dev inspect-empty-sum-recheck "${test_args[@]}"
+```
+
+该命令重新读取修前失败和修后测试的构建、测试回执，核对原任务、第二次尝试、
+发布来源、审批及固定测试定义。返回 `repair_verified` 表示这组固定测试的证据一致；
+`task_closed=false` 表示任务尚未持久收尾。回执缺失或不一致时命令拒绝给出结论。
+该入口已接线；当前版本的完整正向联合验收仍待验证，见[验收记录](docs/PHASE_1_VALIDATION_PLAN.md)。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

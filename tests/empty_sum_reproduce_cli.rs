@@ -632,6 +632,8 @@ mod reproduction_history {
     const REQUEST_RECHECK_TEST: &str = "request-empty-sum-recheck-test";
     const DECIDE_RECHECK_TEST: &str = "decide-empty-sum-recheck-test";
     const TEST_RECHECK: &str = "test-empty-sum-recheck";
+    const INSPECT_RECHECK: &str = "inspect-empty-sum-recheck";
+    const RECHECK_UNAVAILABLE: &str = "fixed recheck verification unavailable";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -910,6 +912,10 @@ mod reproduction_history {
                 TEST_RECHECK,
                 "<publication-sha256> <new-verification-key> <recheck-build-sha256> <recheck-test-sha256>",
             ),
+            (
+                INSPECT_RECHECK,
+                "<publication-sha256> <new-verification-key> <recheck-build-sha256> <recheck-test-sha256> (read-only)",
+            ),
         ] {
             let expected = format!("steerbox dev {stage} {selectors} {suffix}");
             assert!(help.lines().any(|line| line.trim() == expected));
@@ -1006,17 +1012,20 @@ mod reproduction_history {
             (REQUEST_RECHECK_TEST, 11),
             (DECIDE_RECHECK_TEST, 12),
             (TEST_RECHECK, 11),
+            (INSPECT_RECHECK, 11),
         ] {
             let mut values = values.to_vec();
             let has_test_hash = matches!(
                 stage,
-                REQUEST_RECHECK_TEST | DECIDE_RECHECK_TEST | TEST_RECHECK
+                REQUEST_RECHECK_TEST | DECIDE_RECHECK_TEST | TEST_RECHECK | INSPECT_RECHECK
             );
-            let invalid = if has_test_hash {
+            if has_test_hash {
                 values.insert(10, ORIGINAL);
-                "invalid fixed recheck test arguments"
-            } else {
-                "invalid fixed recheck build arguments"
+            }
+            let invalid = match stage {
+                INSPECT_RECHECK => RECHECK_UNAVAILABLE,
+                _ if has_test_hash => "invalid fixed recheck test arguments",
+                _ => "invalid fixed recheck build arguments",
             };
             let refuse = |args: &[&str]| repair_plan_refused(&f, stage, args, invalid);
             refuse(&values[..7]);
@@ -1135,6 +1144,8 @@ mod reproduction_history {
             &request,
             "fixed recheck test unconfirmed, inspect receipts and do not retry",
         );
+        assert_eq!(snapshot(private.path()), before);
+        repair_plan_refused(&f, INSPECT_RECHECK, &request, RECHECK_UNAVAILABLE);
         assert_eq!(snapshot(private.path()), before);
         let unconfirmed_test = "fixed recheck test approval unconfirmed, inspect approval history";
         repair_plan_refused(&f, REQUEST_RECHECK_TEST, &request, unconfirmed_test);

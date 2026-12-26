@@ -2,6 +2,7 @@
 use super::*;
 use crate::approval_contract::{
     consume_fixed_disclosure, disclosure_fits, live_fixed_disclosure, ApprovalStatus,
+    ApprovalWindow,
 };
 use crate::model_economics::reservation::CallReservation;
 
@@ -53,6 +54,7 @@ pub(super) fn commit_start(
 ) -> Option<EventEnvelope> {
     let request = disclosure::bound_request(build, ledger, report, &fee.review_sha256)?;
     let grant = live_fixed_disclosure(ledger.records, &request).ok()?;
+    let window = ApprovalWindow::from_live(grant)?;
     let mut consumed = grant.clone();
     consumed.status = ApprovalStatus::Consumed;
     if !ledger.can_append_original_event()
@@ -65,13 +67,16 @@ pub(super) fn commit_start(
     // approval file. Consumption still reopens and checks the pinned identity.
     let writable = ledger.parent.open_existing_append().ok()?;
     if crate::recovery_inspector::metadata_changed(ledger.metadata, &writable.metadata().ok()?)
-        || row.occurred_at.parse::<DateTime<Utc>>().ok()? < grant.resolved_at?
-        || Utc::now() >= grant.request.expires_at
+        || !event_in_window(window, &row)
+        || !window.contains(Utc::now())
     {
         return None;
     }
     // A visible charge fences even an interrupted or unconfirmed consumption.
     ledger.append_original_events(&build.project_id, std::slice::from_ref(&row))?;
+    if !after_recorded_start(window, &row.recorded_at, Utc::now()) {
+        return None;
+    }
     let confirmed = consume_fixed_disclosure(
         ledger.parent,
         ledger.metadata,
@@ -80,7 +85,27 @@ pub(super) fn commit_start(
         &request,
     )
     .ok()?;
-    (confirmed == consumed && Utc::now() < grant.request.expires_at).then_some(row)
+    (confirmed == consumed && window.contains(Utc::now())).then_some(row)
+}
+
+pub(super) fn event_in_window(window: ApprovalWindow, event: &EventEnvelope) -> bool {
+    [&event.occurred_at, &event.recorded_at]
+        .into_iter()
+        .all(|timestamp| {
+            timestamp
+                .parse::<DateTime<Utc>>()
+                .is_ok_and(|at| window.contains(at))
+        })
+}
+
+pub(super) fn after_recorded_start(
+    window: ApprovalWindow,
+    recorded: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    recorded
+        .parse::<DateTime<Utc>>()
+        .is_ok_and(|start| window.contains(start) && window.contains(now) && now >= start)
 }
 
 pub(in super::super) fn charge(
@@ -231,5 +256,64 @@ pub(in super::super) fn check_locked_start(
         });
         assert_eq!(fs::read(config.events_path()).unwrap(), before);
         assert_eq!(fs::read(config.approvals_path()).unwrap(), approvals);
+    }
+}
+
+#[cfg(test)]
+mod event_window_tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    #[test]
+    fn charge_and_start_each_require_both_timestamps_in_the_grant_window() {
+        let resolved = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let window = ApprovalWindow {
+            created: resolved - Duration::seconds(1),
+            resolved,
+            expires: resolved + Duration::seconds(10),
+        };
+        let valid = resolved + Duration::seconds(1);
+        // A later observation can be valid after a clock rollback.
+        assert!(window.contains(valid));
+        for kind in ["task_run_model_step_consumed", "model_call_started"] {
+            let mut event =
+                EventEnvelope::new("task_run", "id", kind, "root", "root", json!({})).unwrap();
+            event.occurred_at = valid.to_rfc3339();
+            event.recorded_at = valid.to_rfc3339();
+            assert!(event_in_window(window, &event));
+            for timestamp in [
+                (resolved - Duration::nanoseconds(1)).to_rfc3339(),
+                window.expires.to_rfc3339(),
+                "invalid".to_owned(),
+            ] {
+                let mut changed = event.clone();
+                changed.occurred_at = timestamp.clone();
+                assert!(!event_in_window(window, &changed));
+                let mut changed = event.clone();
+                changed.recorded_at = timestamp;
+                assert!(!event_in_window(window, &changed));
+            }
+        }
+    }
+
+    #[test]
+    fn action_time_must_not_precede_the_recorded_start() {
+        let resolved = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let window = ApprovalWindow {
+            created: resolved - Duration::seconds(1),
+            resolved,
+            expires: resolved + Duration::seconds(10),
+        };
+        let start = resolved + Duration::seconds(5);
+        let recorded = start.to_rfc3339();
+        assert!(window.contains(start - Duration::seconds(1)));
+        assert!(!after_recorded_start(
+            window,
+            &recorded,
+            start - Duration::seconds(1)
+        ));
+        assert!(after_recorded_start(window, &recorded, start));
+        assert!(!after_recorded_start(window, &recorded, window.expires));
+        assert!(!after_recorded_start(window, "invalid", start));
     }
 }

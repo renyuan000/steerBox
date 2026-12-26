@@ -37,6 +37,23 @@ fn cli(bin: &Path, cwd: &Path) -> Command {
     cmd
 }
 
+fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut entries = BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            entries.extend(snapshot_tree(&path));
+            entries.insert(path, None);
+        } else {
+            assert!(kind.is_file());
+            entries.insert(path.clone(), Some(fs::read(path).unwrap()));
+        }
+    }
+    entries
+}
+
 impl Joint {
     fn new() -> Self {
         let exe = std::env::current_exe().unwrap();
@@ -101,18 +118,37 @@ impl Joint {
             .args(tail)
             .output()
             .unwrap();
+        let stderr_class = match output.stderr.as_slice() {
+            b"" => "empty",
+            b"steerbox: fixed disclosure approval unconfirmed, inspect approval history\n" => {
+                "disclosure_unconfirmed"
+            }
+            b"steerbox: invalid fixed disclosure arguments\n" => "invalid_disclosure_arguments",
+            b"steerbox: fixed functional verification failed\n" => "functional_failed",
+            b"steerbox: fixed test unavailable; inspect approval and test records before retry\n" => {
+                "test_unavailable"
+            }
+            _ => "other_redacted",
+        };
         let failure = stage == "test-empty-sum" && reproduce;
         assert_eq!(
             output.status.code(),
             Some(i32::from(failure)),
-            "{stage}: stdout_bytes={}, stderr_bytes={}",
+            "{stage}: stdout_bytes={}, stderr_bytes={}, stderr_class={}",
             output.stdout.len(),
-            output.stderr.len()
+            output.stderr.len(),
+            stderr_class
         );
         if failure {
-            assert!(output
-                .stderr
-                .starts_with(b"steerbox: fixed functional verification failed\n"));
+            assert!(
+                output
+                    .stderr
+                    .starts_with(b"steerbox: fixed functional verification failed\n"),
+                "{stage}: stdout_bytes={}, stderr_bytes={}, stderr_class={}",
+                output.stdout.len(),
+                output.stderr.len(),
+                stderr_class
+            );
         } else {
             assert!(output.stderr.is_empty(), "{stage}: unexpected diagnostic");
         }
@@ -710,6 +746,148 @@ fn offline_repair_through_recheck_test_once() {
     assert_eq!(events.len(), 21);
     check_approvals(&f, &events, &original, hash, &prior_grants);
     check_restart(&f, &root, &prior, &events, test, test_hash);
+
+    // Inspect both actual receipts after reopening the state in a new process.
+    let trees = || [&f._project, &f.work, &f.proposal].map(|root| snapshot_tree(root.path()));
+    let untouched = trees();
+    let verification = f.dev("inspect-empty-sum-recheck", false, &approved_args);
+    assert_eq!(trees(), untouched);
+    assert_eq!(verification["schema"], "empty-sum-v1:repair-verification:1");
+    assert_eq!(verification["status"], "repair_verified");
+    assert_eq!(verification["baseline_kind"], "pre_publication_failure");
+    assert_eq!(verification["task_run_id"], root);
+    assert_eq!(verification["attempt_id"], format!("{root}:attempt:2"));
+    assert_eq!(verification["failure_sequence"], 5);
+    assert_eq!(verification["test_start_sequence"], 21);
+    assert_eq!(verification["publication_sha256"], publication);
+    assert_eq!(verification["task_closed"], false);
+    let original_dir = f.build_dir(&original);
+    let originals = fs::read(original_dir.join("test/tested.json")).unwrap();
+    let repaired = fs::read(dir.join("test/tested.json")).unwrap();
+    let original_receipt: Value = serde_json::from_slice(&originals).unwrap();
+    let repaired_receipt: Value = serde_json::from_slice(&repaired).unwrap();
+    for (row, build_hash, build_dir, receipt, bytes, source_hash, verdict, exit) in [
+        (
+            &verification["before"],
+            original.as_str(),
+            &original_dir,
+            &original_receipt,
+            &originals,
+            ORIGINAL,
+            "failed",
+            101,
+        ),
+        (
+            &verification["after"],
+            hash,
+            &dir,
+            &repaired_receipt,
+            &repaired,
+            CANDIDATE,
+            "passed",
+            0,
+        ),
+    ] {
+        let build_bytes = fs::read(build_dir.join("built.json")).unwrap();
+        let build_receipt: Value = serde_json::from_slice(&build_bytes).unwrap();
+        let test_intent = &receipt["test_intent"];
+        assert_eq!(row["project_id"], f.config.project_ref);
+        assert_eq!(row["publication_task_run_id"], root);
+        assert_eq!(
+            row["workspace_root_hash"],
+            events[0].payload["workspace_ref"]
+        );
+        assert_eq!(row["source_sha256"], source_hash);
+        assert_eq!(row["build_intent_sha256"], build_hash);
+        assert_eq!(row["build_receipt_sha256"], digest(&build_bytes));
+        assert_eq!(row["build_receipt_sha256"], test_intent["built_sha256"]);
+        assert_eq!(
+            row["artifact_sha256"],
+            digest(&serde_json::to_vec(&build_receipt["artifacts"]).unwrap())
+        );
+        assert_eq!(test_intent["artifacts"], build_receipt["artifacts"]);
+        assert_eq!(
+            row["test_intent_sha256"],
+            digest(&serde_json::to_vec(test_intent).unwrap())
+        );
+        assert_eq!(row["test_intent_sha256"], receipt["test_intent_sha256"]);
+        assert_eq!(row["test_receipt_sha256"], digest(bytes));
+        assert_eq!(row["oracle_sha256"], test_intent["oracle_sha256"]);
+        let definition = json!({
+            "schema":"empty-sum-v1:definition:1",
+            "fixed_inputs":build_receipt["build_intent"]["fixed_inputs"],
+            "probe":build_receipt["build_intent"]["recipe"]["probe"],
+            "results":test_intent["results_sha256"],
+            "executor":test_intent["executor_sha256"]
+        });
+        assert_eq!(
+            row["test_definition_sha256"],
+            digest(&serde_json::to_vec(&definition).unwrap())
+        );
+        let probes: Vec<Value> = receipt["result"]["probes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|probe| json!({"case":probe["case"],"argv":probe["argv"]}))
+            .collect();
+        let inputs = json!({
+            "schema":"empty-sum-v1:inputs:1",
+            "checks_argv":["--test-threads=1"], "probes":probes
+        });
+        assert_eq!(
+            row["test_input_sha256"],
+            digest(&serde_json::to_vec(&inputs).unwrap())
+        );
+        assert_eq!(row["verdict"], verdict);
+        assert_eq!(row["test_exit"], exit);
+        for field in ["started_at", "completed_at"] {
+            let from_report = row[field]
+                .as_str()
+                .unwrap()
+                .parse::<DateTime<Utc>>()
+                .unwrap();
+            let from_receipt = receipt[field]
+                .as_str()
+                .unwrap()
+                .parse::<DateTime<Utc>>()
+                .unwrap();
+            assert_eq!(from_report, from_receipt);
+        }
+    }
+    for field in [
+        "test_definition_sha256",
+        "test_input_sha256",
+        "oracle_sha256",
+    ] {
+        assert_eq!(verification["before"][field], verification["after"][field]);
+    }
+    for field in [
+        "source_sha256",
+        "build_intent_sha256",
+        "build_receipt_sha256",
+        "artifact_sha256",
+        "test_intent_sha256",
+        "test_receipt_sha256",
+    ] {
+        assert_ne!(verification["before"][field], verification["after"][field]);
+    }
+    let mut wrong = approved_args.clone();
+    *wrong.last_mut().unwrap() = ORIGINAL;
+    let refused_inspection = cli(&f.bin, f.work.path())
+        .args(["dev", "inspect-empty-sum-recheck"])
+        .arg(f.config.config_path())
+        .arg(TASK)
+        .arg(f.work.path())
+        .args(&wrong)
+        .output()
+        .unwrap();
+    assert_eq!(refused_inspection.status.code(), Some(1));
+    assert!(refused_inspection.stdout.is_empty());
+    assert_eq!(
+        refused_inspection.stderr.as_slice(),
+        b"steerbox: fixed recheck verification unavailable\n"
+    );
+    assert_eq!(trees(), untouched);
 
     // Probe the fence only through a read-only command. Never reissue a test.
     let after = snapshot();

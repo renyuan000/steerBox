@@ -4,11 +4,11 @@ use super::*;
 
 mod parent;
 pub use parent::{
-    begin_reproduction, build_recheck, disclosure_approval, inspect_repair_proposal, plan_repair,
-    preflight_recheck, preflight_recheck_test, preflight_repair, publication_approval,
-    publish_repair, recheck_build_approval, recheck_test_approval, record_failure,
-    request_repair_proposal, reserve_repair, start_repair_dispatch, test_recheck, RepairFeeOnce,
-    RepairProposalRequest, RepairReview,
+    begin_reproduction, build_recheck, disclosure_approval, inspect_recheck,
+    inspect_repair_proposal, plan_repair, preflight_recheck, preflight_recheck_test,
+    preflight_repair, publication_approval, publish_repair, recheck_build_approval,
+    recheck_test_approval, record_failure, request_repair_proposal, reserve_repair,
+    start_repair_dispatch, test_recheck, RepairFeeOnce, RepairProposalRequest, RepairReview,
 };
 
 struct Inspection {
@@ -368,7 +368,7 @@ fn test_result(
     if receipt != expected {
         return None;
     }
-    let tested = if uncertain || build.mode == Mode::Reproduce {
+    let tested = if uncertain {
         None
     } else {
         Some(product_run(build, verified, &receipt, &receipt_sha256)?)
@@ -427,6 +427,15 @@ fn reproduction_diagnostic(
     Some(json!({"projection":projection, "projection_sha256":hash}))
 }
 
+fn product_root(build: &BuildIntent) -> Option<String> {
+    match build.mode {
+        Mode::Reproduce => parent::root_id(build),
+        Mode::Baseline | Mode::Published => {
+            build.metadata["task_run_id"].as_str().map(str::to_owned)
+        }
+    }
+}
+
 fn product_run(
     build: &BuildIntent,
     verified: &VerifiedBuild,
@@ -455,7 +464,7 @@ fn product_run(
     });
     Some(ProductRun {
         project_id: build.project_id.clone(),
-        publication_task_run_id: build.metadata["task_run_id"].as_str()?.to_owned(),
+        publication_task_run_id: product_root(build)?,
         workspace_root_hash: build.metadata["workspace_root_hash"].as_str()?.to_owned(),
         source_sha256: build.source_sha256()?.to_owned(),
         test_definition_sha256: digest(&serde_json::to_vec(&definition).ok()?),
@@ -610,6 +619,30 @@ fn check_results(result: &Value) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_reproduction_derives_the_product_root_from_the_original_build() {
+        let mut build = BuildIntent {
+            metadata: json!({"reproduction_key":"original"}),
+            sha256: format!("sha256:{}", "a".repeat(64)),
+            project_id: "project".into(),
+            artifact_policy: ArtifactPolicy::LocalBuildReceipt,
+            mode: Mode::Reproduce,
+        };
+        let root = format!("p13-{}", "a".repeat(64));
+        assert_eq!(product_root(&build).unwrap(), root);
+        build.metadata["task_run_id"] = json!("publication");
+        assert_eq!(product_root(&build).unwrap(), root);
+        for mode in [Mode::Baseline, Mode::Published] {
+            build.mode = mode;
+            assert_eq!(product_root(&build).unwrap(), "publication");
+            let missing = BuildIntent {
+                metadata: json!({}),
+                ..build.clone()
+            };
+            assert!(product_root(&missing).is_none());
+        }
+    }
 
     #[test]
     fn only_a_reproduced_original_failure_has_a_test_diagnostic() {

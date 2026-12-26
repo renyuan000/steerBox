@@ -47,8 +47,8 @@ pub(super) struct ProductRun {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn product_pair(before: ProductRun, after: ProductRun) -> Option<serde_json::Value> {
-    if before.project_id != after.project_id
+pub(super) fn matches_repair(before: &ProductRun, after: &ProductRun) -> bool {
+    !(before.project_id != after.project_id
         || before.publication_task_run_id != after.publication_task_run_id
         || before.workspace_root_hash != after.workspace_root_hash
         || before.test_definition_sha256 != after.test_definition_sha256
@@ -60,8 +60,12 @@ pub(super) fn product_pair(before: ProductRun, after: ProductRun) -> Option<serd
         || before.test_intent_sha256 == after.test_intent_sha256
         || before.completed_at > after.started_at
         || (before.verdict, before.test_exit) != (TestVerdict::Failed, 101)
-        || (after.verdict, after.test_exit) != (TestVerdict::Passed, 0)
-    {
+        || (after.verdict, after.test_exit) != (TestVerdict::Passed, 0))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn product_pair(before: ProductRun, after: ProductRun) -> Option<serde_json::Value> {
+    if !matches_repair(&before, &after) {
         return None;
     }
     Some(serde_json::json!({
@@ -253,6 +257,79 @@ impl RepairPairEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn inspected_product(after: bool) -> ProductRun {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        ProductRun {
+            project_id: "project".into(),
+            publication_task_run_id: "root".into(),
+            workspace_root_hash: digest('a'),
+            source_sha256: if after {
+                digest('b')
+            } else {
+                super::super::ORIGINAL.into()
+            },
+            test_definition_sha256: digest('c'),
+            test_input_sha256: digest('d'),
+            oracle_sha256: digest('e'),
+            build_intent_sha256: digest(if after { '1' } else { '2' }),
+            build_receipt_sha256: digest('3'),
+            artifact_sha256: digest('4'),
+            test_intent_sha256: digest(if after { '5' } else { '6' }),
+            test_receipt_sha256: digest('7'),
+            started_at: at,
+            completed_at: at,
+            verdict: if after {
+                TestVerdict::Passed
+            } else {
+                TestVerdict::Failed
+            },
+            test_exit: if after { 0 } else { 101 },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inspected_pair_reuses_scope_lineage_order_and_verdict_checks() {
+        let before = inspected_product(false);
+        let after = inspected_product(true);
+        assert!(matches_repair(&before, &after));
+        assert_eq!(
+            product_pair(before, after).unwrap()["baseline_kind"],
+            "post_publication_counterfactual"
+        );
+
+        let mutations: &[fn(&mut ProductRun)] = &[
+            |p| p.project_id = "other".into(),
+            |p| p.publication_task_run_id = "other".into(),
+            |p| p.workspace_root_hash = digest('f'),
+            |p| p.test_definition_sha256 = digest('f'),
+            |p| p.test_input_sha256 = digest('f'),
+            |p| p.oracle_sha256 = digest('f'),
+            |p| p.source_sha256 = super::super::ORIGINAL.into(),
+            |p| p.build_intent_sha256 = digest('2'),
+            |p| p.test_intent_sha256 = digest('6'),
+            |p| p.started_at -= chrono::Duration::seconds(1),
+            |p| p.verdict = TestVerdict::Failed,
+            |p| p.test_exit = 101,
+        ];
+        for mutate in mutations {
+            let before = inspected_product(false);
+            let mut after = inspected_product(true);
+            mutate(&mut after);
+            assert!(!matches_repair(&before, &after));
+            assert!(product_pair(before, after).is_none());
+        }
+        let mut before = inspected_product(false);
+        before.test_exit = 0;
+        assert!(!matches_repair(&before, &inspected_product(true)));
+        before.test_exit = 101;
+        before.source_sha256 = digest('f');
+        assert!(!matches_repair(&before, &inspected_product(true)));
+    }
 
     fn digest(byte: char) -> String {
         format!("sha256:{}", byte.to_string().repeat(64))

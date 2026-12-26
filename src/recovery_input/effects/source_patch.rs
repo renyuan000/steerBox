@@ -259,6 +259,7 @@ pub(crate) fn verified_repair_publication<'a>(
     events: &'a [EventEnvelope],
     approvals: &BTreeMap<String, ApprovalRecord>,
     build_start: Option<&EventEnvelope>,
+    test_start: Option<&EventEnvelope>,
 ) -> Option<(&'a EventEnvelope, u64)> {
     use crate::recovery_input::reconcile;
     use chrono::{DateTime, Utc};
@@ -283,19 +284,36 @@ pub(crate) fn verified_repair_publication<'a>(
         return None;
     }
     let call = &task.repair_claim()?.model_call_id;
+    if build_start.is_some() != task.repair_build().is_some()
+        || test_start.is_some() != task.repair_test().is_some()
+    {
+        return None;
+    }
+    // The caller replayed the entire locked slice. Only the exact rows at the
+    // projected positions can be exempted, even if another copy is identical.
+    let check_start = |event: &EventEnvelope, sequence: u64, prior: &EventEnvelope| {
+        let index = usize::try_from(sequence.checked_sub(1)?).ok()?;
+        let occurred = event.occurred_at.parse::<DateTime<Utc>>().ok()?;
+        (sequence > prior.sequence_no?
+            && std::ptr::eq(events.get(index)?, event)
+            && event.sequence_no == Some(sequence)
+            && event.schema_version == 1
+            && event.aggregate_type == "task_run"
+            && event.aggregate_id == *root
+            && event.correlation_id == *root
+            && event.project_id.as_deref() == Some(project)
+            && event.task_id.as_ref() == Some(&task.task_id)
+            && event.task_run_id.as_ref() == Some(root)
+            && event.attempt_id.as_deref() == Some(attempt)
+            && prior.recorded_at.parse::<DateTime<Utc>>().ok()? <= occurred
+            && occurred <= event.recorded_at.parse::<DateTime<Utc>>().ok()?)
+        .then_some(())
+    };
     if let Some(build) = build_start {
         let projected = task.repair_build()?;
-        let index = usize::try_from(projected.sequence.checked_sub(1)?).ok()?;
-        // The caller just replayed this entire locked slice. Match the
-        // projection to its exact row without rebuilding the journal again.
-        if projected.sequence <= end.sequence_no?
-            || !std::ptr::eq(events.get(index)?, build)
-            || build.sequence_no != Some(projected.sequence)
-            || build.event_type != "task_run_repair_build_started"
-            || build.task_run_id.as_ref() != Some(root)
+        check_start(build, projected.sequence, end)?;
+        if build.event_type != "task_run_repair_build_started"
             || build.event_id != format!("{root}:repair:build_started")
-            || build.project_id.as_deref() != Some(project)
-            || build.attempt_id.as_deref() != Some(attempt)
             || build.payload["schema"] != "empty-sum-v1:repair-build-start:1"
             || build.payload["verification_key"] != projected.verification_key
             || build.payload["build_intent_sha256"] != projected.build_intent_sha256
@@ -304,8 +322,28 @@ pub(crate) fn verified_repair_publication<'a>(
             return None;
         }
     }
+    if let Some(test) = test_start {
+        let build = task.repair_build()?;
+        let projected = task.repair_test()?;
+        check_start(test, projected.sequence, build_start?)?;
+        if test.event_type != "task_run_repair_test_started"
+            || test.event_id != format!("{root}:repair:test_started")
+            || test.payload["schema"] != "empty-sum-v1:repair-test-start:1"
+            || test.payload["build_start_sequence"].as_u64()? != build.sequence
+            || test.payload["build_intent_sha256"] != build.build_intent_sha256
+            || test.payload["test_intent_sha256"] != projected.test_intent_sha256
+            || test.payload["publication_sha256"] != publication.publication_sha256
+            || test.payload["verification_key"] != build.verification_key
+            || test.payload["approval_request_id"]
+                != format!("verify-{}:test:approval", build.verification_key)
+        {
+            return None;
+        }
+    }
     if tail.iter().any(|event| {
-        if build_start.is_some_and(|build| std::ptr::eq(event, build)) {
+        if build_start.is_some_and(|build| std::ptr::eq(event, build))
+            || test_start.is_some_and(|test| std::ptr::eq(event, test))
+        {
             return false;
         }
         let p = &event.payload;
@@ -840,6 +878,71 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn competing_publication_handles_historical_workspace_and_path_metadata() {
+        use crate::domain::repair_claim::TARGET;
+
+        let workspace = format!("sha256:{}", "a".repeat(64));
+        let other = format!("sha256:{}", "b".repeat(64));
+        let event = |kind: &str, payload: Value| {
+            EventEnvelope::new("loop_run", "synthetic", kind, "run", "run", payload).unwrap()
+        };
+        let conflict = |row: EventEnvelope, expected: bool| {
+            assert_eq!(
+                competing_publication(std::slice::from_ref(&row), &[], &workspace),
+                expected
+            );
+            assert_eq!(
+                competing_publication(&[], std::slice::from_ref(&row), &workspace),
+                expected
+            );
+        };
+        for kind in [
+            "source_patch_authorized",
+            "source_patch_started",
+            "source_bytes_verified",
+            "file_change_recorded",
+        ] {
+            let payload = |root: &str, path: &str| json!({"workspace_root_hash": root, "path": path, "tool_id": "edit_source"});
+            conflict(event(kind, payload(&other, TARGET)), false);
+            conflict(event(kind, payload(&workspace, TARGET)), true);
+            conflict(event(kind, payload(&workspace, "src/other.rs")), false);
+            conflict(
+                event(kind, json!({"path": TARGET, "tool_id": "edit_source"})),
+                true,
+            );
+            conflict(
+                event(
+                    kind,
+                    json!({"workspace_root_hash": workspace, "tool_id": "edit_source"}),
+                ),
+                true,
+            );
+        }
+        // Other tools use the existing exact workspace-and-target rule, even
+        // when their historical records have incomplete source metadata.
+        conflict(
+            event("file_change_recorded", json!({"tool_id":"other"})),
+            false,
+        );
+        conflict(
+            event(
+                "file_change_recorded",
+                json!({"tool_id":"other", "workspace_root_hash":workspace, "path":TARGET}),
+            ),
+            true,
+        );
+        conflict(
+            event(
+                "file_change_recorded",
+                json!({"tool_id":"other", "workspace_root_hash":workspace, "path":"src/other.rs"}),
+            ),
+            false,
+        );
+        conflict(event("unrelated", json!({})), false);
+    }
 
     struct Fixture {
         _project: tempfile::TempDir,

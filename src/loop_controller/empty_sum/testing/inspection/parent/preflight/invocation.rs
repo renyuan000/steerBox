@@ -1,6 +1,7 @@
 //! Trusted host boundary. A recorded start cannot be exchanged for a new request.
 use super::*;
 use crate::anthropic_adapter::AnthropicTransport;
+use crate::approval_contract::ApprovalWindow;
 use crate::domain::repair_claim::RepairSettlement;
 use crate::http_transport::{CredentialResolver, HttpAnthropicTransport, HttpProviderTransport};
 use crate::loop_controller::source_patch;
@@ -85,6 +86,7 @@ struct Pending<P: ProviderTransport, A: AnthropicTransport> {
     protocol: String,
     output: ProposalDestination,
     approval: ApprovalRequest,
+    window: ApprovalWindow,
     start: EventEnvelope,
 }
 
@@ -103,10 +105,9 @@ fn begin_with_wire<P: ProviderTransport, A: AnthropicTransport>(
     let intent = disclosure::bound_request(build, ledger, report, &fee.review_sha256)?;
     // Reconstructing an intent creates fresh timestamps. Only the stored
     // operator grant determines the actual deadline for entering transport.
-    let approval = crate::approval_contract::live_fixed_disclosure(ledger.records, &intent)
-        .ok()?
-        .request
-        .clone();
+    let grant = crate::approval_contract::live_fixed_disclosure(ledger.records, &intent).ok()?;
+    let window = ApprovalWindow::from_live(grant)?;
+    let approval = grant.request.clone();
     let workspace_ref = source_patch::identity(config, workspace).ok()?;
     let protocol = report["protocol"].as_str()?.to_owned();
     let audit_ids = [
@@ -130,7 +131,7 @@ fn begin_with_wire<P: ProviderTransport, A: AnthropicTransport>(
     // commit_start replays again so the durable charge uses a fresh timestamp.
     dispatch::charge(build, ledger.events, report, &fee)?;
     let allowed =
-        || control::clear(config, &root, &approval.request_id) && Utc::now() < approval.expires_at;
+        || control::clear(config, &root, &approval.request_id) && window.contains(Utc::now());
     if !allowed() {
         return None;
     }
@@ -146,7 +147,7 @@ fn begin_with_wire<P: ProviderTransport, A: AnthropicTransport>(
         "model_call_started",
         charge.sequence_no?.checked_add(1)?,
     )?;
-    if !allowed() {
+    if !dispatch::event_in_window(window, &start) || !allowed() {
         return None;
     }
     ledger.append_after_charge(&charge, &start)?;
@@ -158,17 +159,25 @@ fn begin_with_wire<P: ProviderTransport, A: AnthropicTransport>(
         protocol,
         output,
         approval,
+        window,
         start,
     })
 }
 
 impl<P: ProviderTransport, A: AnthropicTransport> Pending<P, A> {
     fn execute(self, workspace: &Path) -> Option<Value> {
+        self.execute_at(workspace, Utc::now)
+    }
+
+    fn execute_at(self, workspace: &Path, now: impl FnOnce() -> DateTime<Utc>) -> Option<Value> {
         let root = &self.start.aggregate_id;
         let store = ModelCallStore::open(self.config.model_calls_path()).ok()?;
         let clear = || control::clear(&self.config, root, &self.approval.request_id);
         self.output.revalidate().ok()?;
-        if !clear() || Utc::now() >= self.approval.expires_at {
+        if !dispatch::event_in_window(self.window, &self.start)
+            || !clear()
+            || !dispatch::after_recorded_start(self.window, &self.start.recorded_at, now())
+        {
             return None;
         }
         let response = self.wire.send_once().and_then(|reply| {

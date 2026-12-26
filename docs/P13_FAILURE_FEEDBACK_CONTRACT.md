@@ -48,6 +48,14 @@ The optional read-only `failed_parent` in a reproduction inspection uses schema
 sequence of the matching failure and `repair_authorized=false`. It is not a claim or
 permission. Existing reproduction receipts without a bound history remain inspectable.
 
+This statement applies when the current implementation can reconstruct the receipt's
+exact recipe and test executor identity. It does not establish cross-version inspection:
+the current inspector reconstructs those identities from the running binary, so a
+runner or test-executor change can make older receipts unavailable for inspection even
+when their bytes remain intact. Versioned, read-only historical verification remains
+to be designed and tested. Such verification must preserve the original identities;
+it must not turn an old approval into authority to execute a new recipe.
+
 Use existing v1 TaskRun events, not a new event type. The root is `p13-<build-intent hex>`
 (full digest, including project, reproduction key, workspace, source and recipe in the
 hashed intent), task ID is the reproduction key, workspace_ref is the workspace root
@@ -574,8 +582,43 @@ immediately before launching the checker and each probe. A veto at that
 boundary yields `authorization_unconfirmed` in the existing uncertain
 receipt, with no exit status or stream lengths for the blocked process.
 The executor digest changes with this check. Do not reuse an old test grant.
+
+Repair build ordering: after the durable start event, `planned_at` must be no
+earlier than its `recorded_at`; after the Once grant is consumed, `started_at`
+must be no earlier than `planned_at`. Each timestamp must itself fall within
+the live grant's decision-to-expiry window. These wall-clock comparisons do
+not establish elapsed time if the system clock moves backwards; clock anomaly
+detection and safe cross-restart expiry reconciliation remain unimplemented.
+Failure of these pre-launch checks preserves the existing prefix,
+does not start the compiler, and never authorizes an automatic retry. The
+runner source is part of the fixed recipe digest: this change creates a new
+recipe identity and requires fresh matching review and approvals; older
+receipts and grants must not be relabelled as the new recipe.
 An interrupted prefix requires
 review. A test result must be reconciled separately before closing the task.
+
+### Repair verification inspection v1
+
+The entry point is wired; full positive joint acceptance for the current
+version remains unverified. See `PHASE_1_VALIDATION_PLAN.md` for the attempts.
+
+Linux `dev inspect-empty-sum-recheck` takes the same eleven selectors as
+`dev test-empty-sum-recheck`. It only reads an existing task. Rebuild the
+original failure, disclosure, settlement, proposal and published bytes,
+then reconcile both builds, both test runs and their consumed decisions.
+Only the exact replayed build and test starts may follow publication for
+this task. A test grant must be issued after its build has completed.
+Require decision ≤ event occurrence ≤ recording ≤ planning ≤ start < expiry.
+Check the same project, root, workspace, fixed definition, ordered inputs
+and oracle. Require the original failure (101) and an independent repaired
+pass (0) with distinct source, build, artifact and test references.
+
+Report `empty-sum-v1:repair-verification:1` with `status="repair_verified"`,
+`baseline_kind="pre_publication_failure"`, `task_run_id`, `attempt_id`,
+`failure_sequence`, `test_start_sequence`, `publication_sha256`, `before`
+and `after` (the two verified ProductRun projections). Set `task_closed=false`.
+Missing or contradictory evidence produces no positive report. This read
+does not consume permissions, change task status or issue a command.
 
 ### Read-only reservation inspection v1
 
@@ -680,3 +723,207 @@ These are required regression cases, not claims of tests already present or pass
 3. **One repair transition:** connect one verified pre-fix failure to one model proposal and a new child Attempt under existing source-scope controls. Verify budget accounting and that a proposal has no execution authority.
 4. **Independent candidate verification:** bind new one-time build and test approvals to the candidate's exact intents and artifacts; enforce fresh staging and no stale-artifact execution. Add crash/replay/uncertain recovery tests.
 5. **End-to-end acceptance and documentation:** run the minimum regression matrix, inspect persisted lineage after process restart, and update the existing P13 status documents with actual evidence. Do not mark P13 complete from design, synthetic claims, or counterfactual baseline comparison alone.
+
+## Proposed / 未实现：Repair terminal evidence and TaskRun closure v1
+
+This section is a proposal, not an implemented event, authorization, recovery
+path, or acceptance result. `repair_verified` remains read-only and
+`task_closed=false`. A caller-supplied inspection report or digest alone must
+never close an Attempt or TaskRun.
+
+### Versioned evidence and producer gate
+
+Before terminal events, propose one uniquely identified `task_run_repair_verified`
+event with a closed, versioned payload `empty-sum-v1:repair-terminal-evidence:1`.
+Its identity must bind the project, root TaskRun, current second Attempt and
+sequence, and the sole original failure and repair lineage. Its fields must
+explicitly bind the failure and claim sequences, model dispatch and settlement
+sequences and call identity, publication identity and completion sequence,
+repair build and test start sequences and their intent digests, consumed
+publication/build/test approval identities, and the original and repaired
+build/test receipt and artifact digests. Bind the evidence to the exact candidate,
+workspace identity and fixed recipe. Define canonical reference encoding,
+required nulls, timestamp order and schema before implementation; reject missing,
+extra, duplicated, ambiguous, malformed or mismatched facts. Do not store raw
+source, model output, credentials, arbitrary paths or diagnostic bodies in it.
+
+#### Proposed wire and ordering details
+
+Design status: `proposal` (未实现). This status describes this contract, not
+an authorization or a claim that the task has succeeded. The proposed event
+envelope uses `schema_version=1`, `event_type=task_run_repair_verified`,
+`aggregate_type=task_run`, `aggregate_id=task_run_id=<root>`, and
+`event_id=<root>:repair:verified`. Its project, task, current second Attempt and
+correlation identity must match the validated root history. The envelope carries
+the nonzero event sequence; project, task, root and Attempt are not duplicated
+inside the payload.
+
+The closed payload has exactly these required, non-null fields:
+
+```json
+{
+  "schema": "empty-sum-v1:repair-terminal-evidence:1",
+  "failure_sequence": "<u64>",
+  "claim_sequence": "<u64>",
+  "dispatch_sequence": "<u64>",
+  "model_terminal_sequence": "<u64>",
+  "settlement_sequence": "<u64>",
+  "model_call_id": "<exact claimed call ID>",
+  "publication_start_sequence": "<u64>",
+  "publication_completion_sequence": "<u64>",
+  "publication_sha256": "<sha256>",
+  "build_start_sequence": "<u64>",
+  "test_start_sequence": "<u64>",
+  "publication_approval_id": "<exact consumed request ID>",
+  "build_approval_id": "<exact consumed request ID>",
+  "test_approval_id": "<exact consumed request ID>",
+  "workspace_ref": "<sha256>",
+  "candidate_sha256": "<sha256>",
+  "recipe_sha256": "<sha256>",
+  "test_definition_sha256": "<sha256>",
+  "test_input_sha256": "<sha256>",
+  "oracle_sha256": "<sha256>",
+  "before": {
+    "source_sha256": "<sha256>",
+    "build_intent_sha256": "<sha256>",
+    "build_receipt_sha256": "<sha256>",
+    "artifact_sha256": "<sha256>",
+    "test_intent_sha256": "<sha256>",
+    "test_receipt_sha256": "<sha256>",
+    "verdict": "failed", "test_exit": 101
+  },
+  "after": {
+    "source_sha256": "<sha256>",
+    "build_intent_sha256": "<sha256>",
+    "build_receipt_sha256": "<sha256>",
+    "artifact_sha256": "<sha256>",
+    "test_intent_sha256": "<sha256>",
+    "test_receipt_sha256": "<sha256>",
+    "verdict": "passed", "test_exit": 0
+  }
+}
+```
+
+The `<u64>` placeholders denote JSON unsigned integers greater than zero, not
+strings. Each `<sha256>` is `sha256:` followed by exactly 64 lowercase hex
+digits. The `before` and `after` objects are closed; verdicts and exits have the
+fixed values shown. `recipe_sha256` is the SHA-256 of the exact JSON bytes from
+the project's `serde_json::to_vec` serialization of the full rederived recipe
+object, using the same serialization convention as build-intent hashing. Extract
+the complete recipe separately from both independently verified build intents,
+require equality, and hash that recipe; ProductRun's test-definition digest alone
+does not include the full recipe. `failure_sequence` is the parent Attempt's
+`attempt_finished` sequence; `claim_sequence` is the child `attempt_started`
+sequence containing the repair claim, not the earlier verification-failure
+consumption event. Both are EventLog sequences. The nine-event publication
+block must retain its existing internal contiguity; unrelated events may appear
+between the relevant facts or complete blocks, not inside that block. The
+producer derives these fields from the locked, verified ProductRun projections,
+TaskRun repair projections and original events, and compares them with the
+actual consumed approvals and referenced evidence; a payload assertion alone
+does not establish any of those external facts. Definition, input and oracle
+digests must match on both runs. The source, build intent, build receipt,
+artifact, test intent and test receipt digests must each differ between runs.
+The before source is the fixed original; the after source equals the publication
+and candidate digest. Approval IDs and call ID must match the existing fixed
+request and claim identities, not merely be nonempty.
+
+Related EventLog sequence numbers must satisfy:
+
+```text
+failure < claim < dispatch < model_terminal < settlement
+        < publication_start < publication_completion
+        < build_start < test_start < repair_verified
+        < attempt_finished < task_run_succeeded
+```
+
+Unrelated tasks may insert events between these facts; the three newly appended
+terminal facts are contiguous within the producer's batch. Do not assume absolute
+sequence values. For adjacent related EventLog facts require the previous
+`recorded_at <= occurred_at <= recorded_at` of the next fact, in UTC. Approvals,
+receipts and other ledgers are not ordered by EventLog sequence: revalidate them
+under their own contracts and pinned snapshots. Persist a backward-compatible
+optional `repair_verified` projection containing the evidence event sequence
+and its closed bindings, or an equivalent lossless representation. Replay allows
+it once only for the running root and current second Attempt, then permits the
+matching Attempt and TaskRun terminal events in order; bare or duplicate success
+facts and mismatched bindings remain invalid.
+
+The trusted producer must rederive and compare the complete original failure,
+claim, model journal and certain within-budget settlement, proposal, publication,
+both builds and both test results, approvals and current source against pinned
+inputs while holding the relevant existing locks and observing their documented
+order. Require the original failure and an independently verified repaired pass.
+An earlier inspection result is only a selector; recheck under the same locked
+snapshot used for constructing and appending the terminal events. No available
+lock makes separate ledgers or workspace files an atomic transaction; specify
+the exact pinned identities and rechecks, and fail closed on drift or uncertainty.
+This protocol assumes participating writers obey the locks; it does not prove
+integrity against a same-UID actor able to replace or alter the underlying data.
+
+### Replay, status and budgets
+
+Before writing, replay the existing history together with the proposed events.
+Extend the repair-claim gate narrowly: accept this unique evidence event and the
+bound terminal sequence only for the running claimed root and its current second
+Attempt, after the unique successful settlement, publication and repair test start.
+Replay must validate event schema, closed payload, identity, sequence, timestamps,
+references and prior state; it cannot itself establish that an external receipt,
+approval, artifact or workspace still matches. Ordinary TaskRun rules must remain
+unchanged. Do not treat a bare `attempt_finished` or `task_run_succeeded` as proof
+of repair verification.
+
+After the evidence event, propose `attempt_finished` with `succeeded` and a
+versioned verification status and evidence references, followed by
+`task_run_succeeded` for the same Attempt. Preserve the original failed Attempt
+and all prior evidence; require the current Attempt's existing evidence prefix.
+The TaskRun becomes succeeded only after both terminal facts replay validly.
+Keep the recorded model settlement and all cumulative step, tool, model-call,
+attempt, token and monetary accounting unchanged by closure; never reset a failure
+or budget counter or charge an action twice. Missing, uncertain, overrun or
+contradictory local settlement or pending calls must prevent success. A complete
+local estimate is not a provider invoice: actual cost may remain unknown and
+must be reported as such. A conservatively estimated cache split is not itself
+uncertain usage. Counters exactly at their limits do not prevent a closure that
+performs no additional metered action; exceeding a limit or inconsistent counters
+does. A closure is not
+permission for another model, build, test or source write.
+
+### Human control, interrupted prefixes and restart
+
+Before appending, recheck the applicable human control inbox under its existing
+protocol. Pending Pause, Cancel, Takeover, rejection, or an uncertain control
+state must block success and retain the existing state for human disposition;
+inspection or a recovered clock must not resume execution. Define precedence and
+locking for commands that race with closure before implementing this transition;
+do not claim atomicity across the command and event ledgers.
+
+Multiple appends and their file/directory syncs are not a transaction. On a
+failure or crash, preserve the observed prefix: no terminal evidence; evidence
+only; evidence plus finished Attempt; or all three facts. An incomplete prefix
+is not a successful TaskRun and requires review and explicit reconciliation;
+an unconfirmed write is uncertain even if bytes may be visible. On restart,
+replay the exact persisted prefix and reconcile the state projection without
+automatically appending missing facts, rerunning effects, re-consuming approvals,
+or issuing a new Attempt. Even a complete prefix requires exact replay and
+evidence reconciliation before reporting durable completion.
+
+### Required tests before implementation is accepted
+
+- Offline synthetic replay: valid exact chain and each prefix; wrong project,
+  task, Attempt, sequence, time, schema, evidence reference, candidate, approval,
+  receipt or artifact; duplicates, extra fields and unrelated ordinary tasks.
+- Exercise producer revalidation and control vetoes with pinned fixtures: missing,
+  changed or competing evidence, unavailable locks, Pause/Cancel/Takeover/reject,
+  and command races must never append success or change an unrelated task.
+- Verify pending model calls, missing/uncertain/overrun local settlement and
+  exceeded or inconsistent budgets cannot close successfully; also verify an
+  exact-limit closure without further charges and preserve unknown actual cost.
+  Verify successful closure and
+  restart preserve every cumulative budget and original failed Attempt.
+- Inject each append, partial write, file sync, directory sync and confirmation
+  failure; reopen each resulting prefix and assert no automatic completion,
+  duplicate consumption, model call, build, test or source write.
+- With independently sourced matching offline build/test receipts, verify the
+  real producer's positive path and restart reconciliation. Synthetic histories
+  alone must not be represented as proof of actual execution or P13 acceptance.

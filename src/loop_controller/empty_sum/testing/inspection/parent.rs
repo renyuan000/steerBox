@@ -6,16 +6,16 @@ mod preflight;
 mod recording;
 mod reservation;
 pub use preflight::{
-    build_recheck, disclosure_approval, inspect_repair_proposal, preflight_recheck,
-    preflight_recheck_test, preflight_repair, publication_approval, publish_repair,
-    recheck_build_approval, recheck_test_approval, request_repair_proposal, start_repair_dispatch,
-    test_recheck, RepairFeeOnce, RepairProposalRequest, RepairReview,
+    build_recheck, disclosure_approval, inspect_recheck, inspect_repair_proposal,
+    preflight_recheck, preflight_recheck_test, preflight_repair, publication_approval,
+    publish_repair, recheck_build_approval, recheck_test_approval, request_repair_proposal,
+    start_repair_dispatch, test_recheck, RepairFeeOnce, RepairProposalRequest, RepairReview,
 };
 pub use recording::{begin_reproduction, record_failure};
 pub(super) use reservation::inspect_reservation;
 pub use reservation::{plan_repair, reserve_repair};
 
-fn root_id(build: &BuildIntent) -> Option<String> {
+pub(super) fn root_id(build: &BuildIntent) -> Option<String> {
     Some(format!("p13-{}", build.sha256.strip_prefix("sha256:")?))
 }
 

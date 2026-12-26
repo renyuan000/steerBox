@@ -141,6 +141,10 @@ pub(in super::super::super) fn check_invocation(
         "pause",
         "pause_in_flight",
         "expired",
+        "clock_rollback",
+        "clock_rollback_after_resolution",
+        "start_occurred_expired",
+        "start_recorded_expired",
         "bad_journal",
         "credential_missing",
         "fee_mismatch",
@@ -320,7 +324,11 @@ pub(in super::super::super) fn check_invocation(
         if case == "pause" {
             pause(&config, &root);
         } else if case == "expired" {
-            pending.approval.expires_at = Utc::now();
+            pending.window.expires = Utc::now();
+        } else if case == "start_occurred_expired" {
+            pending.start.occurred_at = pending.window.expires.to_rfc3339();
+        } else if case == "start_recorded_expired" {
+            pending.start.recorded_at = pending.window.expires.to_rfc3339();
         }
         if case == "cache_read_write" {
             // Chat reports no cache writes. Exercise the writer with both measured subsets.
@@ -329,8 +337,28 @@ pub(in super::super::super) fn check_invocation(
             assert!(launch().is_none());
             continue;
         }
-        let result = pending.execute(workspace.path());
-        let stopped = matches!(case, "pause" | "expired");
+        let before_resolution = pending.window.resolved - chrono::Duration::nanoseconds(1);
+        let result = if case == "clock_rollback" {
+            pending.execute_at(workspace.path(), || before_resolution)
+        } else if case == "clock_rollback_after_resolution" {
+            let start = pending.start.recorded_at.parse::<DateTime<Utc>>().unwrap();
+            pending.window.created = start - chrono::Duration::seconds(3);
+            pending.window.resolved = start - chrono::Duration::seconds(2);
+            let now = start - chrono::Duration::seconds(1);
+            assert!(pending.window.contains(now));
+            pending.execute_at(workspace.path(), || now)
+        } else {
+            pending.execute(workspace.path())
+        };
+        let stopped = matches!(
+            case,
+            "pause"
+                | "expired"
+                | "clock_rollback"
+                | "clock_rollback_after_resolution"
+                | "start_occurred_expired"
+                | "start_recorded_expired"
+        );
         assert_eq!(relay.calls.load(Ordering::SeqCst), usize::from(!stopped));
         assert!(launch().is_none());
         let events = EventLog::read_existing(config.events_path()).unwrap();
@@ -884,8 +912,112 @@ pub(in super::super::super) fn check_invocation(
                 assert!(trial("other-check", build_hash).is_none());
                 assert!(trial(key, &publication).is_none());
                 let (start, deadline) = trial(key, build_hash).expect("trial build start");
-                assert_eq!(approved["expires_at"], json!(deadline));
+                assert_eq!(approved["expires_at"], json!(deadline.expires));
                 check_build_start(&after, start, &root, key, build_hash);
+                // Fork real synthetic histories and inject reversal and expiry samples.
+                if crate::loop_controller::empty_sum::compiler::tools_match() {
+                    for (after_consumption, expired_sample) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        let fork = tempfile::tempdir().unwrap();
+                        let mut staged = config.clone();
+                        staged.data_root = fork.path().into();
+                        let store = staged.data_root.join(".steerbox");
+                        fs::create_dir(&store).unwrap();
+                        for (from, to) in [
+                            (config.events_path(), staged.events_path()),
+                            (config.approvals_path(), staged.approvals_path()),
+                            (config.model_calls_path(), staged.model_calls_path()),
+                            (config.state_path(), staged.state_path()),
+                        ] {
+                            fs::copy(from, to).unwrap();
+                        }
+                        fs::write(store.join("approvals.jsonl.lock"), b"").unwrap();
+                        source_patch::with_existing_inputs(&staged, workspace.path(), &workspace_ref, |ledger| {
+                            let candidate = super::super::recheck::candidate(
+                                &staged, build, ledger, &report, &input, &publication, None,
+                            )?;
+                            let (start, window) = super::super::recheck::prepare_start(
+                                &staged, ledger, &candidate, &input, key, build_hash,
+                            )?;
+                            let recorded = start.recorded_at.parse::<DateTime<Utc>>().ok()?;
+                            let calls = std::cell::Cell::new(0);
+                            let clock = || {
+                                let n = calls.get();
+                                calls.set(n + 1);
+                                if (!after_consumption && n == 0) || (after_consumption && n == 1) {
+                                    if expired_sample {
+                                        window.expires + chrono::Duration::nanoseconds(1)
+                                    } else {
+                                        recorded - chrono::Duration::nanoseconds(1)
+                                    }
+                                } else {
+                                    // A later sample would appear valid again; rejection must precede it.
+                                    recorded
+                                }
+                            };
+                            let result = crate::loop_controller::empty_sum::runner::stage_build_with_clock(
+                                candidate.intent, ledger, candidate.sources, key, build_hash,
+                                Some(crate::loop_controller::empty_sum::runner::RepairGuard {
+                                    start: &start, clear: &|| true,
+                                }), clock,
+                            );
+                            assert!(result.is_none());
+                            assert_eq!(calls.get(), if after_consumption { 2 } else { 1 });
+                            Some(())
+                        }).expect("clock rollback fixture");
+                        let events = EventLog::read_existing(staged.events_path()).unwrap();
+                        assert_eq!(events.len(), 20);
+                        let approval = crate::approval_contract::ApprovalStore::inspect(
+                            staged.approvals_path(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            approval
+                                .iter()
+                                .find(|r| r.request.request_id
+                                    == "verify-after-repair:build:approval")
+                                .unwrap()
+                                .status,
+                            if after_consumption {
+                                ApprovalStatus::Consumed
+                            } else {
+                                ApprovalStatus::Approved
+                            }
+                        );
+                        let dir = store.join(format!(
+                            "build-{}",
+                            build_hash.strip_prefix("sha256:").unwrap()
+                        ));
+                        assert_eq!(dir.join("planned.json").is_file(), after_consumption);
+                        assert!(!dir.join("started.json").exists());
+                        assert!(!dir.join("built.json").exists());
+                        source_patch::with_existing_inputs(
+                            &staged,
+                            workspace.path(),
+                            &workspace_ref,
+                            |ledger| {
+                                assert!(super::super::recheck::candidate(
+                                    &staged,
+                                    build,
+                                    ledger,
+                                    &report,
+                                    &input,
+                                    &publication,
+                                    None,
+                                )
+                                .is_none());
+                                Some(())
+                            },
+                        )
+                        .expect("reopen rollback prefix");
+                        assert_eq!(
+                            EventLog::read_existing(staged.events_path()).unwrap(),
+                            events
+                        );
+                        eprintln!("repair build clock sample after_consumption={after_consumption} expired={expired_sample} rejected");
+                    }
+                }
                 // Fork only synthetic inputs. Stop at durable staging without
                 // invoking the compiler or executing any candidate program.
                 // Separate forks for interruption before build consumption,
@@ -923,7 +1055,7 @@ pub(in super::super::super) fn check_invocation(
                                     None,
                                 )
                                 .expect("rebuild candidate from synthetic fork");
-                                let (start, _) = super::super::recheck::prepare_start(
+                                let (start, window) = super::super::recheck::prepare_start(
                                     &staged, ledger, &candidate, &input, key, build_hash,
                                 )
                                 .unwrap();
@@ -941,6 +1073,7 @@ pub(in super::super::super) fn check_invocation(
                                         clear,
                                     }),
                                 )
+                                .map(|ticket| (ticket, window))
                             },
                         )
                     };
@@ -960,13 +1093,22 @@ pub(in super::super::super) fn check_invocation(
                     let journal = EventLog::read_existing(staged.events_path()).unwrap();
                     if pinned_tools {
                         assert_eq!(journal.len(), 20);
-                        if let Some(ticket) = ticket {
+                        if let Some((ticket, window)) = ticket {
                             let vetoed = std::cell::Cell::new(false);
+                            let started = ticket.started_at().unwrap().to_owned();
+                            let at = started.parse::<DateTime<Utc>>().unwrap();
+                            let mut window = window;
+                            window.created = at - chrono::Duration::seconds(3);
+                            window.resolved = at - chrono::Duration::seconds(2);
+                            let sample = at - chrono::Duration::seconds(1);
+                            assert!(window.contains(sample));
                             assert!(crate::loop_controller::empty_sum::runner::run_staged(
                                 ticket,
                                 || {
                                     vetoed.set(true);
-                                    false
+                                    super::super::dispatch::after_recorded_start(
+                                        window, &started, sample,
+                                    )
                                 }
                             )
                             .is_none());
@@ -1209,11 +1351,21 @@ pub(in super::super::super) fn check_invocation(
                                 .unwrap();
                             assert!(launch(build_hash).is_none());
                             assert_eq!(approvals(), approved);
-                            let (exec, _) = launch(&test_hash).expect("stage the approved test");
+                            let (exec, window) =
+                                launch(&test_hash).expect("stage the approved test");
                             let called = std::cell::Cell::new(false);
+                            let started = exec.evidence["started_at"].as_str().unwrap().to_owned();
+                            let at = started.parse::<DateTime<Utc>>().unwrap();
+                            let mut window = window;
+                            window.created = at - chrono::Duration::seconds(3);
+                            window.resolved = at - chrono::Duration::seconds(2);
+                            let sample = at - chrono::Duration::seconds(1);
+                            assert!(window.contains(sample));
                             assert!(finish_checked(exec, Mode::Published, || {
                                 called.set(true);
-                                false
+                                super::super::dispatch::after_recorded_start(
+                                    window, &started, sample,
+                                )
                             })
                             .is_none());
                             assert!(called.get());
@@ -1276,6 +1428,40 @@ fn check_test_start(config: &RuntimeConfig, root: &str, hash: &str) {
     assert_eq!(test.sequence, 22);
     assert_eq!(test.test_intent_sha256, hash);
     assert_eq!(run.repair_build().unwrap().sequence, 20);
+    let approvals = crate::approval_contract::ApprovalStore::inspect(config.approvals_path())
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.request.request_id.clone(), row))
+        .collect();
+    let valid =
+        |history: &[EventEnvelope], build: Option<&EventEnvelope>, test: Option<&EventEnvelope>| {
+            crate::recovery_input::verified_repair_publication(
+                &config.project_ref,
+                run,
+                history,
+                &approvals,
+                build,
+                test,
+            )
+            .is_some()
+        };
+    // Sequence 21 belongs to a different task. Select the two exact journal rows.
+    let build = &events[19];
+    assert!(valid(&events, Some(build), Some(start)));
+    assert!(!valid(&events, Some(build), None));
+    assert!(!valid(&events, None, Some(start)));
+    assert!(!valid(&events, Some(start), Some(build)));
+    assert!(!valid(&events, Some(build), Some(&events[20])));
+    assert!(!valid(&events, Some(build), Some(&start.clone())));
+    let mut extended = events.clone();
+    let mut later =
+        EventEnvelope::new("loop_run", "later", "probe", "other", "other", json!({})).unwrap();
+    later.sequence_no = Some(23);
+    extended.push(later);
+    let accepts_tail = |rows: &[EventEnvelope]| valid(rows, Some(&rows[19]), Some(&rows[21]));
+    assert!(accepts_tail(&extended));
+    extended[22].task_run_id = Some(root.into());
+    assert!(!accepts_tail(&extended));
     assert_eq!(run.budget.steps_used, 4);
     assert_eq!(run.budget.tool_calls_used, 3);
     assert_eq!(run.budget.model_calls_used, 1);
@@ -1321,6 +1507,7 @@ fn check_build_tail(project: &str, root: &str, ledger: &PinnedApprovalLedger<'_>
             events,
             ledger.records,
             Some(start),
+            None,
         )
         .is_some()
     };
@@ -1558,6 +1745,7 @@ fn check_publication_history(
             run,
             events,
             ledger.records,
+            None,
             None,
         )
         .is_some()
