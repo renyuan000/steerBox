@@ -355,22 +355,44 @@ fn fixed_disclosure_request() -> ApprovalRequest {
     disclosure
 }
 
+fn fixed_publication_request() -> ApprovalRequest {
+    let session = format!("publish-p13-{}", "a".repeat(64));
+    let mut publication = request(&format!("{session}:source:approval"));
+    publication.created_at -= Duration::minutes(1);
+    publication.expires_at = publication.created_at + Duration::minutes(15);
+    publication.session_id = session.clone();
+    publication.task_run_id = session;
+    publication.tool_id = "publish_empty_sum_repair_v1".into();
+    publication.capability = format!("empty-sum-repair-publication-v1:sha256:{}", "b".repeat(64));
+    publication.data_class = "metadata_only".into();
+    publication.summary = "Publish the reviewed repair once".into();
+    publication
+}
+
 #[test]
 fn generic_submit_and_resolve_cannot_register_or_decide_fixed_disclosure() {
+    assert_generic_decisions_refused(fixed_disclosure_request());
+}
+
+#[test]
+fn generic_submit_and_resolve_cannot_register_or_decide_fixed_publication() {
+    assert_generic_decisions_refused(fixed_publication_request());
+}
+
+fn assert_generic_decisions_refused(fixed: ApprovalRequest) {
     use steerbox::approval_contract::ApprovalError;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("approvals.jsonl");
-    let disclosure = fixed_disclosure_request();
     let store = ApprovalStore::open(&path);
     let before = std::fs::read(&path).unwrap();
     assert!(matches!(
-        store.submit(disclosure.clone()),
+        store.submit(fixed.clone()),
         Err(ApprovalError::InvalidRequest(_))
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before);
 
-    let pending = replay_snapshot(&disclosure, ApprovalStatus::Pending);
+    let pending = replay_snapshot(&fixed, ApprovalStatus::Pending);
     write_replay_snapshots(&path, std::slice::from_ref(&pending));
     let before = std::fs::read(&path).unwrap();
     assert_eq!(store.read_all().unwrap(), [pending]);
@@ -381,7 +403,7 @@ fn generic_submit_and_resolve_cannot_register_or_decide_fixed_disclosure() {
         ApprovalDecision::Reject,
     ] {
         assert!(matches!(
-            store.resolve(&disclosure.request_id, decision),
+            store.resolve(&fixed.request_id, decision),
             Err(ApprovalError::InvalidRequest(_))
         ));
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -390,6 +412,15 @@ fn generic_submit_and_resolve_cannot_register_or_decide_fixed_disclosure() {
 
 #[test]
 fn generic_consume_cannot_use_exact_or_reusable_fixed_disclosure_grants() {
+    assert_generic_consumption_refused(fixed_disclosure_request());
+}
+
+#[test]
+fn generic_consume_cannot_use_exact_or_reusable_fixed_publication_grants() {
+    assert_generic_consumption_refused(fixed_publication_request());
+}
+
+fn assert_generic_consumption_refused(fixed: ApprovalRequest) {
     use steerbox::approval_contract::ApprovalError;
 
     for scope in [
@@ -399,24 +430,24 @@ fn generic_consume_cannot_use_exact_or_reusable_fixed_disclosure_grants() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("approvals.jsonl");
-        let mut disclosure = fixed_disclosure_request();
-        let history = replay_grant(&disclosure, scope);
+        let mut grant = fixed.clone();
+        let history = replay_grant(&grant, scope);
         write_replay_snapshots(&path, &history);
         let before = std::fs::read(&path).unwrap();
         let store = ApprovalStore::open(&path);
         assert_eq!(store.read_all().unwrap(), [history[1].clone()]);
         assert!(matches!(
-            store.consume(&disclosure),
+            store.consume(&grant),
             Err(ApprovalError::InvalidRequest(_))
         ));
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
-        disclosure.request_id = "other-disclosure".into();
+        grant.request_id = "other-request".into();
         if scope == ApprovalScope::Session {
-            disclosure.task_run_id = "another-task".into();
+            grant.task_run_id = "another-task".into();
         }
         assert!(matches!(
-            store.consume(&disclosure),
+            store.consume(&grant),
             Err(ApprovalError::InvalidRequest(_))
         ));
         assert_eq!(std::fs::read(&path).unwrap(), before);

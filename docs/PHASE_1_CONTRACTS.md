@@ -749,6 +749,9 @@ Phase 1 的 run summary 必须能从 task、attempt、event、verification、che
 Linux 可信操作员通过[单次费用确认](P13_FAILURE_FEEDBACK_CONTRACT.md#operator-fee-confirmation)
 显式传入当前价目、调用 ID、限额和两项风险决定。凭据引用解析失败时不消费调用次数。
 实际账单可能超出本地限额，未确认的结果须先对账，不自动重发或发布。
+核对合格的私有提案后，`publication_sha256` 将结算、根任务、修复尝试、工作区和候选内容
+绑定到[专用发布审批](P13_FAILURE_FEEDBACK_CONTRACT.md#dedicated-repair-publication-decision-v1)。
+仅允许单次批准或拒绝。此决定不消费许可，也不证明写入或验证成功。
 
 该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
 资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，

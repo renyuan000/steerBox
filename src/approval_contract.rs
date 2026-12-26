@@ -24,6 +24,7 @@ mod io_tests;
 pub(crate) const FIXED_BUILD_TOOL: &str = "build_empty_sum_v1";
 pub(crate) const FIXED_TEST_TOOL: &str = "test_empty_sum_v1";
 pub(crate) const FIXED_DISCLOSURE_TOOL: &str = "disclose_empty_sum_repair_v1";
+pub(crate) const FIXED_PUBLICATION_TOOL: &str = "publish_empty_sum_repair_v1";
 pub(crate) const FIXED_BUILD_TTL: chrono::Duration = chrono::Duration::minutes(15);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -577,6 +578,9 @@ fn reject_reserved_tool(request: &ApprovalRequest) -> Result<(), ApprovalError> 
         FIXED_DISCLOSURE_TOOL => {
             "fixed disclosure approval requires the dedicated operator command"
         }
+        FIXED_PUBLICATION_TOOL => {
+            "fixed publication approval requires the dedicated operator command"
+        }
         _ => return Ok(()),
     };
     Err(ApprovalError::InvalidRequest(message.into()))
@@ -640,6 +644,99 @@ pub(crate) fn record_fixed_disclosure(
         request,
         decision,
     )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record_fixed_publication(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: ApprovalRequest,
+    decision: Option<ApprovalDecision>,
+) -> Result<ApprovalRecord, ApprovalError> {
+    record_fixed(
+        FIXED_PUBLICATION_TOOL,
+        parent,
+        verified,
+        raw_lines,
+        records,
+        request,
+        decision,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fixed_publication_reserves_capacity_and_rejects_generic_policy_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.jsonl");
+    let session = format!("publish-p13-{}", "a".repeat(64));
+    let now = Utc::now();
+    let request = ApprovalRequest::at(
+        format!("{session}:source:approval"),
+        "project",
+        &session,
+        &session,
+        FIXED_PUBLICATION_TOOL,
+        format!("empty-sum-repair-publication-v1:sha256:{}", "b".repeat(64)),
+        "metadata_only",
+        "Publish the reviewed repair once",
+        now,
+        now + FIXED_BUILD_TTL,
+    )
+    .unwrap();
+    let store = ApprovalStore::open(&path);
+    // Supply synthetic line counts while retaining the actual pinned file and records.
+    let record = |lines, decision| {
+        let guard = store.lock_state().unwrap();
+        let file = guard.parent.open_read().unwrap().unwrap();
+        record_fixed_publication(
+            &guard.parent,
+            &file.metadata().unwrap(),
+            lines,
+            &guard.records,
+            request.clone(),
+            decision,
+        )
+    };
+    assert!(matches!(record(9_998, None), Err(ApprovalError::Conflict)));
+    assert!(std::fs::read(&path).unwrap().is_empty());
+    let pending = record(9_997, None).unwrap();
+    assert_eq!(pending.status, ApprovalStatus::Pending);
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        store.check_policy::<ApprovalError>(request.clone(), || panic!("generic notification")),
+        Err(ApprovalError::InvalidRequest(_))
+    ));
+    assert!(!store
+        .reject_pending_action::<ApprovalError>(
+            &request.request_id,
+            &request.project_id,
+            &session,
+            &session,
+            || panic!("generic rejection"),
+        )
+        .unwrap());
+    for scope in [ApprovalScope::Task, ApprovalScope::Session] {
+        assert!(matches!(
+            record(1, Some(ApprovalDecision::Approve(scope))),
+            Err(ApprovalError::Conflict)
+        ));
+    }
+    let once = Some(ApprovalDecision::Approve(ApprovalScope::Once));
+    assert!(matches!(
+        record(9_999, once.clone()),
+        Err(ApprovalError::Conflict)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let approved = record(9_998, once.clone()).unwrap();
+    assert_eq!(approved.status, ApprovalStatus::Approved);
+    assert_eq!(approved.scope, Some(ApprovalScope::Once));
+    assert_eq!(approved.request, pending.request);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(record(2, once).unwrap(), approved);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 fn record_fixed(
@@ -725,7 +822,9 @@ fn record_fixed(
         }
         _ => return Err(ApprovalError::Terminal),
     };
-    if tool == FIXED_DISCLOSURE_TOOL && !disclosure_fits(verified.len(), raw_lines, &record)? {
+    if matches!(tool, FIXED_DISCLOSURE_TOOL | FIXED_PUBLICATION_TOOL)
+        && !disclosure_fits(verified.len(), raw_lines, &record)?
+    {
         return Err(ApprovalError::Conflict);
     }
     append_verified_fixed(parent, verified, raw_lines, record, &mut FileApprovalIo)

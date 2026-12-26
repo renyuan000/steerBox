@@ -1,5 +1,20 @@
 # Phase 1 Validation Plan
 
+## P13 发布审批与授权隔离
+
+2026-12-26，合成中转在第二次尝试提供合格提案后，重开并独立核对 13 项发布摘要输入，
+验证未申请时不能决定、摘要不符不写入、重复申请和批准不追加、不续期、相反决定被拒绝。
+确认审批记录为 Once，期限 15 分钟，事件和源码字节不变，模型请求总数仍为一次。
+通用入口不能登记、决定或消费该工具的许可。CLI 回归检查参数、帮助和缺少结算的拒绝路径。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test approval_contract --test approval_store_paths --test empty_sum_reproduce_cli --test recovery_report_cli --test source_patch_apply_cli --test task_run_state -- --quiet --test-threads=1
+```
+
+413 + 30 + 6 + 28 + 59 + 78 + 35 共 649 项通过，6 项默认忽略。格式和严格 Clippy 通过。
+正向决定覆盖持锁的内部核验和审批存储，未通过 CLI 重新执行完整原版构建与模型调用。
+本组不验收受控发布、修后构建或测试结果。
+
 ## P13 命令行单次费用确认
 
 2026-12-26，接线前四条 CLI 回归均返回不支持命令，接线后验证固定参数顺序、审核与构建摘要、

@@ -19,6 +19,8 @@ use steerbox::execution_query::{
 use steerbox::http_transport::{
     CredentialError, CredentialResolver, EnvironmentCredentialResolver, ResolvedCredential,
 };
+#[cfg(target_os = "linux")]
+use steerbox::loop_controller::empty_sum::{publication_approval, RepairReview};
 use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
 use steerbox::model_adapter::{LocalFixtureModelAdapter, ModelDecision};
 use steerbox::model_call_store::ModelCallStore;
@@ -122,6 +124,30 @@ fn empty_sum_pair_args(args: impl Iterator<Item = String>) -> Option<[String; 6]
         return None;
     }
     values.try_into().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn empty_sum_review_args(values: &[String]) -> Option<RepairReview<'_>> {
+    let [config, task, workspace, key, build, review, directory] = values else {
+        return None;
+    };
+    if values
+        .iter()
+        .any(|v| v.is_empty() || v.trim() != v || v.starts_with('-'))
+        || !std::path::Path::new(workspace).is_absolute()
+        || !std::path::Path::new(directory).is_absolute()
+    {
+        return None;
+    }
+    Some(RepairReview {
+        config: config.as_ref(),
+        task,
+        workspace: workspace.as_ref(),
+        key,
+        expected_build: build,
+        expected_review: review,
+        directory: directory.as_ref(),
+    })
 }
 
 fn proposal_source_selector<I: Iterator<Item = String>>(
@@ -1053,32 +1079,46 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         }
         #[cfg(target_os = "linux")]
         (Some("dev"), Some("inspect-empty-sum-repair")) => {
-            use std::path::Path;
-            const INVALID: &str = "invalid fixed repair inspection arguments";
             let values: Vec<_> = args.collect();
-            let [config, task, workspace, verification, build, review, directory] =
-                values.as_slice()
-            else {
-                return Err(INVALID.into());
-            };
-            if values
-                .iter()
-                .any(|v| v.is_empty() || v.trim() != v || v.starts_with('-'))
-                || !Path::new(workspace).is_absolute()
-                || !Path::new(directory).is_absolute()
-            {
-                return Err(INVALID.into());
-            }
+            let input = empty_sum_review_args(&values)
+                .ok_or("invalid fixed repair inspection arguments")?;
             let result = steerbox::loop_controller::empty_sum::inspect_repair_proposal(
-                config.as_ref(),
-                task,
-                workspace.as_ref(),
-                verification,
-                build,
-                review,
-                directory.as_ref(),
+                input.config,
+                input.task,
+                input.workspace,
+                input.key,
+                input.expected_build,
+                input.expected_review,
+                input.directory,
             )
             .ok_or("fixed repair proposal evidence unavailable")?;
+            println!("{result}");
+        }
+        #[cfg(target_os = "linux")]
+        (
+            Some("dev"),
+            Some(command @ ("request-empty-sum-publication" | "decide-empty-sum-publication")),
+        ) => {
+            use steerbox::approval_contract::{ApprovalDecision, ApprovalScope};
+            const INVALID: &str = "invalid fixed publication arguments";
+            let values: Vec<_> = args.collect();
+            let (selectors, tail) = values.split_at_checked(7).ok_or(INVALID)?;
+            let input = empty_sum_review_args(selectors).ok_or(INVALID)?;
+            let (publication, decision) = match (command, tail) {
+                ("request-empty-sum-publication", [digest]) => (digest, None),
+                ("decide-empty-sum-publication", [digest, action]) => {
+                    let decision = match action.as_str() {
+                        "approve-once" => ApprovalDecision::Approve(ApprovalScope::Once),
+                        "reject" => ApprovalDecision::Reject,
+                        _ => return Err(INVALID.into()),
+                    };
+                    (digest, Some(decision))
+                }
+                _ => return Err(INVALID.into()),
+            };
+            repair_request_cli::sha256_hex(publication).ok_or(INVALID)?;
+            let result = publication_approval(input, publication, decision)
+                .ok_or("fixed publication approval unconfirmed, inspect approval history")?;
             println!("{result}");
         }
         #[cfg(target_os = "linux")]
@@ -2062,7 +2102,12 @@ fn print_usage() {
         eprintln!("  steerbox dev quote-empty-sum-repair <config.json> <task> <absolute-workspace> <verification-key> <build-intent-sha256> <quote.json> (absolute quote path, read-only plan)");
         eprintln!("  steerbox dev reserve-empty-sum-repair <config.json> <task> <absolute-workspace> <verification-key> <build-intent-sha256> <quote.json> <review-sha256> (absolute quote path, reserve once without sending)");
         eprintln!("  steerbox dev preflight-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> <claim-intent-sha256> (offline preview)");
-        eprintln!("  steerbox dev inspect-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> <review-sha256> <absolute-private-directory> (read-only)");
+        let review_args = "<config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> <review-sha256> <absolute-private-directory>";
+        eprintln!("  steerbox dev inspect-empty-sum-repair {review_args} (read-only)");
+        eprintln!(
+            "  steerbox dev request-empty-sum-publication {review_args} <publication-sha256>"
+        );
+        eprintln!("  steerbox dev decide-empty-sum-publication {review_args} <publication-sha256> <approve-once|reject>");
         eprintln!("  steerbox dev request-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256>");
         eprintln!("  steerbox dev decide-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256> <approve-once|reject>");
         eprintln!("  steerbox dev request-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> --proposal-dir <absolute-private-directory> --credential-source env --authorize-fee-once <review-sha256> --model-call-id <exact-call-id> --confirmed-tariff-json <CallReservation-json> --local-limit-nusd <positive-integer> --accept-unverified-input once --accept-actual-invoice once (one potentially billable request, never retry)");

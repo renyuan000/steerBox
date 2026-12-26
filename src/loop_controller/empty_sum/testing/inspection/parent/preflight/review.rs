@@ -1,8 +1,20 @@
 //! Compare a private decision with the current original and its settled repair.
 //! No publish grant or proof of the original file delivery is inferred.
 use super::*;
+use crate::loop_controller::source_patch;
 use crate::recovery_input::proposal::review_final_proposal;
 use crate::tool_executor::source_patch::prepare_scoped;
+
+/// Select the exact original run and its separately staged model proposal.
+pub struct RepairReview<'a> {
+    pub config: &'a Path,
+    pub task: &'a str,
+    pub workspace: &'a Path,
+    pub key: &'a str,
+    pub expected_build: &'a str,
+    pub expected_review: &'a str,
+    pub directory: &'a Path,
+}
 
 pub fn inspect_repair_proposal(
     config: &Path,
@@ -13,6 +25,31 @@ pub fn inspect_repair_proposal(
     expected_review: &str,
     directory: &Path,
 ) -> Option<Value> {
+    let input = RepairReview {
+        config,
+        task,
+        workspace,
+        key,
+        expected_build,
+        expected_review,
+        directory,
+    };
+    with_review(input, |_, _, evidence| Some(evidence))
+}
+
+pub(super) fn with_review(
+    input: RepairReview<'_>,
+    finish: impl FnOnce(&BuildIntent, &PinnedApprovalLedger<'_>, Value) -> Option<Value>,
+) -> Option<Value> {
+    let RepairReview {
+        config,
+        task,
+        workspace,
+        key,
+        expected_build,
+        expected_review,
+        directory,
+    } = input;
     reservation::with_repair_inputs(
         config,
         task,
@@ -34,7 +71,7 @@ pub fn inspect_repair_proposal(
                 verified.completed_at?,
             )?;
             let reviewed = reviewed_request(config, &hold, source, &diagnostic)?;
-            compare(
+            let evidence = compare(
                 build,
                 ledger,
                 config,
@@ -42,7 +79,13 @@ pub fn inspect_repair_proposal(
                 expected_review,
                 workspace,
                 directory,
-            )
+            )?;
+            if source_patch::identity(config, workspace).ok()?
+                != build.metadata["workspace_root_hash"].as_str()?
+            {
+                return None;
+            }
+            finish(build, ledger, evidence)
         },
     )
 }
@@ -87,6 +130,7 @@ pub(super) fn compare(
         || dispatch.occurred_at.parse::<DateTime<Utc>>().ok()? < approved
         || start.event_type != "model_call_started"
         || start.occurred_at.parse::<DateTime<Utc>>().ok()? >= expires
+        || start.recorded_at.parse::<DateTime<Utc>>().ok()? >= expires
         || end.event_type != "model_call_completed"
         || end.sequence_no? != settled.terminal_sequence
         || debit.event_type != "task_run_model_settled"
@@ -98,8 +142,28 @@ pub(super) fn compare(
     review_final_proposal(directory, workspace, &config.data_root, artifact, |bytes| {
         let (_, patch) = prepare_scoped(workspace, &versions, bytes).ok()?;
         journal::confirm(config, run, start, end)?;
+        let workspace_ref = source_patch::identity(config, workspace).ok()?;
+        let publication = digest(
+            &serde_json::to_vec(&json!([
+                "empty-sum-v1:publication:1",
+                build.project_id,
+                root,
+                child,
+                workspace_ref,
+                claim.intent_sha256,
+                claim.model_call_id,
+                debit.sequence_no?,
+                expected_review,
+                artifact,
+                TARGET,
+                ORIGINAL,
+                patch.after_sha256,
+            ]))
+            .ok()?,
+        );
         Some(json!({
             "schema":"empty-sum-v1:repair-review:1", "status":"matched",
+            "publication_sha256":publication,
             "review_sha256":expected_review, "proposal_sha256":artifact,
             "source_path":TARGET, "before_sha256":ORIGINAL, "after_sha256":patch.after_sha256,
             "failure_sequence":claim.failure_sequence, "dispatch_sequence":charge.sequence,

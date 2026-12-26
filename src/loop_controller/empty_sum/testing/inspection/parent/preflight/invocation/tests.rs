@@ -425,7 +425,7 @@ pub(in super::super::super) fn check_invocation(
                 let artifact = digest(&bytes);
                 assert_eq!(result["proposal_sha256"], artifact);
                 assert_eq!(receipts[0].output_artifact_ref, artifact);
-                let inspect = |expected: &str| {
+                let checked = |expected: &str, publication: Option<&str>, decision| {
                     source_patch::with_original_inputs(
                         &config,
                         workspace.path(),
@@ -434,7 +434,7 @@ pub(in super::super::super) fn check_invocation(
                         false,
                         || Some(()),
                         |ledger, ()| {
-                            super::super::review::compare(
+                            let evidence = super::super::review::compare(
                                 build,
                                 &ledger,
                                 &config,
@@ -442,10 +442,21 @@ pub(in super::super::super) fn check_invocation(
                                 expected,
                                 workspace.path(),
                                 directory.path(),
+                            )?;
+                            let Some(expected_publication) = publication else {
+                                return Some(evidence);
+                            };
+                            super::super::publication::record(
+                                build,
+                                &ledger,
+                                &evidence,
+                                expected_publication,
+                                decision,
                             )
                         },
                     )
                 };
+                let inspect = |expected: &str| checked(expected, None, None);
                 let evidence = inspect(hash).unwrap();
                 assert_eq!(evidence["proposal_sha256"], artifact);
                 assert_eq!(evidence["publication_authorized"], false);
@@ -454,6 +465,82 @@ pub(in super::super::super) fn check_invocation(
                 assert_eq!(evidence["settlement_sequence"], 10);
                 assert!(!evidence.to_string().contains("values"));
                 assert!(inspect(&digest(b"other")).is_none());
+                let publication = digest(
+                    &serde_json::to_vec(&json!([
+                        "empty-sum-v1:publication:1",
+                        build.project_id,
+                        root,
+                        format!("{root}:attempt:2"),
+                        workspace_ref,
+                        hold.claim.intent_sha256,
+                        hold.claim.model_call_id,
+                        10,
+                        hash,
+                        artifact,
+                        TARGET,
+                        ORIGINAL,
+                        evidence["after_sha256"],
+                    ]))
+                    .unwrap(),
+                );
+                assert_eq!(evidence["publication_sha256"], publication);
+                let record = |expected: &str, decision| checked(hash, Some(expected), decision);
+                let approvals = || fs::read_to_string(config.approvals_path()).unwrap();
+                let before = approvals();
+                let event_bytes = fs::read(config.events_path()).unwrap();
+                let once = || Some(ApprovalDecision::Approve(ApprovalScope::Once));
+                assert!(record(hash, None).is_none());
+                assert!(record(&publication, once()).is_none());
+                assert!(record(&publication, Some(ApprovalDecision::Reject)).is_none());
+                assert_eq!(approvals(), before);
+
+                let pending = record(&publication, None).unwrap();
+                assert_eq!(pending["status"], "pending");
+                assert_eq!(pending.get("scope"), Some(&Value::Null));
+                let requested = approvals();
+                assert!(requested.starts_with(&before));
+                assert_eq!(requested.lines().count(), before.lines().count() + 1);
+                assert_eq!(record(&publication, None).unwrap(), pending);
+                assert!(record(&artifact, once()).is_none());
+                assert_eq!(approvals(), requested);
+
+                let approved = record(&publication, once()).unwrap();
+                assert_eq!(approved["status"], "approved");
+                assert_eq!(approved["scope"], "once");
+                let request_id = format!("publish-{root}:source:approval");
+                let saved =
+                    crate::approval_contract::ApprovalStore::inspect(config.approvals_path())
+                        .unwrap()
+                        .into_iter()
+                        .find(|entry| entry.request.request_id == request_id)
+                        .unwrap();
+                assert_eq!(saved.status, ApprovalStatus::Approved);
+                assert_eq!(saved.scope, Some(ApprovalScope::Once));
+                assert_eq!(
+                    saved.request.expires_at - saved.request.created_at,
+                    chrono::Duration::minutes(15)
+                );
+                for row in [&pending, &approved] {
+                    assert_eq!(row["approval_request_id"], request_id);
+                    assert_eq!(row["publication_sha256"], publication);
+                    assert_eq!(row["source_published"], false);
+                    assert_eq!(row["tests_run"], false);
+                    assert_eq!(row["expires_at"], json!(saved.request.expires_at));
+                }
+                let decided = approvals();
+                assert!(decided.starts_with(&requested));
+                assert_eq!(decided.lines().count(), requested.lines().count() + 1);
+                assert_eq!(record(&publication, once()).unwrap(), approved);
+                assert_eq!(record(&publication, None).unwrap(), approved);
+                assert!(record(&publication, Some(ApprovalDecision::Reject)).is_none());
+                assert_eq!(approvals(), decided);
+                assert_eq!(inspect(hash).unwrap(), evidence);
+                assert_eq!(relay.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(fs::read(config.events_path()).unwrap(), event_bytes);
+                assert_eq!(
+                    fs::read(workspace.path().join(TARGET)).unwrap(),
+                    ORIGINAL_BYTES
+                );
                 assert_eq!(fs::read(&file).unwrap(), bytes);
                 assert_eq!(
                     EventLog::read_existing(config.events_path()).unwrap(),

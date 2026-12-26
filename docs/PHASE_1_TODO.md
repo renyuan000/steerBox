@@ -543,7 +543,8 @@ Project、Loop、TaskRun、Attempt、模型调用、完成事件、授权引用�
     重建拒绝普通 Retry 降级和父证据截短。领取后仅能重放一次绑定的调用扣账，
     [冷启动](PHASE_1_VALIDATION_PLAN.md#p13-调用扣账重放)要求复核，不推断实际费用。
     [单次请求](P13_FAILURE_FEEDBACK_CONTRACT.md#single-repair-model-invocation-v1)已用合成中转接通私有提案交付，
-    [本地结算](PHASE_1_VALIDATION_PLAN.md#p13-本地结算重建)可重开核对，仍需独立审核发布、同任务修后验证和真实中转验收。
+    [本地结算](PHASE_1_VALIDATION_PLAN.md#p13-本地结算重建)可重开核对，已支持[单独审批发布](../README.md#单独审批修复提案的发布)。
+    仍需消费专用许可、发布源码、在同一任务复验并完成真实中转验收。
     [发布前复现入口](../README.md#发布前复现固定样例)已接入独立构建、测试审批与只读回查；
     [原版离线端到端](PHASE_1_VALIDATION_PLAN.md#发布前原版复现)已复现目标失败，仍缺模型观察和同任务前后关联。
 - [ ] 失败时在剩余预算内根据证据修正或报告未完成。模型自述完成、字节一致或退出码为零不能单独计入验收成功。

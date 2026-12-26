@@ -14,7 +14,7 @@ pub(super) fn request(args: &[String]) -> Result<Value, &'static str> {
         .ok_or("fixed repair request unconfirmed, inspect journals before any further action")
 }
 
-fn hash(value: &str) -> Option<&str> {
+pub(super) fn sha256_hex(value: &str) -> Option<&str> {
     let hex = value.strip_prefix("sha256:")?;
     (hex.len() == 64
         && hex
@@ -25,7 +25,10 @@ fn hash(value: &str) -> Option<&str> {
 
 pub(super) fn delivered(report: &Value) -> bool {
     report["model_outcome"] == "model_call_completed"
-        && report["proposal_sha256"].as_str().and_then(hash).is_some()
+        && report["proposal_sha256"]
+            .as_str()
+            .and_then(sha256_hex)
+            .is_some()
         && report["usage_uncertain"] == false
         && report["overrun"] == false
 }
@@ -54,8 +57,8 @@ fn parse(args: &[String]) -> Option<RepairProposalRequest<'_>> {
             .any(|s| s.is_empty() || s.trim() != *s || s.starts_with('-'))
         || !Path::new(workspace).is_absolute()
         || !Path::new(directory).is_absolute()
-        || hash(review).is_none()
-        || call != format!("call-p13-{}-repair-step-1", hash(build)?)
+        || sha256_hex(review).is_none()
+        || call != format!("call-p13-{}-repair-step-1", sha256_hex(build)?)
         || !limit.bytes().all(|b| b.is_ascii_digit())
         || json.len() > 4096
     {

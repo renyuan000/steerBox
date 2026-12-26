@@ -621,6 +621,8 @@ mod reproduction_history {
     const QUOTE: &str = "quote-empty-sum-repair";
     const RESERVE: &str = "reserve-empty-sum-repair";
     const INSPECT_REPAIR: &str = "inspect-empty-sum-repair";
+    const REQUEST_PUBLICATION: &str = "request-empty-sum-publication";
+    const DECIDE_PUBLICATION: &str = "decide-empty-sum-publication";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -849,6 +851,122 @@ mod reproduction_history {
             ],
             "fixed repair proposal evidence unavailable",
         );
+        assert_eq!(snapshot(private.path()), before);
+    }
+
+    #[test]
+    fn publication_help_preserves_the_inspection_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = cli(dir.path()).arg("--help").output().unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stderr).unwrap();
+        let selectors = "<config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> <review-sha256> <absolute-private-directory>";
+        for (stage, suffix) in [
+            (INSPECT_REPAIR, "(read-only)"),
+            (REQUEST_PUBLICATION, "<publication-sha256>"),
+            (
+                DECIDE_PUBLICATION,
+                "<publication-sha256> <approve-once|reject>",
+            ),
+        ] {
+            let expected = format!("steerbox dev {stage} {selectors} {suffix}");
+            assert!(help.lines().any(|line| line.trim() == expected));
+        }
+    }
+
+    #[test]
+    fn publication_approval_rejects_invalid_selectors_digests_and_broader_scopes() {
+        let f = Fixture::new();
+        let private = tempfile::tempdir().unwrap();
+        let config = f.config.config_path();
+        let invalid = "invalid fixed publication arguments";
+        let values = [
+            config.to_str().unwrap(),
+            TASK,
+            f.work.path().to_str().unwrap(),
+            VERIFY,
+            ORIGINAL,
+            ORIGINAL,
+            private.path().to_str().unwrap(),
+            ORIGINAL,
+            "approve-once",
+            "private-extra",
+        ];
+        for (stage, count) in [(REQUEST_PUBLICATION, 8), (DECIDE_PUBLICATION, 9)] {
+            repair_plan_refused(&f, stage, &values[..count - 1], invalid);
+            repair_plan_refused(&f, stage, &values[..=count], invalid);
+            for index in 0..count {
+                for value in ["", " private-marker ", "--private-flag", "-x"] {
+                    let mut bad = values;
+                    bad[index] = value;
+                    repair_plan_refused(&f, stage, &bad[..count], invalid);
+                }
+            }
+            for index in [2, 6] {
+                let mut bad = values;
+                bad[index] = "private-relative-directory";
+                repair_plan_refused(&f, stage, &bad[..count], invalid);
+            }
+            for digest in [
+                "private-publication",
+                "sha256:abcd",
+                &format!("sha256:{}", "A".repeat(64)),
+                &format!("sha256:{}", "g".repeat(64)),
+            ] {
+                let mut bad = values;
+                bad[7] = digest;
+                repair_plan_refused(&f, stage, &bad[..count], invalid);
+            }
+        }
+        for action in [
+            "approve-task",
+            "approve-session",
+            "approve",
+            "once",
+            "private-action",
+        ] {
+            let mut bad = values;
+            bad[8] = action;
+            repair_plan_refused(&f, DECIDE_PUBLICATION, &bad[..9], invalid);
+        }
+        assert!(snapshot(private.path()).is_empty());
+    }
+
+    #[test]
+    fn publication_approval_requires_a_settled_proposal_even_with_build_approval() {
+        let mut f = Fixture::new();
+        set_limit(&mut f, LIMIT);
+        let build = f.preflight();
+        assert!(begin(&f, &build).output().unwrap().status.success());
+        f.success(REQUEST, &[VERIFY, &build], "pending");
+        f.success(DECIDE, &[VERIFY, &build, "approve-once"], "approved");
+        let private = tempfile::tempdir().unwrap();
+        fs::write(
+            private.path().join("proposal.json"),
+            b"private-proposal-marker",
+        )
+        .unwrap();
+        let before = snapshot(private.path());
+        let config = f.config.config_path();
+        let review = format!("sha256:{:x}", Sha256::digest(b"absent review"));
+        let publication = format!("sha256:{:x}", Sha256::digest(b"absent publication"));
+        let args = [
+            config.to_str().unwrap(),
+            TASK,
+            f.work.path().to_str().unwrap(),
+            VERIFY,
+            &build,
+            &review,
+            private.path().to_str().unwrap(),
+            &publication,
+        ];
+        let unavailable = "fixed publication approval unconfirmed, inspect approval history";
+        repair_plan_refused(&f, REQUEST_PUBLICATION, &args, unavailable);
+        for action in ["approve-once", "reject"] {
+            let mut decision = args.to_vec();
+            decision.push(action);
+            repair_plan_refused(&f, DECIDE_PUBLICATION, &decision, unavailable);
+        }
         assert_eq!(snapshot(private.path()), before);
     }
 

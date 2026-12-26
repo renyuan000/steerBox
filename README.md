@@ -389,6 +389,24 @@ steerbox dev inspect-empty-sum-repair "${args[@]}" "$review_sha256" "$proposal_d
 命令只输出摘要、事件序号和本地估算，不返回源码，不调用模型。未结算、超额、
 审批或账本不符、目录中仅有暂存文件时拒绝。匹配不证明当初的落盘过程，也不授权发布或测试。
 
+### 单独审批修复提案的发布
+
+先人工审阅私有目录中的 `proposal.json`，对照原版 `src/totals.rs` 检查拟议改动。
+核对上一步报告中的 `publication_sha256`，它将本次任务、修复尝试、结算记录、提案和
+修改前后的源码摘要绑定到[同一发布决定](docs/P13_FAILURE_FEEDBACK_CONTRACT.md#dedicated-repair-publication-decision-v1)。
+将核对后的完整摘要赋给 `publication_sha256`，保留原来的 `review_sha256`。
+
+两条命令沿用 `inspect-empty-sum-repair` 的七个参数，随后传入发布摘要。申请和决定时都会重新核验已结算的提案。
+
+```bash
+steerbox dev request-empty-sum-publication "${args[@]}" "$review_sha256" "$proposal_dir" "$publication_sha256"
+# 核对申请后再决定。仅在同意发布一次时使用 approve-once，拒绝时改为 reject。
+steerbox dev decide-empty-sum-publication "${args[@]}" "$review_sha256" "$proposal_dir" "$publication_sha256" approve-once
+```
+
+专用审批自申请起有效 15 分钟，重复相同决定不续期。两条命令只记录申请或决定，不消费许可、
+不写源码、不调用模型，也不授权或执行构建和测试。实际发布仍须另行核验并消费这份许可。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；
