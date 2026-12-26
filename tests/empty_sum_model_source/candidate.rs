@@ -418,15 +418,59 @@ fn unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay() {
     let report = candidate.test_preflight();
     let hash = report["test_intent_sha256"].as_str().unwrap();
     fixture.approve_verification("test", VERIFY, hash);
+    let dir = candidate.dir.join("test");
     let output = fixture
         .verification_command("test-empty-sum", VERIFY, hash)
         .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("PRIVATE_PROBE"));
-    let dir = candidate.dir.join("test");
-    let receipt = read_receipt(&dir, "uncertain.json");
+        .unwrap_or_else(|_| panic!("test launch failed: {}", test_diagnostics(&dir)));
+    let diagnostics = || {
+        use std::os::unix::process::ExitStatusExt;
+
+        let stderr_class = match output.stderr.as_slice() {
+            b"" => "empty",
+            b"steerbox: fixed functional verification failed\n" => "functional_failed",
+            b"steerbox: fixed test unavailable; inspect approval and test records before retry\n" => {
+                "verification_unavailable"
+            }
+            _ => "unknown",
+        };
+        let test_id = format!("verify-{VERIFY}:test:approval");
+        let approval = match ApprovalStore::inspect(fixture.config.approvals_path()) {
+            Ok(records) => match records.iter().find(|row| row.request.request_id == test_id) {
+                Some(row) => match row.status {
+                    ApprovalStatus::Pending => "pending",
+                    ApprovalStatus::Approved => "approved",
+                    ApprovalStatus::Rejected => "rejected",
+                    ApprovalStatus::Consumed => "consumed",
+                    ApprovalStatus::Expired => "expired",
+                },
+                None => "missing",
+            },
+            Err(_) => "unavailable",
+        };
+        let mut details = test_diagnostics(&dir);
+        details["exit_code"] = json!(output.status.code());
+        details["signal"] = json!(output.status.signal());
+        details["stderr_class"] = json!(stderr_class);
+        details["stdout_bytes"] = json!(output.stdout.len());
+        details["stderr_bytes"] = json!(output.stderr.len());
+        details["test_approval"] = json!(approval);
+        details["finalization_pending"] =
+            json!(fs::symlink_metadata(dir.join("finalization-pending.json"))
+                .is_ok_and(|meta| meta.is_file()));
+        details
+    };
+    assert_eq!(output.status.code(), Some(1), "{}", diagnostics());
+    assert!(output.stdout.is_empty(), "{}", diagnostics());
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("PRIVATE_PROBE"),
+        "{}",
+        diagnostics()
+    );
+    let receipt: Value = fs::read(dir.join("uncertain.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| panic!("uncertain receipt unavailable: {}", diagnostics()));
     assert_eq!(receipt["status"], "uncertain");
     assert_eq!(receipt["delivery_status"], "incomplete");
     assert_eq!(receipt["incomplete_reason"], "test_execution_uncertain");
