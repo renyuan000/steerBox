@@ -282,6 +282,21 @@ steerbox dev inspect-empty-sum "${repro[@]}" "$verify_key" "$build_intent_sha256
 这两条命令只追加事件，不批准或执行构建、测试、模型请求或修复。中断或报错时保留现场并
 核对事件与回执，不自动补写或重新执行。详见[失败反馈合同](docs/P13_FAILURE_FEEDBACK_CONTRACT.md#pre-fix-parent-reference-v1)。
 
+### 离线核对单次修复请求
+
+Linux 可信宿主调用 `empty_sum::reserve_repair` 后，取返回的 `intent_sha256` 作为
+`claim_intent_sha256`。未领取时此命令会拒绝，不能用构建审批或测试审批代替领取。
+配置中须有与预留匹配的 HTTPS 文本模型，保持原任务的 `reported_token_limit` 不变。
+
+```bash
+steerbox dev preflight-empty-sum-repair "$config" sum-original "$workspace" "$verify_key" "$build_intent_sha256" "$claim_intent_sha256"
+```
+
+返回的 `input_hash` 对应适配器实际编码的请求体。`review_sha256` 还绑定供应商配置、
+源文件摘要、失败诊断及预算。切换中转地址后即使请求正文相同，也须重新核对审核摘要。
+预检仅在本机构造请求，不发送源码，不读取凭据值，不消费审批。输入 token 上界尚未证明，
+因此 `input_bound_verified`、`disclosure_authorized` 和 `send_authorized` 均为 `false`。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

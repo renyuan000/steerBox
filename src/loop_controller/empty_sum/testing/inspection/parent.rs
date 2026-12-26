@@ -2,8 +2,10 @@
 use super::*;
 use crate::{domain::EventEnvelope, state_store::StateStore};
 
+mod preflight;
 mod recording;
 mod reservation;
+pub use preflight::preflight_repair;
 pub use recording::{begin_reproduction, record_failure};
 pub(super) use reservation::inspect_reservation;
 pub use reservation::reserve_repair;
@@ -315,6 +317,93 @@ mod tests {
         check_repair_reservation(&build, &events, &diagnostic);
     }
 
+    fn check_request_preview(hold: &reservation::VerifiedReservation, diagnostic: &Value) {
+        use crate::{loop_controller::empty_sum::ORIGINAL_BYTES, runtime_config::RuntimeConfig};
+        let source = std::str::from_utf8(ORIGINAL_BYTES).unwrap();
+        let mut config = RuntimeConfig::default_for_project("project").unwrap();
+        config.reported_token_limit = Some(500);
+        config.model_profiles.push(
+            serde_json::from_value(json!({
+                "model_id":"fixture","wire_model":"wire-sentinel","provider":"relay",
+                "endpoint":"https://private.example.test/v1","capabilities":["text"],
+                "auth_ref":"env:PREVIEW_SENTINEL"
+            }))
+            .unwrap(),
+        );
+        let preview = |config: &RuntimeConfig| preflight::preview(config, hold, source, diagnostic);
+        let first = preview(&config).unwrap();
+        let mut fields = first.clone();
+        let review = fields
+            .as_object_mut()
+            .unwrap()
+            .remove("review_sha256")
+            .unwrap();
+        assert_eq!(review, digest(&serde_json::to_vec(&fields).unwrap()));
+        assert_eq!(first["reserved_nusd"], 1600);
+        assert_eq!(first["max_output_tokens"], 100);
+        assert_eq!(first["claim_intent_sha256"], hold.claim.intent_sha256);
+        assert_eq!(first["diagnostic_sha256"], diagnostic["projection_sha256"]);
+        for field in [
+            "disclosure_authorized",
+            "send_authorized",
+            "input_bound_verified",
+        ] {
+            assert_eq!(first[field], false);
+        }
+        for private in [
+            "private.example",
+            "PREVIEW_SENTINEL",
+            "wire-sentinel",
+            "pub fn sum",
+            "checks.rs",
+        ] {
+            assert!(!first.to_string().contains(private));
+        }
+        assert_eq!(preview(&config).unwrap(), first);
+        assert!(preflight::preview(&config, hold, "other", diagnostic).is_none());
+        let mut drift = config.clone();
+        drift.reported_token_limit = Some(501);
+        assert!(preview(&drift).is_none());
+        drift = config.clone();
+        drift.model_profiles[0].provider = "other".into();
+        assert!(preview(&drift).is_none());
+        drift = config.clone();
+        drift.model_profiles[0].model_id = "other".into();
+        assert!(preview(&drift).is_none());
+        drift = config.clone();
+        drift.model_profiles[0].endpoint = "http://plain.example.test".into();
+        assert!(preview(&drift).is_none());
+        drift.model_profiles[0].endpoint = "https://other.example.test".into();
+        let other = preview(&drift).unwrap();
+        assert_eq!(first["input_hash"], other["input_hash"]);
+        assert_ne!(first["review_sha256"], other["review_sha256"]);
+        drift = config.clone();
+        drift.model_profiles[0].wire_model = Some("wire-other".into());
+        let changed = preview(&drift).unwrap();
+        assert_ne!(first["input_hash"], changed["input_hash"]);
+        assert_ne!(first["review_sha256"], changed["review_sha256"]);
+        for protocol in ["openai-responses", "anthropic-messages"] {
+            config.model_profiles[0].endpoint_protocol = protocol.into();
+            let next = preview(&config).unwrap();
+            assert_eq!(next["protocol"], protocol);
+            assert_ne!(first["input_hash"], next["input_hash"]);
+            assert_ne!(first["review_sha256"], next["review_sha256"]);
+        }
+        for protocol in [
+            "openai-compatible-chat",
+            "openai-responses",
+            "anthropic-messages",
+        ] {
+            use crate::endpoint_mode::EndpointMode;
+            let mut query = config.clone();
+            query.model_profiles[0].endpoint_protocol = protocol.into();
+            query.model_profiles[0].endpoint = "https://relay.example.test/run?region=cn".into();
+            assert!(preview(&query).is_none());
+            query.model_profiles[0].endpoint_mode = EndpointMode::FullUrl;
+            assert!(preview(&query).is_some());
+        }
+    }
+
     fn check_repair_reservation(
         build: &BuildIntent,
         history: &[EventEnvelope],
@@ -414,6 +503,16 @@ mod tests {
         let original = fs::read(log.path()).unwrap();
         let reopened = EventLog::read_existing(log.path()).unwrap();
         assert_eq!(read(&reopened, "second", diagnostic).unwrap(), expected);
+        let verified = reservation::verified_reservation(
+            build,
+            &reopened,
+            "second",
+            diagnostic,
+            "2026-01-01T00:01:10Z".parse().unwrap(),
+            "2026-01-01T00:01:50Z".parse().unwrap(),
+        )
+        .unwrap();
+        check_request_preview(&verified, diagnostic);
         assert_eq!(fs::read(log.path()).unwrap(), original);
         assert!(read(history, "second", diagnostic).is_none());
         assert!(read(&rows, "first", diagnostic).is_none());

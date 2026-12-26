@@ -426,6 +426,67 @@ mod reproduction_history {
         cmd
     }
 
+    fn repair_preflight_refused(f: &Fixture, args: &[&str]) {
+        let roots = [f.project.path(), f.work.path()];
+        let before = roots.map(snapshot);
+        let output = f
+            .command("preflight-empty-sum-repair", &[], TASK, f.work.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            b"steerbox: fixed repair preflight unavailable\n"
+        );
+        assert_eq!(roots.map(snapshot), before);
+    }
+
+    #[test]
+    fn repair_preflight_requires_a_reservation_even_with_build_approval() {
+        let mut f = Fixture::new();
+        let profile = serde_json::json!({
+            "model_id":"fixture", "wire_model":"fixture-wire", "provider":"synthetic",
+            "endpoint":"https://relay.example.test/v1", "endpoint_protocol":"openai-responses",
+            "auth_ref":"secret-ref:synthetic-only", "capabilities":["text"]
+        });
+        f.config
+            .model_profiles
+            .push(serde_json::from_value(profile).unwrap());
+        set_limit(&mut f, LIMIT);
+        let build = f.preflight();
+        let claim = format!("sha256:{:x}", Sha256::digest(b"absent claim"));
+        let args = [VERIFY, build.as_str(), claim.as_str()];
+        // Initialize both permitted lock files before comparing exact snapshots.
+        let store =
+            steerbox::model_call_store::ModelCallStore::open(f.config.model_calls_path()).unwrap();
+        let (calls, failures) = store.read_sealed_history().unwrap();
+        assert!(calls.is_empty() && failures.is_empty());
+        repair_preflight_refused(&f, &args);
+        assert!(begin(&f, &build).output().unwrap().status.success());
+        repair_preflight_refused(&f, &args);
+        f.success(REQUEST, &[VERIFY, &build], "pending");
+        f.success(DECIDE, &[VERIFY, &build, "approve-once"], "approved");
+        repair_preflight_refused(&f, &args);
+    }
+
+    #[test]
+    fn repair_preflight_rejects_invalid_arguments_without_echoing_them() {
+        let f = Fixture::new();
+        let build = f.preflight();
+        let marker = "private-preflight-marker";
+        for args in [
+            &[VERIFY, build.as_str()][..],
+            &[VERIFY, &build, marker],
+            &[VERIFY, &build, ORIGINAL, marker],
+            &[REPRODUCE, &build, ORIGINAL],
+            &["--baseline", &build, ORIGINAL],
+        ] {
+            repair_preflight_refused(&f, args);
+        }
+    }
+
     #[test]
     fn begin_replays_only_the_running_initial_attempt_and_requires_real_failure() {
         let mut f = Fixture::new();

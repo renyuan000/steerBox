@@ -743,6 +743,10 @@ Phase 1 的 run summary 必须能从 task、attempt、event、verification、che
 父任务引用现支持固定 Linux 入口写入的五条 v1 事件；入口只建立事实链，不授予修复权限。
 严格要求 begin -> failure -> record -> reopen 的顺序，拒绝重复记录，详见[父任务引用合同](P13_FAILURE_FEEDBACK_CONTRACT.md#pre-fix-parent-reference-v1)。
 
+已领取子尝试的修复请求按[预检合同](P13_FAILURE_FEEDBACK_CONTRACT.md#offline-repair-request-preflight-v1)
+核对配置、诊断、输入与费用预留。`review_sha256` 覆盖移除该字段后的紧凑 JSON 报告，
+键按字典序排列。`input_hash` 覆盖实际协议请求体。两者都不构成源码披露或收费调用授权。
+
 该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
 资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，
 编译失败尚无面向模型的诊断反馈。此证据子集不关闭真实模型自主修复或通用开发验收。

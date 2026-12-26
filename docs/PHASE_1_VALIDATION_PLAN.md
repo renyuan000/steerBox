@@ -1,5 +1,23 @@
 # Phase 1 Validation Plan
 
+## P13 单次修复请求离线预检
+
+2026-12-26，基于重开后的合成六事件历史核验预留和诊断。Chat、Responses、Anthropic
+分别核对固定请求字节摘要，限制输出数量，拒绝自动升级。更换中转地址时正文摘要相同，
+审核摘要变化。修改模型映射或协议时两种摘要都变化。供应商、源文件或预算错配时拒绝。
+单独核对示例 JSON 可通过现有提案解析器，提示只带固定源文件和五个诊断字段。
+CLI 覆盖缺预留、只有构建审批和参数错误的拒绝路径，核对目录快照及固定错误输出。
+未执行真实构建回执到预检成功的 CLI 联合用例，未发送请求或确认输入 token 上界。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test empty_sum_reproduce_cli --test prepared_provider_request --test config_anthropic_binding --test provider_run_identity --test task_run_state --test local_run_identity --test model_call_controller_audit -- --quiet --test-threads=1
+```
+
+上述工作树复验共 611 项通过，2 项按原规则忽略。格式、严格 Clippy 和 diff 检查通过。
+旧日志首事件缺 Loop 绑定的普通 Retry 先复现 `RunIdentityConflict`，修复后可重开，
+仍保持原有尝试和扣账。此前一次库测试 377 项通过，`repair_claim_survives_process_exit_without_audit`
+在启动测试子进程时返回 `NotFound`。上述复验 378 项库测试均通过，启动失败原因未确认。
+
 ## 中转请求输出上限
 
 2026-12-26，`prepared_provider_request` 9 项、`provider_adapter` 20 项、

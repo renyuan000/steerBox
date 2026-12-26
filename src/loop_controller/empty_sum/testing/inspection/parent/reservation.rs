@@ -14,6 +14,48 @@ pub fn reserve_repair(
     expected: &str,
     reservation: &CallReservation,
 ) -> Option<RepairClaim> {
+    with_repair_inputs(
+        config,
+        task,
+        workspace,
+        key,
+        expected,
+        |config, build, ledger, verified, _| {
+            let root = root_id(build)?;
+            let sequence = verified.failed_parent?["failure_sequence"].as_u64()?;
+            let (event, claim) = prepare(
+                build,
+                ledger.events,
+                key,
+                sequence,
+                config.reported_token_limit?,
+                reservation,
+            )?;
+            ModelCallStore::open(config.model_calls_path())
+                .ok()?
+                .with_unused_run_identity(&root, &claim.model_call_id, || {
+                    ledger.append_original_events(&build.project_id, &[event])
+                })
+                .ok()??;
+            Some(claim)
+        },
+    )
+}
+
+pub(super) fn with_repair_inputs<T>(
+    config: &Path,
+    task: &str,
+    workspace: &Path,
+    key: &str,
+    expected: &str,
+    finish: impl FnOnce(
+        &crate::runtime_config::RuntimeConfig,
+        &BuildIntent,
+        &PinnedApprovalLedger<'_>,
+        Inspection,
+        &str,
+    ) -> Option<T>,
+) -> Option<T> {
     if task == key || !source_patch::valid_key(key) {
         return None;
     }
@@ -45,16 +87,8 @@ pub fn reserve_repair(
                 &root,
             )
             .ok()?;
-            let verified = inspect_run(&build, &ledger, key, inputs.get(empty_sum::TARGET)?)?;
-            let sequence = verified.failed_parent?["failure_sequence"].as_u64()?;
-            let (event, claim) = prepare(
-                &build,
-                ledger.events,
-                key,
-                sequence,
-                config.reported_token_limit?,
-                reservation,
-            )?;
+            let source = inputs.get(empty_sum::TARGET)?;
+            let verified = inspect_run(&build, &ledger, key, source)?;
             if ledger
                 .records
                 .values()
@@ -62,13 +96,7 @@ pub fn reserve_repair(
             {
                 return None;
             }
-            ModelCallStore::open(config.model_calls_path())
-                .ok()?
-                .with_unused_run_identity(&root, &claim.model_call_id, || {
-                    ledger.append_original_events(&build.project_id, &[event])
-                })
-                .ok()??;
-            Some(claim)
+            finish(&config, &build, &ledger, verified, source)
         },
     )
 }
@@ -138,6 +166,23 @@ pub(in super::super) fn inspect_reservation(
     requested: DateTime<Utc>,
     completed: DateTime<Utc>,
 ) -> Option<Value> {
+    Some(verified_reservation(build, events, key, diagnostic, requested, completed)?.report)
+}
+
+pub(super) struct VerifiedReservation {
+    pub(super) report: Value,
+    pub(super) claim: RepairClaim,
+    pub(super) token_limit: u64,
+}
+
+pub(super) fn verified_reservation(
+    build: &BuildIntent,
+    events: &[EventEnvelope],
+    key: &str,
+    diagnostic: &Value,
+    requested: DateTime<Utc>,
+    completed: DateTime<Utc>,
+) -> Option<VerifiedReservation> {
     let root = root_id(build)?;
     let claim_id = format!("{root}:repair-claim:1");
     let index = events.iter().position(|e| e.event_id == claim_id)?;
@@ -163,9 +208,14 @@ pub(in super::super) fn inspect_reservation(
     {
         return None;
     }
-    Some(json!({
+    let report = json!({
         "schema":"empty-sum-v1:reservation-inspection:1", "status":"reserved",
         "failed_parent":parent, "attempt_id":child, "claim_sequence":row.sequence_no?,
         "reserved_nusd":claim.reserved_nusd, "review_required":true, "repair_authorized":false,
-    }))
+    });
+    Some(VerifiedReservation {
+        report,
+        claim: claim.clone(),
+        token_limit: run.reported_token_budget()?.limit(),
+    })
 }

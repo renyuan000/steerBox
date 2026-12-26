@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 mod import;
+#[cfg(any(target_os = "linux", test))]
+mod preview;
 
 const DATA_ROOT_PREFIX: &str = "/temp/steerbox";
 
@@ -300,6 +302,17 @@ impl ModelProfileConfig {
         &self,
         transport: T,
     ) -> Result<ProviderModelAdapter<T>, ConfigError> {
+        let provider = self.build_openai_provider(transport)?;
+        Ok(
+            ProviderModelAdapter::new(provider, self.auth_ref.clone())
+                .with_model_id(&self.model_id),
+        )
+    }
+
+    fn build_openai_provider<T: ProviderTransport>(
+        &self,
+        transport: T,
+    ) -> Result<OpenAiCompatibleAdapter<T>, ConfigError> {
         if self
             .effect
             .as_ref()
@@ -329,10 +342,7 @@ impl ModelProfileConfig {
                     reason: "selected effect level is not declared",
                 })?;
         }
-        Ok(
-            ProviderModelAdapter::new(provider, self.auth_ref.clone())
-                .with_model_id(&self.model_id),
-        )
+        Ok(provider)
     }
 }
 

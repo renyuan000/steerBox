@@ -954,6 +954,22 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{result}");
         }
         #[cfg(target_os = "linux")]
+        (Some("dev"), Some("preflight-empty-sum-repair")) => {
+            const INVALID: &str = "fixed repair preflight unavailable";
+            let [config, task, workspace, verification, build, claim] =
+                empty_sum_pair_args(args).ok_or(INVALID)?;
+            let result = steerbox::loop_controller::empty_sum::preflight_repair(
+                config.as_ref(),
+                &task,
+                workspace.as_ref(),
+                &verification,
+                &build,
+                &claim,
+            )
+            .ok_or(INVALID)?;
+            println!("{result}");
+        }
+        #[cfg(target_os = "linux")]
         (Some("dev"), Some("inspect-empty-sum-pair")) => {
             const INVALID: &str = "fixed repair pair evidence unavailable";
             let [config, publication, workspace, baseline_key, candidate_key, candidate_digest] =
@@ -1931,6 +1947,7 @@ fn print_usage() {
     {
         eprintln!("  steerbox dev begin-empty-sum-reproduction <config.json> <reproduction-key> <absolute-workspace> <build_intent_sha256>");
         eprintln!("  steerbox dev record-empty-sum-failure <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build_intent_sha256>");
+        eprintln!("  steerbox dev preflight-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> <claim-intent-sha256> (offline preview)");
         eprintln!("  steerbox dev preflight-empty-sum-test {empty_sum_args} <verification-key> <build_intent_sha256>");
         eprintln!("  steerbox dev request-empty-sum-test {empty_sum_args} <verification-key> <test_intent_sha256>");
         eprintln!("  steerbox dev decide-empty-sum-test {empty_sum_args} <verification-key> <test_intent_sha256> <approve-once|reject>");

@@ -130,6 +130,28 @@ or sending and includes the positive ceiling in the serialized input digest.
 The provider can still return higher usage, which must be accounted for in full.
 The adapter setting alone does not bind the request to a TaskRun or grant a send.
 
+### Offline repair request preflight v1
+
+The Linux host can request a local preview with
+`dev preflight-empty-sum-repair <config> <reproduction-key> <workspace> <verification-key> <build-intent-sha256> <claim-intent-sha256>`.
+The last digest comes from the trusted reservation result. Recheck the original
+inputs, approval history, failed parent, unique child, unchanged reported-token
+limit, reservation, repair markers and both model journals. Require the reserved
+provider, local model and `foreground:<model-id>` endpoint ID. Freeze one
+non-streaming request with the selected wire model, protocol and output limit.
+Only the original `src/totals.rs`, the fixed task and selected diagnostic facts
+may enter the messages. Exclude the checker, other files, paths to the workspace,
+receipt text and runtime identifiers.
+
+The `empty-sum-v1:repair-preflight:1` report binds the claim, failure projection,
+single source path and digest, profile digest, exact adapter input hash and budget
+to a review digest. It contains no body, URL, credential reference or transport
+handle. It grants no disclosure, send or publication authority. The input token
+bound remains unverified. Request bytes alone cannot establish a relay's token
+count. Recheck all bindings, approvals and budget before any future dispatch.
+The preview adds no lifecycle or accounting events and consumes no approvals.
+Model store locking may initialize missing lock files.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.
