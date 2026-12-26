@@ -1,5 +1,13 @@
 # Phase 1 Validation Plan
 
+## 审批审阅在途状态投影
+
+`77cb29d` 将审批模型审阅接入既有的尽力启动投影；审阅进行时可看到
+Running Loop 和 TaskRun，审批仍保持 Pending。2026-12-26 离线执行
+`cargo test --locked --offline -j 2 --bin steerbox approval_cli::tests -- --test-threads=1`，
+9 项通过。合成回归覆盖投影暂时失败后的收尾和模型失败与最终投影失败并存。
+该结果不证明统一状态投影、真实模型验收或崩溃后续跑。
+
 ## 当前工作树库回归与审批故障注入
 
 2026-12-26，在 `c5928aa` 及未提交的 P13 核验改动工作树上，
