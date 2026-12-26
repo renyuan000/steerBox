@@ -11,16 +11,50 @@ const TYPE_ERROR: &str =
 const OTHER: &str = "candidate-other";
 
 fn success(output: Output) -> Value {
-    assert!(
-        output.status.success(),
-        "exit={:?}, stderr={}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .next()
-            .unwrap_or("")
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    success_at("baseline", Ok(output))
+}
+
+fn success_at(stage: &'static str, output: std::io::Result<Output>) -> Value {
+    let output = output.unwrap_or_else(|_| panic!("stage={stage} launch_failed"));
+    let stderr_class = match output.stderr.as_slice() {
+        b"" => "empty",
+        b"steerbox: fixed test unavailable; inspect approval and test records before retry\n" => {
+            "test_unavailable"
+        }
+        b"steerbox: fixed build unavailable; inspect approval and build records before retry\n" => {
+            "build_unavailable"
+        }
+        b"steerbox: fixed functional verification failed\n" => "functional_failed",
+        _ => "other",
+    };
+    let diagnostic = || {
+        format!(
+            "stage={stage} status={:?} stdout_bytes={} stderr_bytes={} stderr_class={stderr_class}",
+            output.status.code(),
+            output.stdout.len(),
+            output.stderr.len()
+        )
+    };
+    assert!(output.status.success(), "{}", diagnostic());
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{} invalid_json", diagnostic()))
+}
+
+#[test]
+fn success_diagnostics_use_fixed_stages_and_never_echo_output() {
+    use std::os::unix::process::ExitStatusExt;
+    let failure = Output {
+        status: std::process::ExitStatus::from_raw(1 << 8),
+        stdout: b"PRIVATE_STDOUT".to_vec(),
+        stderr: b"PRIVATE_STDERR".to_vec(),
+    };
+    let panic = std::panic::catch_unwind(|| success_at("test_preflight", Ok(failure))).unwrap_err();
+    let text = panic.downcast_ref::<String>().unwrap();
+    assert!(text.contains("stage=test_preflight"));
+    assert!(text.contains("status=Some(1)"));
+    assert!(text.contains("stderr_class=other"));
+    assert!(text.contains("stdout_bytes=14") && text.contains("stderr_bytes=14"));
+    assert!(!text.contains("PRIVATE"));
 }
 
 fn drift(path: &Path) -> Vec<u8> {
@@ -115,11 +149,11 @@ impl Candidate {
     }
 
     fn build(&self) -> Value {
-        let built = success(
+        let built = success_at(
+            "build",
             self.fixture
                 .verification_command("build-empty-sum", VERIFY, &self.hash)
-                .output()
-                .unwrap(),
+                .output(),
         );
         assert_eq!(built, read_receipt(&self.dir, "built.json"));
         assert_eq!(built["schema"], "empty-sum-v1:build-run:1");
@@ -159,6 +193,10 @@ impl Candidate {
     }
 
     fn assert_inspection(&self, receipt: &str, reason: Option<&str>) {
+        self.assert_inspection_labeled(receipt, reason, "other");
+    }
+
+    fn assert_inspection_labeled(&self, receipt: &str, reason: Option<&str>, phase: &'static str) {
         let fixture = &self.fixture;
         let history = snapshot(fixture.project.path());
         let workspace = snapshot(fixture.workspace.path());
@@ -172,15 +210,42 @@ impl Candidate {
             "status": if reason.is_some() { "incomplete" } else { "functional_tests_passed" },
             "incomplete_reason": reason,
         });
-        for _ in 0..2 {
+        for repeat in 1..=2 {
             let output = fixture
                 .verification_command("inspect-empty-sum", VERIFY, &self.hash)
                 .output()
-                .unwrap();
-            assert_eq!(success(output), expected);
-            assert_eq!(snapshot(fixture.project.path()), history);
-            assert_eq!(snapshot(fixture.workspace.path()), workspace);
-            assert_eq!(snapshot(fixture.private.path()), private);
+                .unwrap_or_else(|_| {
+                    panic!("inspection launch failed: phase={phase} repeat={repeat}")
+                });
+            let stderr_class = match output.stderr.as_slice() {
+                b"" => "empty",
+                b"steerbox: fixed verification evidence unavailable\n" => "evidence_unavailable",
+                _ => "other",
+            };
+            let diagnostic = || {
+                format!(
+                "phase={phase} repeat={repeat} stderr_class={stderr_class} status={:?} stdout_bytes={} stderr_bytes={}",
+                output.status.code(), output.stdout.len(), output.stderr.len()
+            )
+            };
+            assert!(output.status.success(), "{}", diagnostic());
+            let actual: Option<Value> = serde_json::from_slice(&output.stdout).ok();
+            assert!(actual.as_ref() == Some(&expected), "{}", diagnostic());
+            assert!(
+                snapshot(fixture.project.path()) == history,
+                "{}",
+                diagnostic()
+            );
+            assert!(
+                snapshot(fixture.workspace.path()) == workspace,
+                "{}",
+                diagnostic()
+            );
+            assert!(
+                snapshot(fixture.private.path()) == private,
+                "{}",
+                diagnostic()
+            );
         }
     }
 
@@ -227,11 +292,11 @@ impl Candidate {
     fn test_preflight(&self) -> Value {
         let before = snapshot(self.fixture.project.path());
         let metadata = artifact_metadata(&self.dir);
-        let report = success(
+        let report = success_at(
+            "test_preflight",
             self.fixture
                 .verification_command("preflight-empty-sum-test", VERIFY, &self.hash)
-                .output()
-                .unwrap(),
+                .output(),
         );
         assert_eq!(snapshot(self.fixture.project.path()), before);
         assert_eq!(artifact_metadata(&self.dir), metadata);
@@ -479,7 +544,11 @@ fn unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay() {
     assert!(!receipt.to_string().contains("PRIVATE_PROBE"));
     assert!(receipt.get("verdict").is_none());
     assert!(!dir.join("tested.json").exists());
-    candidate.assert_inspection("test/uncertain.json", Some("test_execution_uncertain"));
+    candidate.assert_inspection_labeled(
+        "test/uncertain.json",
+        Some("test_execution_uncertain"),
+        "initial_uncertain",
+    );
     let path = dir.join("uncertain.json");
     let original = fs::read(&path).unwrap();
     for (field, value) in [
@@ -502,7 +571,11 @@ fn unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay() {
         fixture.verification_refused("inspect-empty-sum", VERIFY, &candidate.hash);
     }
     fs::write(&path, original).unwrap();
-    candidate.assert_inspection("test/uncertain.json", Some("test_execution_uncertain"));
+    candidate.assert_inspection_labeled(
+        "test/uncertain.json",
+        Some("test_execution_uncertain"),
+        "restored_uncertain",
+    );
     fixture.assert_grant("test", VERIFY, hash, ApprovalStatus::Consumed);
     fixture.verification_refused("test-empty-sum", VERIFY, hash);
     assert_eq!(consumed(fixture, "test"), 1);
@@ -826,11 +899,11 @@ fn pending_finalization_marker_blocks_each_test_phase_without_consuming_approval
     assert_eq!(consumed(fixture, "test"), 0);
     fs::remove_file(&marker).unwrap();
 
-    let pending = success(
+    let pending = success_at(
+        "test_request",
         fixture
             .verification_command("request-empty-sum-test", VERIFY, test_hash)
-            .output()
-            .unwrap(),
+            .output(),
     );
     assert_eq!(pending["status"], "pending");
     fixture.assert_grant("test", VERIFY, test_hash, ApprovalStatus::Pending);
@@ -855,12 +928,12 @@ fn pending_finalization_marker_blocks_each_test_phase_without_consuming_approval
     assert_eq!(consumed(fixture, "test"), 0);
     fs::remove_file(&marker).unwrap();
 
-    let approved = success(
+    let approved = success_at(
+        "test_decide",
         fixture
             .verification_command("decide-empty-sum-test", VERIFY, test_hash)
             .arg("approve-once")
-            .output()
-            .unwrap(),
+            .output(),
     );
     assert_eq!(approved["status"], "approved");
     fixture.assert_grant("test", VERIFY, test_hash, ApprovalStatus::Approved);
