@@ -130,6 +130,30 @@ or sending and includes the positive ceiling in the serialized input digest.
 The provider can still return higher usage, which must be accounted for in full.
 The adapter setting alone does not bind the request to a TaskRun or grant a send.
 
+### Local quote and reservation commands v1
+
+The Linux CLI exposes two explicit steps for the original failure. Both take
+the config, reproduction key, workspace, verification key, build intent digest
+and absolute path to a local quote. Require a single-link regular file of at
+most 4096 bytes containing exactly one strict `CallReservation` JSON object.
+Require ownership by the effective user and no mode bits in `07022`.
+Check log capacity for one more event before returning a quote.
+
+* `dev quote-empty-sum-repair` constructs the proposed next claim in memory.
+  Return `status=quoted` without consuming the slot.
+* `dev reserve-empty-sum-repair` additionally requires the exact `review_sha256`
+  from that preview. Rebuild the proposal, check the digest and append the
+  same claim under the event, approval and both model locks. Return
+  `status=reserved` only after the append is acknowledged.
+
+Both reports use `empty-sum-v1:repair-plan:1` with a nested `preview` following
+the preflight schema below. Its sequence is prospective until reservation.
+The digest includes the proposed sequence, price and profile. An intervening
+event or changed quote requires a fresh preview. On uncertain writes inspect
+history before any other action. Neither command authorizes sending or modifies
+the original source. The trusted host's lower-level reservation API remains
+available independently of local model profile configuration.
+
 ### Offline repair request preflight v1
 
 The Linux host can request a local preview with

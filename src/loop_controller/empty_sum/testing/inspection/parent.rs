@@ -8,7 +8,7 @@ mod reservation;
 pub use preflight::preflight_repair;
 pub use recording::{begin_reproduction, record_failure};
 pub(super) use reservation::inspect_reservation;
-pub use reservation::reserve_repair;
+pub use reservation::{plan_repair, reserve_repair};
 
 fn root_id(build: &BuildIntent) -> Option<String> {
     Some(format!("p13-{}", build.sha256.strip_prefix("sha256:")?))
@@ -339,6 +339,15 @@ mod tests {
             .remove("review_sha256")
             .unwrap();
         assert_eq!(review, digest(&serde_json::to_vec(&fields).unwrap()));
+        let quoted =
+            reservation::finish_plan(first.clone(), None, || panic!("quote wrote")).unwrap();
+        assert_eq!(quoted["status"], "quoted");
+        assert_eq!(quoted["preview"], first);
+        let expected = review.as_str();
+        assert!(reservation::finish_plan(first.clone(), expected, || None).is_none());
+        let reserved = reservation::finish_plan(first.clone(), expected, || Some(())).unwrap();
+        assert_eq!(reserved["status"], "reserved");
+        assert_eq!(reserved["preview"], first);
         assert_eq!(first["reserved_nusd"], 1600);
         assert_eq!(first["max_output_tokens"], 100);
         assert_eq!(first["claim_intent_sha256"], hold.claim.intent_sha256);
@@ -377,6 +386,9 @@ mod tests {
         let other = preview(&drift).unwrap();
         assert_eq!(first["input_hash"], other["input_hash"]);
         assert_ne!(first["review_sha256"], other["review_sha256"]);
+        assert!(
+            reservation::finish_plan(other, expected, || panic!("stale approval wrote")).is_none()
+        );
         drift = config.clone();
         drift.model_profiles[0].wire_model = Some("wire-other".into());
         let changed = preview(&drift).unwrap();
@@ -503,7 +515,7 @@ mod tests {
         let original = fs::read(log.path()).unwrap();
         let reopened = EventLog::read_existing(log.path()).unwrap();
         assert_eq!(read(&reopened, "second", diagnostic).unwrap(), expected);
-        let verified = reservation::verified_reservation(
+        let (verified, _) = reservation::verified_reservation(
             build,
             &reopened,
             "second",

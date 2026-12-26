@@ -3,7 +3,9 @@ use super::super::repair_pair::{product_pair, ProductRun, TestVerdict};
 use super::*;
 
 mod parent;
-pub use parent::{begin_reproduction, preflight_repair, record_failure, reserve_repair};
+pub use parent::{
+    begin_reproduction, plan_repair, preflight_repair, record_failure, reserve_repair,
+};
 
 struct Inspection {
     receipt_sha256: String,

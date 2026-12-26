@@ -369,6 +369,14 @@ pub(super) struct PinnedApprovalLedger<'a> {
 }
 
 impl PinnedApprovalLedger<'_> {
+    pub(super) fn can_append_original_event(&self) -> bool {
+        crate::recovery_input::memory_events_fit(
+            self.event_metadata.len(),
+            self.events.len() as u64,
+            1,
+        )
+    }
+
     pub(super) fn append_original_events(
         &self,
         project: &str,

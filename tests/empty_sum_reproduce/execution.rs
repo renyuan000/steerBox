@@ -44,16 +44,25 @@ fn assert_consumed(f: &Fixture, stages: &[(&str, &str)], pending: Option<&Approv
 #[test]
 #[ignore = "requires explicit isolated original build/test approval"]
 fn original_empty_sum_failure_is_reproduced_once_without_publication() {
-    run_original(false);
+    run_original(None);
 }
 
 #[test]
 #[ignore = "requires separate approval for one isolated original lifecycle test"]
 fn original_failure_is_bound_to_a_preexisting_task_once() {
-    run_original(true);
+    run_original(Some(check_single_repair_hold));
 }
 
-fn run_original(with_parent: bool) {
+#[test]
+#[ignore = "requires separate approval for one isolated CLI quote and reservation test"]
+fn original_failure_supports_reviewed_cli_reservation_once() {
+    run_original(Some(check_cli_repair_hold));
+}
+
+type AfterFailure = fn(&Fixture, &str, &str, &[steerbox::domain::EventEnvelope]);
+
+fn run_original(after_failure: Option<AfterFailure>) {
+    let with_parent = after_failure.is_some();
     let mut f = Fixture::new();
     let workspace = snapshot(f.work.path());
     let hash = f.preflight();
@@ -326,9 +335,87 @@ fn run_original(with_parent: bool) {
         assert_eq!(run.budget.consecutive_verification_failures, 1);
         assert_eq!(run.budget.model_calls_used, 0);
         assert_eq!(snapshot(f.project.path()), after);
-        check_single_repair_hold(&f, build, &root, &history);
+        after_failure.unwrap()(&f, build, &root, &history);
         assert_eq!(snapshot(f.work.path()), workspace);
     }
+}
+
+fn check_cli_repair_hold(
+    f: &Fixture,
+    build: &str,
+    root: &str,
+    parent: &[steerbox::domain::EventEnvelope],
+) {
+    const QUOTE: &str = "quote-empty-sum-repair";
+    const RESERVE: &str = "reserve-empty-sum-repair";
+    const PREVIEW: &str = "preflight-empty-sum-repair";
+    let mut config = f.config.clone();
+    config.model_profiles.push(
+        serde_json::from_value(json!({
+            "model_id":"fixture","provider":"synthetic","wire_model":"wire-sentinel",
+            "endpoint":"https://relay.invalid/v1", "endpoint_protocol":"openai-compatible-chat",
+            "capabilities":["text"]
+        }))
+        .unwrap(),
+    );
+    config.write_json(config.config_path()).unwrap();
+    let quote_file = tempfile::NamedTempFile::new_in(f.project.path()).unwrap();
+    let price = quote_file.path();
+    fs::write(price, serde_json::to_vec(&json!({
+        "identity":{"model_id":"fixture","provider_id":"synthetic","endpoint_id":"foreground:fixture"},
+        "price_revision":"test-v1","max_input_tokens":4096,"max_output_tokens":1024,
+        "input_nusd_per_token":2,"output_nusd_per_token":4,
+        "cache_read_nusd_per_token":1,"cache_write_nusd_per_token":3,"max_cost_nusd":16384
+    })).unwrap()).unwrap();
+    let command = |stage: &str| {
+        let mut cmd = f.command(stage, &[], TASK, f.work.path());
+        cmd.args([VERIFY, build]);
+        if stage != PREVIEW {
+            cmd.arg(price);
+        }
+        cmd
+    };
+    let success = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{cmd:?}");
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        for private in ["wire-sentinel", "relay.invalid", "pub fn sum", "checks.rs"] {
+            assert!(!text.contains(private));
+        }
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let approvals = fs::read(config.approvals_path()).unwrap();
+    let quoted = success(&mut command(QUOTE));
+    assert_eq!(quoted["status"], "quoted");
+    assert_eq!(quoted["preview"]["reserved_nusd"], 16384);
+    assert_eq!(quoted["preview"]["send_authorized"], false);
+    assert_eq!(
+        steerbox::event_log::EventLog::read_existing(config.events_path()).unwrap(),
+        parent
+    );
+    let review = quoted["preview"]["review_sha256"].as_str().unwrap();
+    let claim = quoted["preview"]["claim_intent_sha256"].as_str().unwrap();
+    f.refused(command(RESERVE).arg(build));
+    let reserved = success(command(RESERVE).arg(review));
+    assert_eq!(reserved["status"], "reserved");
+    assert_eq!(reserved["preview"], quoted["preview"]);
+    let rows = steerbox::event_log::EventLog::read_existing(config.events_path()).unwrap();
+    assert_eq!(&rows[..5], parent);
+    assert_eq!(rows.len(), 6);
+    let state = steerbox::state_store::StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run(root).unwrap();
+    assert_eq!(run.repair_claim().unwrap().intent_sha256, claim);
+    assert_eq!(run.budget.model_calls_used, 0);
+    let before = snapshot(f.project.path());
+    f.refused(command(RESERVE).arg(review));
+    f.refused(command(PREVIEW).arg(build));
+    for _ in 0..2 {
+        assert_eq!(success(command(PREVIEW).arg(claim)), quoted["preview"]);
+    }
+    assert_eq!(fs::read(config.approvals_path()).unwrap(), approvals);
+    assert!(!config.model_calls_path().exists());
+    assert_eq!(snapshot(f.project.path()), before);
 }
 
 fn check_single_repair_hold(

@@ -284,13 +284,40 @@ steerbox dev inspect-empty-sum "${repro[@]}" "$verify_key" "$build_intent_sha256
 
 ### 离线核对单次修复请求
 
-Linux 可信宿主调用 `empty_sum::reserve_repair` 后，取返回的 `intent_sha256` 作为
-`claim_intent_sha256`。未领取时此命令会拒绝，不能用构建审批或测试审批代替领取。
-配置中须有与预留匹配的 HTTPS 文本模型，保持原任务的 `reported_token_limit` 不变。
+在 Linux 上完成上面的父任务失败记录后，可先报价再领取唯一的修复尝试。
+配置中须有与报价匹配的 HTTPS 文本模型，保持原任务的 `reported_token_limit` 不变。
+以下是合成报价示例，费率以每 token 的纳美元整数表示，1 美元等于 10 亿纳美元。
+使用时请按实际供应商报价和本地模型 ID 填写。文件须为不超过 4096 字节的普通文件，
+须由当前用户拥有，不能有特殊权限位、组写或其他用户写权限，不能使用符号链接或多硬链接。
+建议使用 `0600`。
+
+```json
+{
+  "identity": {"provider_id":"synthetic","endpoint_id":"foreground:fixture","model_id":"fixture"},
+  "price_revision":"test-v1",
+  "max_input_tokens":4096, "max_output_tokens":1024,
+  "input_nusd_per_token":2, "output_nusd_per_token":4,
+  "cache_read_nusd_per_token":1, "cache_write_nusd_per_token":3,
+  "max_cost_nusd":16384
+}
+```
+
+将 `quote` 设为报价文件的绝对路径。示例至少需要 5120 token 的余额。
+输入按三种输入费率中的最高值 3 预留，总预留为 4096 × 3 + 1024 × 4 = 16384 纳美元。
+逐步执行，核对每一步的实际输出后再继续。
 
 ```bash
+args=("$config" sum-original "$workspace" "$verify_key" "$build_intent_sha256")
+steerbox dev quote-empty-sum-repair "${args[@]}" "$quote"
+# 核对报价、配置及预留金额。将 preview.review_sha256 赋给 review_sha256
+steerbox dev reserve-empty-sum-repair "${args[@]}" "$quote" "$review_sha256"
+# 仅在 status=reserved 后，将 preview.claim_intent_sha256 赋给 claim_intent_sha256
 steerbox dev preflight-empty-sum-repair "$config" sum-original "$workspace" "$verify_key" "$build_intent_sha256" "$claim_intent_sha256"
 ```
+
+报价不会占用修复名额。确认预留会写入一次子尝试事件，不能重复领取。
+如果结果不确定，先按上文回查原版历史。使用库接口 `empty_sum::reserve_repair`
+的可信宿主可直接用返回值 `intent_sha256` 进行最后一步预检。
 
 返回的 `input_hash` 对应适配器实际编码的请求体。`review_sha256` 还绑定供应商配置、
 源文件摘要、失败诊断及预算。切换中转地址后即使请求正文相同，也须重新核对审核摘要。

@@ -1,5 +1,18 @@
 # Phase 1 Validation Plan
 
+## P13 报价与确认预留
+
+2026-12-26，`--lib` 381 项通过，`empty_sum_reproduce_cli`、`model_call_store`、
+`task_run_state` 分别通过 17、32、35 项，3 项隔离验收默认忽略。覆盖严格报价文件读取、
+重复键、越界、链接、参数错配、缺父失败拒绝、预览不写入、确认摘要漂移拒绝和追加失败。
+尚未执行 `execution::original_failure_supports_reviewed_cli_reservation_once`。
+
+同轮 `empty_sum_model_source_cli` 初次运行 19 项通过、1 项忽略、1 项失败。
+`candidate::compilable_noncalibrated_candidate_can_fail_independent_functional_tests`
+在 `candidate.rs:294` 未取得可解析结果，诊断为 `test_dir=false`。
+原用例单独串行复跑 1 项通过，耗时 34.36 秒。完整目标串行复跑 20 项通过，1 项按原规则忽略，
+耗时 133.87 秒。初次失败原因未确认。格式、严格 Clippy 和 diff 检查通过。
+
 ## P13 单次修复请求离线预检
 
 2026-12-26，基于重开后的合成六事件历史核验预留和诊断。Chat、Responses、Anthropic

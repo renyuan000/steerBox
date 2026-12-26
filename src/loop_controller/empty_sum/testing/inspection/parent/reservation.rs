@@ -4,6 +4,70 @@ use crate::loop_controller::{empty_sum, source_patch};
 use crate::model_call_store::ModelCallStore;
 use crate::model_economics::reservation::CallReservation;
 
+mod quote;
+
+/// Without a review digest, quote only. With one, commit the exact reviewed hold.
+/// Neither operation consumes disclosure approval or sends a model request.
+pub fn plan_repair(
+    config: &Path,
+    task: &str,
+    workspace: &Path,
+    key: &str,
+    expected_build: &str,
+    quote_path: &Path,
+    expected_review: Option<&str>,
+) -> Option<Value> {
+    let price = quote::read(quote_path)?;
+    with_repair_inputs(
+        config,
+        task,
+        workspace,
+        key,
+        expected_build,
+        |config, build, ledger, verified, source| {
+            if !ledger.can_append_original_event() {
+                return None;
+            }
+            let root = root_id(build)?;
+            let limit = config.reported_token_limit?;
+            let failure = verified.failed_parent?["failure_sequence"].as_u64()?;
+            let (event, claim) = prepare(build, ledger.events, key, failure, limit, &price)?;
+            let hold = VerifiedReservation {
+                claim,
+                token_limit: limit,
+                sequence: event.sequence_no?,
+            };
+            let diagnostic = verified.test_diagnostic?;
+            ModelCallStore::open(config.model_calls_path())
+                .ok()?
+                .with_unused_run_identity(&root, &hold.claim.model_call_id, || {
+                    let preview = preflight::preview(config, &hold, source, &diagnostic)?;
+                    finish_plan(preview, expected_review, || {
+                        ledger.append_original_events(&build.project_id, &[event])
+                    })
+                })
+                .ok()?
+        },
+    )
+}
+
+pub(super) fn finish_plan(
+    preview: Value,
+    expected_review: Option<&str>,
+    append: impl FnOnce() -> Option<()>,
+) -> Option<Value> {
+    let status = if let Some(expected) = expected_review {
+        if preview["review_sha256"].as_str()? != expected {
+            return None;
+        }
+        append()?;
+        "reserved"
+    } else {
+        "quoted"
+    };
+    Some(json!({"schema":"empty-sum-v1:repair-plan:1", "status":status, "preview":preview}))
+}
+
 /// Reserve one child for a trusted host. Never dispatch, consume approval or publish.
 /// None can mean an uncertain append; inspect history before taking further action.
 pub fn reserve_repair(
@@ -166,11 +230,18 @@ pub(in super::super) fn inspect_reservation(
     requested: DateTime<Utc>,
     completed: DateTime<Utc>,
 ) -> Option<Value> {
-    Some(verified_reservation(build, events, key, diagnostic, requested, completed)?.report)
+    let (hold, parent) =
+        verified_reservation(build, events, key, diagnostic, requested, completed)?;
+    Some(json!({
+        "schema":"empty-sum-v1:reservation-inspection:1", "status":"reserved",
+        "failed_parent":parent, "attempt_id":format!("{}:attempt:2",root_id(build)?),
+        "claim_sequence":hold.sequence, "reserved_nusd":hold.claim.reserved_nusd,
+        "review_required":true, "repair_authorized":false,
+    }))
 }
 
 pub(super) struct VerifiedReservation {
-    pub(super) report: Value,
+    pub(super) sequence: u64,
     pub(super) claim: RepairClaim,
     pub(super) token_limit: u64,
 }
@@ -182,7 +253,7 @@ pub(super) fn verified_reservation(
     diagnostic: &Value,
     requested: DateTime<Utc>,
     completed: DateTime<Utc>,
-) -> Option<VerifiedReservation> {
+) -> Option<(VerifiedReservation, Value)> {
     let root = root_id(build)?;
     let claim_id = format!("{root}:repair-claim:1");
     let index = events.iter().position(|e| e.event_id == claim_id)?;
@@ -208,14 +279,10 @@ pub(super) fn verified_reservation(
     {
         return None;
     }
-    let report = json!({
-        "schema":"empty-sum-v1:reservation-inspection:1", "status":"reserved",
-        "failed_parent":parent, "attempt_id":child, "claim_sequence":row.sequence_no?,
-        "reserved_nusd":claim.reserved_nusd, "review_required":true, "repair_authorized":false,
-    });
-    Some(VerifiedReservation {
-        report,
+    let hold = VerifiedReservation {
+        sequence: row.sequence_no?,
         claim: claim.clone(),
         token_limit: run.reported_token_budget()?.limit(),
-    })
+    };
+    Some((hold, parent))
 }

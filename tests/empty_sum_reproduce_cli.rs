@@ -413,6 +413,8 @@ mod reproduction_history {
 
     const BEGIN: &str = "begin-empty-sum-reproduction";
     const RECORD: &str = "record-empty-sum-failure";
+    const QUOTE: &str = "quote-empty-sum-repair";
+    const RESERVE: &str = "reserve-empty-sum-repair";
     const LIMIT: u64 = 7319;
 
     fn set_limit(f: &mut Fixture, limit: u64) {
@@ -424,6 +426,88 @@ mod reproduction_history {
         let mut cmd = f.command(BEGIN, &[], TASK, f.work.path());
         cmd.arg(hash);
         cmd
+    }
+
+    fn repair_plan_refused(f: &Fixture, stage: &str, args: &[&str], expected: &str) {
+        let roots = [f.project.path(), f.work.path()];
+        let before = roots.map(snapshot);
+        let output = cli(f.work.path())
+            .args(["dev", stage])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, format!("steerbox: {expected}\n").as_bytes());
+        assert_eq!(roots.map(snapshot), before);
+    }
+
+    #[test]
+    fn repair_plan_rejects_wrong_arity_empty_values_and_flags_before_reading_inputs() {
+        let f = Fixture::new();
+        let invalid = "invalid fixed repair arguments";
+        let values = [
+            "config",
+            TASK,
+            "/workspace",
+            VERIFY,
+            ORIGINAL,
+            "/private-quote.json",
+            "private-review",
+            "private-extra",
+        ];
+        for (stage, count) in [(QUOTE, 6), (RESERVE, 7)] {
+            let args = &values[..count];
+            repair_plan_refused(&f, stage, &args[..args.len() - 1], invalid);
+            repair_plan_refused(&f, stage, &values[..=count], invalid);
+            for index in 0..args.len() {
+                for value in ["", "--private-flag"] {
+                    let mut bad = args.to_vec();
+                    bad[index] = value;
+                    repair_plan_refused(&f, stage, &bad, invalid);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repair_quote_and_reservation_require_verified_failure_without_writing_history() {
+        let mut f = Fixture::new();
+        f.config.model_profiles.push(
+            serde_json::from_value(serde_json::json!({
+                "model_id":"fixture", "provider":"synthetic", "capabilities":["text"],
+                "endpoint":"https://relay.invalid/v1", "endpoint_protocol":"openai-responses"
+            }))
+            .unwrap(),
+        );
+        set_limit(&mut f, LIMIT);
+        let build = f.preflight();
+        assert!(begin(&f, &build).output().unwrap().status.success());
+        let quote = f.project.path().join("private-quote.json");
+        let price = serde_json::json!({
+            "identity":{"provider_id":"synthetic","endpoint_id":"foreground:fixture","model_id":"fixture"},
+            "price_revision":"test-v1", "max_input_tokens":4096, "max_output_tokens":1024,
+            "input_nusd_per_token":2, "output_nusd_per_token":4,
+            "cache_read_nusd_per_token":1, "cache_write_nusd_per_token":3, "max_cost_nusd":16384
+        });
+        fs::write(&quote, serde_json::to_vec(&price).unwrap()).unwrap();
+        let config = f.config.config_path();
+        let mut args = vec![
+            config.to_str().unwrap(),
+            TASK,
+            f.work.path().to_str().unwrap(),
+            VERIFY,
+            &build,
+            quote.to_str().unwrap(),
+        ];
+        repair_plan_refused(&f, QUOTE, &args, "fixed repair quote unavailable");
+        args.push(ORIGINAL);
+        repair_plan_refused(
+            &f,
+            RESERVE,
+            &args,
+            "fixed repair reservation unconfirmed, inspect event history",
+        );
     }
 
     fn repair_preflight_refused(f: &Fixture, args: &[&str]) {

@@ -23,7 +23,7 @@ pub fn preflight_repair(
         expected_build,
         |config, build, ledger, verified, source| {
             let diagnostic = verified.test_diagnostic?;
-            let hold = reservation::verified_reservation(
+            let (hold, _) = reservation::verified_reservation(
                 build,
                 ledger.events,
                 key,
@@ -87,7 +87,7 @@ pub(super) fn preview(
         "schema":"empty-sum-v1:repair-preflight:1",
         "status":"review_required", "send_authorized":false, "disclosure_authorized":false,
         "input_bound_verified":false,
-        "claim_intent_sha256":claim.intent_sha256, "claim_sequence":hold.report["claim_sequence"],
+        "claim_intent_sha256":claim.intent_sha256, "claim_sequence":hold.sequence,
         "diagnostic_sha256":diagnostic["projection_sha256"].as_str()?,
         "source_path":TARGET, "source_sha256":ORIGINAL,
         "profile_sha256":digest(&serde_json::to_vec(profile).ok()?),
