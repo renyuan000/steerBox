@@ -337,7 +337,13 @@ steerbox dev decide-empty-sum-disclosure "${args[@]}" "$review_sha256" approve-o
 ```
 
 申请有效期为 15 分钟，仅允许一次。重复同一决定不会续期。通用审批、构建和测试审批均不能
-替代这项决定。此版本尚未接通披露许可消费或模型发送，`approved` 不允许扣费、发布或执行测试。
+替代这项决定。`approved` 只代表允许披露，不允许扣费、发布或执行测试。
+
+Linux 可信宿主库入口 `empty_sum::start_repair_dispatch` 还要求单独取得
+[一次费用确认](docs/P13_FAILURE_FEEDBACK_CONTRACT.md#trusted-dispatch-start)。
+它会占用唯一调用次数并消费披露许可，当前只记录本地启动，不发送模型请求。
+请勿用它做预检。中断或结果不明时，使用 `steerbox recovery report` 核对
+`dispatch_pending`，不能根据历史审批再次发送。
 
 ### 固定样例构建审批
 

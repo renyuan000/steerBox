@@ -6,8 +6,10 @@ use crate::provider_adapter::ProviderRequest;
 use crate::runtime_config::RuntimeConfig;
 
 mod disclosure;
+pub(super) mod dispatch;
 mod messages;
 pub use disclosure::disclosure_approval;
+pub use dispatch::{start_repair_dispatch, RepairFeeOnce};
 
 pub fn preflight_repair(
     config: &Path,
@@ -28,15 +30,15 @@ pub fn preflight_repair(
     )
 }
 
-fn with_preview(
+fn with_preview<T>(
     config: &Path,
     task: &str,
     workspace: &Path,
     key: &str,
     expected_build: &str,
     expected_claim: Option<&str>,
-    finish: impl FnOnce(&BuildIntent, &PinnedApprovalLedger<'_>, Value) -> Option<Value>,
-) -> Option<Value> {
+    finish: impl FnOnce(&BuildIntent, &PinnedApprovalLedger<'_>, Value) -> Option<T>,
+) -> Option<T> {
     reservation::with_repair_inputs(
         config,
         task,

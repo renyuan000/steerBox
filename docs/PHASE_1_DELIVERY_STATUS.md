@@ -7,8 +7,9 @@ Linux 现可从 CLI 读取本地报价，按审核摘要确认唯一预留，再
 三种协议的序列化和 CLI 拒绝路径有[离线证据](PHASE_1_VALIDATION_PLAN.md#p13-单次修复请求离线预检)。
 已接入[源码披露申请与单次决定](P13_FAILURE_FEEDBACK_CONTRACT.md#dedicated-source-disclosure-decision-v1)。
 [CLI 联合离线验收](PHASE_1_VALIDATION_PLAN.md#p13-报价与确认预留)已从原版复现走到重开预检。
-冷启动能区分预留和已扣调用次数但未结算，后者目前仅验证合成事件的重放。
-披露决定的 CLI 正向联合验收、许可消费、输入预算核验、真实发送、结算及同任务修后复验仍待完成。
+可信宿主可在独立确认费用后[记录本地启动](P13_FAILURE_FEEDBACK_CONTRACT.md#trusted-dispatch-start)。
+冷启动能区分预留和已扣调用次数但未结算，均要求复核。已验证合成历史下的持锁消费和中断拒绝。
+披露决定到本地启动的完整正向联合验收、输入预算核验、真实发送、结算及同任务修后复验仍待完成。
 
 ## 2026-12-22 P13 修前父任务记录与核对
 

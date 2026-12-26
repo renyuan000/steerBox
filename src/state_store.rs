@@ -127,6 +127,14 @@ impl StateStore {
     /// Rebuilds the in-memory current-state projection from events in log order.
     /// Unknown event types are ignored so the projection remains forward-compatible.
     pub fn rebuild(events: &[EventEnvelope]) -> Result<Self, StateStoreError> {
+        Self::replay(events.iter())
+    }
+
+    /// Trial replay can borrow a pinned history and a proposed suffix without
+    /// cloning every event payload while the journal locks are held.
+    pub(crate) fn replay<'a>(
+        events: impl Iterator<Item = &'a EventEnvelope>,
+    ) -> Result<Self, StateStoreError> {
         let mut state = Self::default();
         let mut lineage = task_run::Replay::default();
         for event in events {

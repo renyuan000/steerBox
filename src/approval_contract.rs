@@ -734,7 +734,11 @@ fn record_fixed(
 // Check headroom at this snapshot, not a reservation against other writers.
 // An approval and its consumption can replace nulls with "once" and an RFC3339
 // UTC timestamp with nanoseconds. Allow 64 extra bytes for those fields and status.
-fn disclosure_fits(bytes: u64, lines: usize, next: &ApprovalRecord) -> Result<bool, ApprovalError> {
+pub(crate) fn disclosure_fits(
+    bytes: u64,
+    lines: usize,
+    next: &ApprovalRecord,
+) -> Result<bool, ApprovalError> {
     let following = match next.status {
         ApprovalStatus::Pending => 2,
         ApprovalStatus::Approved => 1,
@@ -798,6 +802,37 @@ pub(crate) fn consume_fixed_test(
     consume_verified_fixed(parent, verified, raw_lines, grant, &mut FileApprovalIo)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn consume_fixed_disclosure(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+) -> Result<ApprovalRecord, ApprovalError> {
+    consume_fixed_disclosure_with_io(
+        parent,
+        verified,
+        raw_lines,
+        records,
+        request,
+        &mut FileApprovalIo,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn consume_fixed_disclosure_with_io(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+    io: &mut impl ApprovalIo,
+) -> Result<ApprovalRecord, ApprovalError> {
+    let grant = live_fixed_disclosure(records, request)?;
+    consume_verified_fixed(parent, verified, raw_lines, grant, io)
+}
+
 fn consume_verified_fixed(
     parent: &AuditParent,
     verified: &std::fs::Metadata,
@@ -822,6 +857,14 @@ pub(crate) fn live_fixed_test<'a>(
     request: &ApprovalRequest,
 ) -> Result<&'a ApprovalRecord, ApprovalError> {
     live_fixed(FIXED_TEST_TOOL, records, request)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn live_fixed_disclosure<'a>(
+    records: &'a BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+) -> Result<&'a ApprovalRecord, ApprovalError> {
+    live_fixed(FIXED_DISCLOSURE_TOOL, records, request)
 }
 
 fn live_fixed<'a>(

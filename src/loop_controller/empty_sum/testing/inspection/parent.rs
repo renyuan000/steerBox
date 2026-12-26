@@ -5,7 +5,7 @@ use crate::{domain::EventEnvelope, state_store::StateStore};
 mod preflight;
 mod recording;
 mod reservation;
-pub use preflight::{disclosure_approval, preflight_repair};
+pub use preflight::{disclosure_approval, preflight_repair, start_repair_dispatch, RepairFeeOnce};
 pub use recording::{begin_reproduction, record_failure};
 pub(super) use reservation::inspect_reservation;
 pub use reservation::{plan_repair, reserve_repair};
@@ -417,7 +417,14 @@ mod tests {
         first
     }
 
-    fn check_pending_dispatch(history: &[EventEnvelope], preview: Value) -> Vec<EventEnvelope> {
+    fn check_pending_dispatch(
+        build: &BuildIntent,
+        history: &[EventEnvelope],
+        preview: Value,
+    ) -> Vec<EventEnvelope> {
+        use crate::domain::repair_claim::RepairClaim;
+        use preflight::{dispatch, RepairFeeOnce};
+
         let mut charge = history.last().unwrap().clone();
         let root = charge.aggregate_id.clone();
         charge.event_id = format!("{root}:repair-dispatch:1");
@@ -432,8 +439,65 @@ mod tests {
                 "preview":preview,
             },
         });
+        let claim: RepairClaim =
+            serde_json::from_value(history[5].payload["repair_claim"].clone()).unwrap();
+        let make_fee = || RepairFeeOnce {
+            review_sha256: preview["review_sha256"].as_str().unwrap().to_owned(),
+            model_call_id: claim.model_call_id.clone(),
+            tariff: claim.reservation.clone(),
+            local_limit_nusd: claim.reserved_nusd,
+            accept_unverified_input: true,
+        };
+        let fee = make_fee();
+        preflight::dispatch::check_locked_start(build, history, &preview, make_fee);
+        let generated = dispatch::charge(build, history, &preview, &fee).unwrap();
+        assert_eq!(generated.payload, charge.payload);
+        assert_eq!(generated.event_id, charge.event_id);
+        assert_eq!(generated.event_type, charge.event_type);
+        assert_eq!(generated.schema_version, charge.schema_version);
+        assert_eq!(generated.sequence_no, charge.sequence_no);
+        assert_eq!(generated.aggregate_type, charge.aggregate_type);
+        assert_eq!(generated.aggregate_id, charge.aggregate_id);
+        assert_eq!(generated.correlation_id, charge.correlation_id);
+        assert_eq!(generated.portfolio_id, charge.portfolio_id);
+        assert_eq!(generated.project_id, charge.project_id);
+        assert_eq!(generated.goal_id, charge.goal_id);
+        assert_eq!(generated.task_id, charge.task_id);
+        assert_eq!(generated.task_run_id, charge.task_run_id);
+        assert_eq!(generated.attempt_id, charge.attempt_id);
+        assert_eq!(generated.loop_run_id, charge.loop_run_id);
+
+        let fee_changes: &[fn(&mut RepairFeeOnce)] = &[
+            |f| f.review_sha256 = digest(b"other review"),
+            |f| f.model_call_id = format!("call-p13-{}-repair-step-1", "a".repeat(64)),
+            |f| f.local_limit_nusd -= 1,
+            |f| f.accept_unverified_input = false,
+            // The maximum input rate and total reservation stay unchanged.
+            |f| f.tariff.cache_read_nusd_per_token += 1,
+        ];
+        for (i, change) in fee_changes.iter().enumerate() {
+            let mut bad = make_fee();
+            change(&mut bad);
+            assert!(
+                dispatch::charge(build, history, &preview, &bad).is_none(),
+                "accepted fee change {i}"
+            );
+        }
+        let mut interleaved = history.to_vec();
+        let mut other =
+            EventEnvelope::new("loop_run", "other", "probe", "other", "corr", json!({})).unwrap();
+        other.sequence_no = Some(7);
+        interleaved.push(other);
+        let shifted = dispatch::charge(build, &interleaved, &preview, &fee).unwrap();
+        assert_eq!(shifted.sequence_no, Some(8));
+        assert_eq!(shifted.event_id, charge.event_id);
+        assert_eq!(shifted.payload, charge.payload);
+        interleaved.push(shifted);
+        StateStore::rebuild(&interleaved).unwrap();
+
         let mut rows = history.to_vec();
         rows.push(charge.clone());
+        assert!(dispatch::charge(build, &rows, &preview, &fee).is_none());
         let state = StateStore::rebuild(&rows).unwrap();
         let run = state.task_run(&root).unwrap();
         assert_eq!(run.budget.model_calls_used, 1);
@@ -588,7 +652,7 @@ mod tests {
         )
         .unwrap();
         let preview = check_request_preview(&verified, diagnostic);
-        let pending = check_pending_dispatch(&reopened, preview);
+        let pending = check_pending_dispatch(build, &reopened, preview);
         assert!(read(&pending, "second", diagnostic).is_none());
         assert_eq!(fs::read(log.path()).unwrap(), original);
         assert!(read(history, "second", diagnostic).is_none());

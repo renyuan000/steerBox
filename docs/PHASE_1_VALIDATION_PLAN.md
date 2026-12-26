@@ -1,5 +1,23 @@
 # Phase 1 Validation Plan
 
+## P13 本地启动与披露消费
+
+2026-12-26，使用合成历史、真实临时事件和审批文件验证内部启动步骤。
+先验证一次人工费用决定和仍有效的专用许可，再试重建、追加调用扣账、消费许可。
+错配审核摘要、调用 ID、价目、低限额或未接受输入上限不确定性均拒绝。
+另模拟扣账已写入而许可仍为 Approved 的中断窗口，重开后拒绝再次启动，
+两份账本字节不变。审批层另注入部分写、完整写后报错、文件和目录同步失败。
+无网络请求。未建立实际用户授权来源、模型送达或结算证据。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test approval_contract --test approval_store_paths --test empty_sum_reproduce_cli --test recovery_report_cli --test task_run_state -- --quiet --test-threads=1
+```
+
+常规目标通过 388 + 28 + 6 + 19 + 43 + 35 项，共 519 项。
+新增独立隔离用例后再跑 `empty_sum_reproduce_cli`，19 项通过，4 项默认忽略。
+格式、严格 Clippy 通过。`execution::original_failure_starts_local_dispatch_once`
+已编译，尚未执行。
+
 ## P13 两本模型账的结果互斥
 
 2026-12-26，修复前定向集成测试 1 项通过、2 项失败。同一固定修复调用的成功和

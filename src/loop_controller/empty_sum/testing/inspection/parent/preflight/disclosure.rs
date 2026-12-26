@@ -22,22 +22,7 @@ pub fn disclosure_approval(
         expected_build,
         None,
         |build, ledger, report| {
-            let root = root_id(build)?;
-            let index = usize::try_from(report["claim_sequence"].as_u64()?)
-                .ok()?
-                .checked_sub(1)?;
-            let claim = ledger.events.get(index)?;
-            if claim.event_id != format!("{root}:repair-claim:1") {
-                return None;
-            }
-            let request = disclosure_request(
-                &build.project_id,
-                &root,
-                &report,
-                expected_review,
-                claim.recorded_at.parse().ok()?,
-                ledger.records.values(),
-            )?;
+            let request = bound_request(build, ledger, &report, expected_review)?;
             let record = record_fixed_disclosure(
                 ledger.parent,
                 ledger.metadata,
@@ -55,6 +40,30 @@ pub fn disclosure_approval(
                 "send_authorized":false, "model_called":false,
             }))
         },
+    )
+}
+
+pub(super) fn bound_request(
+    build: &BuildIntent,
+    ledger: &PinnedApprovalLedger<'_>,
+    report: &Value,
+    expected_review: &str,
+) -> Option<ApprovalRequest> {
+    let root = root_id(build)?;
+    let index = usize::try_from(report["claim_sequence"].as_u64()?)
+        .ok()?
+        .checked_sub(1)?;
+    let claim = ledger.events.get(index)?;
+    if claim.event_id != format!("{root}:repair-claim:1") {
+        return None;
+    }
+    disclosure_request(
+        &build.project_id,
+        &root,
+        report,
+        expected_review,
+        claim.recorded_at.parse().ok()?,
+        ledger.records.values(),
     )
 }
 

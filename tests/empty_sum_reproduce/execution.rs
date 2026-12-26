@@ -59,6 +59,12 @@ fn original_failure_supports_reviewed_cli_reservation_once() {
     run_original(Some(check_cli_repair_hold));
 }
 
+#[test]
+#[ignore = "requires separate approval for one isolated original run and local dispatch accounting"]
+fn original_failure_starts_local_dispatch_once() {
+    run_original(Some(check_local_dispatch));
+}
+
 type AfterFailure = fn(&Fixture, &str, &str, &[steerbox::domain::EventEnvelope]);
 
 fn run_original(after_failure: Option<AfterFailure>) {
@@ -416,6 +422,142 @@ fn check_cli_repair_hold(
     assert_eq!(fs::read(config.approvals_path()).unwrap(), approvals);
     assert!(!config.model_calls_path().exists());
     assert_eq!(snapshot(f.project.path()), before);
+}
+
+fn check_local_dispatch(
+    f: &Fixture,
+    build: &str,
+    root: &str,
+    parent: &[steerbox::domain::EventEnvelope],
+) {
+    use steerbox::event_log::EventLog;
+    use steerbox::loop_controller::empty_sum::{start_repair_dispatch, RepairFeeOnce};
+    use steerbox::model_call_store::ModelCallStore;
+    use steerbox::model_economics::{reservation::CallReservation, ModelIdentity};
+    use steerbox::state_store::StateStore;
+
+    check_cli_repair_hold(f, build, root, parent);
+    let held = EventLog::read_existing(f.config.events_path()).unwrap();
+    let intent = held[5].payload["repair_claim"]["intent_sha256"]
+        .as_str()
+        .unwrap();
+    let cli_report = |stage: &str, args: &[&str]| {
+        let output = f
+            .command(stage, &[], TASK, f.work.path())
+            .args([VERIFY, build])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{stage}: {:?}", output.status);
+        assert!(output.stderr.is_empty());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let preview = cli_report("preflight-empty-sum-repair", &[intent]);
+    let review = preview["review_sha256"].as_str().unwrap();
+    let call = format!("call-{root}-repair-step-1");
+    let request = format!("disclose-{root}:model:approval");
+    // Independent synthetic operator terms, never inferred from the disclosure grant.
+    let tariff = CallReservation {
+        identity: ModelIdentity {
+            provider_id: "synthetic".into(),
+            endpoint_id: "foreground:fixture".into(),
+            model_id: "fixture".into(),
+        },
+        price_revision: "test-v1".into(),
+        max_input_tokens: 4096,
+        max_output_tokens: 1024,
+        input_nusd_per_token: 2,
+        output_nusd_per_token: 4,
+        cache_read_nusd_per_token: 1,
+        cache_write_nusd_per_token: 3,
+        max_cost_nusd: 16384,
+    };
+    let start = |local_limit_nusd| {
+        start_repair_dispatch(
+            &f.config.config_path(),
+            TASK,
+            f.work.path(),
+            VERIFY,
+            build,
+            RepairFeeOnce {
+                review_sha256: review.to_owned(),
+                model_call_id: call.clone(),
+                tariff: tariff.clone(),
+                local_limit_nusd,
+                accept_unverified_input: true,
+            },
+        )
+    };
+    let refused = |limit| {
+        let roots = [f.project.path(), f.work.path()];
+        let before = roots.map(snapshot);
+        assert_eq!(start(limit), None);
+        assert!(
+            roots.map(snapshot) == before,
+            "refused dispatch wrote files"
+        );
+    };
+    refused(16384);
+    let pending = cli_report("request-empty-sum-disclosure", &[review]);
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending.get("scope"), Some(&Value::Null));
+    refused(16384);
+    let approved = cli_report("decide-empty-sum-disclosure", &[review, "approve-once"]);
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["scope"], "once");
+    for decision in [&pending, &approved] {
+        assert_eq!(decision["approval_request_id"], request);
+        assert_eq!(decision["review_sha256"], review);
+        assert_eq!(decision["send_authorized"], false);
+        assert_eq!(decision["model_called"], false);
+    }
+    refused(16383);
+    assert_eq!(
+        EventLog::read_existing(f.config.events_path()).unwrap(),
+        held
+    );
+    let approvals = f.config.approvals_path();
+    let before = fs::read(&approvals).unwrap();
+    let mut expected = ApprovalStore::inspect(&approvals).unwrap();
+    let grant = expected
+        .iter_mut()
+        .find(|r| r.request.request_id == request)
+        .unwrap();
+    assert_eq!(grant.status, ApprovalStatus::Approved);
+    assert_eq!(grant.scope, Some(ApprovalScope::Once));
+    assert_eq!(
+        grant.request.capability,
+        format!("empty-sum-repair-disclosure-v1:{review}")
+    );
+    grant.status = ApprovalStatus::Consumed;
+
+    assert_eq!(start(16384), Some(7));
+    let after = fs::read(&approvals).unwrap();
+    let appended = after.strip_prefix(before.as_slice()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<ApprovalRecord>(appended).unwrap(),
+        *grant
+    );
+    assert_eq!(ApprovalStore::inspect(&approvals).unwrap(), expected);
+    let rows = EventLog::read_existing(f.config.events_path()).unwrap();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(&rows[..6], held.as_slice());
+    assert_eq!(rows[6].event_id, format!("{root}:repair-dispatch:1"));
+    assert_eq!(rows[6].event_type, "task_run_model_step_consumed");
+    assert_eq!(rows[6].payload["model_call_id"], call);
+    let dispatch = &rows[6].payload["repair_dispatch"];
+    assert_eq!(dispatch["approval_request_id"], request);
+    assert_eq!(dispatch["preview"], preview);
+    let state = StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run(root).unwrap();
+    assert_eq!(run.repair_dispatch().unwrap().sequence, 7);
+    assert_eq!(run.budget.attempts_used, 2);
+    assert_eq!(run.budget.steps_used, 1);
+    assert_eq!(run.budget.model_calls_used, 1);
+    assert!(run.reported_token_budget().unwrap().records().is_empty());
+    refused(16384);
+    let [success, failure, _, _] = ModelCallStore::storage_paths_for(f.config.model_calls_path());
+    assert!(!success.exists() && !failure.exists());
 }
 
 fn check_single_repair_hold(

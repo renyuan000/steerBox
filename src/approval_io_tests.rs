@@ -205,6 +205,31 @@ fn fixed_build_ledger(grant: &ApprovalRecord) -> Fixture {
 }
 
 #[cfg(target_os = "linux")]
+fn fixed_disclosure_grant() -> ApprovalRecord {
+    let now = Utc::now();
+    let created = now - Duration::minutes(1);
+    let request = ApprovalRequest::at(
+        "disclose-fixture:model:approval",
+        "synthetic-project",
+        "disclose-fixture",
+        "disclose-fixture",
+        FIXED_DISCLOSURE_TOOL,
+        format!("empty-sum-repair-disclosure-v1:sha256:{}", "b".repeat(64)),
+        "source_disclosure",
+        "Disclose the fixed source and diagnostic once",
+        created,
+        created + FIXED_BUILD_TTL,
+    )
+    .unwrap();
+    ApprovalRecord {
+        request,
+        status: ApprovalStatus::Approved,
+        scope: Some(ApprovalScope::Once),
+        resolved_at: Some(now),
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn fixed_disclosure_decisions_are_exclusive_and_idempotent_after_reopen() {
     let once = ApprovalDecision::Approve(ApprovalScope::Once);
@@ -223,20 +248,7 @@ fn fixed_disclosure_decisions_are_exclusive_and_idempotent_after_reopen() {
         ),
     ] {
         let fixture = Fixture::approved_once();
-        let created = Utc::now() - Duration::minutes(1);
-        let request = ApprovalRequest::at(
-            "disclose-fixture:model:approval",
-            &fixture.request.project_id,
-            "disclose-fixture",
-            "disclose-fixture",
-            FIXED_DISCLOSURE_TOOL,
-            format!("empty-sum-repair-disclosure-v1:sha256:{}", "b".repeat(64)),
-            "source_disclosure",
-            "Disclose the fixed source and diagnostic once",
-            created,
-            created + FIXED_BUILD_TTL,
-        )
-        .unwrap();
+        let request = fixed_disclosure_grant().request;
         let record = |req: &ApprovalRequest, decision| {
             let store = ApprovalStore::open(&fixture.path);
             let guard = store.lock_state().unwrap();
@@ -329,6 +341,74 @@ fn fixed_disclosure_decisions_are_exclusive_and_idempotent_after_reopen() {
         assert_eq!(fs::read(&fixture.path).unwrap(), expected);
         assert_eq!(fixture.store.latest(&request.request_id).unwrap(), decided);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn consume_disclosure_after_reopen(
+    fixture: &Fixture,
+    request: &ApprovalRequest,
+) -> Result<ApprovalRecord, ApprovalError> {
+    let store = ApprovalStore::open(&fixture.path);
+    let guard = store.lock_state().unwrap();
+    let mut file = guard.parent.open_read().unwrap().unwrap();
+    let verified = file.metadata().unwrap();
+    let (lines, records) = crate::recovery_input::read_pinned_approvals(&mut file).unwrap();
+    consume_fixed_disclosure(&guard.parent, &verified, lines, &records, request)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fixed_disclosure_consumes_only_the_exact_once_grant() {
+    let grant = fixed_disclosure_grant();
+    let fixture = fixed_build_ledger(&grant);
+    let request = &grant.request;
+    fixture.store.consume(request).unwrap_err();
+    let mut changed = request.clone();
+    changed.capability = format!("empty-sum-repair-disclosure-v1:sha256:{}", "c".repeat(64));
+    assert!(matches!(
+        consume_disclosure_after_reopen(&fixture, &changed),
+        Err(ApprovalError::Conflict)
+    ));
+    assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+    let mut expected = grant.clone();
+    expected.status = ApprovalStatus::Consumed;
+    assert_eq!(
+        consume_disclosure_after_reopen(&fixture, request).unwrap(),
+        expected
+    );
+    let mut bytes = fixture.before.clone();
+    bytes.extend(encoded_snapshot(&expected).unwrap());
+    assert!(matches!(
+        consume_disclosure_after_reopen(&fixture, request),
+        Err(ApprovalError::Terminal)
+    ));
+    assert_eq!(fs::read(&fixture.path).unwrap(), bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fixed_disclosure_rejects_other_tools_and_non_live_grants() {
+    let deny = |grant: &ApprovalRecord| {
+        let fixture = fixed_build_ledger(grant);
+        consume_disclosure_after_reopen(&fixture, &grant.request).unwrap_err();
+        assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+    };
+    deny(&fixed_build_grant());
+    let mut grant = fixed_disclosure_grant();
+    deny(&ApprovalRecord::pending(grant.request.clone()));
+    for scope in [ApprovalScope::Task, ApprovalScope::Session] {
+        let mut wide = grant.clone();
+        wide.scope = Some(scope);
+        deny(&wide);
+    }
+    let mut rejected = grant.clone();
+    rejected.status = ApprovalStatus::Rejected;
+    rejected.scope = None;
+    deny(&rejected);
+    grant.request.created_at -= FIXED_BUILD_TTL;
+    grant.request.expires_at -= FIXED_BUILD_TTL;
+    grant.resolved_at = Some(grant.request.created_at);
+    deny(&grant);
 }
 
 #[test]
@@ -799,6 +879,53 @@ fn fixed_build_write_or_sync_failure_never_acknowledges_or_reauthorizes() {
                 .unwrap();
             consume_fixed_build(&guard.parent, &verified, 3, &guard.records, &grant.request)
                 .unwrap_err();
+        }
+        assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fixed_disclosure_unconfirmed_consumption_never_authorizes() {
+    for fault in [
+        Fault::PartialWrite,
+        Fault::CompleteWrite,
+        Fault::FileSync,
+        Fault::DirectorySync,
+    ] {
+        let grant = fixed_disclosure_grant();
+        let fixture = fixed_build_ledger(&grant);
+        let mut io = ObservedIo::new(&fixture, Some(fault));
+        {
+            let guard = fixture.store.lock_state().unwrap();
+            let file = guard.parent.open_read().unwrap().unwrap();
+            let verified = file.metadata().unwrap();
+            assert_eq!(
+                live_fixed_disclosure(&guard.records, &grant.request).unwrap(),
+                &grant
+            );
+            let result = consume_fixed_disclosure_with_io(
+                &guard.parent,
+                &verified,
+                2,
+                &guard.records,
+                &grant.request,
+                &mut io,
+            );
+            assert!(matches!(result, Err(ApprovalError::Io(_))), "{fault:?}");
+        }
+        let mut expected = fixture.before.clone();
+        expected.extend_from_slice(&io.encoded[..io.written]);
+        if fault == Fault::PartialWrite {
+            assert!(matches!(
+                ApprovalStore::open(&fixture.path).read_all(),
+                Err(ApprovalError::InvalidJson { line: 3 })
+            ));
+        } else {
+            assert!(matches!(
+                consume_disclosure_after_reopen(&fixture, &grant.request),
+                Err(ApprovalError::Terminal)
+            ));
         }
         assert_eq!(fs::read(&fixture.path).unwrap(), expected);
     }

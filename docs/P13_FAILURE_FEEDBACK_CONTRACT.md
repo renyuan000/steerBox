@@ -233,6 +233,25 @@ These commands never consume the grant or send a request. A later dispatch
 must separately check usage limits and require a fresh successful transition
 to consumed, with no retry after an uncertain write.
 
+### Trusted dispatch start
+
+Only a trusted Linux host with a separate explicit human decision for one
+specific call may start the dispatch. It must supply the exact review digest,
+call ID, independently confirmed current tariff, a local ceiling in nano-USD
+and explicit acceptance of the unverified input bound. The host must obtain
+that decision externally. A quote or disclosure grant cannot supply it.
+The local ceiling does not limit a remote invoice.
+
+With event, approval and both model journal locks held, rederive the request,
+verify the live disclosure, the fee decision, both log capacities and a trial
+replay of the charge. Persist the charge before consuming the grant. Only a
+freshly confirmed consumption in this invocation completes the local start.
+An uncertain write to either file stops the operation. Even if the approval
+still reads approved, a visible charge prevents a second start. The two
+writes are not an atomic transaction. An interrupted start requires review.
+The initial library entry handles only this local transition. It offers no
+CLI dispatch, transport, reusable permit or proof of delivery.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.
