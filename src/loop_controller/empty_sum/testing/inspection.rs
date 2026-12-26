@@ -5,9 +5,9 @@ use super::*;
 mod parent;
 pub use parent::{
     begin_reproduction, build_recheck, disclosure_approval, inspect_repair_proposal, plan_repair,
-    preflight_recheck, preflight_repair, publication_approval, publish_repair,
-    recheck_build_approval, record_failure, request_repair_proposal, reserve_repair,
-    start_repair_dispatch, RepairFeeOnce, RepairProposalRequest, RepairReview,
+    preflight_recheck, preflight_recheck_test, preflight_repair, publication_approval,
+    publish_repair, recheck_build_approval, record_failure, request_repair_proposal,
+    reserve_repair, start_repair_dispatch, RepairFeeOnce, RepairProposalRequest, RepairReview,
 };
 
 struct Inspection {

@@ -514,6 +514,25 @@ fence. Stage only the verified fixed inputs and candidate in the existing
 exclusive build directory. Consume the exact grant before starting the
 existing isolated compiler. No retry, model request, test or task completion.
 
+### Repair test review v1
+
+Linux `dev preflight-empty-sum-recheck-test` takes the same ten selectors as
+`build-empty-sum-recheck`. This read-only operation cannot approve, run or
+retry a build or test. Retain the full locked event history. Allow the
+single validated build start on the original second attempt and reject any
+other related tail activity or competing publication. Require the same
+publication, candidate, build key, build intent and consumed Once decision.
+The build start follows the decision and precedes planning. Both planning
+and actual start must be within the grant. Reconcile the three receipts,
+staged inputs and both program hashes with the existing fixed verifier.
+Reject incomplete finalization, uncertain builds and existing test starts.
+
+Emit `ready_for_test_approval`, `tests_run:false`, `test_intent` and
+`test_intent_sha256`. The `empty-sum-v1:repair-test:1` intent keeps all
+ordinary fixed test inputs and binds `task_run_id`, `attempt_id`,
+`publication_sha256` and `build_start_sequence`. The digest is over the
+canonical serialized intent. This result does not close the task.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

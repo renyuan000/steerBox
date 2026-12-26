@@ -462,6 +462,18 @@ steerbox dev build-empty-sum-recheck "${recheck_args[@]}"
 固定配方包含构建器源码摘要。请用同一版本完成一轮修复，版本变化时保留旧证据，
 不要把旧摘要或批准移到新版本。
 
+### 只读核对修后测试输入
+
+构建成功后，用同一组参数核对原任务上的构建启动、单次批准消费、三份回执和两份程序。
+
+```bash
+steerbox dev preflight-empty-sum-recheck-test "${recheck_args[@]}"
+```
+
+输出 `ready_for_test_approval` 时，核对 `test_intent` 中的任务、尝试、发布摘要、
+构建启动序号和程序摘要。保存完整的 `test_intent_sha256` 供独立审批。
+预检不登记审批，也不执行程序。若构建不完整、产物有变化或测试已启动，请先核对现场。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

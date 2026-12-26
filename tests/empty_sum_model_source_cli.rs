@@ -970,14 +970,41 @@ fn model_fixed_and_comment_run_isolated_build_and_test_once() {
             );
         }
         fixture.assert_grant("test", VERIFY, test_hash, ApprovalStatus::Consumed);
-        let before_inspection = snapshot(fixture.project.path());
-        let inspection = success(
-            "inspect",
-            fixture
-                .verification_command("inspect-empty-sum", VERIFY, build_hash)
-                .output()
-                .unwrap(),
+        let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+        let decision = approvals
+            .iter()
+            .find(|row| row.request.request_id == tested["approval_request_id"])
+            .unwrap();
+        let at = |value: &Value| {
+            value
+                .as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+        };
+        let built_at = at(&built["completed_at"]);
+        let requested = decision.request.created_at;
+        let resolved = decision.resolved_at.unwrap();
+        let planned = at(&tested["planned_at"]);
+        assert!(
+            built_at <= requested
+                && requested <= resolved
+                && resolved <= planned
+                && planned < decision.request.expires_at,
+            "test approval chronology: {built_at} / {requested} / {resolved} / {planned}"
         );
+        let before_inspection = snapshot(fixture.project.path());
+        let inspect_at = chrono::Utc::now();
+        let result = fixture
+            .verification_command("inspect-empty-sum", VERIFY, build_hash)
+            .output()
+            .unwrap();
+        let returned = chrono::Utc::now();
+        let completed = at(&tested["completed_at"]);
+        if !result.status.success() {
+            eprintln!("inspection chronology: {completed} / {inspect_at} / {returned}");
+        }
+        let inspection = success("inspect", result);
         assert_eq!(
             inspection,
             json!({

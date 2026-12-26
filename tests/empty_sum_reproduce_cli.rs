@@ -628,6 +628,7 @@ mod reproduction_history {
     const REQUEST_RECHECK_BUILD: &str = "request-empty-sum-recheck-build";
     const DECIDE_RECHECK_BUILD: &str = "decide-empty-sum-recheck-build";
     const BUILD_RECHECK: &str = "build-empty-sum-recheck";
+    const PREFLIGHT_RECHECK_TEST: &str = "preflight-empty-sum-recheck-test";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -890,6 +891,10 @@ mod reproduction_history {
                 BUILD_RECHECK,
                 "<publication-sha256> <new-verification-key> <recheck-build-sha256>",
             ),
+            (
+                PREFLIGHT_RECHECK_TEST,
+                "<publication-sha256> <new-verification-key> <recheck-build-sha256> (read-only, no approval, build or test execution)",
+            ),
         ] {
             let expected = format!("steerbox dev {stage} {selectors} {suffix}");
             assert!(help.lines().any(|line| line.trim() == expected));
@@ -983,6 +988,7 @@ mod reproduction_history {
             (REQUEST_RECHECK_BUILD, 10),
             (DECIDE_RECHECK_BUILD, 11),
             (BUILD_RECHECK, 10),
+            (PREFLIGHT_RECHECK_TEST, 10),
         ] {
             let refuse = |args: &[&str]| repair_plan_refused(&f, stage, args, invalid);
             refuse(&values[..7]);
@@ -1067,6 +1073,13 @@ mod reproduction_history {
             BUILD_RECHECK,
             &request,
             "fixed recheck build unconfirmed, inspect receipts and do not retry",
+        );
+        assert_eq!(snapshot(private.path()), before);
+        repair_plan_refused(
+            &f,
+            PREFLIGHT_RECHECK_TEST,
+            &request,
+            "fixed recheck test evidence unavailable",
         );
         assert_eq!(snapshot(private.path()), before);
         repair_plan_refused(&f, REQUEST_RECHECK_BUILD, &request, unconfirmed);

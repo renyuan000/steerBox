@@ -20,8 +20,8 @@ mod inspection;
 mod lineage;
 pub use inspection::{
     baseline_inspect, begin_reproduction, build_recheck, disclosure_approval, inspect,
-    inspect_pair, inspect_repair_proposal, plan_repair, preflight_recheck, preflight_repair,
-    publication_approval, publish_repair, recheck_build_approval, record_failure,
+    inspect_pair, inspect_repair_proposal, plan_repair, preflight_recheck, preflight_recheck_test,
+    preflight_repair, publication_approval, publish_repair, recheck_build_approval, record_failure,
     reproduce_inspect, request_repair_proposal, reserve_repair, start_repair_dispatch,
     RepairFeeOnce, RepairProposalRequest, RepairReview,
 };
@@ -177,6 +177,49 @@ fn verified_build(
     {
         return None;
     }
+    let repair_start = if build.metadata["schema"] == "empty-sum-v1:repair-build:1" {
+        // The caller replayed the full journal. Bind the receipt to the sole
+        // start for this root before trusting the staged artifacts.
+        let root_id = build.metadata["task_run_id"].as_str()?;
+        let attempt = build.metadata["attempt_id"].as_str()?;
+        let publication = build.metadata["publication_sha256"].as_str()?;
+        let mut starts = ledger.events.iter().filter(|event| {
+            event.event_type == "task_run_repair_build_started"
+                && event.task_run_id.as_deref() == Some(root_id)
+        });
+        let event = starts.next()?;
+        let payload = &event.payload;
+        let published = payload["publication_sequence"].as_u64()?;
+        let origin = ledger
+            .events
+            .get(usize::try_from(published.checked_sub(1)?).ok()?)?;
+        let occurred = event.occurred_at.parse::<DateTime<Utc>>().ok()?;
+        let recorded = event.recorded_at.parse::<DateTime<Utc>>().ok()?;
+        if starts.next().is_some()
+            || build.mode != Mode::Published
+            || event.project_id.as_ref() != Some(&build.project_id)
+            || event.aggregate_id != root_id
+            || event.attempt_id.as_deref() != Some(attempt)
+            || origin.event_type != "loop_started"
+            || origin.sequence_no != Some(published)
+            || origin.task_run_id.as_deref() != Some(root_id)
+            || origin.task_id.as_ref()? != event.task_id.as_ref()?
+            || origin.payload["repair_publication"]["publication_sha256"] != publication
+            || payload["verification_key"] != key
+            || payload["build_intent_sha256"] != build.sha256
+            || payload["publication_sha256"] != publication
+            || payload["approval_request_id"] != request.request_id
+            || occurred < resolved
+            || recorded < occurred
+            || planned < recorded
+            || started >= grant.request.expires_at
+        {
+            return None;
+        }
+        Some(event.sequence_no?)
+    } else {
+        None
+    };
     let mut expected = json!({
         "schema": "empty-sum-v1:build-run:1", "verification_key": key,
         "approval_request_id": request.request_id, "build_intent_sha256": build.sha256,
@@ -238,7 +281,13 @@ fn verified_build(
     if build.artifact_policy == ArtifactPolicy::LocalBuildReceipt {
         intent["artifact_policy"] = json!("local_build_receipt");
     }
-    if build.mode == Mode::Baseline {
+    if let Some(sequence) = repair_start {
+        intent["schema"] = json!("empty-sum-v1:repair-test:1");
+        intent["task_run_id"] = build.metadata["task_run_id"].clone();
+        intent["attempt_id"] = build.metadata["attempt_id"].clone();
+        intent["publication_sha256"] = build.metadata["publication_sha256"].clone();
+        intent["build_start_sequence"] = json!(sequence);
+    } else if build.mode == Mode::Baseline {
         intent["schema"] = json!("empty-sum-v1:baseline-test:1");
         intent["publication_task_run_id"] = build.metadata["task_run_id"].clone();
         intent["source_sha256"] = json!(version);

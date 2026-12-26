@@ -258,6 +258,7 @@ pub(crate) fn verified_repair_publication<'a>(
     task: &TaskRun,
     events: &'a [EventEnvelope],
     approvals: &BTreeMap<String, ApprovalRecord>,
+    build_start: Option<&EventEnvelope>,
 ) -> Option<(&'a EventEnvelope, u64)> {
     use crate::recovery_input::reconcile;
     use chrono::{DateTime, Utc};
@@ -282,7 +283,31 @@ pub(crate) fn verified_repair_publication<'a>(
         return None;
     }
     let call = &task.repair_claim()?.model_call_id;
+    if let Some(build) = build_start {
+        let projected = task.repair_build()?;
+        let index = usize::try_from(projected.sequence.checked_sub(1)?).ok()?;
+        // The caller just replayed this entire locked slice. Match the
+        // projection to its exact row without rebuilding the journal again.
+        if projected.sequence <= end.sequence_no?
+            || !std::ptr::eq(events.get(index)?, build)
+            || build.sequence_no != Some(projected.sequence)
+            || build.event_type != "task_run_repair_build_started"
+            || build.task_run_id.as_ref() != Some(root)
+            || build.event_id != format!("{root}:repair:build_started")
+            || build.project_id.as_deref() != Some(project)
+            || build.attempt_id.as_deref() != Some(attempt)
+            || build.payload["schema"] != "empty-sum-v1:repair-build-start:1"
+            || build.payload["verification_key"] != projected.verification_key
+            || build.payload["build_intent_sha256"] != projected.build_intent_sha256
+            || build.payload["publication_sha256"] != publication.publication_sha256
+        {
+            return None;
+        }
+    }
     if tail.iter().any(|event| {
+        if build_start.is_some_and(|build| std::ptr::eq(event, build)) {
+            return false;
+        }
         let p = &event.payload;
         reconcile::belongs_to_loop(event, &run)
             || event.correlation_id == run

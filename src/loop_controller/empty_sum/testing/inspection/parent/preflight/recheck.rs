@@ -15,9 +15,93 @@ pub(super) struct Candidate {
 
 /// Review only. The digest cannot be passed to an ordinary publication build.
 pub fn preflight_recheck(input: RepairReview<'_>, expected_publication: &str) -> Option<Value> {
-    with_candidate(&input, expected_publication, |_, _, candidate| {
+    with_candidate(&input, expected_publication, None, |_, _, candidate| {
         Some(summary(&candidate.intent))
     })
+}
+
+/// Reconcile the recorded build and both artifacts without launching either.
+pub fn preflight_recheck_test(
+    input: RepairReview<'_>,
+    expected_publication: &str,
+    key: &str,
+    expected: &str,
+) -> Option<Value> {
+    with_candidate(
+        &input,
+        expected_publication,
+        Some((key, expected)),
+        |_, ledger, candidate| test_review(&candidate, ledger),
+    )
+}
+
+pub(super) fn test_review(
+    candidate: &Candidate,
+    ledger: &PinnedApprovalLedger<'_>,
+) -> Option<Value> {
+    let build = &candidate.intent;
+    let start = candidate.run.repair_build()?;
+    let key = &start.verification_key;
+    let verified = verify(build, ledger, key)?;
+    let request = build_request(build, key, &start.build_intent_sha256)?;
+    let test = test_request(build, key, &verified.sha256)?;
+    let completion = build.metadata["completion_sequence"].as_u64()?;
+    let publication_end = ledger
+        .events
+        .get(usize::try_from(completion.checked_sub(1)?).ok()?)?;
+    let completed = publication_end.recorded_at.parse::<DateTime<Utc>>().ok()?;
+    check_test_requests(
+        ledger.records,
+        &request,
+        &test,
+        completed,
+        verified.completed_at,
+    )?;
+    Some(json!({
+        "status":"ready_for_test_approval", "tests_run":false,
+        "test_intent":verified.intent, "test_intent_sha256":verified.sha256,
+    }))
+}
+
+pub(super) fn check_test_requests(
+    records: &std::collections::BTreeMap<String, crate::approval_contract::ApprovalRecord>,
+    request: &ApprovalRequest,
+    test: &ApprovalRequest,
+    completed: DateTime<Utc>,
+    built: DateTime<Utc>,
+) -> Option<()> {
+    // Only the exact matching test decision may share the build's session.
+    for row in records.values() {
+        let prior = &row.request;
+        if prior.request_id == request.request_id {
+            if prior.created_at < completed {
+                return None;
+            }
+        } else if prior.request_id == test.request_id {
+            if !prior.same_intent(test)
+                || prior.created_at < built
+                || prior.created_at > test.created_at
+                || prior.expires_at <= test.created_at
+                || prior.expires_at - prior.created_at != FIXED_BUILD_TTL
+            {
+                return None;
+            }
+            match row.status {
+                ApprovalStatus::Pending if row.scope.is_none() && row.resolved_at.is_none() => {}
+                ApprovalStatus::Approved => {
+                    live_fixed_test(records, test).ok()?;
+                }
+                _ => return None,
+            }
+        } else if prior.session_id == request.session_id
+            || prior.task_run_id == request.task_run_id
+            || prior.capability == request.capability
+            || prior.capability == test.capability
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 pub fn recheck_build_approval(
@@ -27,17 +111,22 @@ pub fn recheck_build_approval(
     expected_build: &str,
     decision: Option<ApprovalDecision>,
 ) -> Option<Value> {
-    with_candidate(&input, expected_publication, |config, ledger, candidate| {
-        record(
-            config,
-            ledger,
-            &candidate.intent,
-            &input,
-            verification_key,
-            expected_build,
-            decision,
-        )
-    })
+    with_candidate(
+        &input,
+        expected_publication,
+        None,
+        |config, ledger, candidate| {
+            record(
+                config,
+                ledger,
+                &candidate.intent,
+                &input,
+                verification_key,
+                expected_build,
+                decision,
+            )
+        },
+    )
 }
 
 /// Start at most one build. An unconfirmed result requires receipt review.
@@ -47,8 +136,11 @@ pub fn build_recheck(
     verification_key: &str,
     expected_build: &str,
 ) -> Option<Value> {
-    let (staged, config, root, deadline) =
-        with_candidate(&input, expected_publication, |config, ledger, candidate| {
+    let (staged, config, root, deadline) = with_candidate(
+        &input,
+        expected_publication,
+        None,
+        |config, ledger, candidate| {
             let (start, deadline) = prepare_start(
                 config,
                 ledger,
@@ -72,7 +164,8 @@ pub fn build_recheck(
                 }),
             )?;
             Some((staged, config.clone(), root, deadline))
-        })?;
+        },
+    )?;
     run_staged(staged, || {
         control::recheck_clear(&config, &root, verification_key) && Utc::now() < deadline
     })
@@ -116,6 +209,7 @@ pub(super) fn prepare_start(
 fn with_candidate<T>(
     input: &RepairReview<'_>,
     expected_publication: &str,
+    built: Option<(&str, &str)>,
     finish: impl FnOnce(&RuntimeConfig, &PinnedApprovalLedger<'_>, Candidate) -> Option<T>,
 ) -> Option<T> {
     if input.task == input.key || !source_patch::valid_key(input.key) {
@@ -151,6 +245,7 @@ fn with_candidate<T>(
             &report,
             input,
             expected_publication,
+            built,
         )?;
         finish(&config, ledger, verified)
     })
@@ -163,6 +258,7 @@ pub(super) fn candidate(
     report: &Value,
     input: &RepairReview<'_>,
     expected_publication: &str,
+    built: Option<(&str, &str)>,
 ) -> Option<Candidate> {
     let root = root_id(original)?;
     let state = StateStore::rebuild(ledger.events).ok()?;
@@ -179,8 +275,23 @@ pub(super) fn candidate(
     {
         return None;
     }
-    let (event, completion) =
-        verified_repair_publication(&original.project_id, run, ledger.events, ledger.records)?;
+    let build_start = match (run.repair_build(), built) {
+        (None, None) => None,
+        (Some(start), Some((key, hash)))
+            if start.verification_key == key && start.build_intent_sha256 == hash =>
+        {
+            let position = usize::try_from(start.sequence.checked_sub(1)?).ok()?;
+            Some(ledger.events.get(position)?)
+        }
+        _ => return None,
+    };
+    let (event, completion) = verified_repair_publication(
+        &original.project_id,
+        run,
+        ledger.events,
+        ledger.records,
+        build_start,
+    )?;
     let (_, debit) =
         review::settlement(config, original, ledger, run, report, input.expected_review)?;
     let after = review_final_proposal(
@@ -237,6 +348,9 @@ pub(super) fn candidate(
         artifact_policy,
         mode: Mode::Published,
     };
+    if built.is_some_and(|(_, expected)| intent.sha256 != expected) {
+        return None;
+    }
     Some(Candidate {
         intent,
         run: run.clone(),

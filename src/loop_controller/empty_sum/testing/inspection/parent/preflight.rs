@@ -19,7 +19,9 @@ pub use disclosure::disclosure_approval;
 pub use dispatch::{start_repair_dispatch, RepairFeeOnce};
 pub use invocation::{request_repair_proposal, RepairProposalRequest};
 pub use publication::{publication_approval, publish_repair};
-pub use recheck::{build_recheck, preflight_recheck, recheck_build_approval};
+pub use recheck::{
+    build_recheck, preflight_recheck, preflight_recheck_test, recheck_build_approval,
+};
 pub use review::{inspect_repair_proposal, RepairReview};
 
 struct Reviewed<'a> {

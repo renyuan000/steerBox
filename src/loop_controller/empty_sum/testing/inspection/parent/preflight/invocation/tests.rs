@@ -741,7 +741,7 @@ pub(in super::super::super) fn check_invocation(
                             &workspace_ref,
                             |ledger| {
                                 let candidate = super::super::recheck::candidate(
-                                    &config, build, ledger, &report, &input, expected,
+                                    &config, build, ledger, &report, &input, expected, None,
                                 )?;
                                 let intent = candidate.intent;
                                 if let Some((key, digest, decision)) = action {
@@ -871,6 +871,7 @@ pub(in super::super::super) fn check_invocation(
                                 &report,
                                 &input,
                                 &publication,
+                                None,
                             )?;
                             super::super::recheck::prepare_start(
                                 &config, ledger, &candidate, &input, key, digest,
@@ -913,6 +914,7 @@ pub(in super::super::super) fn check_invocation(
                                     &report,
                                     &input,
                                     &publication,
+                                    None,
                                 )
                                 .expect("rebuild candidate from synthetic fork");
                                 let (start, _) = super::super::recheck::prepare_start(
@@ -1000,8 +1002,37 @@ pub(in super::super::super) fn check_invocation(
                                     &report,
                                     &input,
                                     &publication,
+                                    None,
                                 )
                                 .is_none());
+                                let candidate = super::super::recheck::candidate(
+                                    &staged,
+                                    build,
+                                    ledger,
+                                    &report,
+                                    &input,
+                                    &publication,
+                                    Some((key, build_hash)),
+                                )
+                                .expect("the validated start remains available for inspection");
+                                for selected in [("wrong-key", build_hash), (key, ORIGINAL)] {
+                                    assert!(super::super::recheck::candidate(
+                                        &staged,
+                                        build,
+                                        ledger,
+                                        &report,
+                                        &input,
+                                        &publication,
+                                        Some(selected)
+                                    )
+                                    .is_none());
+                                }
+                                check_build_tail(&config.project_ref, &root, ledger);
+                                assert!(super::super::recheck::test_review(&candidate, ledger)
+                                    .is_none());
+                                if !before_consumption {
+                                    check_test_preflight(&dir, &candidate, ledger);
+                                }
                                 Some(())
                             },
                         )
@@ -1042,6 +1073,155 @@ pub(in super::super::super) fn check_invocation(
             _ => {}
         }
     }
+}
+
+fn check_build_tail(project: &str, root: &str, ledger: &PinnedApprovalLedger<'_>) {
+    let state = StateStore::rebuild(ledger.events).unwrap();
+    let run = state.task_run(root).unwrap();
+    let valid = |events: &[EventEnvelope], start: &EventEnvelope| {
+        crate::recovery_input::verified_repair_publication(
+            project,
+            run,
+            events,
+            ledger.records,
+            Some(start),
+        )
+        .is_some()
+    };
+    let mut events = ledger.events.to_vec();
+    assert!(valid(&events, &events[19]));
+    assert!(!valid(&events, &ledger.events[19]));
+    assert!(!valid(&events, &events[20]));
+    events[20].task_run_id = Some(root.into());
+    assert!(!valid(&events, &events[19]));
+    events[20] = ledger.events[20].clone();
+    events[20].event_type = "source_patch_started".into();
+    events[20].payload = json!({"workspace_root_hash":run.workspace_ref,"path":TARGET});
+    assert!(!valid(&events, &events[19]));
+}
+
+// Unit-test only. These inert bytes and synthetic receipt exercise the
+// reader; they are never launched or treated as actual compilation evidence.
+fn check_test_preflight(
+    dir: &Path,
+    candidate: &super::super::recheck::Candidate,
+    ledger: &PinnedApprovalLedger<'_>,
+) {
+    let review = || super::super::recheck::test_review(candidate, ledger);
+    let metadata = &candidate.intent.metadata;
+    assert_eq!(metadata["artifact_policy"], "local_build_receipt");
+    let mut receipt: Value =
+        serde_json::from_slice(&fs::read(dir.join("started.json")).unwrap()).unwrap();
+    for role in ["checks", "probe"] {
+        let relative = format!("{role}/program");
+        let bytes = format!("inert unit fixture for {role}");
+        let path = dir.join(&relative);
+        fs::write(&path, bytes.as_bytes()).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+        receipt["artifacts"][role] = json!({
+            "path":relative, "bytes":bytes.len(), "sha256":digest(bytes.as_bytes()),
+        });
+    }
+    receipt["completed_at"] = json!(Utc::now());
+    receipt["status"] = json!("built");
+    let built = dir.join("built.json");
+    let bytes = serde_json::to_vec(&receipt).unwrap();
+    crate::recovery_input::persist_build_file(&built, &bytes).unwrap();
+    assert_eq!(
+        crate::recovery_input::read_build_file(&built).unwrap(),
+        bytes
+    );
+    let review_result = review().expect("read back the synthetic build");
+    assert_eq!(review_result["status"], "ready_for_test_approval");
+    assert_eq!(review_result["tests_run"], false);
+    let intent = &review_result["test_intent"];
+    assert_eq!(intent["schema"], "empty-sum-v1:repair-test:1");
+    for field in ["task_run_id", "attempt_id", "publication_sha256"] {
+        assert_eq!(intent[field], metadata[field]);
+    }
+    assert_eq!(intent["build_start_sequence"], 20);
+    assert_eq!(intent["built_sha256"], digest(&bytes));
+    check_test_decisions(
+        &candidate.intent,
+        review_result["test_intent_sha256"].as_str().unwrap(),
+    );
+    assert_eq!(intent["build_intent_sha256"], candidate.intent.sha256);
+    assert_eq!(
+        review_result["test_intent_sha256"],
+        digest(&serde_json::to_vec(intent).unwrap())
+    );
+    assert_eq!(review().unwrap(), review_result);
+    assert!(!dir.join("test").exists());
+    assert_eq!(fs::read(&built).unwrap(), bytes);
+    let mut reordered = receipt;
+    reordered["planned_at"] = json!(ledger.events[0].recorded_at);
+    fs::write(&built, serde_json::to_vec(&reordered).unwrap()).unwrap();
+    assert!(review().is_none());
+    fs::write(&built, &bytes).unwrap();
+    for role in ["checks", "probe"] {
+        let artifact = dir.join(role).join("program");
+        let original = fs::read(&artifact).unwrap();
+        fs::write(&artifact, b"altered").unwrap();
+        assert!(review().is_none());
+        fs::write(&artifact, original).unwrap();
+    }
+    assert_eq!(review().unwrap(), review_result);
+    fs::create_dir(dir.join("test")).unwrap();
+    assert!(review().is_none());
+}
+
+fn check_test_decisions(build: &BuildIntent, hash: &str) {
+    use crate::approval_contract::ApprovalRecord;
+    let key = "after-repair";
+    let request = build_request(build, key, &build.sha256).unwrap();
+    let test = test_request(build, key, hash).unwrap();
+    let now = test.created_at;
+    let earlier = now - FIXED_BUILD_TTL - FIXED_BUILD_TTL;
+    let accepts = |row: &ApprovalRecord| {
+        let records =
+            std::collections::BTreeMap::from([(row.request.request_id.clone(), row.clone())]);
+        super::super::recheck::check_test_requests(&records, &request, &test, earlier, earlier)
+            .is_some()
+    };
+    let pending = ApprovalRecord {
+        request: test.clone(),
+        status: ApprovalStatus::Pending,
+        scope: None,
+        resolved_at: None,
+    };
+    assert!(accepts(&pending));
+    let mut row = pending.clone();
+    row.status = ApprovalStatus::Approved;
+    row.resolved_at = Some(now);
+    row.scope = Some(ApprovalScope::Once);
+    assert!(accepts(&row));
+    row.scope = Some(ApprovalScope::Session);
+    assert!(!accepts(&row));
+    row.scope = Some(ApprovalScope::Once);
+    row.resolved_at = Some(now + FIXED_BUILD_TTL);
+    assert!(!accepts(&row));
+    for status in [
+        ApprovalStatus::Expired,
+        ApprovalStatus::Consumed,
+        ApprovalStatus::Rejected,
+    ] {
+        let mut row = pending.clone();
+        row.status = status;
+        assert!(!accepts(&row));
+    }
+    for delta in [-FIXED_BUILD_TTL, FIXED_BUILD_TTL] {
+        let mut row = pending.clone();
+        row.request.created_at += delta;
+        row.request.expires_at += delta;
+        assert!(!accepts(&row));
+    }
+    let mut other = pending;
+    other.request = test_request(build, "another", hash).unwrap();
+    assert!(!accepts(&other));
+    other.request = build_request(build, "another", &build.sha256).unwrap();
+    assert!(!accepts(&other));
+    other.request = test_request(build, "another", ORIGINAL).unwrap();
+    assert!(accepts(&other));
 }
 
 fn check_build_start(
@@ -1129,8 +1309,14 @@ fn check_publication_history(
     ledger: &PinnedApprovalLedger<'_>,
 ) {
     let valid = |events: &[EventEnvelope]| {
-        crate::recovery_input::verified_repair_publication(project, run, events, ledger.records)
-            .is_some()
+        crate::recovery_input::verified_repair_publication(
+            project,
+            run,
+            events,
+            ledger.records,
+            None,
+        )
+        .is_some()
     };
     let events = ledger.events;
     assert!(valid(events));
