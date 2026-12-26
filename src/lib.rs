@@ -5,6 +5,7 @@ pub mod agent_watch_store;
 pub mod anthropic_adapter;
 pub(crate) mod approval_clock;
 pub mod approval_contract;
+pub(crate) mod approval_history_v2;
 pub mod approval_model;
 pub mod audit_store;
 pub mod board_projection;
