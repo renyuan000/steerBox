@@ -72,10 +72,11 @@ impl CallReservation {
         let read = usage.cache_read_tokens.unwrap_or_default();
         let write = usage.cache_write_tokens.unwrap_or_default();
         let cached = read.checked_add(write)?;
+        let reasoning = usage.reasoning_tokens.unwrap_or_default();
         let uncertain = usage.prompt_tokens.is_none()
             || usage.completion_tokens.is_none()
             || usage.has_token_conflict()
-            || usage.reasoning_tokens.is_some_and(|n| n > output)
+            || reasoning > output
             || cached > input;
         let cache_estimated = cached > input
             || usage.cache_read_tokens.is_none()
@@ -93,13 +94,27 @@ impl CallReservation {
         let cost = input_cost
             .checked_add(output.checked_mul(self.output_nusd_per_token)?)?
             .checked_add(unallocated.checked_mul(highest_rate)?)?;
+        // A relay may omit or contradict a parent count while still reporting
+        // billable components. Compare independent bounds, never add cached
+        // tokens to inclusive input or reasoning to inclusive output.
+        let cost = if cached > input || reasoning > output {
+            let cache_cost = read
+                .checked_mul(self.cache_read_nusd_per_token)?
+                .checked_add(write.checked_mul(self.cache_write_nusd_per_token)?)?;
+            let output_floor = output
+                .max(reasoning)
+                .checked_mul(self.output_nusd_per_token)?;
+            cost.max(input_cost.max(cache_cost).checked_add(output_floor)?)
+        } else {
+            cost
+        };
         Some(CallSettlement {
             charged_nusd: if uncertain { reserved.max(cost) } else { cost },
             usage_uncertain: uncertain,
             cache_estimated,
             overrun: cost > reserved
-                || input > self.max_input_tokens
-                || output > self.max_output_tokens
+                || input.max(cached) > self.max_input_tokens
+                || output.max(reasoning) > self.max_output_tokens
                 || total > self.max_input_tokens.checked_add(self.max_output_tokens)?,
         })
     }
@@ -272,6 +287,36 @@ mod tests {
         let debit = r.settle(Some(&excess)).unwrap();
         assert_eq!(debit.charged_nusd, 90);
         assert!(debit.overrun && debit.usage_uncertain);
+    }
+
+    #[test]
+    fn reported_subsets_bound_uncertain_overruns_without_double_charging_totals() {
+        let r = reservation();
+        let mut u = usage(1, 2);
+        u.cache_write_tokens = Some(30);
+        let debit = r.settle(Some(&u)).unwrap();
+        assert_eq!(debit.charged_nusd, 30 * 5 + 2 * 7);
+        assert!(debit.overrun && debit.usage_uncertain && debit.cache_estimated);
+        u.prompt_tokens = None;
+        assert_eq!(r.settle(Some(&u)).unwrap().charged_nusd, 164);
+        u.cache_write_tokens = Some(0);
+        u.cache_read_tokens = Some(30);
+        let read = r.settle(Some(&u)).unwrap();
+        assert_eq!(read.charged_nusd, 78);
+        assert!(read.overrun);
+        u.cache_write_tokens = Some(30);
+        u.cache_read_tokens = Some(0);
+        u.completion_tokens = None;
+        u.reasoning_tokens = Some(20);
+        let debit = r.settle(Some(&u)).unwrap();
+        assert_eq!(debit.charged_nusd, 30 * 5 + 20 * 7);
+        assert!(debit.overrun && debit.usage_uncertain);
+        u.total_tokens = Some(50);
+        // The total already covers these subsets. Keep the conservative
+        // unknown-direction estimate, without adding subsets a second time.
+        assert_eq!(r.settle(Some(&u)).unwrap().charged_nusd, 50 * 7);
+        u.reasoning_tokens = Some(u64::MAX);
+        assert!(r.settle(Some(&u)).is_none());
     }
 
     #[test]
