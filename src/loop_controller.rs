@@ -570,11 +570,6 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::RunIdentityConflict);
         }
         let loop_run_id = loop_run_id.into();
-        if event_log
-            .guard_repair_identity(&task_run.task_run_id, &format!("call-{loop_run_id}-step-1"))?
-        {
-            return Err(LoopControllerError::RunIdentityConflict);
-        }
         let loop_run = LoopRun::new(
             loop_run_id.clone(),
             goal.goal_id.clone(),
@@ -594,6 +589,13 @@ impl ReadOnlyLoopController {
                 .is_none()
         {
             return Err(AttemptLineageError::AttemptNotFound("current_attempt_id".into()).into());
+        }
+        if event_log.guard_repair_identity(
+            &task_run.task_run_id,
+            task_run.current_attempt_id.as_deref(),
+            &format!("call-{loop_run_id}-step-1"),
+        )? {
+            return Err(LoopControllerError::RunIdentityConflict);
         }
         let budget = task_run.budget.clone();
         let max_no_progress_steps = budget.max_no_progress_steps;
@@ -3191,7 +3193,7 @@ impl ReadOnlyLoopController {
         let model_call_id = format!("call-{}-{step_id}", self.loop_run.loop_run_id);
         if self
             .event_log
-            .guard_repair_identity(&self.task_run.task_run_id, &model_call_id)?
+            .guard_repair_identity(&self.task_run.task_run_id, None, &model_call_id)?
         {
             return Err(LoopControllerError::RunIdentityConflict);
         }
@@ -4110,7 +4112,7 @@ impl ReadOnlyLoopController {
         let model_call_id = format!("call-{}-{step_id}", self.loop_run.loop_run_id);
         if self
             .event_log
-            .guard_repair_identity(&self.task_run.task_run_id, &model_call_id)?
+            .guard_repair_identity(&self.task_run.task_run_id, None, &model_call_id)?
         {
             return Err(LoopControllerError::RunIdentityConflict);
         }

@@ -501,6 +501,20 @@ mod tests {
             Err(crate::loop_controller::LoopControllerError::RunIdentityConflict)
         ));
         assert_eq!(fs::read(&path).unwrap(), before);
+        let parent_alias = crate::loop_controller::ReadOnlyLoopController::start(
+            EventLog::open(&path).unwrap(),
+            goal.clone(),
+            &root,
+            "other-task",
+            initial_budget(),
+        );
+        assert!(matches!(
+            parent_alias,
+            Err(crate::loop_controller::LoopControllerError::RunIdentityConflict)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let reopened = EventLog::read_existing(&path).unwrap();
+        assert_eq!(read(&reopened, "second", diagnostic).unwrap(), expected);
         let result = crate::loop_controller::ReadOnlyLoopController::start_with_task_run(
             log,
             goal,

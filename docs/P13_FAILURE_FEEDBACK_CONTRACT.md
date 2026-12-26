@@ -97,6 +97,9 @@ provider/endpoint/model, input/output ceilings, four integer nano-USD/token rate
 monetary ceiling and reserved amount to the intent digest. No prior publication, prior
 call or sibling may claim the same slot. The first call of loop `<root>-repair` has
 the same ID. Reject that loop identity in both directions, even for a different task.
+Before writing any observation events, also reject an Attempt that aliases the
+original parent or its child. The canonical claim event ID reserves the slot even
+when a damaged payload no longer carries the call ID.
 A held TaskRun cannot start an ordinary controller. Generic attempt starts with similar
 identifiers and no fixed failure evidence keep their normal retry semantics.
 Check the composed call ID before model budget consumption, including nonstandard

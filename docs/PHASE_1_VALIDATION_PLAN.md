@@ -14,6 +14,12 @@
 
 ## P13 领取后只读回查
 
+2026-12-26，在完整六事件历史中复现了其他任务以父任务 ID 启动 Loop 时未被拒绝的问题。
+修复后，在首次写入前拒绝父尝试冲突及缺少调用 ID 的预留，日志字节不变，原预留仍可回查。
+另用非标准步骤名 `1` 验证组合调用 ID 冲突时零发送、预算不变。
+`cargo test --locked --offline -j 2 --lib --test model_call_controller_audit --test task_run_state --test provider_run_identity --test local_run_identity -- --quiet --test-threads=1`
+通过 372 + 132 + 34 + 21 + 10 项。格式、严格 Clippy 和 diff 检查通过。
+
 2026-12-26，在 `c449d8e` 上扩展固定原版回查。未领取时沿用顶层 `failed_parent`。
 领取后，先核对首次审批申请时间、原版诊断与父事件前缀，再用完整历史重建唯一子尝试。
 只对匹配的验证键输出 `repair_reservation.failed_parent`，不增加授权或改变原版结论。

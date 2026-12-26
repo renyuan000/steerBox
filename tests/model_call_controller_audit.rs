@@ -4020,26 +4020,96 @@ fn repeat_controller(directory: &TestDirectory) -> ReadOnlyLoopController {
     .expect("controller starts")
 }
 
-#[test]
-fn repair_claim_blocks_reserved_loop_and_aliased_model_step_before_send() {
-    let directory = TestDirectory::new();
-    let root = format!("p13-{}", "a".repeat(64));
+fn seed_repair_claim(directory: &TestDirectory, root: &str, repair_claim: Value) {
     let mut claim = steerbox::domain::EventEnvelope::new(
         "task_run",
         format!("{root}:repair-claim:1"),
         "attempt_started",
-        &root,
-        &root,
-        json!({"repair_claim":{"model_call_id":format!("call-{root}-repair-step-1")}}),
+        root,
+        root,
+        json!({"repair_claim":repair_claim}),
     )
     .unwrap();
     claim.project_id = Some("project-model-audit".into());
-    claim.task_run_id = Some(root.clone());
+    claim.task_run_id = Some(root.into());
     claim.attempt_id = Some(format!("{root}:attempt:2"));
     EventLog::open(directory.events())
         .unwrap()
         .append(claim)
         .unwrap();
+}
+
+#[test]
+fn repair_claim_without_call_id_blocks_observation_before_start_history() {
+    let directory = TestDirectory::new();
+    let root = format!("p13-{}", "a".repeat(64));
+    seed_repair_claim(&directory, &root, json!({}));
+    let before = fs::read(directory.events()).unwrap();
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    let result = ReadOnlyLoopController::run_recorded_observation(
+        EventLog::open(directory.events()).unwrap(),
+        GoalContract::new(
+            "goal-model-audit",
+            "project-model-audit",
+            "inspect the repository",
+            vec![".".into()],
+            Vec::new(),
+            vec!["observation_recorded".into()],
+        ),
+        format!("{root}-repair"),
+        "other-task".into(),
+        "step-1".into(),
+        "fixture observation".into(),
+        RecordingProgressSink(progress.clone()),
+    );
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::RunIdentityConflict)
+    ));
+    assert!(progress.lock().unwrap().is_empty());
+    assert_eq!(fs::read(directory.events()).unwrap(), before);
+}
+
+#[test]
+fn repair_claim_blocks_other_task_using_root_as_loop_before_start_history() {
+    let directory = TestDirectory::new();
+    let root = format!("p13-{}", "a".repeat(64));
+    seed_repair_claim(
+        &directory,
+        &root,
+        json!({"model_call_id":format!("call-{root}-repair-step-1")}),
+    );
+    let before = fs::read(directory.events()).unwrap();
+    let result = ReadOnlyLoopController::start(
+        EventLog::open(directory.events()).unwrap(),
+        GoalContract::new(
+            "goal-model-audit",
+            "project-model-audit",
+            "inspect the repository",
+            vec![".".into()],
+            Vec::new(),
+            vec!["model_result_recorded".into()],
+        ),
+        &root,
+        "other-task",
+        LoopBudget::new(2, 0, 1, 1, 0, 1, 1, 1),
+    );
+    assert!(matches!(
+        result,
+        Err(LoopControllerError::RunIdentityConflict)
+    ));
+    assert_eq!(fs::read(directory.events()).unwrap(), before);
+}
+
+#[test]
+fn repair_claim_blocks_reserved_loop_and_aliased_model_step_before_send() {
+    let directory = TestDirectory::new();
+    let root = format!("p13-{}", "a".repeat(64));
+    seed_repair_claim(
+        &directory,
+        &root,
+        json!({"model_call_id":format!("call-{root}-repair-step-1")}),
+    );
 
     let (pack, route) = resolved_fixture();
     let transport = FakeTransport::valid();
@@ -4080,12 +4150,13 @@ fn repair_claim_blocks_reserved_loop_and_aliased_model_step_before_send() {
     assert_unchanged(&before);
 
     // Only the combined loop and step IDs collide with the reserved call here.
-    let mut controller = start(&root).unwrap().with_model_call_store(store);
+    let alias = format!("{root}-repair-step");
+    let mut controller = start(&alias).unwrap().with_model_call_store(store);
     let before = fs::read(directory.events()).unwrap();
     let budget = controller.budget().clone();
-    let step = "repair-step-1";
+    let step = "1";
     let mut request = token_budget_request(&pack, step);
-    request.loop_run_id = root;
+    request.loop_run_id = alias;
     assert!(matches!(
         controller.run_resolved_model_step(&adapter, request, &pack, &route, step),
         Err(LoopControllerError::RunIdentityConflict)
