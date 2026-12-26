@@ -26,9 +26,10 @@ use std::{collections::BTreeMap, path::Path};
 pub use testing::{
     baseline_inspect, baseline_test_stage, begin_reproduction, disclosure_approval, inspect,
     inspect_pair, inspect_repair_proposal, plan_repair, preflight_recheck, preflight_repair,
-    publication_approval, publish_repair, record_failure, reproduce_inspect, reproduce_test_stage,
-    request_repair_proposal, reserve_repair, start_repair_dispatch, test_stage, RepairFeeOnce,
-    RepairProposalRequest, RepairReview, TestAction,
+    publication_approval, publish_repair, recheck_build_approval, record_failure,
+    reproduce_inspect, reproduce_test_stage, request_repair_proposal, reserve_repair,
+    start_repair_dispatch, test_stage, RepairFeeOnce, RepairProposalRequest, RepairReview,
+    TestAction,
 };
 
 const ORIGINAL_BYTES: &[u8] = include_bytes!("../../docs/fixtures/empty-sum-v1/src/totals.rs");
@@ -333,6 +334,10 @@ fn build_request(
     // Shared IDs make reusing a key with the other capability a conflict.
     let session = format!("verify-{verification_key}");
     let (capability, summary) = match intent.mode {
+        Mode::Published if intent.metadata["schema"] == "empty-sum-v1:repair-build:1" => (
+            "empty-sum-recheck-build-v1",
+            "Compile the published empty-sum repair in isolation",
+        ),
         Mode::Published => (
             "empty-sum-build-v1",
             "Compile the fixed empty-sum verification inputs in isolation",

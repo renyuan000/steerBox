@@ -759,6 +759,8 @@ Linux 可信操作员通过[单次费用确认](P13_FAILURE_FEEDBACK_CONTRACT.md
 策略、检查点、工具审计和独立回读。专用许可只消费一次。循环结束不关闭修复尝试，不授权编译测试。
 [修后预检](P13_FAILURE_FEEDBACK_CONTRACT.md#published-repair-build-review-v1)在同一任务内核对原版回执、
 模型记录、已消费的发布许可和实际候选。意图摘要不得替代独立构建审批。
+[修后构建决定](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-build-decision-v1)使用新验证键，
+同一意图不能换键重复申请。批准不延长有效期，不消费构建或测试预算。
 
 该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
 资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，

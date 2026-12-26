@@ -468,6 +468,23 @@ event ID and sequence, completion sequence, before/after digests, fixed
 inputs, artifact policy and current recipe. Its digest is a review
 reference. No ordinary publication key can authorize this build.
 
+### Repair build decision v1
+
+After the eight recheck arguments supply a fresh verification key and the
+reviewed repair-build digest. Repeat the full recheck under the journal
+locks on request and decision. Require a key distinct from both the
+reproduction and pre-fix verification keys. Use the fixed isolated build
+tool and `verify-<key>:build:approval`, with session and task scope
+`verify-<key>`, capability `empty-sum-recheck-build-v1:<digest>`, and
+the fixed 15-minute lifetime. The request must postdate or coincide with
+the completed publication. Reserve capacity for the consumption as well.
+
+Never accept another key for an existing decision on the same intent.
+Only approve-once or reject is supported. Check human vetoes before
+approval. Repeating an identical live decision cannot extend the grant.
+This stage does not consume the grant, launch a build, authorize tests,
+charge another step or close the task.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

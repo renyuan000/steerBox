@@ -7,12 +7,24 @@ use std::collections::HashMap;
 use std::path::Path;
 
 pub(super) fn clear(config: &RuntimeConfig, root: &str, approval_id: &str) -> bool {
-    clear_for(config, root, approval_id, None)
+    clear_for(config, root, approval_id, None, None)
 }
 
 pub(crate) fn publication_clear(config: &RuntimeConfig, root: &str, approval_id: &str) -> bool {
     let disclosure_id = format!("disclose-{root}:model:approval");
-    clear_for(config, root, &disclosure_id, Some(approval_id))
+    clear_for(config, root, &disclosure_id, Some(approval_id), None)
+}
+
+pub(super) fn recheck_clear(config: &RuntimeConfig, root: &str, key: &str) -> bool {
+    let disclosure_id = format!("disclose-{root}:model:approval");
+    let publication_id = format!("publish-{root}:source:approval");
+    clear_for(
+        config,
+        root,
+        &disclosure_id,
+        Some(&publication_id),
+        Some(key),
+    )
 }
 
 fn clear_for(
@@ -20,22 +32,29 @@ fn clear_for(
     root: &str,
     disclosure_id: &str,
     publication_id: Option<&str>,
+    verification_key: Option<&str>,
 ) -> bool {
     let Some(commands) = snapshot(&config.commands_path()) else {
         return false;
     };
     let repair_loop = format!("{root}-repair");
-    let disclosure = format!("disclose-{root}");
-    let publication = publication_id.map(|_| format!("publish-{root}"));
+    let verification = verification_key.map(|key| format!("verify-{key}"));
+    let build_id = verification
+        .as_ref()
+        .map(|id| format!("{id}:build:approval"));
+    let sessions = [
+        Some(format!("disclose-{root}")),
+        publication_id.map(|_| format!("publish-{root}")),
+        verification,
+    ];
     !commands.values().any(|entry| {
         let command = &entry.command;
         if command.project_id != config.project_ref
             || (command.task_run_id != root
                 && command.loop_run_id != repair_loop
-                && command.task_run_id != disclosure
-                && command.loop_run_id != disclosure
-                && publication.as_ref() != Some(&command.task_run_id)
-                && publication.as_ref() != Some(&command.loop_run_id))
+                && !sessions.iter().flatten().any(|session| {
+                    session == &command.task_run_id || session == &command.loop_run_id
+                }))
         {
             return false;
         }
@@ -45,7 +64,9 @@ fn clear_for(
                 match command.command_kind {
                     CommandKind::Pause | CommandKind::Cancel | CommandKind::Takeover => true,
                     CommandKind::RejectAction => command.rejection_target().is_none_or(|target| {
-                        target == disclosure_id || Some(target) == publication_id
+                        target == disclosure_id
+                            || Some(target) == publication_id
+                            || Some(target) == build_id.as_deref()
                     }),
                     _ => false,
                 }
@@ -105,6 +126,8 @@ mod tests {
     const ROOT: &str = "p13-fixture";
     const APPROVAL: &str = "disclose-p13-fixture:model:approval";
     const PUBLICATION: &str = "publish-p13-fixture:source:approval";
+    const KEY: &str = "candidate";
+    const BUILD: &str = "verify-candidate:build:approval";
 
     fn fixture() -> (tempfile::TempDir, RuntimeConfig, UserCommandInbox) {
         let temp = tempfile::tempdir().unwrap();
@@ -147,6 +170,7 @@ mod tests {
                 inbox.submit(stop).unwrap();
                 assert!(!clear(&config, ROOT, APPROVAL));
                 assert!(!publication_clear(&config, ROOT, PUBLICATION));
+                assert!(!recheck_clear(&config, ROOT, KEY));
                 inbox
                     .update_status("stop", CommandStatus::Classified)
                     .unwrap();
@@ -191,16 +215,31 @@ mod tests {
                 inbox.submit(unrelated).unwrap();
                 assert!(clear(&config, ROOT, APPROVAL));
                 assert!(publication_clear(&config, ROOT, PUBLICATION));
+                assert!(recheck_clear(&config, ROOT, KEY));
                 inbox.submit(stop).unwrap();
                 assert!(!clear(&config, ROOT, APPROVAL));
                 assert!(!publication_clear(&config, ROOT, PUBLICATION));
+                assert!(!recheck_clear(&config, ROOT, KEY));
             }
         }
     }
 
     #[test]
     fn publication_control_checks_publish_task_or_session_only_at_publication() {
-        let publish = format!("publish-{ROOT}");
+        check_session_controls(&format!("publish-{ROOT}"), PUBLICATION, |config| {
+            assert!(!publication_clear(config, ROOT, PUBLICATION));
+        });
+    }
+
+    #[test]
+    fn recheck_control_honors_only_the_selected_verification_task_or_session() {
+        check_session_controls(&format!("verify-{KEY}"), BUILD, |config| {
+            assert!(publication_clear(config, ROOT, PUBLICATION));
+            assert!(recheck_clear(config, ROOT, "candidate-other"));
+        });
+    }
+
+    fn check_session_controls(session: &str, target: &str, check: impl Fn(&RuntimeConfig)) {
         for kind in [
             CommandKind::Pause,
             CommandKind::Cancel,
@@ -213,26 +252,60 @@ mod tests {
                 let mut stop = command("stop", kind);
                 if by_loop {
                     stop.task_run_id = "other".into();
-                    stop.loop_run_id = publish.clone();
+                    stop.loop_run_id = session.into();
                 } else {
-                    stop.task_run_id = publish.clone();
+                    stop.task_run_id = session.into();
                 }
                 if kind == CommandKind::RejectAction {
-                    stop.payload = json!({"approval_request_id": PUBLICATION});
+                    stop.payload = json!({"approval_request_id": target});
                 }
                 inbox.submit(stop).unwrap();
                 if kind == CommandKind::Steer {
                     assert!(publication_clear(&config, ROOT, PUBLICATION));
+                    assert!(recheck_clear(&config, ROOT, KEY));
                     inbox
                         .update_status("stop", CommandStatus::WaitingHuman)
                         .unwrap();
                 }
                 let before = fs::read(config.commands_path()).unwrap();
                 assert!(clear(&config, ROOT, APPROVAL));
-                assert!(!publication_clear(&config, ROOT, PUBLICATION));
+                check(&config);
+                assert!(!recheck_clear(&config, ROOT, KEY));
                 assert_eq!(fs::read(config.commands_path()).unwrap(), before);
             }
         }
+    }
+
+    #[test]
+    fn recheck_control_matches_the_exact_build_rejection_on_the_root() {
+        let (_temp, config, inbox) = fixture();
+        assert!(recheck_clear(&config, ROOT, KEY));
+        assert!(!config.commands_path().try_exists().unwrap());
+        for (id, target) in [
+            ("test", "verify-candidate:test:approval"),
+            ("similar", "verify-candidate:build:approval-other"),
+            ("foreign", BUILD),
+        ] {
+            let mut other = command(id, CommandKind::RejectAction);
+            other.loop_run_id = format!("verify-{KEY}");
+            other.payload = json!({"approval_request_id": target});
+            if id == "foreign" {
+                other.project_id = "other".into();
+            }
+            inbox.submit(other).unwrap();
+        }
+        assert!(recheck_clear(&config, ROOT, KEY));
+        let mut reject = command("reject", CommandKind::RejectAction);
+        reject.payload = json!({"approval_request_id": BUILD});
+        inbox.submit(reject).unwrap();
+        assert!(clear(&config, ROOT, APPROVAL));
+        assert!(publication_clear(&config, ROOT, PUBLICATION));
+        assert!(recheck_clear(&config, ROOT, "candidate-other"));
+        assert!(!recheck_clear(&config, ROOT, KEY));
+        inbox
+            .update_status("reject", CommandStatus::Rejected)
+            .unwrap();
+        assert!(recheck_clear(&config, ROOT, KEY));
     }
 
     #[test]
@@ -307,12 +380,14 @@ mod tests {
         file.try_lock().unwrap();
         assert!(!clear(&config, ROOT, APPROVAL));
         assert!(!publication_clear(&config, ROOT, PUBLICATION));
+        assert!(!recheck_clear(&config, ROOT, KEY));
         drop(file);
         assert!(clear(&config, ROOT, APPROVAL));
         let original = fs::read(&path).unwrap();
         fs::write(&path, original.strip_suffix(b"\n").unwrap()).unwrap();
         assert!(!clear(&config, ROOT, APPROVAL));
         assert!(!publication_clear(&config, ROOT, PUBLICATION));
+        assert!(!recheck_clear(&config, ROOT, KEY));
         fs::write(&path, b"{broken}\n").unwrap();
         assert!(!clear(&config, ROOT, APPROVAL));
         let mut changed = original;

@@ -238,6 +238,9 @@ pub(crate) fn verified_repair_publication<'a>(
             || p["task_run_id"] == *root
             || p["parent_task_run_id"] == *root
             || p["parent_loop_run_id"] == run
+            || p["repair"]["parent_task_run_id"] == *root
+            || p["repair"]["parent_loop_run_id"] == run
+            || p["repair"]["usage"]["model_call_id"] == *call
             || event.goal_id.as_ref() == Some(&goal)
             || p["goal_id"] == goal
             || task.attempts.iter().any(|a| {

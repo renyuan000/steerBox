@@ -7,6 +7,36 @@ use crate::workspace_read::read_verified_published_files;
 
 /// Review only. The digest cannot be passed to an ordinary publication build.
 pub fn preflight_recheck(input: RepairReview<'_>, expected_publication: &str) -> Option<Value> {
+    with_candidate(&input, expected_publication, |_, _, intent| {
+        Some(summary(&intent))
+    })
+}
+
+pub fn recheck_build_approval(
+    input: RepairReview<'_>,
+    expected_publication: &str,
+    verification_key: &str,
+    expected_build: &str,
+    decision: Option<ApprovalDecision>,
+) -> Option<Value> {
+    with_candidate(&input, expected_publication, |config, ledger, intent| {
+        record(
+            config,
+            ledger,
+            &intent,
+            &input,
+            verification_key,
+            expected_build,
+            decision,
+        )
+    })
+}
+
+fn with_candidate<T>(
+    input: &RepairReview<'_>,
+    expected_publication: &str,
+    finish: impl FnOnce(&RuntimeConfig, &PinnedApprovalLedger<'_>, BuildIntent) -> Option<T>,
+) -> Option<T> {
     if input.task == input.key || !source_patch::valid_key(input.key) {
         return None;
     }
@@ -33,14 +63,15 @@ pub fn preflight_recheck(input: RepairReview<'_>, expected_publication: &str) ->
         let receipt = inspect_run(&original, ledger, input.key, source)?;
         let report =
             review::original_report(&config, &original, ledger, input.key, receipt, source)?;
-        candidate(
+        let intent = candidate(
             &config,
             &original,
             ledger,
             &report,
-            &input,
+            input,
             expected_publication,
-        )
+        )?;
+        finish(&config, ledger, intent)
     })
 }
 
@@ -51,7 +82,7 @@ pub(super) fn candidate(
     report: &Value,
     input: &RepairReview<'_>,
     expected_publication: &str,
-) -> Option<Value> {
+) -> Option<BuildIntent> {
     let root = root_id(original)?;
     let state = StateStore::rebuild(ledger.events).ok()?;
     let run = state.task_run(&root)?;
@@ -60,6 +91,7 @@ pub(super) fn candidate(
     let proposal = run.repair_settlement()?.output_artifact_ref.as_deref()?;
     let workspace_ref = run.workspace_ref.as_deref()?;
     if publication.publication_sha256 != expected_publication
+        || run.task_id != input.task
         || original.sha256 != input.expected_build
         || original.metadata["workspace_root_hash"] != workspace_ref
         || claim.verification_key != input.key
@@ -93,10 +125,10 @@ pub(super) fn candidate(
     if source_patch::identity(config, input.workspace).ok()? != workspace_ref {
         return None;
     }
-    let policy = if matches!(after.as_str(), FIXED | COMMENT) {
-        "calibrated"
+    let (artifact_policy, policy) = if matches!(after.as_str(), FIXED | COMMENT) {
+        (ArtifactPolicy::Calibrated, "calibrated")
     } else {
-        "local_build_receipt"
+        (ArtifactPolicy::LocalBuildReceipt, "local_build_receipt")
     };
     let intent = json!({
         "schema":"empty-sum-v1:repair-build:1",
@@ -111,10 +143,81 @@ pub(super) fn candidate(
         "completion_sequence":completion, "path":TARGET, "before_sha256":ORIGINAL, "after_sha256":after,
         "fixed_inputs":fixed, "artifact_policy":policy, "recipe":empty_sum::recipe(),
     });
-    Some(json!({
+    Some(BuildIntent {
+        sha256: digest(&serde_json::to_vec(&intent).ok()?),
+        metadata: intent,
+        project_id: original.project_id.clone(),
+        artifact_policy,
+        mode: Mode::Published,
+    })
+}
+
+pub(super) fn summary(intent: &BuildIntent) -> Value {
+    json!({
         "status":"review_only", "build_authorized":false, "tests_authorized":false,
         "build_run":false, "tests_run":false, "isolation":"not_checked",
-        "build_intent_sha256":digest(&serde_json::to_vec(&intent).ok()?),
-        "build_intent":intent,
+        "build_intent_sha256":intent.sha256,
+        "build_intent":intent.metadata,
+    })
+}
+
+pub(super) fn record(
+    config: &RuntimeConfig,
+    ledger: &PinnedApprovalLedger<'_>,
+    intent: &BuildIntent,
+    input: &RepairReview<'_>,
+    key: &str,
+    expected: &str,
+    decision: Option<ApprovalDecision>,
+) -> Option<Value> {
+    let request = build_request(intent, key, expected)?;
+    let root = intent.metadata["task_run_id"].as_str()?;
+    let sequence = intent.metadata["completion_sequence"].as_u64()?;
+    let end = ledger
+        .events
+        .get(usize::try_from(sequence.checked_sub(1)?).ok()?)?;
+    let completed = end.recorded_at.parse::<DateTime<Utc>>().ok()?;
+    if intent.metadata["schema"] != "empty-sum-v1:repair-build:1"
+        || input.task == key
+        || input.key == key
+        || key.starts_with('-')
+        || end.event_type != "loop_completed"
+        || end.task_run_id.as_deref()? != root
+        || completed > request.created_at
+    {
+        return None;
+    }
+    for row in ledger.records.values() {
+        let prior = &row.request;
+        if prior.request_id == request.request_id {
+            if prior.created_at < completed {
+                return None;
+            }
+        } else if prior.session_id == request.session_id
+            || prior.task_run_id == request.task_run_id
+            || prior.capability == request.capability
+        {
+            return None;
+        }
+    }
+    if matches!(decision, Some(ApprovalDecision::Approve(_)))
+        && !control::recheck_clear(config, root, key)
+    {
+        return None;
+    }
+    let row = empty_sum::record_fixed_build(
+        ledger.parent,
+        ledger.metadata,
+        ledger.raw_lines,
+        ledger.records,
+        request,
+        decision,
+    )
+    .ok()?;
+    Some(json!({
+        "status":row.status, "scope":row.scope, "approval_request_id":row.request.request_id,
+        "expires_at":row.request.expires_at, "build_intent_sha256":intent.sha256,
+        "task_run_id":root, "attempt_id":intent.metadata["attempt_id"],
+        "build_run":false, "tests_run":false, "tests_authorized":false,
     }))
 }

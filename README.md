@@ -430,7 +430,22 @@ steerbox dev preflight-empty-sum-recheck "${args[@]}" "$review_sha256" "$proposa
 
 核对返回的 `build_intent`，特别是原任务、第二次尝试、修前失败事件、发布授权和
 候选文件摘要。此时的 `build_intent_sha256` 只用于复核，尚未授权编译或测试。
-若证据不一致，请查明变更来源。下节的普通发布键不适用于这次修复。
+若证据不一致，请查明变更来源。[普通构建流程](#固定样例构建审批)使用的发布键不适用于这次修复。
+
+### 审批修后构建
+
+使用新的验证键，不能复用复现键或原版验证键。将上一步人工核对过的完整
+`build_intent_sha256` 赋给 `recheck_sha256`。发布许可不能代替构建许可。
+
+```bash
+recheck_args=("${args[@]}" "$review_sha256" "$proposal_dir" "$publication_sha256" check-after-001 "$recheck_sha256")
+steerbox dev request-empty-sum-recheck-build "${recheck_args[@]}"
+# 确认同意隔离编译一次后才执行。拒绝时将 approve-once 换成 reject。
+steerbox dev decide-empty-sum-recheck-build "${recheck_args[@]}" approve-once
+```
+
+申请和决定时都重新核对已发布的候选。单次批准从申请时起 15 分钟内有效，
+重复相同决定不续期。两个命令均不消费许可、不运行编译器、不授权测试。
 
 ### 固定样例构建审批
 

@@ -723,28 +723,37 @@ pub(in super::super::super) fn check_invocation(
                 assert_eq!(run.status, crate::domain::TaskRunStatus::Running);
                 assert_eq!(run.repair_publication().unwrap().sequence, 11);
                 assert!(publish(&publication).is_none());
-                let recheck = |expected: &str| {
-                    let config_path = config.config_path();
-                    let input = RepairReview {
-                        config: &config_path,
-                        task: &run.task_id,
-                        workspace: workspace.path(),
-                        key: &hold.claim.verification_key,
-                        expected_build: &build.sha256,
-                        expected_review: hash,
-                        directory: directory.path(),
+                let review_build =
+                    |expected: &str, action: Option<(&str, &str, Option<ApprovalDecision>)>| {
+                        let config_path = config.config_path();
+                        let input = RepairReview {
+                            config: &config_path,
+                            task: &run.task_id,
+                            workspace: workspace.path(),
+                            key: &hold.claim.verification_key,
+                            expected_build: &build.sha256,
+                            expected_review: hash,
+                            directory: directory.path(),
+                        };
+                        source_patch::with_existing_inputs(
+                            &config,
+                            workspace.path(),
+                            &workspace_ref,
+                            |ledger| {
+                                let intent = super::super::recheck::candidate(
+                                    &config, build, ledger, &report, &input, expected,
+                                )?;
+                                if let Some((key, digest, decision)) = action {
+                                    super::super::recheck::record(
+                                        &config, ledger, &intent, &input, key, digest, decision,
+                                    )
+                                } else {
+                                    Some(super::super::recheck::summary(&intent))
+                                }
+                            },
+                        )
                     };
-                    source_patch::with_existing_inputs(
-                        &config,
-                        workspace.path(),
-                        &workspace_ref,
-                        |ledger| {
-                            super::super::recheck::candidate(
-                                &config, build, ledger, &report, &input, expected,
-                            )
-                        },
-                    )
-                };
+                let recheck = |expected: &str| review_build(expected, None);
                 let preflight = recheck(&publication).expect("same-attempt repair build review");
                 source_patch::with_existing_inputs(
                     &config,
@@ -795,6 +804,63 @@ pub(in super::super::super) fn check_invocation(
                 assert_eq!(recheck(&publication).unwrap(), preflight);
                 assert_eq!(fs::read(workspace.path().join(TARGET)).unwrap(), actual);
                 assert_eq!(approvals(), consumed);
+                let build_hash = preflight["build_intent_sha256"].as_str().unwrap();
+                let request = |key: &str, expected: &str, decision| {
+                    review_build(&publication, Some((key, expected, decision)))
+                };
+                let key = "after-repair";
+                assert!(request(&run.task_id, build_hash, None).is_none());
+                assert!(request(&hold.claim.verification_key, build_hash, None).is_none());
+                assert!(request(key, &publication, None).is_none());
+                assert!(request(key, build_hash, once()).is_none());
+                assert_eq!(approvals(), consumed);
+                let pending = request(key, build_hash, None).unwrap();
+                assert_eq!(pending["status"], "pending");
+                assert_eq!(
+                    pending["approval_request_id"],
+                    "verify-after-repair:build:approval"
+                );
+                let requested = approvals();
+                assert_eq!(requested.lines().count(), consumed.lines().count() + 1);
+                assert_eq!(request(key, build_hash, None).unwrap(), pending);
+                assert!(request("other-check", build_hash, None).is_none());
+                assert!(request(
+                    key,
+                    build_hash,
+                    Some(ApprovalDecision::Approve(ApprovalScope::Session))
+                )
+                .is_none());
+                assert_eq!(approvals(), requested);
+                fs::write(workspace.path().join("checks.rs"), b"changed").unwrap();
+                assert!(request(key, build_hash, once()).is_none());
+                fs::write(workspace.path().join("checks.rs"), checks).unwrap();
+                assert_eq!(approvals(), requested);
+                let approved = request(key, build_hash, once()).unwrap();
+                assert_eq!(approved["status"], "approved");
+                assert_eq!(approved["scope"], "once");
+                assert_eq!(approved["expires_at"], pending["expires_at"]);
+                assert_eq!(approved["build_run"], false);
+                assert_eq!(approved["tests_authorized"], false);
+                let decided = approvals();
+                assert_eq!(decided.lines().count(), requested.lines().count() + 1);
+                assert_eq!(request(key, build_hash, once()).unwrap(), approved);
+                assert!(request(key, build_hash, Some(ApprovalDecision::Reject)).is_none());
+                assert!(request("other-check", build_hash, None).is_none());
+                assert_eq!(approvals(), decided);
+                assert_eq!(recheck(&publication).unwrap(), preflight);
+                // Fork the synthetic pending ledger to exercise the veto and
+                // rejection path independently from the approved decision.
+                fs::write(config.approvals_path(), &requested).unwrap();
+                pause(&config, "verify-after-repair");
+                assert!(request(key, build_hash, once()).is_none());
+                assert_eq!(approvals(), requested);
+                let reject = || Some(ApprovalDecision::Reject);
+                let rejected = request(key, build_hash, reject()).unwrap();
+                assert_eq!(rejected["status"], "rejected");
+                let denied = approvals();
+                assert_eq!(request(key, build_hash, reject()).unwrap(), rejected);
+                assert!(request("other-check", build_hash, None).is_none());
+                assert_eq!(approvals(), denied);
                 assert_eq!(fs::read(config.model_calls_path()).unwrap(), good_journal);
                 assert_eq!(
                     EventLog::read_existing(config.events_path()).unwrap(),
@@ -850,6 +916,46 @@ fn check_publication_history(
     extended[19].event_type = "source_patch_started".into();
     extended[19].payload = json!({"workspace_root_hash":run.workspace_ref, "path":TARGET});
     assert!(!valid(&extended));
+
+    // Another repair can stop after its initial event, before the separate
+    // repair claim. Its inherited model call is already a competing owner.
+    let root = &run.task_run_id;
+    let child = |parent: &str, parent_loop: &str| {
+        let mut event = EventEnvelope::new(
+            "task_run", "another-start", "task_run_started", "other-run", "other",
+            json!({
+                "budget": crate::domain::LoopBudget::new(1,2,1,1,0,1,1,1),
+                "reported_token_limit": 10,
+                "repair": {
+                    "parent_task_run_id":parent,"parent_loop_run_id":parent_loop,
+                    "usage":{"model_call_id":format!("call-{parent_loop}-step-1"),"input_tokens":3,"output_tokens":2}
+                }
+            })
+        ).unwrap();
+        event.project_id = Some(project.into());
+        event.task_id = Some("other-task".into());
+        event.task_run_id = Some("other-run".into());
+        event.loop_run_id = Some("other-loop".into());
+        event.goal_id = Some("other-goal".into());
+        event.sequence_no = Some(20);
+        event
+    };
+    extended[19] = child("prior", "parent");
+    StateStore::rebuild(&extended).unwrap();
+    assert!(valid(&extended));
+    extended[19] = child(root, &format!("{root}-repair"));
+    StateStore::rebuild(&extended).unwrap();
+    assert!(!valid(&extended), "inherited publication identity");
+    let conflict = |event: &EventEnvelope| {
+        reservation::conflicts(
+            event,
+            run.current_attempt_id.as_deref().unwrap(),
+            &format!("{root}-repair"),
+            &run.repair_claim().unwrap().model_call_id,
+        )
+    };
+    assert!(conflict(&extended[19]));
+    assert!(!conflict(&child("prior", "parent")));
 }
 
 fn check_cache_debit(

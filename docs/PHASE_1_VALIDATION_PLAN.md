@@ -1,5 +1,19 @@
 # Phase 1 Validation Plan
 
+## P13 修后构建申请和决定
+
+2026-12-26，合成中转发布后核对新键、独立构建摘要和 Once 决定。覆盖重复决定不续期、
+拒绝改键重领、固定输入漂移、暂停阻止批准但可拒绝。另复现其他任务仅追加启动记录，
+经嵌套 repair 字段继承已保留调用时仍通过预检的问题。修复后竞争记录拒绝，无关启动保留。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test empty_sum_reproduce_cli --test approval_contract --test approval_store_paths --test recovery_input --test task_run_state -- --quiet --test-threads=1
+```
+
+424 + 30 + 6 + 29 + 58 + 35 共 582 项通过，6 项默认忽略。格式、严格 Clippy 和 diff 检查通过。
+申请与决定的正向路径使用库内持锁测试，CLI 已验证帮助、参数与缺少证据时拒绝。
+没有消费修后构建审批、编译模型候选或运行修后测试。
+
 ## P13 修后构建预检
 
 2026-12-26，合成中转完成单次发布后，在同一临时工作区打开既有账本。

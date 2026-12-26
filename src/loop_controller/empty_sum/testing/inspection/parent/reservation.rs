@@ -219,6 +219,11 @@ pub(super) fn conflicts(e: &EventEnvelope, child: &str, repair_loop: &str, call:
                 .is_some_and(|(id, step)| format!("call-{id}-{step}") == call))
         || e.payload["model_call_id"].as_str() == Some(call)
         || e.payload["repair_claim"]["model_call_id"].as_str() == Some(call)
+        || e.payload["repair"]["usage"]["model_call_id"].as_str() == Some(call)
+        || e.payload["repair"]["parent_loop_run_id"].as_str() == Some(repair_loop)
+        || repair_loop
+            .strip_suffix("-repair")
+            .is_some_and(|root| e.payload["repair"]["parent_task_run_id"].as_str() == Some(root))
 }
 
 // The diagnostic comes from the original test receipt, never from the claim.

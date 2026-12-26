@@ -829,7 +829,12 @@ fn record_fixed(
         }
         _ => return Err(ApprovalError::Terminal),
     };
-    if matches!(tool, FIXED_DISCLOSURE_TOOL | FIXED_PUBLICATION_TOOL)
+    if (matches!(tool, FIXED_DISCLOSURE_TOOL | FIXED_PUBLICATION_TOOL)
+        || (tool == FIXED_BUILD_TOOL
+            && record
+                .request
+                .capability
+                .starts_with("empty-sum-recheck-build-v1:")))
         && !disclosure_fits(verified.len(), raw_lines, &record)?
     {
         return Err(ApprovalError::Conflict);

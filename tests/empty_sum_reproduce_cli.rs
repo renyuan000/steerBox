@@ -625,6 +625,8 @@ mod reproduction_history {
     const DECIDE_PUBLICATION: &str = "decide-empty-sum-publication";
     const PUBLISH_REPAIR: &str = "publish-empty-sum-repair";
     const PREFLIGHT_RECHECK: &str = "preflight-empty-sum-recheck";
+    const REQUEST_RECHECK_BUILD: &str = "request-empty-sum-recheck-build";
+    const DECIDE_RECHECK_BUILD: &str = "decide-empty-sum-recheck-build";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -875,6 +877,14 @@ mod reproduction_history {
                 PREFLIGHT_RECHECK,
                 "<publication-sha256> (read-only, no approval consumption or build authorization)",
             ),
+            (
+                REQUEST_RECHECK_BUILD,
+                "<publication-sha256> <new-verification-key> <recheck-build-sha256>",
+            ),
+            (
+                DECIDE_RECHECK_BUILD,
+                "<publication-sha256> <new-verification-key> <recheck-build-sha256> <approve-once|reject>",
+            ),
         ] {
             let expected = format!("steerbox dev {stage} {selectors} {suffix}");
             assert!(help.lines().any(|line| line.trim() == expected));
@@ -945,6 +955,65 @@ mod reproduction_history {
     }
 
     #[test]
+    fn recheck_build_approval_requires_fresh_key_exact_digests_and_once_or_reject() {
+        let f = Fixture::new();
+        let config = f.config.config_path();
+        let private = tempfile::tempdir().unwrap();
+        let values = [
+            config.to_str().unwrap(),
+            TASK,
+            f.work.path().to_str().unwrap(),
+            VERIFY,
+            ORIGINAL,
+            ORIGINAL,
+            private.path().to_str().unwrap(),
+            ORIGINAL,
+            "post-fix_1",
+            ORIGINAL,
+            "approve-once",
+            "private-extra",
+        ];
+        let invalid = "invalid fixed recheck build arguments";
+        for (stage, count) in [(REQUEST_RECHECK_BUILD, 10), (DECIDE_RECHECK_BUILD, 11)] {
+            let refuse = |args: &[&str]| repair_plan_refused(&f, stage, args, invalid);
+            refuse(&values[..7]);
+            refuse(&values[..count - 1]);
+            refuse(&values[..=count]);
+            let bad_value = |index: usize, value: &str| {
+                let mut bad = values;
+                bad[index] = value;
+                refuse(&bad[..count]);
+            };
+            for index in [2, 6] {
+                bad_value(index, "private-relative");
+            }
+            for index in [7, 9] {
+                bad_value(index, "sha256:abcd");
+                bad_value(index, &format!("sha256:{}", "A".repeat(64)));
+            }
+            for key in [
+                TASK,
+                VERIFY,
+                "",
+                "--baseline",
+                "a.b",
+                "a/b",
+                " a",
+                "键",
+                &"x".repeat(65),
+            ] {
+                bad_value(8, key);
+            }
+            if stage == DECIDE_RECHECK_BUILD {
+                for action in ["approve-task", "approve-session", "once", "private-action"] {
+                    bad_value(10, action);
+                }
+            }
+        }
+        assert!(snapshot(private.path()).is_empty());
+    }
+
+    #[test]
     fn publication_approval_requires_a_settled_proposal_even_with_build_approval() {
         let mut f = Fixture::new();
         set_limit(&mut f, LIMIT);
@@ -979,6 +1048,17 @@ mod reproduction_history {
             &args,
             "fixed repair recheck evidence unavailable",
         );
+        let recheck = format!("sha256:{:x}", Sha256::digest(b"absent recheck build"));
+        let unconfirmed = "fixed recheck build approval unconfirmed, inspect approval history";
+        let mut request = args.to_vec();
+        let new_key = "v".repeat(64);
+        request.extend([new_key.as_str(), recheck.as_str()]);
+        repair_plan_refused(&f, REQUEST_RECHECK_BUILD, &request, unconfirmed);
+        for action in ["approve-once", "reject"] {
+            let mut decision = request.clone();
+            decision.push(action);
+            repair_plan_refused(&f, DECIDE_RECHECK_BUILD, &decision, unconfirmed);
+        }
         assert_eq!(snapshot(private.path()), before);
         repair_plan_refused(&f, REQUEST_PUBLICATION, &args, unavailable);
         for action in ["approve-once", "reject"] {
