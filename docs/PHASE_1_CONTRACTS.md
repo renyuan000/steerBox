@@ -827,8 +827,8 @@ Linux 可信操作员通过[单次费用确认](P13_FAILURE_FEEDBACK_CONTRACT.md
 批准前须检查人工否决，拒绝不得被同一意图的另一把验证键覆盖。
 [同任务测试启动](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-test-start-v1)先持久记录并扣除一步和一次工具调用，
 再消费测试许可。每个被测进程启动前重查否决和有效期。中断后保留现场，禁止重放执行。
-[只读结果核验](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-verification-inspection-v1)重读两侧回执并关联任务、
-测试输入和审批时序；结果不改变任务状态。
+[只读结果核验](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-verification-inspection-v1)为待验收方案：
+拟重读两侧回执并关联任务、测试输入和审批时序，结果不改变任务状态。
 
 该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
 资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，
