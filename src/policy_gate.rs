@@ -68,6 +68,24 @@ impl PolicyGate {
                 None,
             );
         }
+        if request.goal_id != goal.goal_id {
+            return result(
+                request,
+                PolicyDecision::Block,
+                "request goal does not match goal identity",
+                None,
+                None,
+            );
+        }
+        if request.human_steering_mode != goal.human_steering_mode {
+            return result(
+                request,
+                PolicyDecision::Block,
+                "request steering mode does not match goal steering mode",
+                None,
+                None,
+            );
+        }
         if goal
             .forbidden_tools
             .iter()

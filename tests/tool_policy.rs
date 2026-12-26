@@ -2,8 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use steerbox::domain::{GoalContract, HumanSteeringMode, RiskLevel};
+use steerbox::domain::{GoalContract, HumanSteeringMode, LoopBudget, RiskLevel};
 use steerbox::event_log::EventLog;
+use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
 use steerbox::policy_gate::{PolicyDecision, PolicyGate, PolicyRequest};
 use steerbox::tool_registry::{SideEffectClass, SideEffectDisposition, ToolProfile, ToolRegistry};
 
@@ -120,9 +121,11 @@ fn shell_quoting_recipe_is_readable_guidance_not_an_executable_tool() {
             HumanSteeringMode::HumanInTheLoop,
             HumanSteeringMode::ManualTakeover,
         ] {
+            let mut scoped_goal = goal(vec![tool_id], Vec::new());
+            scoped_goal.human_steering_mode = mode;
             let decision = PolicyGate::new().evaluate(
                 &registry,
-                &goal(vec![tool_id], Vec::new()),
+                &scoped_goal,
                 &request_in_mode(tool_id, mode),
             );
             assert_eq!(decision.decision, PolicyDecision::Block);
@@ -488,9 +491,11 @@ fn autonomous_mode_allows_scoped_medium_workspace_write() {
         })
         .expect("workspace edit registers");
 
+    let mut autonomous_goal = goal(vec!["edit_markdown"], Vec::new());
+    autonomous_goal.human_steering_mode = HumanSteeringMode::AutonomousLoop;
     let decision = PolicyGate::new().evaluate(
         &registry,
-        &goal(vec!["edit_markdown"], Vec::new()),
+        &autonomous_goal,
         &request_in_mode("edit_markdown", HumanSteeringMode::AutonomousLoop),
     );
 
@@ -516,9 +521,11 @@ fn autonomous_mode_still_requires_approval_for_high_risk_write() {
         })
         .expect("high-risk write registers");
 
+    let mut autonomous_goal = goal(vec!["write_file"], Vec::new());
+    autonomous_goal.human_steering_mode = HumanSteeringMode::AutonomousLoop;
     let decision = PolicyGate::new().evaluate(
         &registry,
-        &goal(vec!["write_file"], Vec::new()),
+        &autonomous_goal,
         &request_in_mode("write_file", HumanSteeringMode::AutonomousLoop),
     );
 
@@ -535,4 +542,95 @@ fn policy_gate_blocks_cross_project_requests() {
 
     assert_eq!(decision.decision, PolicyDecision::Block);
     assert!(decision.reason.contains("project"));
+}
+
+#[test]
+fn policy_gate_binds_goal_and_steering_mode_before_tool_rules() {
+    let registry = ToolRegistry::baseline().unwrap();
+    let gate = PolicyGate::new();
+    let mut target = goal(vec!["edit_markdown"], Vec::new());
+    target.human_steering_mode = HumanSteeringMode::HumanInTheLoop;
+    let mut req = request_in_mode("edit_markdown", HumanSteeringMode::AutonomousLoop);
+    let mismatch = gate.evaluate(&registry, &target, &req);
+    assert_eq!(mismatch.decision, PolicyDecision::Block);
+    assert_eq!(
+        mismatch.reason,
+        "request steering mode does not match goal steering mode"
+    );
+    target.human_steering_mode = HumanSteeringMode::AutonomousLoop;
+    assert_eq!(
+        gate.evaluate(&registry, &target, &req).decision,
+        PolicyDecision::Allow
+    );
+
+    req.human_steering_mode = HumanSteeringMode::HumanInTheLoop;
+    assert_eq!(
+        gate.evaluate(&registry, &target, &req).decision,
+        PolicyDecision::Block
+    );
+    req.human_steering_mode = HumanSteeringMode::AutonomousLoop;
+    req.goal_id = "other-goal".into();
+    target.forbidden_tools.push("edit_markdown".into());
+    let wrong_goal = gate.evaluate(&registry, &target, &req);
+    assert_eq!(wrong_goal.decision, PolicyDecision::Block);
+    assert_eq!(
+        wrong_goal.reason,
+        "request goal does not match goal identity"
+    );
+    req.project_id = "other-project".into();
+    assert_eq!(
+        gate.evaluate(&registry, &target, &req).reason,
+        "request project does not match goal project"
+    );
+    req.project_id.clone_from(&target.project_id);
+    req.goal_id.clone_from(&target.goal_id);
+    assert_eq!(
+        gate.evaluate(&registry, &target, &req).reason,
+        "tool is forbidden by the goal"
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut log = EventLog::open(directory.path().join("events.jsonl")).unwrap();
+    req.goal_id = "other-goal".into();
+    let blocked = gate.evaluate(&registry, &target, &req);
+    gate.record_decision(&mut log, &req, &blocked).unwrap();
+    let events = log.read_all().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].goal_id.as_deref(), Some("other-goal"));
+    assert_eq!(events[0].payload["decision"], "block");
+    assert_eq!(
+        events[0].payload["reason"],
+        "request goal does not match goal identity"
+    );
+}
+
+#[test]
+fn policy_audit_failure_stops_before_tool_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&path).unwrap(),
+        goal(vec!["git_status"], Vec::new()),
+        "loop-policy",
+        "task-run-policy",
+        LoopBudget::new(2, 2, 0, 1, 0, 1, 1, 1),
+    )
+    .unwrap();
+    let saved = directory.path().join("saved.jsonl");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    let failure = controller
+        .request_tool_call(
+            &ToolRegistry::baseline().unwrap(),
+            &PolicyGate::new(),
+            "git_status",
+            "step-policy",
+        )
+        .unwrap_err();
+    assert!(matches!(failure, LoopControllerError::PolicyGate(_)));
+    let events = EventLog::read_existing(&saved).unwrap();
+    assert!(!events.iter().any(|e| matches!(
+        e.event_type.as_str(),
+        "policy_decision" | "tool_call_requested"
+    )));
 }
