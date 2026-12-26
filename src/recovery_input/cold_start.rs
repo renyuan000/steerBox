@@ -297,6 +297,8 @@ impl Sources {
                     "task_run_ref": reference(&row.request.task_run_id), "status": row.status,
                     "scope": row.scope, "past_expiry": row.request.expires_at <= now,
                     "time_status": time_status,
+                    "expiry_confidence": "wall_clock_only",
+                    "authorization_time_verified": false,
                     "outcome": "unknown",
                 })
             })
@@ -592,6 +594,8 @@ mod approval_time_tests {
             assert_eq!(rows[0]["status"], "consumed");
             assert_eq!(rows[0]["time_status"], time_status);
             assert_eq!(rows[0]["past_expiry"], expired);
+            assert_eq!(rows[0]["expiry_confidence"], "wall_clock_only");
+            assert_eq!(rows[0]["authorization_time_verified"], false);
         }
     }
 }

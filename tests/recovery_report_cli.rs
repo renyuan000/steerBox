@@ -283,7 +283,8 @@ mod applied_rejection {
                 json!([{
                     "request_ref": reference(REQUEST), "task_run_ref": reference(TASK_ID),
                     "status": status, "scope": scope, "past_expiry": false,
-                    "time_status": "not_detected", "outcome": "unknown"
+                    "time_status": "not_detected", "outcome": "unknown",
+                    "expiry_confidence":"wall_clock_only", "authorization_time_verified":false
                 }])
             );
         };
@@ -313,6 +314,11 @@ mod applied_rejection {
         assert_eq!(report["approvals"][0]["status"], "rejected");
         assert_eq!(report["approvals"][0]["time_status"], "future_record");
         assert_eq!(report["approvals"][0]["past_expiry"], false);
+        assert_eq!(
+            report["approvals"][0]["expiry_confidence"],
+            "wall_clock_only"
+        );
+        assert_eq!(report["approvals"][0]["authorization_time_verified"], false);
         assert_eq!(report["approvals"][0]["outcome"], "unknown");
 
         let mut invalid = serde_json::to_value(&row).unwrap();

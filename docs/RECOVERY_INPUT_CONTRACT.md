@@ -188,7 +188,10 @@ Approval diagnostics include a `time_status`: `future_record` means the
 recorded creation or decision time is later than the report's sampled clock,
 so review is required. `not_detected` does not prove clock reliability.
 `past_expiry` compares the full timestamp against that same sample; decision
-time is not a consumption timestamp. Neither field authorizes execution.
+time is not a consumption timestamp. Approval rows also report
+`expiry_confidence: "wall_clock_only"` and `authorization_time_verified: false`:
+the current report has no trusted monotonic anchor proving the grant's elapsed
+time. These fields are diagnostic and do not authorize execution.
 
 The report's hashed references are diagnostic identifiers, not selectors for
 `compare-markdown`. That command still requires the operator to supply the
