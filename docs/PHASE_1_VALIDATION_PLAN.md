@@ -53,6 +53,10 @@ CLI 覆盖帮助、参数和缺证据拒绝。严格 Clippy 和 diff 检查通�
 `candidate::unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay`
 在只读核验返回固定提示 `fixed verification evidence unavailable`，根因未知；
 不能仅据此归因时钟，也不能将该组记录为通过。
+加入脱敏诊断后的单项新运行再次失败：退出 1、stderr 类别
+`verification_unavailable`、审批 `approved`、测试目录未确认存在、没有
+`finalization_pending`。这些结果表明本次未观察到测试准备或消费证据，
+不能唯一确定拒绝阶段或推断此前运行的状态。
 
 ## P13 同任务修后测试与重开
 
