@@ -108,6 +108,59 @@ fn ledger_change(before: Option<&[u8]>, after: Option<&[u8]>) -> &'static str {
     }
 }
 
+fn decision_clock_diagnostic(
+    before: chrono::DateTime<chrono::Utc>,
+    after: chrono::DateTime<chrono::Utc>,
+    elapsed: Duration,
+) -> Value {
+    let elapsed_bucket = if elapsed < Duration::from_millis(100) {
+        "under_100ms"
+    } else if elapsed < Duration::from_secs(1) {
+        "100ms_to_1s"
+    } else if elapsed < Duration::from_secs(10) {
+        "1s_to_10s"
+    } else {
+        "at_least_10s"
+    };
+    json!({"wall_went_backwards": after < before, "elapsed_bucket": elapsed_bucket})
+}
+
+#[test]
+fn decision_clock_diagnostic_uses_fixed_buckets_and_no_timestamps() {
+    let before = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    for (elapsed, expected) in [
+        (Duration::ZERO, "under_100ms"),
+        (Duration::from_millis(99), "under_100ms"),
+        (Duration::from_millis(100), "100ms_to_1s"),
+        (Duration::from_millis(999), "100ms_to_1s"),
+        (Duration::from_secs(1), "1s_to_10s"),
+        (Duration::from_secs(10), "at_least_10s"),
+    ] {
+        let value = decision_clock_diagnostic(before, before, elapsed);
+        assert_eq!(value["wall_went_backwards"], false);
+        assert_eq!(value["elapsed_bucket"], expected);
+        assert!(!value.to_string().contains("2026"));
+    }
+    assert_eq!(
+        decision_clock_diagnostic(
+            before,
+            before - chrono::Duration::nanoseconds(1),
+            Duration::from_secs(1)
+        )["wall_went_backwards"],
+        true
+    );
+    assert_eq!(
+        decision_clock_diagnostic(
+            before,
+            before + chrono::Duration::seconds(1),
+            Duration::from_secs(1)
+        )["wall_went_backwards"],
+        false
+    );
+}
+
 #[test]
 fn approval_diagnostic_redacts_untrusted_values() {
     use std::os::unix::process::ExitStatusExt;
@@ -553,11 +606,15 @@ impl Fixture {
             &id,
             chrono::Utc::now(),
         );
+        let wall_before = chrono::Utc::now();
+        let monotonic_before = std::time::Instant::now();
         let decision = self
             .verification_command(&format!("decide-empty-sum-{stage}"), key, intent)
             .arg("approve-once")
             .output()
             .unwrap_or_else(|_| panic!("stage=decision launch_failed"));
+        let elapsed = monotonic_before.elapsed();
+        let wall_after = chrono::Utc::now();
         let after_bytes = fs::read(&ledger_path).ok();
         let after = approval_diagnostic(
             ApprovalStore::inspect(&ledger_path).map_err(|_| ()),
@@ -565,7 +622,8 @@ impl Fixture {
             chrono::Utc::now(),
         );
         let diagnostic = json!({"before":before,"after":after,
-            "ledger":ledger_change(before_bytes.as_deref(), after_bytes.as_deref())});
+            "ledger":ledger_change(before_bytes.as_deref(), after_bytes.as_deref()),
+            "clock":decision_clock_diagnostic(wall_before, wall_after, elapsed)});
         if !decision.status.success() {
             let stderr_class = match decision.stderr.as_slice() {
                 b"" => "empty",
