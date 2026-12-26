@@ -47,6 +47,13 @@ CLI 覆盖帮助、参数和缺证据拒绝。严格 Clippy 和 diff 检查通�
 持久异常检测及重启后的不确定状态；不得自动延长授权或重发未确认的副作用。
 当前 `recorded_at` 在事件构造时产生，不表示同步落盘完成的实际时刻。
 
+后续在 `d705290` 加 P13 审批时间窗与只读核验的未提交工作树上串行执行
+`cargo test --locked --offline -j 2 --test empty_sum_model_source_cli -- --quiet --test-threads=1`：
+19 项通过、1 项忽略、1 项失败，耗时 118.15 秒。失败用例
+`candidate::unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay`
+在只读核验返回固定提示 `fixed verification evidence unavailable`，根因未知；
+不能仅据此归因时钟，也不能将该组记录为通过。
+
 ## P13 同任务修后测试与重开
 
 2026-12-26，基于 `0a1eccd` 加本次测试启动接线，先构建同版本调试 CLI，
