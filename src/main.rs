@@ -1002,6 +1002,43 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{result}");
         }
         #[cfg(target_os = "linux")]
+        (
+            Some("dev"),
+            Some(command @ ("request-empty-sum-disclosure" | "decide-empty-sum-disclosure")),
+        ) => {
+            use steerbox::approval_contract::{ApprovalDecision, ApprovalScope};
+            const INVALID: &str = "invalid fixed disclosure arguments";
+            let values: Vec<_> = args.collect();
+            if values.iter().any(|v| v.is_empty() || v.starts_with("--")) {
+                return Err(INVALID.into());
+            }
+            let [config, task, workspace, verification, build, review, tail @ ..] =
+                values.as_slice()
+            else {
+                return Err(INVALID.into());
+            };
+            let decision = match (command, tail) {
+                ("request-empty-sum-disclosure", []) => None,
+                ("decide-empty-sum-disclosure", [action]) => Some(match action.as_str() {
+                    "approve-once" => ApprovalDecision::Approve(ApprovalScope::Once),
+                    "reject" => ApprovalDecision::Reject,
+                    _ => return Err(INVALID.into()),
+                }),
+                _ => return Err(INVALID.into()),
+            };
+            let result = steerbox::loop_controller::empty_sum::disclosure_approval(
+                config.as_ref(),
+                task,
+                workspace.as_ref(),
+                verification,
+                build,
+                review,
+                decision,
+            )
+            .ok_or("fixed disclosure approval unconfirmed, inspect approval history")?;
+            println!("{result}");
+        }
+        #[cfg(target_os = "linux")]
         (Some("dev"), Some("inspect-empty-sum-pair")) => {
             const INVALID: &str = "fixed repair pair evidence unavailable";
             let [config, publication, workspace, baseline_key, candidate_key, candidate_digest] =
@@ -1982,6 +2019,8 @@ fn print_usage() {
         eprintln!("  steerbox dev quote-empty-sum-repair <config.json> <task> <absolute-workspace> <verification-key> <build-intent-sha256> <quote.json> (absolute quote path, read-only plan)");
         eprintln!("  steerbox dev reserve-empty-sum-repair <config.json> <task> <absolute-workspace> <verification-key> <build-intent-sha256> <quote.json> <review-sha256> (absolute quote path, reserve once without sending)");
         eprintln!("  steerbox dev preflight-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> <claim-intent-sha256> (offline preview)");
+        eprintln!("  steerbox dev request-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256>");
+        eprintln!("  steerbox dev decide-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256> <approve-once|reject>");
         eprintln!("  steerbox dev preflight-empty-sum-test {empty_sum_args} <verification-key> <build_intent_sha256>");
         eprintln!("  steerbox dev request-empty-sum-test {empty_sum_args} <verification-key> <test_intent_sha256>");
         eprintln!("  steerbox dev decide-empty-sum-test {empty_sum_args} <verification-key> <test_intent_sha256> <approve-once|reject>");

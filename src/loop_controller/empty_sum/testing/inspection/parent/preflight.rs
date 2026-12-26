@@ -5,7 +5,9 @@ use crate::model_call_store::ModelCallStore;
 use crate::provider_adapter::ProviderRequest;
 use crate::runtime_config::RuntimeConfig;
 
+mod disclosure;
 mod messages;
+pub use disclosure::disclosure_approval;
 
 pub fn preflight_repair(
     config: &Path,
@@ -14,6 +16,26 @@ pub fn preflight_repair(
     key: &str,
     expected_build: &str,
     expected_claim: &str,
+) -> Option<Value> {
+    with_preview(
+        config,
+        task,
+        workspace,
+        key,
+        expected_build,
+        Some(expected_claim),
+        |_, _, report| Some(report),
+    )
+}
+
+fn with_preview(
+    config: &Path,
+    task: &str,
+    workspace: &Path,
+    key: &str,
+    expected_build: &str,
+    expected_claim: Option<&str>,
+    finish: impl FnOnce(&BuildIntent, &PinnedApprovalLedger<'_>, Value) -> Option<Value>,
 ) -> Option<Value> {
     reservation::with_repair_inputs(
         config,
@@ -31,13 +53,14 @@ pub fn preflight_repair(
                 first_request(build, ledger.records.values().map(|r| &r.request))?,
                 verified.completed_at?,
             )?;
-            if hold.claim.intent_sha256 != expected_claim {
+            if expected_claim.is_some_and(|expected| hold.claim.intent_sha256 != expected) {
                 return None;
             }
             ModelCallStore::open(config.model_calls_path())
                 .ok()?
                 .with_unused_run_identity(&root_id(build)?, &hold.claim.model_call_id, || {
-                    preview(config, &hold, source, &diagnostic)
+                    let report = preview(config, &hold, source, &diagnostic)?;
+                    finish(build, ledger, report)
                 })
                 .ok()?
         },

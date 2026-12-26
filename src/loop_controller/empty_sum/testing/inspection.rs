@@ -4,7 +4,8 @@ use super::*;
 
 mod parent;
 pub use parent::{
-    begin_reproduction, plan_repair, preflight_repair, record_failure, reserve_repair,
+    begin_reproduction, disclosure_approval, plan_repair, preflight_repair, record_failure,
+    reserve_repair,
 };
 
 struct Inspection {

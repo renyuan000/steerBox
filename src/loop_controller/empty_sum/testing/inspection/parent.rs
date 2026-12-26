@@ -5,7 +5,7 @@ use crate::{domain::EventEnvelope, state_store::StateStore};
 mod preflight;
 mod recording;
 mod reservation;
-pub use preflight::preflight_repair;
+pub use preflight::{disclosure_approval, preflight_repair};
 pub use recording::{begin_reproduction, record_failure};
 pub(super) use reservation::inspect_reservation;
 pub use reservation::{plan_repair, reserve_repair};

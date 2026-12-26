@@ -23,6 +23,7 @@ mod io_tests;
 
 pub(crate) const FIXED_BUILD_TOOL: &str = "build_empty_sum_v1";
 pub(crate) const FIXED_TEST_TOOL: &str = "test_empty_sum_v1";
+pub(crate) const FIXED_DISCLOSURE_TOOL: &str = "disclose_empty_sum_repair_v1";
 pub(crate) const FIXED_BUILD_TTL: chrono::Duration = chrono::Duration::minutes(15);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -573,6 +574,9 @@ fn reject_reserved_tool(request: &ApprovalRequest) -> Result<(), ApprovalError> 
     let message = match request.tool_id.as_str() {
         FIXED_BUILD_TOOL => "fixed build approval requires the dedicated operator command",
         FIXED_TEST_TOOL => "fixed test approval requires the dedicated operator command",
+        FIXED_DISCLOSURE_TOOL => {
+            "fixed disclosure approval requires the dedicated operator command"
+        }
         _ => return Ok(()),
     };
     Err(ApprovalError::InvalidRequest(message.into()))
@@ -609,6 +613,26 @@ pub(crate) fn record_fixed_test(
 ) -> Result<ApprovalRecord, ApprovalError> {
     record_fixed(
         FIXED_TEST_TOOL,
+        parent,
+        verified,
+        raw_lines,
+        records,
+        request,
+        decision,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record_fixed_disclosure(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: ApprovalRequest,
+    decision: Option<ApprovalDecision>,
+) -> Result<ApprovalRecord, ApprovalError> {
+    record_fixed(
+        FIXED_DISCLOSURE_TOOL,
         parent,
         verified,
         raw_lines,
@@ -701,7 +725,35 @@ fn record_fixed(
         }
         _ => return Err(ApprovalError::Terminal),
     };
+    if tool == FIXED_DISCLOSURE_TOOL && !disclosure_fits(verified.len(), raw_lines, &record)? {
+        return Err(ApprovalError::Conflict);
+    }
     append_verified_fixed(parent, verified, raw_lines, record, &mut FileApprovalIo)
+}
+
+// Check headroom at this snapshot, not a reservation against other writers.
+// An approval and its consumption can replace nulls with "once" and an RFC3339
+// UTC timestamp with nanoseconds. Allow 64 extra bytes for those fields and status.
+fn disclosure_fits(bytes: u64, lines: usize, next: &ApprovalRecord) -> Result<bool, ApprovalError> {
+    let following = match next.status {
+        ApprovalStatus::Pending => 2,
+        ApprovalStatus::Approved => 1,
+        _ => 0,
+    };
+    let size = encoded_snapshot(next)?.len();
+    let mut total = bytes;
+    for offset in 0..=following {
+        let bound = if offset == 0 {
+            size
+        } else {
+            size.saturating_add(64)
+        };
+        if !crate::recovery_input::audit_append_fits(total, lines.saturating_add(offset), bound) {
+            return Ok(false);
+        }
+        total = total.saturating_add(bound as u64);
+    }
+    Ok(true)
 }
 
 /// Use the snapshot obtained under both locks. Reload after every attempt:

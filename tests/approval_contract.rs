@@ -342,6 +342,87 @@ fn generic_consume_cannot_use_exact_or_reusable_fixed_build_grants() {
     }
 }
 
+fn fixed_disclosure_request() -> ApprovalRequest {
+    let mut disclosure = request("disclose-fixture:model:approval");
+    disclosure.created_at -= Duration::minutes(1);
+    disclosure.expires_at = disclosure.created_at + Duration::minutes(15);
+    disclosure.session_id = "disclose-fixture".into();
+    disclosure.task_run_id = "disclose-fixture".into();
+    disclosure.tool_id = "disclose_empty_sum_repair_v1".into();
+    disclosure.capability = format!("empty-sum-repair-disclosure-v1:sha256:{}", "b".repeat(64));
+    disclosure.data_class = "source_disclosure".into();
+    disclosure.summary = "Disclose the fixed source and diagnostic once".into();
+    disclosure
+}
+
+#[test]
+fn generic_submit_and_resolve_cannot_register_or_decide_fixed_disclosure() {
+    use steerbox::approval_contract::ApprovalError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.jsonl");
+    let disclosure = fixed_disclosure_request();
+    let store = ApprovalStore::open(&path);
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        store.submit(disclosure.clone()),
+        Err(ApprovalError::InvalidRequest(_))
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let pending = replay_snapshot(&disclosure, ApprovalStatus::Pending);
+    write_replay_snapshots(&path, std::slice::from_ref(&pending));
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(store.read_all().unwrap(), [pending]);
+    for decision in [
+        ApprovalDecision::Approve(ApprovalScope::Once),
+        ApprovalDecision::Approve(ApprovalScope::Task),
+        ApprovalDecision::Approve(ApprovalScope::Session),
+        ApprovalDecision::Reject,
+    ] {
+        assert!(matches!(
+            store.resolve(&disclosure.request_id, decision),
+            Err(ApprovalError::InvalidRequest(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn generic_consume_cannot_use_exact_or_reusable_fixed_disclosure_grants() {
+    use steerbox::approval_contract::ApprovalError;
+
+    for scope in [
+        ApprovalScope::Once,
+        ApprovalScope::Task,
+        ApprovalScope::Session,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.jsonl");
+        let mut disclosure = fixed_disclosure_request();
+        let history = replay_grant(&disclosure, scope);
+        write_replay_snapshots(&path, &history);
+        let before = std::fs::read(&path).unwrap();
+        let store = ApprovalStore::open(&path);
+        assert_eq!(store.read_all().unwrap(), [history[1].clone()]);
+        assert!(matches!(
+            store.consume(&disclosure),
+            Err(ApprovalError::InvalidRequest(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        disclosure.request_id = "other-disclosure".into();
+        if scope == ApprovalScope::Session {
+            disclosure.task_run_id = "another-task".into();
+        }
+        assert!(matches!(
+            store.consume(&disclosure),
+            Err(ApprovalError::InvalidRequest(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
 #[test]
 fn metadata_field_boundaries_are_part_of_the_approval() {
     let dir = tempfile::tempdir().unwrap();

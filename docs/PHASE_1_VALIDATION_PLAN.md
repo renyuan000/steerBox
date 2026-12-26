@@ -1,5 +1,17 @@
 # Phase 1 Validation Plan
 
+## P13 独立披露审批
+
+2026-12-26，`cargo test --locked --offline -j 2 --lib -- --quiet --test-threads=1`
+对应的库目标通过 383 项。另运行 `--test approval_contract --test approval_store_paths --test empty_sum_reproduce_cli`
+通过 28 + 6 + 19 项，5 项按原规则忽略。格式、严格 Clippy 和 diff 检查通过。
+合成记录在持锁状态下重新打开，核对一次批准、拒绝、相反决定和扩大范围被拒、
+同一请求重复操作不改变账本。通用审批注册、决定、精确消费及复用均拒绝。
+首次申请按当前账本容量检查申请、决定和后续消费三笔记录，在模拟 9999 行时拒绝追加，
+另测字节上限。该检查不为后续操作独占空间，决定时仍须重新检查。
+CLI 检查了参数、仅有构建审批时的拒绝和目录快照。缺少真实回执到披露决定的联合正向证据。
+本单元不消费披露许可，不做模型调用。
+
 ## P13 报价与确认预留
 
 2026-12-26，`--lib` 381 项通过，`empty_sum_reproduce_cli`、`model_call_store`、

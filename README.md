@@ -324,6 +324,21 @@ steerbox dev preflight-empty-sum-repair "$config" sum-original "$workspace" "$ve
 预检仅在本机构造请求，不发送源码，不读取凭据值，不消费审批。输入 token 上界尚未证明，
 因此 `input_bound_verified`、`disclosure_authorized` 和 `send_authorized` 均为 `false`。
 
+### 单独决定是否允许披露源码
+
+仅当上一步预检摘要和你审核的摘要相同时，才申请披露原版 `src/totals.rs` 和固定失败事实。
+请先核对本地配置中的中转地址、协议、实际模型名和文件内容。代理后端最终如何处理请求，
+本地摘要无法证明。以下命令只记录决定，均不联网。
+
+```bash
+steerbox dev request-empty-sum-disclosure "${args[@]}" "$review_sha256"
+# 检查返回的审核摘要、文件摘要及过期时间。拒绝时把 approve-once 改为 reject
+steerbox dev decide-empty-sum-disclosure "${args[@]}" "$review_sha256" approve-once
+```
+
+申请有效期为 15 分钟，仅允许一次。重复同一决定不会续期。通用审批、构建和测试审批均不能
+替代这项决定。此版本尚未接通披露许可消费或模型发送，`approved` 不允许扣费、发布或执行测试。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

@@ -204,6 +204,133 @@ fn fixed_build_ledger(grant: &ApprovalRecord) -> Fixture {
     fixture
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn fixed_disclosure_decisions_are_exclusive_and_idempotent_after_reopen() {
+    let once = ApprovalDecision::Approve(ApprovalScope::Once);
+    for (decision, opposite, status, scope) in [
+        (
+            once.clone(),
+            ApprovalDecision::Reject,
+            ApprovalStatus::Approved,
+            Some(ApprovalScope::Once),
+        ),
+        (
+            ApprovalDecision::Reject,
+            once.clone(),
+            ApprovalStatus::Rejected,
+            None,
+        ),
+    ] {
+        let fixture = Fixture::approved_once();
+        let created = Utc::now() - Duration::minutes(1);
+        let request = ApprovalRequest::at(
+            "disclose-fixture:model:approval",
+            &fixture.request.project_id,
+            "disclose-fixture",
+            "disclose-fixture",
+            FIXED_DISCLOSURE_TOOL,
+            format!("empty-sum-repair-disclosure-v1:sha256:{}", "b".repeat(64)),
+            "source_disclosure",
+            "Disclose the fixed source and diagnostic once",
+            created,
+            created + FIXED_BUILD_TTL,
+        )
+        .unwrap();
+        let record = |req: &ApprovalRequest, decision| {
+            let store = ApprovalStore::open(&fixture.path);
+            let guard = store.lock_state().unwrap();
+            let mut file = guard.parent.open_read().unwrap().unwrap();
+            let verified = file.metadata().unwrap();
+            assert_eq!(identity(&verified), fixture.identity);
+            let (lines, records) = crate::recovery_input::read_pinned_approvals(&mut file).unwrap();
+            record_fixed_disclosure(
+                &guard.parent,
+                &verified,
+                lines,
+                &records,
+                req.clone(),
+                decision,
+            )
+        };
+
+        let candidate = ApprovalRecord::pending(request.clone());
+        assert!(disclosure_fits(0, 9_997, &candidate).unwrap());
+        assert!(!disclosure_fits(0, 9_998, &candidate).unwrap());
+        let size = encoded_snapshot(&candidate).unwrap().len() as u64;
+        let boundary = 4 * 1024 * 1024 - 3 * size - 128;
+        assert!(disclosure_fits(boundary - 1, 0, &candidate).unwrap());
+        assert!(!disclosure_fits(boundary, 0, &candidate).unwrap());
+        {
+            let guard = fixture.store.lock_state().unwrap();
+            let metadata = guard
+                .parent
+                .open_read()
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .unwrap();
+            assert!(matches!(
+                record_fixed_disclosure(
+                    &guard.parent,
+                    &metadata,
+                    9_999,
+                    &guard.records,
+                    request.clone(),
+                    None
+                ),
+                Err(ApprovalError::Conflict)
+            ));
+            assert_eq!(fs::read(&fixture.path).unwrap(), fixture.before);
+        }
+        let pending = record(&request, None).unwrap();
+        assert_eq!(pending, ApprovalRecord::pending(request.clone()));
+        let mut expected = fixture.before.clone();
+        expected.extend_from_slice(&encoded_snapshot(&pending).unwrap());
+        assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+        assert_eq!(record(&request, None).unwrap(), pending);
+        assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+
+        for broad in [ApprovalScope::Task, ApprovalScope::Session] {
+            assert!(matches!(
+                record(&request, Some(ApprovalDecision::Approve(broad))),
+                Err(ApprovalError::Conflict)
+            ));
+            assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+        }
+        let mut changed = request.clone();
+        changed.capability = format!("empty-sum-repair-disclosure-v1:sha256:{}", "c".repeat(64));
+        for attempt in [None, Some(decision.clone())] {
+            assert!(matches!(
+                record(&changed, attempt),
+                Err(ApprovalError::Conflict)
+            ));
+            assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+        }
+
+        let decided = record(&request, Some(decision.clone())).unwrap();
+        assert_eq!(decided.request, request);
+        assert_eq!(decided.status, status);
+        assert_eq!(decided.scope, scope);
+        assert!(decided.resolved_at.is_some());
+        expected.extend_from_slice(&encoded_snapshot(&decided).unwrap());
+        assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+        assert!(matches!(
+            record(&changed, Some(decision.clone())),
+            Err(ApprovalError::Conflict)
+        ));
+        assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+        assert_eq!(record(&request, Some(decision)).unwrap(), decided);
+        assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+        assert!(matches!(
+            record(&request, Some(opposite)),
+            Err(ApprovalError::Terminal)
+        ));
+        assert_eq!(fs::read(&fixture.path).unwrap(), expected);
+        assert_eq!(fixture.store.latest(&request.request_id).unwrap(), decided);
+    }
+}
+
 #[test]
 fn fixed_test_approval_is_dedicated_and_consumable_only_once() {
     let fixture = Fixture::approved_once();

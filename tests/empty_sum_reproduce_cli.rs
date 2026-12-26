@@ -415,6 +415,8 @@ mod reproduction_history {
     const RECORD: &str = "record-empty-sum-failure";
     const QUOTE: &str = "quote-empty-sum-repair";
     const RESERVE: &str = "reserve-empty-sum-repair";
+    const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
+    const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
 
     fn set_limit(f: &mut Fixture, limit: u64) {
@@ -568,6 +570,84 @@ mod reproduction_history {
             &["--baseline", &build, ORIGINAL],
         ] {
             repair_preflight_refused(&f, args);
+        }
+    }
+
+    #[test]
+    fn disclosure_rejects_bad_arguments_and_broader_approval_scopes() {
+        let f = Fixture::new();
+        let invalid = "invalid fixed disclosure arguments";
+        let mut values = [
+            "config",
+            TASK,
+            "/workspace",
+            VERIFY,
+            ORIGINAL,
+            "private-review",
+            "approve-once",
+            "private-extra",
+        ];
+        for (stage, count) in [(REQUEST_DISCLOSURE, 6), (DECIDE_DISCLOSURE, 7)] {
+            repair_plan_refused(&f, stage, &values[..count - 1], invalid);
+            repair_plan_refused(&f, stage, &values[..=count], invalid);
+            for index in 0..count {
+                for value in ["", "--private-flag"] {
+                    let mut bad = values;
+                    bad[index] = value;
+                    repair_plan_refused(&f, stage, &bad[..count], invalid);
+                }
+            }
+        }
+        for scope in [
+            "approve-task",
+            "approve-session",
+            "task",
+            "session",
+            "Task",
+            "Session",
+            "private-action",
+        ] {
+            values[6] = scope;
+            repair_plan_refused(&f, DECIDE_DISCLOSURE, &values[..7], invalid);
+        }
+    }
+
+    #[test]
+    fn disclosure_requires_a_repair_reservation_even_with_build_approval() {
+        let mut f = Fixture::new();
+        f.config.model_profiles.push(
+            serde_json::from_value(serde_json::json!({
+                "model_id":"fixture", "provider":"synthetic", "capabilities":["text"],
+                "endpoint":"https://relay.invalid/v1", "endpoint_protocol":"openai-responses"
+            }))
+            .unwrap(),
+        );
+        set_limit(&mut f, LIMIT);
+        let build = f.preflight();
+        assert!(begin(&f, &build).output().unwrap().status.success());
+        f.success(REQUEST, &[VERIFY, &build], "pending");
+        f.success(DECIDE, &[VERIFY, &build, "approve-once"], "approved");
+        let store =
+            steerbox::model_call_store::ModelCallStore::open(f.config.model_calls_path()).unwrap();
+        let (calls, failures) = store.read_sealed_history().unwrap();
+        assert!(calls.is_empty() && failures.is_empty());
+
+        let config = f.config.config_path();
+        let review = format!("sha256:{:x}", Sha256::digest(b"absent reservation"));
+        let args = [
+            config.to_str().unwrap(),
+            TASK,
+            f.work.path().to_str().unwrap(),
+            VERIFY,
+            build.as_str(),
+            review.as_str(),
+        ];
+        let unavailable = "fixed disclosure approval unconfirmed, inspect approval history";
+        repair_plan_refused(&f, REQUEST_DISCLOSURE, &args, unavailable);
+        for action in ["approve-once", "reject"] {
+            let mut decision = args.to_vec();
+            decision.push(action);
+            repair_plan_refused(&f, DECIDE_DISCLOSURE, &decision, unavailable);
         }
     }
 

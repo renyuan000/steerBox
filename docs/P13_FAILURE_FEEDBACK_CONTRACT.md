@@ -176,6 +176,32 @@ count. Recheck all bindings, approvals and budget before any future dispatch.
 The preview adds no lifecycle or accounting events and consumes no approvals.
 Model store locking may initialize missing lock files.
 
+### Dedicated source disclosure decision v1
+
+Only after reservation, `dev request-empty-sum-disclosure` and
+`dev decide-empty-sum-disclosure` take the config, reproduction key,
+workspace, verification key, original build intent digest and exact
+`review_sha256` of the reserved repair. Decisions are `approve-once` or
+`reject`. Recheck the same inputs, ledgers and derived preview under the
+preflight locks. Reject a mismatched review before touching the approval log.
+
+Use the existing approval snapshot schema, a 15-minute lifetime and tool
+`disclose_empty_sum_repair_v1`. Both approval session and approval task are
+`disclose-<root>`. This namespace does not start another execution. The sole
+request ID is `disclose-<root>:model:approval`, with data class
+`source_disclosure` and capability `empty-sum-repair-disclosure-v1:<review_sha256>`.
+This binds one original source and fixed diagnostic facts to the exact child,
+request and relay profile. Refuse a request predating the claim, another grant
+for that same capability, or a conflicting record in this namespace. Generic
+approval commands cannot register, resolve or consume this reserved tool.
+Repeated identical decisions do not renew the grant or authorize a second use.
+
+The `empty-sum-v1:disclosure-decision:1` report is metadata only. Even an
+approved disclosure is not permission to spend money, publish or run tests.
+These commands never consume the grant or send a request. A later dispatch
+must separately check usage limits and require a fresh successful transition
+to consumed, with no retry after an uncertain write.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.
