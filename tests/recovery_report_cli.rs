@@ -859,38 +859,51 @@ fn append_repair_outcome(project: &Project, record: Value) {
 }
 
 fn model_coverage(project: &Project) -> Output {
+    model_report(project, "coverage", &[])
+}
+
+fn model_report(project: &Project, command: &str, flags: &[&str]) -> Output {
     let before = snapshot(project.root.path());
     let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
         .env_clear()
         .current_dir(project.root.path())
-        .args(["model-call", "coverage"])
+        .args(["model-call", command])
         .arg(project.config.config_path())
+        .args(flags)
         .output()
         .unwrap();
     assert_eq!(
         snapshot(project.root.path()),
         before,
-        "coverage wrote files"
+        "{command} wrote files"
     );
     output
 }
 
 fn check_coverage_without_lf(project: &Project, path: &Path, source: &str, repair: bool) {
+    let usage = || model_report(project, "usage", &["--by-task", "--reconcile"]);
     let sealed = model_coverage(project);
     assert!(sealed.status.success(), "sealed {source}");
+    let sealed_usage = usage();
+    assert!(sealed_usage.status.success(), "sealed usage {source}");
     let bytes = fs::read(path).unwrap();
     let tail = bytes.strip_suffix(b"\n").unwrap();
     fs::write(path, tail).unwrap();
     let output = model_coverage(project);
+    let unsealed_usage = usage();
     if repair {
         assert!(!output.status.success(), "unsealed {source}");
         assert!(output.stdout.is_empty());
+        assert!(!unsealed_usage.status.success(), "unsealed usage {source}");
+        assert!(unsealed_usage.stdout.is_empty());
         let report = project.report_with_stores(&[], 2);
         assert_eq!(report["sources"][source], "invalid");
         assert_eq!(report["models"]["status"], "unavailable");
     } else {
         assert!(output.status.success(), "legacy {source}");
         assert_eq!(output.stdout, sealed.stdout);
+        assert!(unsealed_usage.status.success(), "legacy usage {source}");
+        assert_eq!(unsealed_usage.stdout, sealed_usage.stdout);
     }
     fs::write(path, bytes).unwrap();
 }

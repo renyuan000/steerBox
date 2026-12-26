@@ -1,10 +1,9 @@
-use crate::model_coverage_cli::{reconcile, Coverage};
+use crate::model_coverage_cli::{read_history, reconcile, Coverage, ModelHistory};
 use crate::profile_cli::{private_fields, safe_id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use steerbox::audit_store::{read_jsonl, read_strict_jsonl};
-use steerbox::model_call_store::ModelCallStore;
 use steerbox::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use steerbox::model_economics::{
     usage_by_task, usage_with_call_prices, ModelIdentity, ModelPrice, UsageTotals,
@@ -184,22 +183,6 @@ struct TaskReport {
     models: Vec<ModelUsage>,
 }
 
-fn read_history(
-    config: &RuntimeConfig,
-) -> Result<(Vec<ModelCallRecord>, Vec<ModelCallFailureRecord>), &'static str> {
-    let [ok_path, failure_path, ..] = ModelCallStore::storage_paths_for(config.model_calls_path());
-    let calls: Vec<ModelCallRecord> =
-        read_jsonl(ok_path).map_err(|_| "invalid model call history")?;
-    let failures: Vec<ModelCallFailureRecord> =
-        read_jsonl(failure_path).map_err(|_| "invalid model call history")?;
-    if calls.iter().any(|call| call.validate().is_err())
-        || failures.iter().any(|call| call.validate().is_err())
-    {
-        return Err("invalid model call history");
-    }
-    Ok((calls, failures))
-}
-
 fn safe_model(provider: &str, endpoint: &str, model: &str, private: &BTreeSet<&str>) -> bool {
     let label = endpoint.strip_prefix("foreground:").unwrap_or(endpoint);
     !private.contains(endpoint)
@@ -234,7 +217,9 @@ pub(super) fn failures(mut args: impl Iterator<Item = String>) -> Result<(), Box
         return Err("expected model-call failures <config.json> --by-task".into());
     }
     let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
-    let (calls, failures) = read_history(&config)?;
+    let ModelHistory {
+        calls, failures, ..
+    } = read_history(&config, false)?;
     let report = failure_counts(&calls, &failures, &private_fields(&config))?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -335,14 +320,13 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         return Err("--deliveries requires --by-task --reconcile".into());
     }
     let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
-    let (calls, failures) = read_history(&config)?;
+    let ModelHistory {
+        events,
+        calls,
+        failures,
+    } = read_history(&config, reconcile_events)?;
     let private = private_fields(&config);
     if by_task {
-        let events = if reconcile_events {
-            read_jsonl(config.events_path()).map_err(|_| "invalid event history")?
-        } else {
-            Vec::new()
-        };
         let mut coverage = if reconcile_events {
             reconcile(&events, &calls, &failures, true)?
                 .into_iter()

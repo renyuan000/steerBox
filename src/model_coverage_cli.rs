@@ -712,25 +712,51 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     Ok(())
 }
 
-pub(super) fn report_json(config: &RuntimeConfig, by_task: bool) -> Result<String, Box<dyn Error>> {
+pub(super) struct ModelHistory {
+    pub(super) events: Vec<EventEnvelope>,
+    pub(super) calls: Vec<ModelCallRecord>,
+    pub(super) failures: Vec<ModelCallFailureRecord>,
+}
+
+pub(super) fn read_history(
+    config: &RuntimeConfig,
+    reconcile_events: bool,
+) -> Result<ModelHistory, &'static str> {
     let [ok, failed, ..] = ModelCallStore::storage_paths_for(config.model_calls_path());
-    let (events, events_sealed) =
-        read_jsonl_with_seal(config.events_path()).map_err(|_| "invalid event history")?;
+    // Journal-only reports must remain independent of the event log.
+    let (events, events_sealed) = if reconcile_events {
+        read_jsonl_with_seal(config.events_path()).map_err(|_| "invalid event history")?
+    } else {
+        (Vec::new(), true)
+    };
     let repair = events.iter().any(|event| repair_binding(event).is_some());
     if repair && !events_sealed {
-        return Err("invalid event history".into());
+        return Err("invalid event history");
     }
     let (calls, calls_sealed) =
         read_jsonl_with_seal::<ModelCallRecord>(ok).map_err(|_| "invalid model call history")?;
     let (failures, failures_sealed) = read_jsonl_with_seal::<ModelCallFailureRecord>(failed)
         .map_err(|_| "invalid model call history")?;
     if repair && (!calls_sealed || !failures_sealed) {
-        return Err("invalid model call history".into());
+        return Err("invalid model call history");
     }
     if calls.iter().any(|c| c.validate().is_err()) || failures.iter().any(|c| c.validate().is_err())
     {
-        return Err("invalid model call history".into());
+        return Err("invalid model call history");
     }
+    Ok(ModelHistory {
+        events,
+        calls,
+        failures,
+    })
+}
+
+pub(super) fn report_json(config: &RuntimeConfig, by_task: bool) -> Result<String, Box<dyn Error>> {
+    let ModelHistory {
+        events,
+        calls,
+        failures,
+    } = read_history(config, true)?;
     let mut reports = reconcile(&events, &calls, &failures, by_task)?;
     if !by_task {
         return Ok(serde_json::to_string_pretty(
