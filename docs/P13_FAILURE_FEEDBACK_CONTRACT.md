@@ -389,6 +389,41 @@ reject this tool. Neither requesting nor deciding consumes the approval,
 writes source, calls a model, authorizes builds or runs tests. A future
 scoped publisher must independently revalidate and consume this exact grant.
 
+### Repair publication loop start v1
+
+Use the already reserved `<root>-repair` loop for one scoped source edit.
+The earlier model call has no loop. Its ID stays reserved and this loop
+must never make a model call. Only the dedicated publisher may start it
+after rechecking the candidate and a live publication approval. Ordinary
+controller startup remains forbidden. The start is a durable fence before
+consumption, never evidence of consumption, a file write or task success.
+An interrupted prefix requires manual review and cannot be started again.
+
+Record one v1 `loop_started` envelope with aggregate type `loop_run`.
+Aggregate, correlation and loop IDs equal `<root>-repair`. Use event ID
+`<root>-repair:started`, goal ID `goal-<root>-repair`, the original project,
+task and root IDs and Attempt `<root>:attempt:2`. Other optional bindings
+are absent. Its closed payload is:
+
+```text
+{"status":"running","repair_publication":{
+  "schema":"empty-sum-v1:publication-start:1",
+  "settlement_sequence":<integer>,
+  "approval_request_id":"publish-<root>:source:approval",
+  "publication_sha256":<digest>, "after_sha256":<candidate digest>
+}}
+```
+
+Require the dedicated successful, certain, within-budget settlement before
+this start, in sequence and timestamp order. Recompute the publication
+digest above from the settled run and the distinct candidate digest. Charge
+one step and one tool slot at start, including interrupted starts. Do not
+charge the same action a second time during replay. Retain the running
+child and all parent evidence. The only new loop binding allowed on a
+claimed task is this exact validated start. A loop terminal does not finish
+the Attempt. Reports must preserve the model settlement separately and
+classify publication as requiring review until write evidence is reconciled.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

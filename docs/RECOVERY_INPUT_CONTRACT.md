@@ -146,6 +146,13 @@ and journal corroboration, report `locally_settled`, `local_charge_nusd`,
 `usage_uncertain`, `cache_estimated` and `overrun`. A missing counter is
 distinct from zero. Missing or conflicting corroboration suppresses the
 local amount. All these states require review and preserve unknown actual cost.
+
+A validated [publication loop start](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-publication-loop-start-v1)
+adds a separate `task_runs[].repair_publication` object. Report `status="started"`,
+`start_sequence`, `review_required=true` and `outcome="unknown"`. Keep the
+model reservation and settlement independently. A start occupies one step
+and one tool slot even if the process died before the write. Reopening a
+snapshot cannot authorize a retry or prove that the file changed.
 An invalid lifecycle yields no task projection even if saved State looks valid.
 
 For the original edit, a valid `model_call_verification_failed` closes the

@@ -213,6 +213,15 @@ impl Sources {
                     }
                     row["repair_reservation"] = reservation;
                 }
+                if let Some(publication) = run.repair_publication() {
+                    self.review = true;
+                    row["repair_publication"] = json!({
+                        "status": "started",
+                        "start_sequence": publication.sequence,
+                        "review_required": true,
+                        "outcome": "unknown",
+                    });
+                }
                 row
             })
             .collect();

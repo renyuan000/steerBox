@@ -110,7 +110,10 @@ pub(in super::super::super) fn check_invocation(
     history: &[EventEnvelope],
     hold: &reservation::VerifiedReservation,
     diagnostic: &Value,
+    workspace: &tempfile::TempDir,
 ) {
+    fs::create_dir(workspace.path().join("src")).unwrap();
+    fs::write(workspace.path().join(TARGET), ORIGINAL_BYTES).unwrap();
     for case in [
         "ok",
         "timeout",
@@ -133,11 +136,8 @@ pub(in super::super::super) fn check_invocation(
         "model_settled",
     ] {
         let runtime = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), Permissions::from_mode(0o700)).unwrap();
-        fs::create_dir(workspace.path().join("src")).unwrap();
-        fs::write(workspace.path().join(TARGET), ORIGINAL_BYTES).unwrap();
         let mut config = RuntimeConfig::default_for_project("project").unwrap();
         config.reported_token_limit = Some(500);
         config.model_profiles.push(
@@ -458,6 +458,35 @@ pub(in super::super::super) fn check_invocation(
                 };
                 let inspect = |expected: &str| checked(expected, None, None);
                 let evidence = inspect(hash).unwrap();
+                // The same bytes at a different workspace identity cannot
+                // inherit the original task's approval or publication digest.
+                let other = tempfile::tempdir().unwrap();
+                fs::create_dir(other.path().join("src")).unwrap();
+                fs::write(other.path().join(TARGET), ORIGINAL_BYTES).unwrap();
+                let other_ref = source_patch::identity(&config, other.path()).unwrap();
+                assert_ne!(other_ref, workspace_ref);
+                source_patch::with_original_inputs(
+                    &config,
+                    other.path(),
+                    &other_ref,
+                    TARGET,
+                    false,
+                    || Some(()),
+                    |ledger, ()| {
+                        assert!(super::super::review::compare(
+                            build,
+                            &ledger,
+                            &config,
+                            &report,
+                            hash,
+                            other.path(),
+                            directory.path(),
+                        )
+                        .is_none());
+                        Some(())
+                    },
+                )
+                .unwrap();
                 assert_eq!(evidence["proposal_sha256"], artifact);
                 assert_eq!(evidence["publication_authorized"], false);
                 assert_eq!(evidence["before_sha256"], ORIGINAL);

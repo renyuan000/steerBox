@@ -752,6 +752,9 @@ Linux 可信操作员通过[单次费用确认](P13_FAILURE_FEEDBACK_CONTRACT.md
 核对合格的私有提案后，`publication_sha256` 将结算、根任务、修复尝试、工作区和候选内容
 绑定到[专用发布审批](P13_FAILURE_FEEDBACK_CONTRACT.md#dedicated-repair-publication-decision-v1)。
 仅允许单次批准或拒绝。此决定不消费许可，也不证明写入或验证成功。
+[专用发布循环](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-publication-loop-start-v1)
+复用已保留的修复循环 ID。重放启动事件时，原任务累计占用一步和一次工具调用；
+恢复报告分别展示模型结算和待核实的发布结果。只有启动记录时禁止推断审批已消费或文件已改变。
 
 该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
 资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，

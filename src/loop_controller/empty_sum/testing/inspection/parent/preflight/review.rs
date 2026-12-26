@@ -143,24 +143,11 @@ pub(super) fn compare(
         let (_, patch) = prepare_scoped(workspace, &versions, bytes).ok()?;
         journal::confirm(config, run, start, end)?;
         let workspace_ref = source_patch::identity(config, workspace).ok()?;
-        let publication = digest(
-            &serde_json::to_vec(&json!([
-                "empty-sum-v1:publication:1",
-                build.project_id,
-                root,
-                child,
-                workspace_ref,
-                claim.intent_sha256,
-                claim.model_call_id,
-                debit.sequence_no?,
-                expected_review,
-                artifact,
-                TARGET,
-                ORIGINAL,
-                patch.after_sha256,
-            ]))
-            .ok()?,
-        );
+        if run.workspace_ref.as_deref()? != workspace_ref {
+            return None;
+        }
+        let publication =
+            run.publication_digest(&build.project_id, debit.sequence_no?, &patch.after_sha256)?;
         Some(json!({
             "schema":"empty-sum-v1:repair-review:1", "status":"matched",
             "publication_sha256":publication,

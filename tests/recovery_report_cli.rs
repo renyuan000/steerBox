@@ -1086,6 +1086,291 @@ fn append_valid_repair_settlement(project: &Project, event: EventEnvelope) {
     StateStore::rebuild(&log.read_all().unwrap()).unwrap();
 }
 
+// Construct the publication wire contract independently of the production publisher.
+fn repair_publication_start(rows: &[EventEnvelope], after: &str) -> EventEnvelope {
+    let origin = &rows[0];
+    let root = origin.task_run_id.as_deref().unwrap();
+    let child = format!("{root}:attempt:2");
+    let id = format!("{root}-repair");
+    let claim = &rows[5].payload["repair_claim"];
+    let preview = &rows[6].payload["repair_dispatch"]["preview"];
+    let debit = &rows[9];
+    let sequence = debit.sequence_no.unwrap();
+    let intent = json!([
+        "empty-sum-v1:publication:1",
+        origin.project_id,
+        root,
+        child,
+        origin.payload["workspace_ref"],
+        claim["intent_sha256"],
+        claim["model_call_id"],
+        sequence,
+        preview["review_sha256"],
+        debit.payload["repair_settlement"]["output_artifact_ref"],
+        preview["source_path"],
+        preview["source_sha256"],
+        after,
+    ]);
+    let mut start = EventEnvelope::new(
+        "loop_run",
+        format!("{id}:started"),
+        "loop_started",
+        &id,
+        &id,
+        json!({
+            "status":"running",
+            "repair_publication":{
+                "schema":"empty-sum-v1:publication-start:1",
+                "settlement_sequence":sequence,
+                "approval_request_id":format!("publish-{root}:source:approval"),
+                "publication_sha256":reference(&intent.to_string()),
+                "after_sha256":after,
+            },
+        }),
+    )
+    .unwrap();
+    start.sequence_no = Some(sequence + 1);
+    start.project_id.clone_from(&origin.project_id);
+    start.task_id.clone_from(&origin.task_id);
+    start.task_run_id = Some(root.into());
+    start.attempt_id = Some(child);
+    start.goal_id = Some(format!("goal-{id}"));
+    start.loop_run_id = Some(id);
+    start.occurred_at = "2026-01-01T00:00:04Z".into();
+    start.recorded_at.clone_from(&start.occurred_at);
+    start
+}
+
+#[test]
+fn cold_start_repair_publication_charges_once_and_preserves_model_settlement() {
+    let (project, debit, record) = repair_settlement(false);
+    append_repair_outcome(&project, record);
+    append_valid_repair_settlement(&project, debit);
+    let path = project.config.events_path();
+    let prefix = EventLog::read_existing(&path).unwrap();
+    let before = StateStore::rebuild(&prefix).unwrap();
+    let after = reference("private-candidate");
+    let start = repair_publication_start(&prefix, &after);
+    let root = start.task_run_id.as_deref().unwrap();
+    let prior = before.task_run(root).unwrap();
+    assert!(prior.repair_publication().is_none());
+    assert_eq!(prior.budget.steps_used, 1);
+    assert_eq!(prior.budget.tool_calls_used, 0);
+    let mut log = EventLog::open(&path).unwrap();
+    assert_eq!(log.append(start.clone()).unwrap(), 11);
+    drop(log);
+    let mut rows = EventLog::read_existing(&path).unwrap();
+    let state = StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run(root).unwrap();
+    let publication = run.repair_publication().unwrap();
+    assert_eq!(publication.sequence, 11);
+    assert_eq!(publication.after_sha256, after);
+    assert_eq!(
+        start.payload["repair_publication"]["publication_sha256"],
+        publication.publication_sha256
+    );
+    let mut budget = prior.budget.clone();
+    budget.steps_used = 2;
+    budget.tool_calls_used = 1;
+    assert_eq!(run.budget, budget);
+    assert_eq!(run.object_version, prior.object_version + 1);
+    assert_eq!(run.heartbeat_at.as_ref(), Some(&start.occurred_at));
+    assert_eq!(run.attempts, prior.attempts);
+    assert_eq!(run.current_attempt_id, start.attempt_id);
+    assert_eq!(run.repair_settlement(), prior.repair_settlement());
+    assert_eq!(run.reported_token_budget(), prior.reported_token_budget());
+
+    for saved in [false, true] {
+        if saved {
+            state.persist(project.config.state_path()).unwrap();
+        }
+        let report = project.report_with_stores(&[], 2);
+        assert_loop(&report, "running", 11);
+        assert_eq!(
+            report["sources"]["state"],
+            if saved { "matches" } else { "missing" }
+        );
+        let task = &report["task_runs"][0];
+        assert_eq!(task["task_run_ref"], reference(root));
+        assert_eq!(task["status"], "running");
+        assert_eq!(task["attempt_status"], "running");
+        assert_eq!(task["budget"], json!(budget));
+        assert_eq!(
+            task["repair_publication"],
+            json!({"status":"started","start_sequence":11,"review_required":true,"outcome":"unknown"})
+        );
+        assert_eq!(task["repair_reservation"]["status"], "locally_settled");
+        assert_eq!(task["repair_reservation"]["local_charge_nusd"], 34);
+        assert_eq!(task["reported_token_budget"]["settled_calls"], 1);
+        assert_eq!(report["models"]["status"], "reconciled");
+        assert_eq!(report["models"]["actual_cost"], "unknown");
+    }
+
+    // A loop terminal alone cannot settle the publication or finish the child.
+    let mut end = start.clone();
+    end.event_type = "loop_completed".into();
+    end.event_id = format!("{}:completed", start.aggregate_id);
+    end.sequence_no = Some(12);
+    end.payload = json!({"status":"completed"});
+    rows.push(end);
+    let completed = StateStore::rebuild(&rows).unwrap();
+    let task = completed.task_run(root).unwrap();
+    assert_eq!(task.status, run.status);
+    assert_eq!(task.attempts, run.attempts);
+    assert_eq!(task.budget, budget);
+    assert_eq!(task.repair_publication(), Some(publication));
+}
+
+#[test]
+fn repair_publication_rejects_corrupt_or_misbound_starts() {
+    let (project, debit, _) = repair_settlement(false);
+    append_valid_repair_settlement(&project, debit);
+    let mut rows = EventLog::read_existing(project.config.events_path()).unwrap();
+    let start = repair_publication_start(&rows, &reference("private-candidate"));
+    let original = rows[6].payload["repair_dispatch"]["preview"]["source_sha256"]
+        .as_str()
+        .unwrap();
+    // Even a matching digest cannot make a no-op into a new candidate.
+    let unchanged = repair_publication_start(&rows, original);
+    rows.push(start);
+    StateStore::rebuild(&rows).unwrap();
+    let corrupt = |edit: fn(&mut EventEnvelope)| {
+        let mut altered = rows.clone();
+        edit(&mut altered[10]);
+        assert!(StateStore::rebuild(&altered).is_err(), "{:?}", altered[10]);
+    };
+    corrupt(|e| e.event_id.push_str("-other"));
+    corrupt(|e| e.aggregate_id.push_str("-other"));
+    corrupt(|e| e.correlation_id.push_str("-other"));
+    corrupt(|e| e.loop_run_id = Some(LOOP_ID.into()));
+    corrupt(|e| e.goal_id = Some("private-other-goal".into()));
+    corrupt(|e| e.project_id = Some("private-other-project".into()));
+    corrupt(|e| e.task_id = Some("private-other-task".into()));
+    corrupt(|e| e.task_run_id = Some(TASK_ID.into()));
+    corrupt(|e| e.attempt_id = Some(format!("{}:attempt:1", e.task_run_id.as_ref().unwrap())));
+    corrupt(|e| e.step_id = Some("step-1".into()));
+    corrupt(|e| e.sequence_no = Some(10));
+    corrupt(|e| e.occurred_at = "2026-01-01T00:00:02Z".into());
+    corrupt(|e| e.recorded_at = "2026-01-01T00:00:03Z".into());
+    corrupt(|e| e.payload = json!({"status":"running"}));
+    corrupt(|e| e.payload["status"] = json!("completed"));
+    corrupt(|e| e.payload["extra"] = Value::Null);
+    corrupt(|e| e.payload["repair_publication"]["extra"] = Value::Null);
+    corrupt(|e| e.payload["repair_publication"]["schema"] = json!("other"));
+    corrupt(|e| e.payload["repair_publication"]["settlement_sequence"] = json!(9));
+    corrupt(|e| e.payload["repair_publication"]["approval_request_id"] = json!("other"));
+    corrupt(|e| e.payload["repair_publication"]["publication_sha256"] = json!(reference("other")));
+    corrupt(|e| e.payload["repair_publication"]["after_sha256"] = json!(reference("other")));
+    rows[10] = unchanged;
+    assert!(StateStore::rebuild(&rows).is_err());
+}
+
+#[test]
+fn repair_publication_requires_a_prior_successful_certain_in_budget_settlement() {
+    for case in ["failed", "uncertain", "overrun", "early"] {
+        let (project, mut debit, _) = repair_settlement(case == "failed");
+        match case {
+            "uncertain" => {
+                debit.payload["output_tokens"] = Value::Null;
+                let fields = &mut debit.payload["repair_settlement"];
+                fields["usage_uncertain"] = json!(true);
+                fields["local_charge_nusd"] = json!(1600);
+            }
+            "overrun" => {
+                debit.payload["output_tokens"] = json!(101);
+                let fields = &mut debit.payload["repair_settlement"];
+                fields["reported_total_tokens"] = json!(111);
+                fields["overrun"] = json!(true);
+                fields["local_charge_nusd"] = json!(18 + 101 * 4);
+            }
+            _ => {}
+        }
+        append_valid_repair_settlement(&project, debit);
+        let mut rows = EventLog::read_existing(project.config.events_path()).unwrap();
+        let mut start = repair_publication_start(&rows, &reference("private-candidate"));
+        if case == "early" {
+            rows.pop();
+            start.sequence_no = Some(10);
+        }
+        StateStore::rebuild(&rows).unwrap();
+        rows.push(start);
+        assert!(StateStore::rebuild(&rows).is_err(), "{case}");
+    }
+}
+
+#[test]
+fn repair_publication_excludes_duplicate_starts_and_competing_loop_bindings() {
+    let (project, debit, _) = repair_settlement(false);
+    append_valid_repair_settlement(&project, debit);
+    let mut rows = EventLog::read_existing(project.config.events_path()).unwrap();
+    let start = repair_publication_start(&rows, &reference("private-candidate"));
+    let mut other = start.clone();
+    other.payload = json!({"status":"running"});
+    other.attempt_id = None;
+    other.task_run_id = Some(TASK_ID.into());
+    // Another task cannot take the reserved loop, even without the dedicated payload.
+    rows.push(other.clone());
+    assert!(StateStore::rebuild(&rows).is_err());
+    rows.pop();
+    rows.push(start.clone());
+    StateStore::rebuild(&rows).unwrap();
+    let mut duplicate = start.clone();
+    duplicate.sequence_no = Some(12);
+    rows.push(duplicate);
+    assert!(StateStore::rebuild(&rows).is_err());
+    // A fresh ordinary loop is valid for a different task only.
+    other.sequence_no = Some(12);
+    other.event_id = format!("{LOOP_ID}:started");
+    other.aggregate_id = LOOP_ID.into();
+    other.correlation_id = LOOP_ID.into();
+    other.loop_run_id = Some(LOOP_ID.into());
+    other.goal_id = Some(format!("goal-{LOOP_ID}"));
+    rows[11] = other;
+    StateStore::rebuild(&rows).unwrap();
+    rows[11].task_run_id = start.task_run_id;
+    assert!(StateStore::rebuild(&rows).is_err());
+}
+
+#[test]
+fn publication_loop_never_owns_a_second_model_call() {
+    let (project, debit, _) = repair_settlement(false);
+    append_valid_repair_settlement(&project, debit);
+    let mut rows = EventLog::read_existing(project.config.events_path()).unwrap();
+    let start = repair_publication_start(&rows, &reference("candidate"));
+    rows.push(start.clone());
+    StateStore::rebuild(&rows).unwrap();
+    for kind in [
+        "model_call_started",
+        "model_call_completed",
+        "model_call_failed",
+    ] {
+        for aggregate_only in [false, true] {
+            let mut other = start.clone();
+            other.event_type = kind.into();
+            other.event_id = format!("different:{kind}");
+            other.task_run_id = Some("other".into());
+            other.attempt_id = None;
+            other.sequence_no = Some(12);
+            other.payload = json!({"model_call_id":"different-call"});
+            if aggregate_only {
+                other.loop_run_id = None;
+            } else {
+                other.aggregate_type = "model_call".into();
+                other.aggregate_id = "different-call".into();
+            }
+            let mut suffix = rows.clone();
+            suffix.push(other.clone());
+            assert!(StateStore::rebuild(&suffix).is_err(), "{kind}");
+            other.sequence_no = None;
+            StateStore::rebuild(std::slice::from_ref(&other)).unwrap();
+            // Same ordinary event is a conflict even when the claim comes later.
+            let mut prior = rows.clone();
+            prior.insert(0, other);
+            assert!(StateStore::rebuild(&prior).is_err(), "{kind} before claim");
+        }
+    }
+}
+
 #[test]
 fn cold_start_reconciles_repair_settlement_for_both_outcomes_without_an_invoice() {
     for failed in [false, true] {

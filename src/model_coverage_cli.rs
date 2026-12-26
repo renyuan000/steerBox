@@ -135,6 +135,15 @@ impl<'a> RepairIdentities<'a> {
         task.is_some_and(|id| self.tasks.contains(id))
             || call.is_some_and(|id| self.calls.contains(id))
     }
+
+    fn uses_reserved_loop(&self, event: &EventEnvelope) -> bool {
+        let reserved = |id: &str| {
+            id.strip_suffix("-repair")
+                .is_some_and(|root| self.tasks.contains(root))
+        };
+        event.loop_run_id.as_deref().is_some_and(reserved)
+            || (event.aggregate_type == "loop_run" && reserved(&event.aggregate_id))
+    }
 }
 
 fn repair_times_match(
@@ -341,6 +350,10 @@ pub(super) fn reconcile<'a>(
                 | VERIFICATION_FAILED
         ) {
             continue;
+        }
+        // The publication loop cannot own model events, even under another task or call.
+        if repairs.uses_reserved_loop(event) {
+            return Err(CONFLICT);
         }
         let valid = |key: &str| {
             event.payload[key]
@@ -779,4 +792,92 @@ pub(super) fn report_json(config: &RuntimeConfig, by_task: bool) -> Result<Strin
         })
         .collect();
     Ok(serde_json::to_string_pretty(&rows)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn model_event(kind: &str, run: &str, aggregate: &str) -> EventEnvelope {
+        let mut event = EventEnvelope::new(
+            "loop_run",
+            format!("step-2:{kind}"),
+            kind,
+            aggregate,
+            "ordinary",
+            json!({
+                "model_call_id":"other-call", "model_id":"fixture",
+                "route_decision_id":"route", "resolved_prompt_pack_id":"pack"
+            }),
+        )
+        .unwrap();
+        event.task_run_id = Some("other-task".into());
+        event.loop_run_id = Some(run.into());
+        event
+    }
+
+    #[test]
+    fn repair_binding_excludes_model_events_on_either_loop_identity_in_any_order() {
+        let root = format!("p13-{}", "a".repeat(64));
+        let run = format!("{root}-repair");
+        let call = format!("call-{run}-step-1");
+        for (kind, payload) in [
+            (
+                "attempt_started",
+                json!({"repair_claim":{"model_call_id":call}}),
+            ),
+            (
+                "task_run_model_step_consumed",
+                json!({"repair_dispatch":{}, "model_call_id":call}),
+            ),
+        ] {
+            let mut binding =
+                EventEnvelope::new("task_run", "binding", kind, &root, &root, payload).unwrap();
+            binding.task_run_id = Some(root.clone());
+            for model in [
+                "model_call_started",
+                "model_call_completed",
+                "model_call_failed",
+            ] {
+                for event in [
+                    model_event(model, &run, "other-loop"),
+                    model_event(model, "other-loop", &run),
+                ] {
+                    // The same evidence is valid (but incomplete) without a reservation.
+                    assert!(reconcile(std::slice::from_ref(&event), &[], &[], true).is_ok());
+                    for history in [[binding.clone(), event.clone()], [event, binding.clone()]] {
+                        assert_eq!(reconcile(&history, &[], &[], true).err(), Some(CONFLICT));
+                    }
+                }
+            }
+            let mut terminal = model_event("model_call_failed", "other-loop", &run);
+            terminal.loop_run_id = None;
+            assert_eq!(
+                reconcile(&[binding.clone(), terminal], &[], &[], false).err(),
+                Some(CONFLICT)
+            );
+            let mut unrelated = model_event("model_call_started", "other-loop", &run);
+            unrelated.aggregate_type = "task_run".into();
+            assert!(reconcile(&[binding, unrelated], &[], &[], false).is_ok());
+        }
+    }
+
+    #[test]
+    fn ordinary_repair_lookalike_keeps_its_model_history_without_a_binding() {
+        let root = format!("p13-{}", "b".repeat(64));
+        let run = format!("{root}-repair");
+        let mut start = model_event("model_call_started", &run, &run);
+        let mut end = model_event("model_call_completed", &run, &run);
+        for event in [&mut start, &mut end] {
+            event.task_run_id = Some(root.clone());
+            event.payload["model_call_id"] = json!(format!("call-{run}-step-1"));
+        }
+        let events = [start, end];
+        let reports = reconcile(&events, &[], &[], true).unwrap();
+        let coverage = &reports[&Some(root.as_str())];
+        assert_eq!(coverage.resolved_started_calls, 1);
+        assert_eq!(coverage.started_without_model_terminal, 0);
+        assert_eq!(coverage.started_without_record, 1);
+    }
 }

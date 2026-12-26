@@ -132,8 +132,12 @@ mod tests {
 
     #[test]
     fn reopened_history_requires_the_exact_preexisting_parent_and_failure() {
+        let workspace = tempfile::tempdir().unwrap();
+        let meta = workspace.path().metadata().unwrap();
+        let workspace_ref =
+            crate::workspace_read::workspace_root_hash(workspace.path(), meta.dev(), meta.ino());
         let build = BuildIntent {
-            metadata: json!({"reproduction_key":"original", "workspace_root_hash":digest(b"work")}),
+            metadata: json!({"reproduction_key":"original", "workspace_root_hash":workspace_ref}),
             sha256: digest(b"build"),
             project_id: "project".into(),
             artifact_policy: ArtifactPolicy::LocalBuildReceipt,
@@ -181,7 +185,7 @@ mod tests {
                 "task_run_started",
                 json!({
                     "budget":LoopBudget::new(4, 3, 1, 2, 0, 2, 2, 2),
-                    "reported_token_limit":500, "workspace_ref":digest(b"work"),
+                    "reported_token_limit":500, "workspace_ref":workspace_ref,
                 }),
             ),
             ("attempt_started", json!({"reason":"initial"})),
@@ -318,7 +322,7 @@ mod tests {
             assert!(check(&changed).is_none());
         }
         assert_eq!(fs::read(path).unwrap(), bytes);
-        check_repair_reservation(&build, &events, &diagnostic);
+        check_repair_reservation(&build, &events, &diagnostic, &workspace);
     }
 
     fn check_request_preview(hold: &reservation::VerifiedReservation, diagnostic: &Value) -> Value {
@@ -644,6 +648,7 @@ mod tests {
         build: &BuildIntent,
         history: &[EventEnvelope],
         diagnostic: &Value,
+        workspace: &tempfile::TempDir,
     ) {
         use crate::model_economics::{reservation::CallReservation, ModelIdentity};
         let quote = CallReservation {
@@ -749,7 +754,7 @@ mod tests {
         )
         .unwrap();
         let preview = check_request_preview(&verified, diagnostic);
-        preflight::invocation::check_invocation(build, &reopened, &verified, diagnostic);
+        preflight::invocation::check_invocation(build, &reopened, &verified, diagnostic, workspace);
         let pending = check_pending_dispatch(build, &reopened, preview);
         assert!(read(&pending, "second", diagnostic).is_none());
         assert_eq!(fs::read(log.path()).unwrap(), original);

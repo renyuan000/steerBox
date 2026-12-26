@@ -51,6 +51,85 @@ fn hex_digest(value: &str) -> bool {
 }
 
 impl TaskRun {
+    pub(crate) fn publication_digest(
+        &self,
+        project: &str,
+        settlement_sequence: u64,
+        after: &str,
+    ) -> Option<String> {
+        let claim = self.repair_claim()?;
+        let charge = self.repair_dispatch()?;
+        let settlement = self.repair_settlement()?;
+        let child = self.attempts.get(1)?;
+        if self.status != TaskRunStatus::Running
+            || self.attempts.len() != 2
+            || child.status != AttemptStatus::Running
+            || self.current_attempt_id.as_ref()? != &child.attempt_id
+            || settlement.model_outcome != "model_call_completed"
+            || settlement.usage_uncertain
+            || settlement.overrun
+            || settlement_sequence <= settlement.terminal_sequence
+            || after == ORIGINAL
+            || !hex_digest(after.strip_prefix("sha256:")?)
+        {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&json!([
+            "empty-sum-v1:publication:1",
+            project,
+            self.task_run_id,
+            child.attempt_id,
+            self.workspace_ref.as_deref()?,
+            claim.intent_sha256,
+            claim.model_call_id,
+            settlement_sequence,
+            charge.review_sha256,
+            settlement.output_artifact_ref.as_deref()?,
+            TARGET,
+            ORIGINAL,
+            after,
+        ]))
+        .ok()?;
+        Some(format!("sha256:{:x}", Sha256::digest(bytes)))
+    }
+
+    pub(crate) fn repair_publication_start(
+        &self,
+        project: &str,
+        settlement_sequence: u64,
+        after: &str,
+        sequence: u64,
+    ) -> Option<EventEnvelope> {
+        if self.repair_publication().is_some() || sequence <= settlement_sequence {
+            return None;
+        }
+        let publication = self.publication_digest(project, settlement_sequence, after)?;
+        let root = &self.task_run_id;
+        let id = format!("{root}-repair");
+        let mut event = EventEnvelope::new(
+            "loop_run",
+            format!("{id}:started"),
+            "loop_started",
+            &id,
+            &id,
+            json!({"status":"running","repair_publication":{
+                "schema":"empty-sum-v1:publication-start:1",
+                "settlement_sequence":settlement_sequence,
+                "approval_request_id":format!("publish-{root}:source:approval"),
+                "publication_sha256":publication,"after_sha256":after,
+            }}),
+        )
+        .ok()?;
+        event.project_id = Some(project.into());
+        event.goal_id = Some(format!("goal-{id}"));
+        event.task_id = Some(self.task_id.clone());
+        event.task_run_id = Some(root.clone());
+        event.attempt_id.clone_from(&self.current_attempt_id);
+        event.loop_run_id = Some(id);
+        event.sequence_no = Some(sequence);
+        Some(event)
+    }
+
     pub(crate) fn repair_settlement_event(
         &self,
         terminal: &EventEnvelope,

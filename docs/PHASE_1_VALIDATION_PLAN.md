@@ -1,5 +1,20 @@
 # Phase 1 Validation Plan
 
+## P13 发布启动重放和冷启动核对
+
+2026-12-26，合成历史从成功结算接入第 11 条专用启动。重开后原任务仍为第二次尝试，
+累计两步、一次模型调用和一次工具调用。冷启动在有无快照时都保留 34 纳美元本地结算，
+单独报告发布结果未知。拒绝失败、用量不确定、超额、竞用循环、重复启动和各项绑定错配。
+额外复现另一任务的模型事件占用发布循环时状态重建错误放行，修复后覆盖领取前后两种顺序。
+同内容、不同身份的工作区不能沿用原提案的发布摘要。
+
+```sh
+cargo test --locked --offline -j 2 --lib --bin steerbox --test recovery_report_cli --test task_run_state --test model_coverage_cli --test task_usage_cli --test empty_sum_reproduce_cli --test recovery_input -- --quiet --test-threads=1
+```
+
+413 + 179 + 28 + 35 + 58 + 64 + 35 + 44 共 856 项通过，4 项默认忽略。格式和严格 Clippy 通过。
+仅验证启动重放和只读报告。尚未用此记录实际发布，私有恢复输入中无循环模型调用的对账也待接入。
+
 ## P13 发布审批与授权隔离
 
 2026-12-26，合成中转在第二次尝试提供合格提案后，重开并独立核对 13 项发布摘要输入，

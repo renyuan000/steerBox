@@ -279,26 +279,93 @@ impl<'a> Replay<'a> {
         Some(())
     }
 
+    fn repair_publication(
+        &mut self,
+        runs: &mut BTreeMap<String, TaskRun>,
+        event: &'a EventEnvelope,
+    ) -> Option<()> {
+        let id = event.task_run_id.as_deref()?;
+        // Use the last validated lifecycle event for this root. Other tasks
+        // may have advanced the journal since its settlement.
+        let settlement = self.repair_history.get(id)?.last()?;
+        let sequence = event.sequence_no?;
+        let at = utc(&event.occurred_at)?;
+        if event.event_type != "loop_started"
+            || settlement.event_type != "task_run_model_settled"
+            || self.loop_bindings.contains_key(id)
+            || sequence <= self.last_sequence?
+            || at < utc(&settlement.recorded_at)?
+            || at > utc(&event.recorded_at)?
+        {
+            return None;
+        }
+        let run = runs.get_mut(id)?;
+        let payload = &event.payload["repair_publication"];
+        let after = payload["after_sha256"].as_str()?;
+        let mut expected = run.repair_publication_start(
+            settlement.project_id.as_deref()?,
+            settlement.sequence_no?,
+            after,
+            sequence,
+        )?;
+        expected.occurred_at.clone_from(&event.occurred_at);
+        expected.recorded_at.clone_from(&event.recorded_at);
+        if expected != *event || !self.seen.insert(&event.event_id) {
+            return None;
+        }
+
+        let mut next = run.budget.clone();
+        next.consume_step().ok()?;
+        next.consume_tool_call().ok()?;
+        run.repair_publication = Some(crate::domain::RepairPublication {
+            sequence,
+            publication_sha256: payload["publication_sha256"].as_str()?.into(),
+            after_sha256: after.into(),
+        });
+        run.budget = next;
+        run.heartbeat_at = Some(event.occurred_at.clone());
+        run.object_version += 1;
+        self.loop_bindings.insert(id, event);
+        self.last_sequence = Some(sequence);
+        Some(())
+    }
+
     pub(super) fn check_loops(
         &self,
         loops: &BTreeMap<String, super::LoopState>,
     ) -> Result<(), StateStoreError> {
+        // A different task cannot occupy the reserved loop, even before the claim.
+        let check_reserved = |id: &str, task: &str| {
+            if let Some(claim) = id
+                .strip_suffix("-repair")
+                .and_then(|root| self.claimed_runs.get(root))
+            {
+                return check_identity(claim, "task_run_id", &claim.aggregate_id, task);
+            }
+            Ok(())
+        };
         // An interrupted prefix may contain the task start but no Loop yet.
         for (task, event) in &self.loop_bindings {
             let id = event.loop_run_id.as_deref().expect("explicit binding");
+            check_reserved(id, task)?;
             if let Some(actual) = loops.get(id) {
                 check_identity(event, "task_run_id", &actual.task_run_id, task)?;
             }
         }
         for actual in loops.values() {
-            if let Some(event) = self.claimed_runs.get(actual.task_run_id.as_str()) {
-                return Err(invalid_field(
-                    event,
-                    "repair_claim",
-                    "unexpected loop binding",
-                ));
+            let task = actual.task_run_id.as_str();
+            check_reserved(&actual.loop_run_id, task)?;
+            let binding = self.loop_bindings.get(task);
+            if let Some(event) = self.claimed_runs.get(task) {
+                if !binding.is_some_and(|start| start.event_type == "loop_started") {
+                    return Err(invalid_field(
+                        event,
+                        "repair_claim",
+                        "unexpected loop binding",
+                    ));
+                }
             }
-            if let Some(event) = self.loop_bindings.get(actual.task_run_id.as_str()) {
+            if let Some(event) = binding {
                 let id = event.loop_run_id.as_deref().expect("explicit binding");
                 check_identity(event, "loop_run_id", &actual.loop_run_id, id)?;
             }
@@ -312,6 +379,53 @@ impl<'a> Replay<'a> {
         event: &'a EventEnvelope,
     ) -> Result<(), StateStoreError> {
         let kind = event.event_type.as_str();
+        // Publication owns no model traffic. Remember earlier ordinary calls
+        // too, so switching task and call IDs cannot hide a loop collision.
+        if matches!(
+            kind,
+            "model_call_started"
+                | "model_call_completed"
+                | "model_call_failed"
+                | "model_call_draft_rejected"
+                | "model_call_verification_failed"
+        ) {
+            for id in [
+                event.loop_run_id.as_deref(),
+                (event.aggregate_type == "loop_run").then_some(event.aggregate_id.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(root) = id
+                    .strip_suffix("-repair")
+                    .filter(|id| RepairClaim::is_root(id))
+                {
+                    if self.claimed_runs.contains_key(root) {
+                        return Err(invalid_field(
+                            event,
+                            "loop_run_id",
+                            "model call on repair publication loop",
+                        ));
+                    }
+                    self.ordinary_repair_aliases.insert(root);
+                }
+            }
+        }
+        if event.payload.get("repair_publication").is_some()
+            || (kind == "loop_started"
+                && event
+                    .task_run_id
+                    .as_deref()
+                    .is_some_and(|id| self.claimed_runs.contains_key(id)))
+        {
+            return self.repair_publication(runs, event).ok_or_else(|| {
+                invalid_field(
+                    event,
+                    "repair_publication",
+                    "invalid repair publication start",
+                )
+            });
+        }
         if event.payload.get("schema").and_then(|v| v.as_str())
             == Some("empty-sum-v1:repair-call:1")
             || (matches!(
