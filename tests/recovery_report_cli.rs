@@ -282,7 +282,8 @@ mod applied_rejection {
                 report["approvals"],
                 json!([{
                     "request_ref": reference(REQUEST), "task_run_ref": reference(TASK_ID),
-                    "status": status, "scope": scope, "past_expiry": false, "outcome": "unknown"
+                    "status": status, "scope": scope, "past_expiry": false,
+                    "time_status": "not_detected", "outcome": "unknown"
                 }])
             );
         };
@@ -294,6 +295,32 @@ mod applied_rejection {
         check("approved", Some("once"));
         assert!(store.consume(&approved.request).unwrap());
         check("consumed", Some("once"));
+    }
+
+    #[test]
+    fn future_rejected_approval_requires_review_and_invalid_time_stays_unknown() {
+        let project = completed_retry_with_journal(3, 2, true);
+        let baseline = project.report_with_stores(&[], 0);
+        assert_eq!(baseline["approvals"], json!([]));
+
+        let store = pending(&project, REQUEST);
+        let mut row = store.latest(REQUEST).unwrap();
+        row.status = steerbox::approval_contract::ApprovalStatus::Rejected;
+        row.resolved_at = Some(Utc::now() + Duration::days(2));
+        append_jsonl(project.config.approvals_path(), &row).unwrap();
+        let report = project.report_with_stores(&[], 2);
+        assert_eq!(report["sources"]["approvals"], "complete");
+        assert_eq!(report["approvals"][0]["status"], "rejected");
+        assert_eq!(report["approvals"][0]["time_status"], "future_record");
+        assert_eq!(report["approvals"][0]["past_expiry"], false);
+        assert_eq!(report["approvals"][0]["outcome"], "unknown");
+
+        let mut invalid = serde_json::to_value(&row).unwrap();
+        invalid["resolved_at"] = json!("private-invalid-time");
+        append_jsonl(project.config.approvals_path(), &invalid).unwrap();
+        let report = project.report_with_stores(&[], 2);
+        assert_eq!(report["sources"]["approvals"], "invalid");
+        assert_eq!(report["approvals"], json!([]));
     }
 
     fn completed() -> Project {

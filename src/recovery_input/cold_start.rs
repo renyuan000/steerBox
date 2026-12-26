@@ -4,7 +4,7 @@ mod actions;
 
 use super::{decode_strict, reconcile, RecoveryInputError, AUDIT_CAP, EVENT_CAP, RECORD_CAP};
 use crate::agent_watch::{AgentWatch, WatchStatus};
-use crate::approval_contract::ApprovalStatus;
+use crate::approval_contract::{ApprovalRecord, ApprovalStatus};
 use crate::domain::{EventEnvelope, LoopStatus, LoopStepStatus, TaskRunStatus};
 use crate::model_call_store::ModelCallStore;
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
@@ -12,7 +12,7 @@ use crate::recovery_inspector::bounded_bytes;
 use crate::runtime_config::RuntimeConfig;
 use crate::state_store::StateStore;
 use crate::user_command_inbox::{CommandKind, CommandStatus};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -27,6 +27,16 @@ pub fn reference(id: &str) -> String {
 struct Sources {
     status: BTreeMap<&'static str, &'static str>,
     review: bool,
+}
+
+// resolved_at is the decision time, retained on consumption; it is not a
+// consumption timestamp. A negative result does not prove clock reliability.
+fn approval_time_status(row: &ApprovalRecord, now: DateTime<Utc>) -> &'static str {
+    if row.request.created_at > now || row.resolved_at.is_some_and(|at| at > now) {
+        "future_record"
+    } else {
+        "not_detected"
+    }
 }
 
 impl Sources {
@@ -267,21 +277,30 @@ impl Sources {
         (loops, runs)
     }
 
-    fn approvals(&mut self, path: &Path, now_ms: i64) -> Vec<Value> {
+    fn approvals(&mut self, path: &Path, now: DateTime<Utc>) -> Vec<Value> {
         let grants = self
             .read("approvals", path, AUDIT_CAP, |bytes| {
                 reconcile::decode_approvals(&reconcile::lines(bytes)?)
             })
             .unwrap_or_default();
-        grants.into_values().map(|row| {
-            self.review |= matches!(row.status, ApprovalStatus::Pending | ApprovalStatus::Approved | ApprovalStatus::Consumed);
-            json!({
-                "request_ref": reference(&row.request.request_id),
-                "task_run_ref": reference(&row.request.task_run_id), "status": row.status,
-                "scope": row.scope, "past_expiry": row.request.expires_at.timestamp_millis() <= now_ms,
-                "outcome": "unknown",
+        grants
+            .into_values()
+            .map(|row| {
+                self.review |= matches!(
+                    row.status,
+                    ApprovalStatus::Pending | ApprovalStatus::Approved | ApprovalStatus::Consumed
+                );
+                let time_status = approval_time_status(&row, now);
+                self.review |= time_status == "future_record";
+                json!({
+                    "request_ref": reference(&row.request.request_id),
+                    "task_run_ref": reference(&row.request.task_run_id), "status": row.status,
+                    "scope": row.scope, "past_expiry": row.request.expires_at <= now,
+                    "time_status": time_status,
+                    "outcome": "unknown",
+                })
             })
-        }).collect()
+            .collect()
     }
 
     fn commands(&mut self, path: &Path) -> Vec<Value> {
@@ -406,7 +425,7 @@ pub fn inspect(
         std::str::from_utf8(&bytes).map_err(|_| "invalid configuration")?,
     )
     .map_err(|_| "invalid configuration")?;
-    let now = Utc::now().timestamp_millis();
+    let now = Utc::now();
     let mut sources = Sources::default();
     let events = sources.read("events", &config.events_path(), EVENT_CAP, |bytes| {
         reconcile::decode_events(&reconcile::lines(bytes)?)
@@ -415,7 +434,7 @@ pub fn inspect(
     let commands = sources.commands(&config.commands_path());
     let agents = sources.agents(
         &config.events_path().with_file_name("agent-watch.json"),
-        now.max(0) as u64,
+        now.timestamp_millis().max(0) as u64,
         timeout,
     );
     let [success, failure, _, _] = ModelCallStore::storage_paths_for(config.model_calls_path());
@@ -485,4 +504,94 @@ pub fn inspect(
         "models": models, "actions": actions,
     });
     Ok((report, review))
+}
+
+#[cfg(test)]
+mod approval_time_tests {
+    use super::*;
+    use crate::approval_contract::{ApprovalRequest, ApprovalScope};
+    use chrono::{Duration, TimeZone};
+
+    #[test]
+    fn sampled_time_detects_future_creation_and_resolution_at_full_precision() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let request = ApprovalRequest::at(
+            "request",
+            "project",
+            "loop",
+            "task",
+            "tool",
+            "capability",
+            "metadata_only",
+            "private",
+            now,
+            now + Duration::minutes(1),
+        )
+        .unwrap();
+        let mut row = ApprovalRecord {
+            request,
+            status: ApprovalStatus::Approved,
+            scope: Some(ApprovalScope::Once),
+            resolved_at: Some(now),
+        };
+        assert_eq!(approval_time_status(&row, now), "not_detected");
+        row.request.created_at = now + Duration::nanoseconds(1);
+        assert_eq!(approval_time_status(&row, now), "future_record");
+        row.request.created_at = now - Duration::seconds(1);
+        row.resolved_at = Some(now + Duration::nanoseconds(1));
+        assert_eq!(approval_time_status(&row, now), "future_record");
+        row.resolved_at = None;
+        assert_eq!(approval_time_status(&row, now), "not_detected");
+    }
+
+    #[test]
+    fn consumed_future_decision_and_expiry_nanosecond_boundaries() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.jsonl");
+        for (offset, expired, decision_offset, time_status) in [
+            (-1, true, -1_000_000_000, "not_detected"),
+            (0, true, -1_000_000_000, "not_detected"),
+            (1, false, -1_000_000_000, "not_detected"),
+            (60_000_000_000, false, 1, "future_record"),
+        ] {
+            let request = ApprovalRequest::at(
+                "request",
+                "project",
+                "loop",
+                "task",
+                "tool",
+                "capability",
+                "metadata_only",
+                "private",
+                now - Duration::minutes(1),
+                now + Duration::nanoseconds(offset),
+            )
+            .unwrap();
+            let mut pending = ApprovalRecord {
+                request,
+                status: ApprovalStatus::Pending,
+                scope: None,
+                resolved_at: None,
+            };
+            let mut bytes = serde_json::to_vec(&pending).unwrap();
+            bytes.push(b'\n');
+            pending.status = ApprovalStatus::Approved;
+            pending.scope = Some(ApprovalScope::Once);
+            pending.resolved_at = Some(now + Duration::nanoseconds(decision_offset));
+            bytes.extend(serde_json::to_vec(&pending).unwrap());
+            bytes.push(b'\n');
+            pending.status = ApprovalStatus::Consumed;
+            bytes.extend(serde_json::to_vec(&pending).unwrap());
+            bytes.push(b'\n');
+            std::fs::write(&path, bytes).unwrap();
+            let mut sources = Sources::default();
+            let rows = sources.approvals(&path, now);
+            assert_eq!(sources.status["approvals"], "complete");
+            assert!(sources.review);
+            assert_eq!(rows[0]["status"], "consumed");
+            assert_eq!(rows[0]["time_status"], time_status);
+            assert_eq!(rows[0]["past_expiry"], expired);
+        }
+    }
 }
