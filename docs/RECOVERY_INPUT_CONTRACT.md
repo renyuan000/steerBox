@@ -184,6 +184,13 @@ read workspace bytes, establish that a snapshot is restorable, or authorize
 resume. Missing, conflicting or unparseable evidence stays subject to review.
 An isolated link-check record alone cannot prove that it belonged to a write.
 
+The report's hashed references are diagnostic identifiers, not selectors for
+`compare-markdown`. That command still requires the operator to supply the
+original loop and step IDs, workspace and relative path from a trusted source.
+The report alone does not provide a reversible mapping. A reference-based
+selection workflow requires a separately specified content binding and
+revalidation of its sources; no such workflow is implemented here.
+
 For the original edit, a valid `model_call_verification_failed` closes the
 model call, not the step. If the log stops there before `step_failed`, report
 `PendingAudit` even when usage is accounted for. A conflicting model record
