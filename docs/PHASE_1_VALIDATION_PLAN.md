@@ -1,5 +1,24 @@
 # Phase 1 Validation Plan
 
+## P13 已审批修复的单次发布
+
+2026-12-26，复用合成中转与临时工作区，检查结算后提案、专用 Once 审批、发布启动、
+消费、源码替换、写后回读及重复发布拒绝。先复现授权缺来源、异任务占用审批编号和
+工具调用编号仍能写入，修复后验证无冲突时仅写一次。另测暂存后否决保留原文件，
+消费记录数和字节容量边界，以及审批落盘不确定时禁止复用。
+
+私有恢复分别核对启动前缀和完整发布后历史。验证模型、工具、检查点、审批、轨迹和
+副作用记录。篡改缓存用量、工具预算或四条写入事件任一发布摘要均拒绝。
+匹配仍为 PendingAudit，不允许自动继续。
+
+```sh
+cargo test --locked --offline -j 2 --lib --bin steerbox --test approval_contract --test approval_store_paths --test empty_sum_reproduce_cli --test recovery_report_cli --test recovery_input --test source_patch_apply_cli --test task_run_state --test loop_controller -- --quiet --test-threads=1
+```
+
+420 + 179 + 30 + 6 + 28 + 69 + 58 + 64 + 78 + 35 共 967 项通过，6 项默认忽略。
+格式、严格 Clippy 和 diff 检查通过。正向写入走库内持锁回调，原版失败前缀为合成历史。
+CLI 覆盖帮助、参数和证据拒绝。未执行隔离构建、真实模型、安装版正向发布或修后复验。
+
 ## P13 发布启动重放和冷启动核对
 
 2026-12-26，合成历史从成功结算接入第 11 条专用启动。重开后原任务仍为第二次尝试，

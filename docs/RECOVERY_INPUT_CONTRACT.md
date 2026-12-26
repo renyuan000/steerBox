@@ -155,6 +155,14 @@ and one tool slot even if the process died before the write. Reopening a
 snapshot cannot authorize a retry or prove that the file changed.
 An invalid lifecycle yields no task projection even if saved State looks valid.
 
+For private recovery inputs, a replayed P13 publication binds the earlier
+loop-free model receipt to the same root and second attempt. Check the
+settled response, including the six usage counters and proposal reference.
+When supplied, the approval ledger must match the dedicated publication
+namespace and consumption. Compare the publication digest on all four write
+events. A matching history still requires `PendingAudit` and grants no
+automatic retry. Conflicts take precedence over that pending verdict.
+
 For the original edit, a valid `model_call_verification_failed` closes the
 model call, not the step. If the log stops there before `step_failed`, report
 `PendingAudit` even when usage is accounted for. A conflicting model record

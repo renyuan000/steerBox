@@ -15,6 +15,8 @@ pub mod markdown;
 pub mod proposal;
 mod reconcile;
 mod validation;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use reconcile::check_repair_start;
 pub(crate) use validation::{decode as decode_strict, UniqueJson};
 
 use crate::domain::{GoalContract, LoopRun, NoProgressTracker, TaskRun};

@@ -444,22 +444,43 @@ fn source_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
 }
 
 #[test]
+fn source_veto_after_staging_keeps_the_original_and_removes_the_temporary_file() {
+    let (_dir, root, target) = source_fixture();
+    let inode = fs::metadata(&target).unwrap().ino();
+    let result = publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED, || {
+        assert_eq!(fs::read_dir(root.join("src")).unwrap().count(), 2);
+        false
+    });
+    assert_eq!(result, Err(WorkspaceEditError::ApprovalRequired));
+    assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
+    assert_eq!(fs::read(&target).unwrap(), ORIGINAL.as_bytes());
+    assert_eq!(fs::read_dir(root.join("src")).unwrap().count(), 1);
+}
+
+#[test]
 fn source_publication_requires_exact_scoped_existing_file_and_preserves_mode() {
     let (_dir, root, target) = source_fixture();
     let mut excluded = goal();
     excluded.out_of_scope.push(SOURCE_PATH.into());
     assert!(matches!(
-        publish_source(&root, &excluded, SOURCE_PATH, ORIGINAL, UPDATED),
+        publish_source(&root, &excluded, SOURCE_PATH, ORIGINAL, UPDATED, || true),
         Err(WorkspaceEditError::OutOfScope(_))
     ));
-    assert!(publish_source(&root, &goal(), "src/missing.rs", "", UPDATED).is_err());
+    assert!(publish_source(&root, &goal(), "src/missing.rs", "", UPDATED, || true).is_err());
     assert_eq!(
-        publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL.trim_end(), UPDATED),
+        publish_source(
+            &root,
+            &goal(),
+            SOURCE_PATH,
+            ORIGINAL.trim_end(),
+            UPDATED,
+            || true
+        ),
         Err(WorkspaceEditError::ExpectedContentMismatch)
     );
     assert_eq!(fs::read(&target).unwrap(), ORIGINAL.as_bytes());
     let old = fs::metadata(&target).unwrap();
-    let result = publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED).unwrap();
+    let result = publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED, || true).unwrap();
     assert!(result.changed);
     assert_eq!(result.bytes_before, ORIGINAL.len());
     assert_eq!(result.bytes_after, UPDATED.len());
@@ -475,11 +496,11 @@ fn source_publication_rejects_unsafe_modes_and_hardlinks() {
     let (_dir, root, target) = source_fixture();
     for mode in [0o664, 0o646, 0o4644, 0o2644, 0o1644] {
         fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
-        assert!(publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED).is_err());
+        assert!(publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED, || true).is_err());
     }
     fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
     fs::hard_link(&target, root.join("alias")).unwrap();
-    assert!(publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED).is_err());
+    assert!(publish_source(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED, || true).is_err());
     assert_eq!(fs::metadata(&target).unwrap().nlink(), 2);
     assert_eq!(fs::read(&target).unwrap(), ORIGINAL.as_bytes());
     assert_eq!(fs::read_dir(root.join("src")).unwrap().count(), 1);
@@ -514,10 +535,16 @@ fn source_publication_rechecks_target_after_staging_and_cleans_temporary() {
             change,
             injected: false,
         };
-        assert!(
-            publish_source_with_io(&root, &goal(), SOURCE_PATH, ORIGINAL, UPDATED, &mut io)
-                .is_err()
-        );
+        assert!(publish_source_with_io(
+            &root,
+            &goal(),
+            SOURCE_PATH,
+            ORIGINAL,
+            UPDATED,
+            &mut io,
+            || true
+        )
+        .is_err());
         assert!(io.injected);
         if let Some(text) = remaining {
             assert_eq!(fs::read(&target).unwrap(), text.as_bytes());

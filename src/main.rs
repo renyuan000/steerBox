@@ -20,7 +20,7 @@ use steerbox::http_transport::{
     CredentialError, CredentialResolver, EnvironmentCredentialResolver, ResolvedCredential,
 };
 #[cfg(target_os = "linux")]
-use steerbox::loop_controller::empty_sum::{publication_approval, RepairReview};
+use steerbox::loop_controller::empty_sum::{publication_approval, publish_repair, RepairReview};
 use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
 use steerbox::model_adapter::{LocalFixtureModelAdapter, ModelDecision};
 use steerbox::model_call_store::ModelCallStore;
@@ -1122,6 +1122,17 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{result}");
         }
         #[cfg(target_os = "linux")]
+        (Some("dev"), Some("publish-empty-sum-repair")) => {
+            const INVALID: &str = "invalid fixed publication arguments";
+            let values: Vec<_> = args.collect();
+            let (publication, selectors) = values.split_last().ok_or(INVALID)?;
+            let input = empty_sum_review_args(selectors).ok_or(INVALID)?;
+            repair_request_cli::sha256_hex(publication).ok_or(INVALID)?;
+            let result = publish_repair(input, publication)
+                .ok_or("fixed repair publication unconfirmed, inspect journals and do not retry")?;
+            println!("{result}");
+        }
+        #[cfg(target_os = "linux")]
         (Some("dev"), Some("inspect-empty-sum-pair")) => {
             const INVALID: &str = "fixed repair pair evidence unavailable";
             let [config, publication, workspace, baseline_key, candidate_key, candidate_digest] =
@@ -2108,6 +2119,7 @@ fn print_usage() {
             "  steerbox dev request-empty-sum-publication {review_args} <publication-sha256>"
         );
         eprintln!("  steerbox dev decide-empty-sum-publication {review_args} <publication-sha256> <approve-once|reject>");
+        eprintln!("  steerbox dev publish-empty-sum-repair {review_args} <publication-sha256>");
         eprintln!("  steerbox dev request-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256>");
         eprintln!("  steerbox dev decide-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256> <approve-once|reject>");
         eprintln!("  steerbox dev request-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> --proposal-dir <absolute-private-directory> --credential-source env --authorize-fee-once <review-sha256> --model-call-id <exact-call-id> --confirmed-tariff-json <CallReservation-json> --local-limit-nusd <positive-integer> --accept-unverified-input once --accept-actual-invoice once (one potentially billable request, never retry)");

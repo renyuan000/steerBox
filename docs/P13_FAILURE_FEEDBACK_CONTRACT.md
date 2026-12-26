@@ -386,7 +386,7 @@ Reject competing IDs, scope or capability collisions, and any change in
 intent. Only approve-once or reject is valid. Repeating the same live
 decision cannot extend its deadline. Generic approval operations must
 reject this tool. Neither requesting nor deciding consumes the approval,
-writes source, calls a model, authorizes builds or runs tests. A future
+writes source, calls a model, authorizes builds or runs tests. The
 scoped publisher must independently revalidate and consume this exact grant.
 
 ### Repair publication loop start v1
@@ -423,6 +423,28 @@ child and all parent evidence. The only new loop binding allowed on a
 claimed task is this exact validated start. A loop terminal does not finish
 the Attempt. Reports must preserve the model settlement separately and
 classify publication as requiring review until write evidence is reconciled.
+
+### Reviewed publication write v1
+
+Linux `dev publish-empty-sum-repair` takes the same selector and digest as
+the publication request. Revalidate original evidence, model receipt, exact
+proposal, workspace and live Once grant under the event and approval locks.
+Check command vetoes before start, consumption and write. Append the dedicated
+start first. Use the existing edit_source policy and workspace write pipeline.
+After consuming the dedicated grant, record `source_patch_authorized` with
+its request ID, workspace, path, before/after digests, source_readback_v1
+and `publication_sha256`. Never create a second generic edit approval.
+The authorization, start, file change and byte verification events all
+carry `source_binding: "settled_repair_v1"` and the same `publication_sha256`.
+Use the settled model receipt for provenance. Do not attach the generic
+`proposal_source` or classify a repair as a manual patch.
+
+Keep the before/after checkpoints, tool, trace, effect and source readback
+evidence on this loop. Complete only the loop. A successful
+`empty-sum-v1:publication-result:1` reports the verification event, original
+task, second attempt, digests and `tests_run:false`. No compilation, model
+call, task terminal or retry is implied. On any error inspect the journal
+and workspace before intervening. Failure can follow an actual write.
 
 ### Read-only reservation inspection v1
 

@@ -1,6 +1,6 @@
 //! One local publication per run. File change precedes the independent byte check.
 use super::*;
-use crate::domain::{VerificationResult, VerificationStatus};
+use crate::domain::{RepairPublication, TaskRun, VerificationResult, VerificationStatus};
 use crate::recovery_input::reconcile::same_call_context;
 #[cfg(all(test, unix))]
 use sha2::{Digest, Sha256};
@@ -19,6 +19,10 @@ pub(super) fn matches_history(
         task_id: &state.task_run.task_id,
         task_run_id: &state.task_run.task_run_id,
         attempt: state.task_run.current_attempt_id.as_deref(),
+        repair: state
+            .task_run
+            .repair_publication()
+            .map(|p| (&state.task_run, p)),
     };
     check_history(&context, events, chain, approvals, pending)
 }
@@ -30,6 +34,7 @@ struct PublicationContext<'a> {
     task_id: &'a str,
     task_run_id: &'a str,
     attempt: Option<&'a str>,
+    repair: Option<(&'a TaskRun, &'a RepairPublication)>,
 }
 
 /// Verify one historical publication. The caller validates the target and compares
@@ -74,6 +79,7 @@ pub(crate) fn verified_publication(
     };
     if begin.event_type != "loop_started"
         || begin.payload["status"] != "running"
+        || begin.payload.get("repair_publication").is_some()
         || begin.local_event_id() != format!("{run}:started")
         || step.event_type != "step_started"
         || step.local_event_id() != "step-1:started"
@@ -101,6 +107,7 @@ pub(crate) fn verified_publication(
         task_id: &task,
         task_run_id: &task,
         attempt: Some(&attempt),
+        repair: None,
     };
     let mut pending = false;
     if !check_history(&context, &events, None, Some(&approvals), &mut pending) || pending {
@@ -226,7 +233,27 @@ fn check_history(
         }
     }
     let effect = chain.filter(|rows| rows[0].tool_id == "edit_source");
-    let request_id = format!("{run}:step-1:edit_source:approval");
+    // Only the projected TaskRun can select the dedicated approval namespace.
+    let request_id = if let Some((_, publication)) = context.repair {
+        let Some(id) = repair_request_id(context, events, approvals, authorization) else {
+            return false;
+        };
+        let Some(attempt) = context.attempt else {
+            return false;
+        };
+        if step_start.is_some_and(|step| step.sequence_no <= Some(publication.sequence))
+            || [authorization, start, change, verified]
+                .into_iter()
+                .flatten()
+                .any(|event| !publication_identity_matches(event, run, context.task_id, attempt))
+        {
+            return false;
+        }
+        *pending |= authorization.is_none() || approvals.is_none();
+        id
+    } else {
+        format!("{run}:step-1:edit_source:approval")
+    };
     let grant = approvals.and_then(|records| records.get(&request_id));
     let Some(auth) = authorization else {
         *pending |= policy.is_some() || grant.is_some() || effect.is_some();
@@ -271,6 +298,7 @@ fn check_history(
             || event.payload["workspace_root_hash"] != auth.payload["workspace_root_hash"]
             || event.payload.get("source_binding") != auth.payload.get("source_binding")
             || event.payload.get("proposal_source") != auth.payload.get("proposal_source")
+            || event.payload.get("publication_sha256") != auth.payload.get("publication_sha256")
         {
             return false;
         }
@@ -290,6 +318,89 @@ fn check_history(
         && status.is_none_or(|s| s == "completed")
         && end.payload["tests_run"] == false
         && end.payload["after_sha256"] == auth.payload["after_sha256"]
+}
+
+// StateStore has already reconstructed the start and its digest from the settlement.
+// Check the independent approval ledger at event time, never against today's clock.
+fn repair_request_id(
+    context: &PublicationContext<'_>,
+    events: &[EventEnvelope],
+    approvals: Option<&BTreeMap<String, ApprovalRecord>>,
+    auth: Option<&EventEnvelope>,
+) -> Option<String> {
+    use crate::approval_contract::{FIXED_BUILD_TTL, FIXED_PUBLICATION_TOOL};
+    use chrono::{DateTime, Utc};
+
+    let (task, publication) = context.repair?;
+    let event_at = |sequence: u64| {
+        events
+            .get(usize::try_from(sequence.checked_sub(1)?).ok()?)
+            .filter(|event| event.sequence_no == Some(sequence))
+    };
+    let begin = event_at(publication.sequence)?;
+    let binding = &begin.payload["repair_publication"];
+    let root = &task.task_run_id;
+    let session = format!("publish-{root}");
+    let id = format!("{session}:source:approval");
+    if context.run != format!("{root}-repair")
+        || begin.loop_run_id.as_deref() != Some(context.run)
+        || binding["approval_request_id"] != id
+        || binding["publication_sha256"] != publication.publication_sha256
+        || auth.is_some_and(|event| !same_call_context(begin, event))
+    {
+        return None;
+    }
+    // An events-only assessment remains pending. A supplied ledger must match.
+    let Some(records) = approvals else {
+        return Some(id);
+    };
+    let grant = records.get(&id)?;
+    let req = &grant.request;
+    let settled = event_at(binding["settlement_sequence"].as_u64()?)?;
+    let settled_at = settled.recorded_at.parse::<DateTime<Utc>>().ok()?;
+    let started = begin.occurred_at.parse::<DateTime<Utc>>().ok()?;
+    let resolved = grant.resolved_at?;
+    if req.request_id != id
+        || req.project_id != context.project_id
+        || req.session_id != session
+        || req.task_run_id != session
+        || req.tool_id != FIXED_PUBLICATION_TOOL
+        || req.data_class != "source_write"
+        || req.summary != "Publish the reviewed repair to src/totals.rs once"
+        || req.capability
+            != format!(
+                "empty-sum-repair-publication-v1:{}",
+                publication.publication_sha256
+            )
+        || req.expires_at - req.created_at != FIXED_BUILD_TTL
+        || req.created_at < settled_at
+        || resolved < req.created_at
+        || resolved > started
+        || started >= req.expires_at
+        || grant.scope != Some(ApprovalScope::Once)
+        || records.values().any(|other| {
+            let r = &other.request;
+            r.request_id != id
+                && (r.session_id == session
+                    || r.task_run_id == session
+                    || r.capability == req.capability)
+        })
+        || records.contains_key(&format!("{}:step-1:edit_source:approval", context.run))
+    {
+        return None;
+    }
+    if let Some(auth) = auth {
+        let at = auth.occurred_at.parse::<DateTime<Utc>>().ok()?;
+        if grant.status != ApprovalStatus::Consumed || at < started || at >= req.expires_at {
+            return None;
+        }
+    } else if !matches!(
+        grant.status,
+        ApprovalStatus::Approved | ApprovalStatus::Consumed
+    ) {
+        return None;
+    }
+    Some(id)
 }
 
 fn valid_readback(
@@ -385,6 +496,22 @@ fn valid_intent(
                 || s.bytes().any(|b| b.is_ascii_uppercase())
         })
     {
+        return false;
+    }
+    if let Some((task, publication)) = context.repair {
+        use crate::domain::repair_claim::{ORIGINAL, TARGET};
+        return task.workspace_ref.as_deref() == Some(root)
+            && path == TARGET
+            && before == ORIGINAL
+            && after == publication.after_sha256
+            && p["verification_required"] == "source_readback_v1"
+            && p["source_binding"] == "settled_repair_v1"
+            && p["publication_sha256"] == publication.publication_sha256
+            && p.get("proposal_source").is_none()
+            && p.get("source_set_sha256").is_none()
+            && p.get("approval_sha256").is_none();
+    }
+    if p.get("publication_sha256").is_some() {
         return false;
     }
     let set = match (p.get("source_set_sha256"), p.get("approval_sha256")) {
@@ -698,6 +825,7 @@ mod tests {
             task_id: "task-first",
             task_run_id: "task-first",
             attempt: Some("loop-first:attempt:1"),
+            repair: None,
         };
         change.occurred_at = "2026-01-01T00:00:00Z".into();
         verified.payload["verification_result"]["started_at"] = json!("2026-01-01T00:00:01Z");

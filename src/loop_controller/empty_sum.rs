@@ -26,9 +26,9 @@ use std::{collections::BTreeMap, path::Path};
 pub use testing::{
     baseline_inspect, baseline_test_stage, begin_reproduction, disclosure_approval, inspect,
     inspect_pair, inspect_repair_proposal, plan_repair, preflight_repair, publication_approval,
-    record_failure, reproduce_inspect, reproduce_test_stage, request_repair_proposal,
-    reserve_repair, start_repair_dispatch, test_stage, RepairFeeOnce, RepairProposalRequest,
-    RepairReview, TestAction,
+    publish_repair, record_failure, reproduce_inspect, reproduce_test_stage,
+    request_repair_proposal, reserve_repair, start_repair_dispatch, test_stage, RepairFeeOnce,
+    RepairProposalRequest, RepairReview, TestAction,
 };
 
 const ORIGINAL_BYTES: &[u8] = include_bytes!("../../docs/fixtures/empty-sum-v1/src/totals.rs");
@@ -111,7 +111,7 @@ fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-fn fixed_inputs() -> BTreeMap<String, String> {
+pub(super) fn fixed_inputs() -> BTreeMap<String, String> {
     BTreeMap::from([
         ("src/lib.rs".to_owned(), INTERFACE.to_owned()),
         ("checks.rs".to_owned(), CHECKS.to_owned()),

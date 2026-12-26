@@ -100,7 +100,8 @@ pub(super) fn scan(
         event_sequence: 0,
         verdict: RecoveryVerdict::InputsMatchOnly,
     };
-    let mut pending = false;
+    // A publication start fences another write but proves no write outcome.
+    let mut pending = state.task_run.repair_publication().is_some();
     let mut audit_records = false;
     let mut missing = false;
     let mut consistent = true;
@@ -146,6 +147,12 @@ pub(super) fn scan(
                             record
                                 .validate()
                                 .map_err(|_| RecoveryInputError::InvalidRecord)?;
+                            if consistent
+                                && state.task_run.repair_publication().is_some()
+                                && record.task_run_id == state.task_run.task_run_id
+                            {
+                                consistent &= publication_record_matches(state, &history, &record);
+                            }
                             let terminal = if record.error_class.as_deref()
                                 == Some("markdown_draft_rejected")
                             {
@@ -1042,6 +1049,32 @@ fn repair_parent_call<'a>(
         .then_some(call)
 }
 
+// Check the evidence lost when reducing a success record to Usage. The common
+// budget pass still checks both token counts, route, identity and terminal.
+fn publication_record_matches(
+    state: &RecoveryState,
+    history: &[EventEnvelope],
+    record: &ModelCallRecord,
+) -> bool {
+    let run = &state.task_run;
+    let Some(settled) = run.repair_settlement() else {
+        return false;
+    };
+    let Some(start) = history.iter().find(|e| {
+        e.event_type == "model_call_started" && e.task_run_id.as_ref() == Some(&run.task_run_id)
+    }) else {
+        return false;
+    };
+    let Some(end) = history
+        .iter()
+        .find(|e| e.sequence_no == Some(settled.terminal_sequence))
+    else {
+        return false;
+    };
+    crate::model_call_store::repair::check_response(&state.goal.project_id, run, start, end, record)
+        .is_some()
+}
+
 fn reconcile_budget(
     state: &RecoveryState,
     history: &[EventEnvelope],
@@ -1051,6 +1084,17 @@ fn reconcile_budget(
     let task = state.task_run.task_run_id.as_str();
     let run = state.loop_run.loop_run_id.as_str();
     let budget = state.task_run.reported_token_budget();
+    // Replay checks the exact loop-free repair envelopes. Include the reserved
+    // ID in both passes so a second owner also trips duplicate detection.
+    let publication_call = state
+        .task_run
+        .repair_publication()
+        .and_then(|_| state.task_run.repair_claim())
+        .map(|claim| claim.model_call_id.as_str());
+    let local_call = |e: &EventEnvelope| {
+        belongs_to_loop(e, run)
+            || publication_call.is_some_and(|id| e.payload["model_call_id"] == id)
+    };
     let mut claims = history
         .iter()
         .filter(|e| e.event_type == "markdown_repair_claimed" && belongs_to_loop(e, run));
@@ -1100,7 +1144,7 @@ fn reconcile_budget(
         )
     }) {
         let parent_end = parent.filter(|p| belongs_to_loop(end, p.0));
-        if !belongs_to_loop(end, run) && parent_end.is_none() {
+        if !local_call(end) && parent_end.is_none() {
             if let Some(id) = end.payload["model_call_id"].as_str() {
                 foreign_terminals.insert(id);
             }
@@ -1131,7 +1175,7 @@ fn reconcile_budget(
         .iter()
         .filter(|e| e.event_type == "model_call_started")
     {
-        let local = belongs_to_loop(event, run);
+        let local = local_call(event);
         let owner = if local {
             if parent.is_some_and(|p| event.sequence_no <= p.3) {
                 return false;
@@ -1263,7 +1307,7 @@ fn reconcile_budget(
         && calls.iter().all(|(id, row)| {
             (row.task != task && parent.is_none_or(|p| row.task != p.1))
                 || starts.contains(id.as_str())
-                || unrelated.contains(id.as_str())
+                || (publication_call.is_none() && unrelated.contains(id.as_str()))
         })
 }
 
@@ -1426,17 +1470,23 @@ fn projected_state_matches(events: &[EventEnvelope], state: &RecoveryState) -> b
     // Legacy histories lack run facts. Once present, an incomplete or divergent
     // lineage must not be reported as matching a more advanced private snapshot.
     if let Some(run) = projected.task_run(&state.task_run.task_run_id) {
+        // The publication Loop and its goal first appear after settlement.
+        let publication = run.repair_publication().is_some();
+        let origin_goal = (!publication).then_some(&state.goal.goal_id);
         if run != &state.task_run
             || !repair_projection_matches(events, &projected, state)
             || events.iter().any(|event| {
                 event.event_type == "task_run_started"
                     && event.task_run_id.as_ref() == Some(&run.task_run_id)
                     && (event.project_id.as_ref() != Some(&state.goal.project_id)
-                        || event.goal_id.as_ref() != Some(&state.goal.goal_id))
+                        || event.goal_id.as_ref() != origin_goal
+                        || (publication && event.loop_run_id.is_some()))
             })
         {
             return false;
         }
+    } else if state.task_run.repair_publication().is_some() {
+        return false;
     }
     // Loop timestamps are event times, not the independently created domain times.
     if loop_state.goal_id != state.goal.goal_id
@@ -1463,4 +1513,103 @@ fn projected_state_matches(events: &[EventEnvelope], state: &RecoveryState) -> b
         last = number;
     }
     last.checked_add(1) == Some(state.next_step_no)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn check_repair_start(
+    config: &crate::runtime_config::RuntimeConfig,
+    events: &[EventEnvelope],
+    root: &str,
+) {
+    use super::RecoveryInput;
+    use crate::domain::{GoalContract, LoopRun, NoProgressTracker};
+    use crate::event_log::EventLog;
+
+    // Keep the caller's journals intact, even if its scenario continues past the start.
+    let prefix = &events[..11];
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("events.jsonl");
+    let mut log = EventLog::open(&path).unwrap();
+    for event in prefix {
+        assert_eq!(Some(log.append(event.clone()).unwrap()), event.sequence_no);
+    }
+    drop(log);
+    let projected = StateStore::rebuild(prefix).unwrap();
+    let task_run = projected.task_run(root).unwrap().clone();
+    assert_eq!(task_run.repair_publication().unwrap().sequence, 11);
+    assert_eq!(task_run.budget.steps_used, 2);
+    assert_eq!(task_run.budget.tool_calls_used, 1);
+    assert_eq!(task_run.budget.model_calls_used, 1);
+    let id = format!("{root}-repair");
+    let goal = format!("goal-{id}");
+    let state = RecoveryState {
+        goal: GoalContract::new(
+            &goal,
+            &config.project_ref,
+            "fixture",
+            vec![crate::domain::repair_claim::TARGET.into()],
+            vec![],
+            vec![],
+        ),
+        loop_run: LoopRun::new(id, goal, root),
+        task_run,
+        next_step_no: 1,
+        no_progress: NoProgressTracker::new(2, 2),
+        strategy: None,
+        strategy_revision: 0,
+    };
+    let check = |state: &RecoveryState, paths: &RecoveryInputPaths, expected| {
+        let input = RecoveryInput::capture(state.clone(), paths).unwrap();
+        let result = input.assess(paths);
+        assert_eq!(result.verdict, expected);
+        assert!(!result.resume_authorized && !result.complete_recovery_coverage);
+    };
+    let events_only = RecoveryInputPaths::events_only(path);
+    check(&state, &events_only, RecoveryVerdict::PendingAudit);
+    let paths = events_only.with_source(RecoverySource::ModelCalls, config.model_calls_path());
+    check(&state, &paths, RecoveryVerdict::PendingAudit);
+    let mut stale = state.clone();
+    stale.task_run.budget.tool_calls_used = 0;
+    check(&stale, &paths, RecoveryVerdict::InconsistentState);
+
+    let bytes = std::fs::read(config.model_calls_path()).unwrap();
+    let mut record: ModelCallRecord = serde_json::from_slice(&bytes).unwrap();
+    record.cache_read_tokens = Some(record.cache_read_tokens.unwrap_or_default() + 1);
+    let altered = temp.path().join("altered.jsonl");
+    let mut bytes = serde_json::to_vec(&record).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&altered, bytes).unwrap();
+    let paths = paths.with_source(RecoverySource::ModelCalls, altered);
+    check(&state, &paths, RecoveryVerdict::InconsistentState);
+
+    let mut written = state;
+    written.next_step_no = 2;
+    written.loop_run.complete();
+    let paths = RecoveryInputPaths::events_only(config.events_path())
+        .with_source(RecoverySource::ModelCalls, config.model_calls_path())
+        .with_source(RecoverySource::ToolCalls, config.tool_calls_path())
+        .with_source(RecoverySource::SideEffects, config.side_effects_path())
+        .with_source(RecoverySource::Checkpoints, config.checkpoints_path())
+        .with_source(RecoverySource::Traces, config.traces_path())
+        .with_source(RecoverySource::Approvals, config.approvals_path());
+    check(&written, &paths, RecoveryVerdict::PendingAudit);
+    for kind in [
+        "source_patch_authorized",
+        "source_patch_started",
+        "file_change_recorded",
+        "source_bytes_verified",
+    ] {
+        let mut altered = events.to_vec();
+        let event = altered.iter_mut().find(|e| e.event_type == kind).unwrap();
+        event.payload["publication_sha256"] =
+            serde_json::json!(crate::domain::repair_claim::ORIGINAL);
+        let path = temp.path().join(format!("{kind}.jsonl"));
+        let mut log = EventLog::open(&path).unwrap();
+        for event in altered {
+            log.append(event).unwrap();
+        }
+        let mismatch = RecoveryInputPaths::events_only(path)
+            .with_source(RecoverySource::Approvals, config.approvals_path());
+        check(&written, &mismatch, RecoveryVerdict::InconsistentState);
+    }
 }

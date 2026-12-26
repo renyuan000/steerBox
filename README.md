@@ -407,6 +407,19 @@ steerbox dev decide-empty-sum-publication "${args[@]}" "$review_sha256" "$propos
 专用审批自申请起有效 15 分钟，重复相同决定不续期。两条命令只记录申请或决定，不消费许可、
 不写源码、不调用模型，也不授权或执行构建和测试。实际发布仍须另行核验并消费这份许可。
 
+### 发布已批准的修复
+
+在 Linux 上确认工作区仍是复现时的原版，且发布审批仍有效。沿用上一步的全部选择参数和摘要，执行一次。
+
+```bash
+steerbox dev publish-empty-sum-repair "${args[@]}" "$review_sha256" "$proposal_dir" "$publication_sha256"
+```
+
+命令只允许更新 `src/totals.rs`。成功时返回 `bytes_verified:true`、`tests_run:false`、
+修复尝试 ID 和验证事件引用。收到错误、中断或状态投影异常时，先查看工作区与
+`recovery report`，并核对事件、审批和检查点。**不要重发**，即使未收到成功回执，文件也可能已改变。
+该尝试仍在运行，修后构建与测试尚未接入此发布流程。下节的普通发布键不适用于这次修复。
+
 ### 固定样例构建审批
 
 适用于 `empty-sum-v1` 已发布的候选。`apply-source` 人工发布仅接受已校准的注释版或参考修复版；

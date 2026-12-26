@@ -34,12 +34,12 @@ pub fn inspect_repair_proposal(
         expected_review,
         directory,
     };
-    with_review(input, |_, _, evidence| Some(evidence))
+    with_review(input, |_, _, _, evidence| Some(evidence))
 }
 
 pub(super) fn with_review(
     input: RepairReview<'_>,
-    finish: impl FnOnce(&BuildIntent, &PinnedApprovalLedger<'_>, Value) -> Option<Value>,
+    finish: impl FnOnce(&RuntimeConfig, &BuildIntent, &PinnedApprovalLedger<'_>, Value) -> Option<Value>,
 ) -> Option<Value> {
     let RepairReview {
         config,
@@ -85,7 +85,7 @@ pub(super) fn with_review(
             {
                 return None;
             }
-            finish(build, ledger, evidence)
+            finish(config, build, ledger, evidence)
         },
     )
 }

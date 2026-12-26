@@ -755,6 +755,8 @@ Linux 可信操作员通过[单次费用确认](P13_FAILURE_FEEDBACK_CONTRACT.md
 [专用发布循环](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-publication-loop-start-v1)
 复用已保留的修复循环 ID。重放启动事件时，原任务累计占用一步和一次工具调用；
 恢复报告分别展示模型结算和待核实的发布结果。只有启动记录时禁止推断审批已消费或文件已改变。
+[发布写入](P13_FAILURE_FEEDBACK_CONTRACT.md#reviewed-publication-write-v1)沿用 edit_source 的
+策略、检查点、工具审计和独立回读。专用许可只消费一次。循环结束不关闭修复尝试，不授权编译测试。
 
 该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
 资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，

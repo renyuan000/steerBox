@@ -6,6 +6,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub(crate) mod repair;
+
 #[derive(Debug, Error)]
 pub enum ModelCallStoreError {
     #[error("model call store I/O failed: {0}")]

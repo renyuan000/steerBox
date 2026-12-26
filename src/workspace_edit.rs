@@ -164,6 +164,7 @@ pub(crate) fn publish_source(
     relative_path: &str,
     expected: &str,
     replacement: &str,
+    still_authorized: impl FnOnce() -> bool,
 ) -> Result<EditResult, WorkspaceEditError> {
     publish_source_with_io(
         workspace,
@@ -172,6 +173,7 @@ pub(crate) fn publish_source(
         expected,
         replacement,
         &mut RealWorkspaceEditIo,
+        still_authorized,
     )
 }
 
@@ -182,6 +184,7 @@ fn publish_source_with_io(
     expected: &str,
     replacement: &str,
     io: &mut impl WorkspaceEditIo,
+    still_authorized: impl FnOnce() -> bool,
 ) -> Result<EditResult, WorkspaceEditError> {
     if !crate::tool_executor::source_patch::valid_target(workspace, relative_path) {
         return Err(WorkspaceEditError::InvalidPath("source".into()));
@@ -212,6 +215,9 @@ fn publish_source_with_io(
                 // the race with other writers; rename itself is not a CAS.
                 check_source(&open_parent()?, expected, Some(&metadata))?;
                 check_source(&parent, expected, Some(&metadata))?;
+                if !still_authorized() {
+                    return Err(WorkspaceEditError::ApprovalRequired);
+                }
                 Ok(())
             },
         )?;

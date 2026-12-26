@@ -101,14 +101,17 @@ impl ToolCallRecordStore {
         Ok(records)
     }
 
-    pub(crate) fn contains_run_identity(
+    pub(crate) fn contains_run_or_call(
         &self,
         id: &str,
         task: &str,
+        call: Option<&str>,
     ) -> Result<bool, ToolCallStoreError> {
         let mut found = false;
         self.scan(true, |record| {
-            found = record.loop_run_id == id || record.task_run_id == task;
+            found = record.loop_run_id == id
+                || record.task_run_id == task
+                || call == Some(record.tool_call_id.as_str());
             !found
         })?;
         Ok(found)

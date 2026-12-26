@@ -732,6 +732,13 @@ fn fixed_publication_reserves_capacity_and_rejects_generic_policy_actions() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let approved = record(9_998, once.clone()).unwrap();
     assert_eq!(approved.status, ApprovalStatus::Approved);
+    let mut consumed = approved.clone();
+    consumed.status = ApprovalStatus::Consumed;
+    let size = encoded_snapshot(&consumed).unwrap().len() as u64;
+    let boundary = 4 * 1024 * 1024 - size;
+    assert!(disclosure_fits(boundary - 1, 9_999, &consumed).unwrap());
+    assert!(!disclosure_fits(boundary, 9_999, &consumed).unwrap());
+    assert!(!disclosure_fits(0, 10_000, &consumed).unwrap());
     assert_eq!(approved.scope, Some(ApprovalScope::Once));
     assert_eq!(approved.request, pending.request);
     let before = std::fs::read(&path).unwrap();
@@ -932,6 +939,37 @@ fn consume_fixed_disclosure_with_io(
     consume_verified_fixed(parent, verified, raw_lines, grant, io)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn consume_fixed_publication(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+) -> Result<ApprovalRecord, ApprovalError> {
+    consume_fixed_publication_with_io(
+        parent,
+        verified,
+        raw_lines,
+        records,
+        request,
+        &mut FileApprovalIo,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn consume_fixed_publication_with_io(
+    parent: &AuditParent,
+    verified: &std::fs::Metadata,
+    raw_lines: usize,
+    records: &BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+    io: &mut impl ApprovalIo,
+) -> Result<ApprovalRecord, ApprovalError> {
+    let grant = live_fixed_publication(records, request)?;
+    consume_verified_fixed(parent, verified, raw_lines, grant, io)
+}
+
 fn consume_verified_fixed(
     parent: &AuditParent,
     verified: &std::fs::Metadata,
@@ -964,6 +1002,24 @@ pub(crate) fn live_fixed_disclosure<'a>(
     request: &ApprovalRequest,
 ) -> Result<&'a ApprovalRecord, ApprovalError> {
     live_fixed(FIXED_DISCLOSURE_TOOL, records, request)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn live_fixed_publication<'a>(
+    records: &'a BTreeMap<String, ApprovalRecord>,
+    request: &ApprovalRequest,
+) -> Result<&'a ApprovalRecord, ApprovalError> {
+    let grant = live_fixed(FIXED_PUBLICATION_TOOL, records, request)?;
+    // Another request may have claimed the publication scope since approval.
+    if records.iter().any(|(id, row)| {
+        id != &request.request_id
+            && (row.request.session_id == request.session_id
+                || row.request.task_run_id == request.task_run_id
+                || row.request.capability == request.capability)
+    }) {
+        return Err(ApprovalError::Conflict);
+    }
+    Ok(grant)
 }
 
 fn live_fixed<'a>(
@@ -1196,5 +1252,220 @@ fn validate_snapshot_shape(record: &ApprovalRecord, line: usize) -> Result<(), A
         Ok(())
     } else {
         Err(ApprovalError::InvalidHistory { line })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod publication_tests {
+    use super::*;
+    use std::fs;
+
+    fn pinned(guard: &ApprovalStateGuard<'_>) -> (fs::Metadata, usize) {
+        let mut file = guard.parent.open_read().unwrap().unwrap();
+        let verified = file.metadata().unwrap();
+        let (lines, records) = crate::recovery_input::read_pinned_approvals(&mut file).unwrap();
+        assert_eq!(records, guard.records);
+        (verified, lines)
+    }
+
+    fn ledger(path: &Path, decision: ApprovalDecision) -> ApprovalRecord {
+        let session = format!("publish-p13-{}", "a".repeat(64));
+        let now = Utc::now() - chrono::Duration::minutes(1);
+        let request = ApprovalRequest::at(
+            format!("{session}:source:approval"),
+            "project",
+            &session,
+            &session,
+            FIXED_PUBLICATION_TOOL,
+            format!("empty-sum-repair-publication-v1:sha256:{}", "b".repeat(64)),
+            "source_write",
+            "Publish the reviewed repair to src/totals.rs once",
+            now,
+            now + FIXED_BUILD_TTL,
+        )
+        .unwrap();
+        let store = ApprovalStore::open(path);
+        let record = |decision| {
+            let guard = store.lock_state().unwrap();
+            let (verified, lines) = pinned(&guard);
+            record_fixed_publication(
+                &guard.parent,
+                &verified,
+                lines,
+                &guard.records,
+                request.clone(),
+                decision,
+            )
+            .unwrap()
+        };
+        assert_eq!(record(None).status, ApprovalStatus::Pending);
+        assert!(matches!(
+            consume(path, &request),
+            Err(ApprovalError::Terminal)
+        ));
+        record(Some(decision))
+    }
+
+    fn consume(path: &Path, request: &ApprovalRequest) -> Result<ApprovalRecord, ApprovalError> {
+        let store = ApprovalStore::open(path);
+        let guard = store.lock_state()?;
+        let (verified, lines) = pinned(&guard);
+        consume_fixed_publication(&guard.parent, &verified, lines, &guard.records, request)
+    }
+
+    #[test]
+    fn consumes_only_the_exact_once_grant_and_rejects_both_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.jsonl");
+        let grant = ledger(&path, ApprovalDecision::Approve(ApprovalScope::Once));
+        let request = &grant.request;
+        let mut expected = fs::read(&path).unwrap();
+        let mut changed = request.clone();
+        changed.capability = format!("empty-sum-repair-publication-v1:sha256:{}", "c".repeat(64));
+        assert!(matches!(
+            consume(&path, &changed),
+            Err(ApprovalError::Conflict)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        let mut consumed = grant.clone();
+        consumed.status = ApprovalStatus::Consumed;
+        {
+            let store = ApprovalStore::open(&path);
+            let guard = store.lock_state().unwrap();
+            let (verified, lines) = pinned(&guard);
+            assert_eq!(
+                live_fixed_publication(&guard.records, request).unwrap(),
+                &grant
+            );
+            let attempt = || {
+                consume_fixed_publication(&guard.parent, &verified, lines, &guard.records, request)
+            };
+            assert_eq!(attempt().unwrap(), consumed);
+            assert!(matches!(attempt(), Err(ApprovalError::Conflict)));
+        }
+        expected.extend(encoded_snapshot(&consumed).unwrap());
+        assert!(matches!(
+            consume(&path, request),
+            Err(ApprovalError::Terminal)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn refuses_competing_scopes_or_candidate_without_appending() {
+        for collision in ["session", "task", "capability"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("approvals.jsonl");
+            let grant = ledger(&path, ApprovalDecision::Approve(ApprovalScope::Once));
+            let request = &grant.request;
+            let mut other = request.clone();
+            other.request_id.push('x');
+            if collision != "session" {
+                other.session_id.push('x');
+            }
+            if collision != "task" {
+                other.task_run_id.push('x');
+            }
+            if collision != "capability" {
+                other.capability.push('x');
+            }
+            {
+                let store = ApprovalStore::open(&path);
+                let guard = store.lock_state().unwrap();
+                append_snapshot(&guard.parent, &ApprovalRecord::pending(other)).unwrap();
+            }
+            let before = fs::read(&path).unwrap();
+            assert!(matches!(
+                consume(&path, request),
+                Err(ApprovalError::Conflict)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn rejects_denied_expired_wide_and_other_tool_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.jsonl");
+        let mut row = ledger(&path, ApprovalDecision::Reject);
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            consume(&path, &row.request),
+            Err(ApprovalError::Terminal)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let deny = |row: &ApprovalRecord| {
+            let records = BTreeMap::from([(row.request.request_id.clone(), row.clone())]);
+            live_fixed_publication(&records, &row.request).unwrap_err();
+        };
+        row.status = ApprovalStatus::Approved;
+        for scope in [ApprovalScope::Session, ApprovalScope::Task] {
+            row.scope = Some(scope);
+            deny(&row);
+        }
+        row.scope = Some(ApprovalScope::Once);
+        for tool in [FIXED_BUILD_TOOL, FIXED_TEST_TOOL, FIXED_DISCLOSURE_TOOL] {
+            let mut other = row.clone();
+            other.request.tool_id = tool.into();
+            deny(&other);
+        }
+        row.request.created_at -= FIXED_BUILD_TTL;
+        row.request.expires_at -= FIXED_BUILD_TTL;
+        row.resolved_at = Some(row.request.created_at);
+        deny(&row);
+    }
+
+    #[test]
+    fn unconfirmed_consumption_never_returns_a_grant_or_allows_replay() {
+        struct Fault {
+            partial: bool,
+        }
+        impl ApprovalIo for Fault {
+            fn write_line(&mut self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
+                if self.partial {
+                    file.write_all(&bytes[..1])?;
+                    return Err(io::Error::other("partial write"));
+                }
+                file.write_all(bytes)
+            }
+
+            fn sync_file(&mut self, _: &File) -> io::Result<()> {
+                Err(io::Error::other("unconfirmed sync"))
+            }
+        }
+        for partial in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("approvals.jsonl");
+            let mut grant = ledger(&path, ApprovalDecision::Approve(ApprovalScope::Once));
+            let mut expected = fs::read(&path).unwrap();
+            {
+                let store = ApprovalStore::open(&path);
+                let guard = store.lock_state().unwrap();
+                let (verified, lines) = pinned(&guard);
+                let result = consume_fixed_publication_with_io(
+                    &guard.parent,
+                    &verified,
+                    lines,
+                    &guard.records,
+                    &grant.request,
+                    &mut Fault { partial },
+                );
+                assert!(matches!(result, Err(ApprovalError::Io(_))));
+            }
+            let replay = consume(&path, &grant.request);
+            if partial {
+                expected.push(b'{');
+                assert!(matches!(
+                    replay,
+                    Err(ApprovalError::InvalidJson { line: 3 })
+                ));
+            } else {
+                grant.status = ApprovalStatus::Consumed;
+                expected.extend(encoded_snapshot(&grant).unwrap());
+                assert!(matches!(replay, Err(ApprovalError::Terminal)));
+            }
+            assert_eq!(fs::read(&path).unwrap(), expected);
+        }
     }
 }

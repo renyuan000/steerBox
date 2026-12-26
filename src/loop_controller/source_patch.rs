@@ -15,6 +15,11 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+mod repair;
+#[cfg(target_os = "linux")]
+pub(super) use repair::publish_reviewed;
+
 const TOOL: &str = "edit_source";
 const STEP: &str = "step-1";
 // Match recovery_input::{reconcile, SourceContent}. Those limits stay private
@@ -57,6 +62,8 @@ struct Publication<'a> {
     patch: PreparedPatch,
     scope: Option<VersionSet<'a>>,
     proposal_source: Option<ProposalSourceBinding>,
+    #[cfg(target_os = "linux")]
+    repair: Option<repair::Binding<'a>>,
 }
 
 #[derive(Clone)]
@@ -252,6 +259,8 @@ fn scoped_publication<'a>(
             patch,
             scope: Some(scope),
             proposal_source,
+            #[cfg(target_os = "linux")]
+            repair: None,
         },
     ))
 }
@@ -964,6 +973,8 @@ pub fn apply_once(
         patch,
         scope: None,
         proposal_source: None,
+        #[cfg(target_os = "linux")]
+        repair: None,
     };
     publish_once(config, key, publication)
 }
@@ -1131,9 +1142,24 @@ fn check_history(
     if events.contains_run_identity(id, task)?
         || ModelCallStore::open(config.model_calls_path())?
             .contains_run_identity(task, &format!("call-{id}-step-1"))?
-        || CheckpointStore::open(config.checkpoints_path())
-            .latest_for(id, None)?
-            .is_some()
+        || ApprovalStore::inspect(config.approvals_path())?
+            .iter()
+            .any(|r| r.request.session_id == id || r.request.task_run_id == task)
+    {
+        return Err(rejected());
+    }
+    unused_tool_history(config, id, task, None)
+}
+
+fn unused_tool_history(
+    config: &RuntimeConfig,
+    id: &str,
+    task: &str,
+    reserved_call: Option<&str>,
+) -> Result<ToolCallRecordStore, LoopControllerError> {
+    if CheckpointStore::open(config.checkpoints_path())
+        .latest_for(id, None)?
+        .is_some()
         || SideEffectLedger::open(config.side_effects_path())
             .read_all()?
             .iter()
@@ -1142,14 +1168,11 @@ fn check_history(
             .read_all()?
             .iter()
             .any(|r| r.loop_run_id.as_deref() == Some(id))
-        || ApprovalStore::inspect(config.approvals_path())?
-            .iter()
-            .any(|r| r.request.session_id == id || r.request.task_run_id == task)
     {
         return Err(rejected());
     }
     let tools = ToolCallRecordStore::open(config.tool_calls_path())?;
-    if tools.contains_run_identity(id, task)? {
+    if tools.contains_run_or_call(id, task, reserved_call)? {
         return Err(rejected());
     }
     Ok(tools)
@@ -1236,6 +1259,15 @@ fn log_has_append_capacity(
 }
 
 impl Publication<'_> {
+    fn bind_source(&self, payload: &mut serde_json::Value) {
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = &self.repair {
+            binding.attach(payload);
+            return;
+        }
+        attach_source_binding(payload, self.proposal_source.as_ref());
+    }
+
     fn check_capacity(
         &self,
         config: &RuntimeConfig,
@@ -1281,6 +1313,10 @@ impl Publication<'_> {
             .filter(|&bytes| bytes < RECOVERY_LINE_LIMIT)
             .ok_or_else(refuse)? as u64;
         let (mut event_count, approvals, checkpoints, tools) = stage.remaining();
+        // The dedicated ledger is locked and disclosure_fits has reserved
+        // the exact consumption snapshot. No generic approval rows are due.
+        #[cfg(target_os = "linux")]
+        let approvals = if self.repair.is_some() { 0 } else { approvals };
         let mut event_bytes = record_bytes * event_count as u64;
         let mut command_bytes = 0u64;
         if !log_has_append_capacity(&config.commands_path(), 0, 0, RECOVERY_AUDIT_BYTES_LIMIT)
@@ -1374,15 +1410,23 @@ impl Publication<'_> {
     ) -> Result<(), LoopControllerError> {
         let upcoming = matches!(stage, PublicationStage::Started)
             .then(|| format!("{}:{STEP}:{TOOL}:approval", controller.loop_run.loop_run_id));
-        controller.prepare_action_with_command_check(upcoming.as_deref(), |controller, commands| {
-            self.check_capacity_for_commands(
-                config,
-                &controller.event_log,
-                &controller.loop_run.loop_run_id,
-                stage,
-                commands,
-            )
-        })
+        controller.prepare_action_with_command_check(
+            upcoming.as_deref(),
+            |controller, commands| {
+                self.check_capacity_for_commands(
+                    config,
+                    &controller.event_log,
+                    &controller.loop_run.loop_run_id,
+                    stage,
+                    commands,
+                )
+            },
+        )?;
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = &self.repair {
+            binding.check(stage)?;
+        }
+        Ok(())
     }
 
     fn complete(
@@ -1527,13 +1571,21 @@ impl Publication<'_> {
         let mut publication_started = json!({"tool_id":TOOL,"workspace_root_hash":self.root,
             "action_id":"source-step-1","path":self.relative,
             "side_effect_class":"workspace_write"});
-        attach_source_binding(&mut publication_started, self.proposal_source.as_ref());
+        self.bind_source(&mut publication_started);
         let sequence = c.append_model_event(
             "source_patch_started",
             "step-1:publish",
             publication_started,
         )?;
         let call = tool_call_identity(&c.loop_run.loop_run_id, sequence, STEP, TOOL)?;
+        #[cfg(target_os = "linux")]
+        if self
+            .repair
+            .as_ref()
+            .is_some_and(|binding| !binding.matches_call(&call))
+        {
+            return Err(rejected());
+        }
         c.record_tool_call_record(
             registry,
             TOOL,
@@ -1570,12 +1622,19 @@ impl Publication<'_> {
                 self.relative,
                 &self.patch.source,
                 &self.patch.candidate,
+                || {
+                    #[cfg(target_os = "linux")]
+                    if let Some(binding) = &self.repair {
+                        return binding.live();
+                    }
+                    true
+                },
             )
             .map_err(|_| rejected())?;
             let mut changed = json!({"tool_id":TOOL, "path":self.relative,
                 "recipe_ref":"source-patch-workspace","action_id":"source-step-1",
                 "workspace_root_hash":self.root});
-            attach_source_binding(&mut changed, self.proposal_source.as_ref());
+            self.bind_source(&mut changed);
             c.append_model_event(
                 "file_change_recorded",
                 "step-1:file_change_recorded",
@@ -1632,7 +1691,7 @@ impl Publication<'_> {
                 "tests_run":false,"verification_result":verification,
                 "action_id":"source-step-1","path":self.relative,
                 "workspace_root_hash":self.root});
-            attach_source_binding(&mut bytes_verified, self.proposal_source.as_ref());
+            self.bind_source(&mut bytes_verified);
             let (event_id, sequence) = c.append_model_event_with_id(
                 "source_bytes_verified",
                 "step-1:bytes_verified",
@@ -1704,6 +1763,11 @@ impl Publication<'_> {
         gate.record_decision(&mut c.event_log, &request, &decision)?;
         if decision.decision != PolicyDecision::RequireHumanApproval {
             return Err(rejected());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = &self.repair {
+            self.prepare_action(config, c, PublicationStage::PendingApproval)?;
+            return binding.authorize(c, self);
         }
         if let Some(source) = &self.proposal_source {
             verify_proposal_source(config, source).map_err(|_| rejected())?;
@@ -1841,6 +1905,8 @@ mod capacity_tests {
             patch,
             scope: None,
             proposal_source: None,
+            #[cfg(target_os = "linux")]
+            repair: None,
         };
         controller.bind_workspace_root(publication.root.clone());
         test(&publication, &config, &mut controller);

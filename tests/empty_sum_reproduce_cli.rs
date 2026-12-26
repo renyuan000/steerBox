@@ -623,6 +623,7 @@ mod reproduction_history {
     const INSPECT_REPAIR: &str = "inspect-empty-sum-repair";
     const REQUEST_PUBLICATION: &str = "request-empty-sum-publication";
     const DECIDE_PUBLICATION: &str = "decide-empty-sum-publication";
+    const PUBLISH_REPAIR: &str = "publish-empty-sum-repair";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -868,6 +869,7 @@ mod reproduction_history {
                 DECIDE_PUBLICATION,
                 "<publication-sha256> <approve-once|reject>",
             ),
+            (PUBLISH_REPAIR, "<publication-sha256>"),
         ] {
             let expected = format!("steerbox dev {stage} {selectors} {suffix}");
             assert!(help.lines().any(|line| line.trim() == expected));
@@ -892,7 +894,11 @@ mod reproduction_history {
             "approve-once",
             "private-extra",
         ];
-        for (stage, count) in [(REQUEST_PUBLICATION, 8), (DECIDE_PUBLICATION, 9)] {
+        for (stage, count) in [
+            (REQUEST_PUBLICATION, 8),
+            (DECIDE_PUBLICATION, 9),
+            (PUBLISH_REPAIR, 8),
+        ] {
             repair_plan_refused(&f, stage, &values[..count - 1], invalid);
             repair_plan_refused(&f, stage, &values[..=count], invalid);
             for index in 0..count {
@@ -967,6 +973,12 @@ mod reproduction_history {
             decision.push(action);
             repair_plan_refused(&f, DECIDE_PUBLICATION, &decision, unavailable);
         }
+        repair_plan_refused(
+            &f,
+            PUBLISH_REPAIR,
+            &args,
+            "fixed repair publication unconfirmed, inspect journals and do not retry",
+        );
         assert_eq!(snapshot(private.path()), before);
     }
 

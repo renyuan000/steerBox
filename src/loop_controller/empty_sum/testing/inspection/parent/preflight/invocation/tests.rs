@@ -114,8 +114,20 @@ pub(in super::super::super) fn check_invocation(
 ) {
     fs::create_dir(workspace.path().join("src")).unwrap();
     fs::write(workspace.path().join(TARGET), ORIGINAL_BYTES).unwrap();
+    fs::write(
+        workspace.path().join("src/lib.rs"),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/docs/fixtures/empty-sum-v1/src/lib.rs"
+        )),
+    )
+    .unwrap();
+    let checks = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs/fixtures/empty-sum-v1/checks.rs"
+    ));
+    fs::write(workspace.path().join("checks.rs"), checks).unwrap();
     for case in [
-        "ok",
         "timeout",
         "wrong_model",
         "wrong_path",
@@ -134,6 +146,8 @@ pub(in super::super::super) fn check_invocation(
         "model_completed",
         "model_failed",
         "model_settled",
+        // Only the last case publishes to this synthetic workspace.
+        "ok",
     ] {
         let runtime = tempfile::tempdir().unwrap();
         let directory = tempfile::tempdir().unwrap();
@@ -513,6 +527,36 @@ pub(in super::super::super) fn check_invocation(
                     .unwrap(),
                 );
                 assert_eq!(evidence["publication_sha256"], publication);
+                let publish = |expected: &str| {
+                    source_patch::with_original_inputs(
+                        &config,
+                        workspace.path(),
+                        &workspace_ref,
+                        TARGET,
+                        false,
+                        || Some(()),
+                        |ledger, ()| {
+                            let reviewed = super::super::review::compare(
+                                build,
+                                &ledger,
+                                &config,
+                                &report,
+                                hash,
+                                workspace.path(),
+                                directory.path(),
+                            )?;
+                            super::super::publication::publish(
+                                &config,
+                                build,
+                                &ledger,
+                                &reviewed,
+                                expected,
+                                workspace.path(),
+                                directory.path(),
+                            )
+                        },
+                    )
+                };
                 let record = |expected: &str, decision| checked(hash, Some(expected), decision);
                 let approvals = || fs::read_to_string(config.approvals_path()).unwrap();
                 let before = approvals();
@@ -530,6 +574,7 @@ pub(in super::super::super) fn check_invocation(
                 assert!(requested.starts_with(&before));
                 assert_eq!(requested.lines().count(), before.lines().count() + 1);
                 assert_eq!(record(&publication, None).unwrap(), pending);
+                assert!(publish(&publication).is_none());
                 assert!(record(&artifact, once()).is_none());
                 assert_eq!(approvals(), requested);
 
@@ -577,13 +622,114 @@ pub(in super::super::super) fn check_invocation(
                 );
                 fs::write(&file, b"{}").unwrap();
                 assert!(inspect(hash).is_none());
+                assert!(publish(&publication).is_none());
                 fs::write(&file, bytes).unwrap();
+                let good_journal = fs::read(config.model_calls_path()).unwrap();
                 let mut changed = receipts[0].clone();
                 changed.cache_read_tokens = Some(1);
                 let mut journal = serde_json::to_vec(&changed).unwrap();
                 journal.push(b'\n');
                 fs::write(config.model_calls_path(), journal).unwrap();
                 assert!(inspect(hash).is_none());
+                assert!(publish(&publication).is_none());
+                fs::write(config.model_calls_path(), &good_journal).unwrap();
+                assert!(publish(&artifact).is_none());
+                fs::write(workspace.path().join("checks.rs"), b"changed").unwrap();
+                assert!(publish(&publication).is_none());
+                fs::write(workspace.path().join("checks.rs"), checks).unwrap();
+                let mut other = saved.clone();
+                other.request.request_id = format!("{root}-repair:step-1:edit_source:approval");
+                other.request.session_id = "another".into();
+                other.request.task_run_id = "another".into();
+                other.request.tool_id = "edit_source".into();
+                other.request.capability = "other".into();
+                other.status = ApprovalStatus::Pending;
+                other.resolved_at = None;
+                other.scope = None;
+                let occupied = format!("{decided}{}\n", serde_json::to_string(&other).unwrap());
+                fs::write(config.approvals_path(), &occupied).unwrap();
+                assert!(inspect(hash).is_some());
+                assert!(publish(&publication).is_none(), "foreign approval ID");
+                assert_eq!(approvals(), occupied);
+                fs::write(config.approvals_path(), &decided).unwrap();
+                let collision = json!({
+                    "tool_call_id":format!("{root}-repair:tool:15:step-1:edit_source"),
+                    "loop_run_id":"another","task_run_id":"another","project_id":"project",
+                    "goal_id":"other","tool_id":"edit_source","step_id":"step-1",
+                    "side_effect_class":"workspace_write","status":"started","summary":"fixture",
+                    "created_at":Utc::now().to_rfc3339(),
+                });
+                let tools =
+                    crate::tool_call_store::ToolCallRecordStore::open(config.tool_calls_path())
+                        .unwrap();
+                tools
+                    .append(&serde_json::from_value(collision).unwrap())
+                    .unwrap();
+                assert_eq!(tools.read_page(0, 2).unwrap().len(), 1);
+                assert!(publish(&publication).is_none(), "foreign tool call ID");
+                fs::write(config.tool_calls_path(), b"").unwrap();
+                assert_eq!(approvals(), decided);
+                assert_eq!(fs::read(config.events_path()).unwrap(), event_bytes);
+                assert_eq!(
+                    fs::read(workspace.path().join(TARGET)).unwrap(),
+                    ORIGINAL_BYTES
+                );
+
+                let written = publish(&publication).expect("approved publication");
+                assert_eq!(written["bytes_verified"], true);
+                assert_eq!(written["tests_run"], false);
+                assert_eq!(written["state_projection"], "updated");
+                assert_eq!(written["attempt_id"], format!("{root}:attempt:2"));
+                assert_eq!(written["task_run_id"], root);
+                assert_eq!(written["publication_sha256"], publication);
+                let actual = fs::read(workspace.path().join(TARGET)).unwrap();
+                assert_eq!(digest(&actual), evidence["after_sha256"]);
+                let consumed = approvals();
+                assert_eq!(consumed.lines().count(), decided.lines().count() + 1);
+                let after = EventLog::read_existing(config.events_path()).unwrap();
+                assert_eq!(&after[..10], &events);
+                assert_eq!(after[10].event_type, "loop_started");
+                crate::recovery_input::check_repair_start(&config, &after, &root);
+                for kind in [
+                    "source_patch_authorized",
+                    "source_patch_started",
+                    "file_change_recorded",
+                    "source_bytes_verified",
+                ] {
+                    let event = after.iter().find(|e| e.event_type == kind).unwrap();
+                    assert_eq!(
+                        event.payload["source_binding"], "settled_repair_v1",
+                        "{kind}"
+                    );
+                    assert_eq!(event.payload["publication_sha256"], publication);
+                    assert!(event.payload.get("proposal_source").is_none());
+                }
+                assert_eq!(after.last().unwrap().event_type, "loop_completed");
+                let authorized = after
+                    .iter()
+                    .find(|e| e.event_type == "source_patch_authorized")
+                    .unwrap();
+                assert_eq!(authorized.payload["approval_request_id"], request_id);
+                assert_eq!(authorized.payload["publication_sha256"], publication);
+                assert_eq!(
+                    after
+                        .iter()
+                        .filter(|e| e.event_type == "source_bytes_verified")
+                        .count(),
+                    1
+                );
+                let state = StateStore::load(config.state_path()).unwrap();
+                let run = state.task_run(&root).unwrap();
+                assert_eq!(run.status, crate::domain::TaskRunStatus::Running);
+                assert_eq!(run.repair_publication().unwrap().sequence, 11);
+                assert!(publish(&publication).is_none());
+                assert_eq!(fs::read(workspace.path().join(TARGET)).unwrap(), actual);
+                assert_eq!(approvals(), consumed);
+                assert_eq!(fs::read(config.model_calls_path()).unwrap(), good_journal);
+                assert_eq!(
+                    EventLog::read_existing(config.events_path()).unwrap(),
+                    after
+                );
                 assert_eq!(relay.calls.load(Ordering::SeqCst), 1);
                 assert_eq!(result["local_charge_nusd"], 270);
             }

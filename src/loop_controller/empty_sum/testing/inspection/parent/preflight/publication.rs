@@ -1,15 +1,48 @@
-//! A decision for a single reviewed candidate. This does not publish it.
+//! Separate decision and execution for a single reviewed candidate.
 use super::*;
 use crate::approval_contract::{record_fixed_publication, ApprovalRecord, FIXED_PUBLICATION_TOOL};
+use crate::loop_controller::source_patch;
 
 pub fn publication_approval(
     input: RepairReview<'_>,
     expected_publication: &str,
     decision: Option<ApprovalDecision>,
 ) -> Option<Value> {
-    review::with_review(input, |build, ledger, evidence| {
+    review::with_review(input, |_, build, ledger, evidence| {
         record(build, ledger, &evidence, expected_publication, decision)
     })
+}
+
+pub fn publish_repair(input: RepairReview<'_>, expected_publication: &str) -> Option<Value> {
+    let (workspace, directory) = (input.workspace, input.directory);
+    review::with_review(input, |config, build, ledger, evidence| {
+        publish(
+            config,
+            build,
+            ledger,
+            &evidence,
+            expected_publication,
+            workspace,
+            directory,
+        )
+    })
+}
+
+pub(super) fn publish(
+    config: &RuntimeConfig,
+    build: &BuildIntent,
+    ledger: &PinnedApprovalLedger<'_>,
+    evidence: &Value,
+    expected: &str,
+    workspace: &Path,
+    directory: &Path,
+) -> Option<Value> {
+    let request = bound_request(build, ledger, evidence, expected)?;
+    let root = root_id(build)?;
+    let clear = || control::publication_clear(config, &root, &request.request_id);
+    source_patch::publish_reviewed(
+        config, ledger, workspace, directory, &request, evidence, &clear,
+    )
 }
 
 // This is deliberately private to the preflight module. The evidence comes
@@ -21,26 +54,7 @@ pub(super) fn record(
     expected: &str,
     decision: Option<ApprovalDecision>,
 ) -> Option<Value> {
-    if evidence["publication_sha256"].as_str()? != expected {
-        return None;
-    }
-    let root = root_id(build)?;
-    let sequence = evidence["settlement_sequence"].as_u64()?;
-    let debit = ledger
-        .events
-        .get(usize::try_from(sequence.checked_sub(1)?).ok()?)?;
-    if debit.event_id != format!("{root}:repair:model_settled")
-        || debit.sequence_no != Some(sequence)
-    {
-        return None;
-    }
-    let request = intent(
-        &build.project_id,
-        &root,
-        expected,
-        debit.recorded_at.parse().ok()?,
-        ledger.records.values(),
-    )?;
+    let request = bound_request(build, ledger, evidence, expected)?;
     let result = record_fixed_publication(
         ledger.parent,
         ledger.metadata,
@@ -60,6 +74,34 @@ pub(super) fn record(
     }))
 }
 
+fn bound_request(
+    build: &BuildIntent,
+    ledger: &PinnedApprovalLedger<'_>,
+    evidence: &Value,
+    expected: &str,
+) -> Option<ApprovalRequest> {
+    if evidence["publication_sha256"].as_str()? != expected {
+        return None;
+    }
+    let root = root_id(build)?;
+    let sequence = evidence["settlement_sequence"].as_u64()?;
+    let debit = ledger
+        .events
+        .get(usize::try_from(sequence.checked_sub(1)?).ok()?)?;
+    if debit.event_id != format!("{root}:repair:model_settled")
+        || debit.sequence_no != Some(sequence)
+    {
+        return None;
+    }
+    intent(
+        &build.project_id,
+        &root,
+        expected,
+        debit.recorded_at.parse().ok()?,
+        ledger.records.values(),
+    )
+}
+
 fn intent<'a>(
     project: &str,
     root: &str,
@@ -73,6 +115,7 @@ fn intent<'a>(
     }
     let session = format!("publish-{root}");
     let id = format!("{session}:source:approval");
+    let generic = format!("{root}-repair:step-1:edit_source:approval");
     let request = ApprovalRequest::at(
         &id,
         project,
@@ -92,7 +135,8 @@ fn intent<'a>(
             if !prior.same_intent(&request) || prior.created_at < settled {
                 return None;
             }
-        } else if prior.session_id == session
+        } else if prior.request_id == generic
+            || prior.session_id == session
             || prior.task_run_id == session
             || prior.capability == request.capability
         {

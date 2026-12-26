@@ -7,18 +7,35 @@ use std::collections::HashMap;
 use std::path::Path;
 
 pub(super) fn clear(config: &RuntimeConfig, root: &str, approval_id: &str) -> bool {
+    clear_for(config, root, approval_id, None)
+}
+
+pub(crate) fn publication_clear(config: &RuntimeConfig, root: &str, approval_id: &str) -> bool {
+    let disclosure_id = format!("disclose-{root}:model:approval");
+    clear_for(config, root, &disclosure_id, Some(approval_id))
+}
+
+fn clear_for(
+    config: &RuntimeConfig,
+    root: &str,
+    disclosure_id: &str,
+    publication_id: Option<&str>,
+) -> bool {
     let Some(commands) = snapshot(&config.commands_path()) else {
         return false;
     };
     let repair_loop = format!("{root}-repair");
     let disclosure = format!("disclose-{root}");
+    let publication = publication_id.map(|_| format!("publish-{root}"));
     !commands.values().any(|entry| {
         let command = &entry.command;
         if command.project_id != config.project_ref
             || (command.task_run_id != root
                 && command.loop_run_id != repair_loop
                 && command.task_run_id != disclosure
-                && command.loop_run_id != disclosure)
+                && command.loop_run_id != disclosure
+                && publication.as_ref() != Some(&command.task_run_id)
+                && publication.as_ref() != Some(&command.loop_run_id))
         {
             return false;
         }
@@ -27,9 +44,9 @@ pub(super) fn clear(config: &RuntimeConfig, root: &str, approval_id: &str) -> bo
             CommandStatus::Pending | CommandStatus::Classified | CommandStatus::Applied => {
                 match command.command_kind {
                     CommandKind::Pause | CommandKind::Cancel | CommandKind::Takeover => true,
-                    CommandKind::RejectAction => command
-                        .rejection_target()
-                        .is_none_or(|target| target == approval_id),
+                    CommandKind::RejectAction => command.rejection_target().is_none_or(|target| {
+                        target == disclosure_id || Some(target) == publication_id
+                    }),
                     _ => false,
                 }
             }
@@ -87,6 +104,7 @@ mod tests {
 
     const ROOT: &str = "p13-fixture";
     const APPROVAL: &str = "disclose-p13-fixture:model:approval";
+    const PUBLICATION: &str = "publish-p13-fixture:source:approval";
 
     fn fixture() -> (tempfile::TempDir, RuntimeConfig, UserCommandInbox) {
         let temp = tempfile::tempdir().unwrap();
@@ -128,6 +146,7 @@ mod tests {
                 }
                 inbox.submit(stop).unwrap();
                 assert!(!clear(&config, ROOT, APPROVAL));
+                assert!(!publication_clear(&config, ROOT, PUBLICATION));
                 inbox
                     .update_status("stop", CommandStatus::Classified)
                     .unwrap();
@@ -171,10 +190,74 @@ mod tests {
                 unrelated.loop_run_id = other.clone();
                 inbox.submit(unrelated).unwrap();
                 assert!(clear(&config, ROOT, APPROVAL));
+                assert!(publication_clear(&config, ROOT, PUBLICATION));
                 inbox.submit(stop).unwrap();
                 assert!(!clear(&config, ROOT, APPROVAL));
+                assert!(!publication_clear(&config, ROOT, PUBLICATION));
             }
         }
+    }
+
+    #[test]
+    fn publication_control_checks_publish_task_or_session_only_at_publication() {
+        let publish = format!("publish-{ROOT}");
+        for kind in [
+            CommandKind::Pause,
+            CommandKind::Cancel,
+            CommandKind::Takeover,
+            CommandKind::RejectAction,
+            CommandKind::Steer,
+        ] {
+            for by_loop in [false, true] {
+                let (_temp, config, inbox) = fixture();
+                let mut stop = command("stop", kind);
+                if by_loop {
+                    stop.task_run_id = "other".into();
+                    stop.loop_run_id = publish.clone();
+                } else {
+                    stop.task_run_id = publish.clone();
+                }
+                if kind == CommandKind::RejectAction {
+                    stop.payload = json!({"approval_request_id": PUBLICATION});
+                }
+                inbox.submit(stop).unwrap();
+                if kind == CommandKind::Steer {
+                    assert!(publication_clear(&config, ROOT, PUBLICATION));
+                    inbox
+                        .update_status("stop", CommandStatus::WaitingHuman)
+                        .unwrap();
+                }
+                let before = fs::read(config.commands_path()).unwrap();
+                assert!(clear(&config, ROOT, APPROVAL));
+                assert!(!publication_clear(&config, ROOT, PUBLICATION));
+                assert_eq!(fs::read(config.commands_path()).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn publication_control_scopes_rejections_by_project_target_and_latest_receipt() {
+        let (_temp, config, inbox) = fixture();
+        let mut reject = command("reject", CommandKind::RejectAction);
+        reject.payload = json!({"approval_request_id": PUBLICATION});
+        let mut foreign = reject.clone();
+        foreign.command_id = "foreign".into();
+        foreign.project_id = "other".into();
+        inbox.submit(foreign).unwrap();
+        let mut other = reject.clone();
+        other.command_id = "other".into();
+        other.task_run_id = format!("publish-{ROOT}");
+        other.payload = json!({"approval_request_id": format!("{PUBLICATION}-other")});
+        inbox.submit(other).unwrap();
+        assert!(publication_clear(&config, ROOT, PUBLICATION));
+
+        inbox.submit(reject).unwrap();
+        assert!(clear(&config, ROOT, APPROVAL));
+        assert!(!publication_clear(&config, ROOT, PUBLICATION));
+        inbox
+            .update_status("reject", CommandStatus::Rejected)
+            .unwrap();
+        assert!(publication_clear(&config, ROOT, PUBLICATION));
     }
 
     #[test]
@@ -223,11 +306,13 @@ mod tests {
         let file = fs::File::open(&path).unwrap();
         file.try_lock().unwrap();
         assert!(!clear(&config, ROOT, APPROVAL));
+        assert!(!publication_clear(&config, ROOT, PUBLICATION));
         drop(file);
         assert!(clear(&config, ROOT, APPROVAL));
         let original = fs::read(&path).unwrap();
         fs::write(&path, original.strip_suffix(b"\n").unwrap()).unwrap();
         assert!(!clear(&config, ROOT, APPROVAL));
+        assert!(!publication_clear(&config, ROOT, PUBLICATION));
         fs::write(&path, b"{broken}\n").unwrap();
         assert!(!clear(&config, ROOT, APPROVAL));
         let mut changed = original;

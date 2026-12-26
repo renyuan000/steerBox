@@ -17,7 +17,7 @@ mod review;
 pub use disclosure::disclosure_approval;
 pub use dispatch::{start_repair_dispatch, RepairFeeOnce};
 pub use invocation::{request_repair_proposal, RepairProposalRequest};
-pub use publication::publication_approval;
+pub use publication::{publication_approval, publish_repair};
 pub use review::{inspect_repair_proposal, RepairReview};
 
 struct Reviewed<'a> {

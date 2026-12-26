@@ -597,9 +597,6 @@ impl ReadOnlyLoopController {
         )? {
             return Err(LoopControllerError::RunIdentityConflict);
         }
-        let budget = task_run.budget.clone();
-        let max_no_progress_steps = budget.max_no_progress_steps;
-        let max_same_action_repetitions = budget.max_same_action_repetitions;
         append_loop_event(
             &mut event_log,
             &goal,
@@ -609,7 +606,20 @@ impl ReadOnlyLoopController {
             json!({"status": "running"}),
             task_run.current_attempt_id.clone(),
         )?;
-        Ok(Self {
+        Ok(Self::from_started_loop(event_log, goal, loop_run, task_run))
+    }
+
+    // Only after the entry point has durably fenced its exact loop identity.
+    fn from_started_loop(
+        event_log: EventLog,
+        goal: GoalContract,
+        loop_run: LoopRun,
+        task_run: TaskRun,
+    ) -> Self {
+        let budget = task_run.budget.clone();
+        let max_no_progress_steps = budget.max_no_progress_steps;
+        let max_same_action_repetitions = budget.max_same_action_repetitions;
+        Self {
             goal_revision: GoalRevision::initial(&goal.project_id, &goal.goal_id),
             plan_binding: None,
             goal,
@@ -644,7 +654,7 @@ impl ReadOnlyLoopController {
             last_recorded_stop_condition: None,
             strategy: None,
             strategy_revision: 0,
-        })
+        }
     }
 
     pub fn start_with_progress_sink<S: ProgressSink + 'static>(
