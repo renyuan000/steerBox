@@ -64,6 +64,83 @@ pub fn recheck_test_approval(
     )
 }
 
+/// Run the fixed suite once, never retry an interrupted execution.
+pub fn test_recheck(
+    input: RepairReview<'_>,
+    publication: &str,
+    key: &str,
+    build: &str,
+    test: &str,
+) -> Option<Value> {
+    let (exec, config, root, deadline) = with_candidate(
+        &input,
+        publication,
+        Some((key, build)),
+        |config, ledger, candidate| {
+            let (exec, deadline) = stage_test(config, ledger, &candidate, test)?;
+            Some((exec, config.clone(), candidate.run.task_run_id, deadline))
+        },
+    )?;
+    finish_checked(exec, Mode::Published, || {
+        control::recheck_test_clear(&config, &root, key) && Utc::now() < deadline
+    })
+}
+
+pub(super) fn stage_test(
+    config: &RuntimeConfig,
+    ledger: &PinnedApprovalLedger<'_>,
+    candidate: &Candidate,
+    expected: &str,
+) -> Option<(Execution, DateTime<Utc>)> {
+    let run = &candidate.run;
+    let key = &run.repair_build()?.verification_key;
+    stage_test_with(ledger, candidate, expected, || {
+        control::recheck_test_clear(config, &run.task_run_id, key)
+    })
+}
+
+pub(super) fn stage_test_with(
+    ledger: &PinnedApprovalLedger<'_>,
+    candidate: &Candidate,
+    expected: &str,
+    permitted: impl Fn() -> bool,
+) -> Option<(Execution, DateTime<Utc>)> {
+    let (verified, request) = reviewed_test(candidate, ledger, false)?;
+    if verified.sha256 != expected || !ledger.can_append_original_event() {
+        return None;
+    }
+    let grant = live_fixed_test(ledger.records, &request).ok()?;
+    let deadline = grant.request.expires_at;
+    let run = &candidate.run;
+    let clear = || permitted() && Utc::now() < deadline;
+    let mut consumed = grant.clone();
+    consumed.status = ApprovalStatus::Consumed;
+    if !disclosure_fits(ledger.metadata.len(), ledger.raw_lines, &consumed).ok()? || !clear() {
+        return None;
+    }
+    let writable = ledger.parent.open_existing_append().ok()?;
+    let sequence = u64::try_from(ledger.events.len()).ok()?.checked_add(1)?;
+    let start = run.repair_test_start(&candidate.intent.project_id, expected, sequence)?;
+    let at = start.occurred_at.parse::<DateTime<Utc>>().ok()?;
+    if crate::recovery_inspector::metadata_changed(ledger.metadata, &writable.metadata().ok()?)
+        || at < grant.resolved_at?
+        || at >= deadline
+    {
+        return None;
+    }
+    StateStore::replay(ledger.events.iter().chain([&start])).ok()?;
+    let exec = prepare(
+        verified,
+        ledger,
+        &request,
+        Some(RepairGuard {
+            start: &start,
+            clear: &clear,
+        }),
+    )?;
+    Some((exec, deadline))
+}
+
 pub(super) fn record_test(
     config: &RuntimeConfig,
     ledger: &PinnedApprovalLedger<'_>,
@@ -337,6 +414,9 @@ pub(super) fn candidate(
     let root = root_id(original)?;
     let state = StateStore::rebuild(ledger.events).ok()?;
     let run = state.task_run(&root)?;
+    if run.repair_test().is_some() {
+        return None;
+    }
     let publication = run.repair_publication()?;
     let claim = run.repair_claim()?;
     let proposal = run.repair_settlement()?.output_artifact_ref.as_deref()?;

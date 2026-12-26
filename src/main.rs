@@ -22,7 +22,7 @@ use steerbox::http_transport::{
 #[cfg(target_os = "linux")]
 use steerbox::loop_controller::empty_sum::{
     build_recheck, preflight_recheck, preflight_recheck_test, publication_approval, publish_repair,
-    recheck_build_approval, recheck_test_approval, RepairReview,
+    recheck_build_approval, recheck_test_approval, test_recheck, RepairReview,
 };
 use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
 use steerbox::model_adapter::{LocalFixtureModelAdapter, ModelDecision};
@@ -179,6 +179,19 @@ fn empty_sum_recheck_build_args(values: &[String]) -> Option<(RepairReview<'_>, 
     }
     repair_request_cli::sha256_hex(digest)?;
     Some((input, publication, key, digest))
+}
+
+#[cfg(target_os = "linux")]
+const FIXED_TEST_UNAVAILABLE: &str =
+    "fixed test unavailable; inspect approval and test records before retry";
+
+#[cfg(target_os = "linux")]
+fn report_empty_sum_test(result: Value) -> Result<(), Box<dyn Error>> {
+    println!("{result}");
+    if result["verdict"] == "failed" {
+        return Err("fixed functional verification failed".into());
+    }
+    Ok(())
 }
 
 fn proposal_source_selector<I: Iterator<Item = String>>(
@@ -1215,7 +1228,11 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         #[cfg(target_os = "linux")]
         (
             Some("dev"),
-            Some(command @ ("request-empty-sum-recheck-test" | "decide-empty-sum-recheck-test")),
+            Some(
+                command @ ("request-empty-sum-recheck-test"
+                | "decide-empty-sum-recheck-test"
+                | "test-empty-sum-recheck"),
+            ),
         ) => {
             use steerbox::approval_contract::{ApprovalDecision, ApprovalScope};
             const INVALID: &str = "invalid fixed recheck test arguments";
@@ -1226,6 +1243,12 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             let (test_hash, action) = tail.split_first().ok_or(INVALID)?;
             repair_request_cli::sha256_hex(test_hash).ok_or(INVALID)?;
             let decision = match (command, action) {
+                ("test-empty-sum-recheck", []) => {
+                    let result = test_recheck(input, publication, key, build_hash, test_hash);
+                    return report_empty_sum_test(result.ok_or(
+                        "fixed recheck test unconfirmed, inspect receipts and do not retry",
+                    )?);
+                }
                 ("request-empty-sum-recheck-test", []) => None,
                 ("decide-empty-sum-recheck-test", [value]) => Some(match value.as_str() {
                     "approve-once" => ApprovalDecision::Approve(ApprovalScope::Once),
@@ -1267,8 +1290,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         ) => {
             use steerbox::approval_contract::{ApprovalDecision, ApprovalScope};
             use steerbox::loop_controller::empty_sum::{self, TestAction};
-            const INVALID: &str =
-                "fixed test unavailable; inspect approval and test records before retry";
+            const INVALID: &str = FIXED_TEST_UNAVAILABLE;
             let (source, mut args) = empty_sum_args(args, INVALID)?;
             let config = args.next().ok_or(INVALID)?;
             let key = args.next().ok_or(INVALID)?;
@@ -1302,12 +1324,8 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 &verification,
                 &digest,
                 action,
-            )
-            .ok_or(INVALID)?;
-            println!("{result}");
-            if result["verdict"] == "failed" {
-                return Err("fixed functional verification failed".into());
-            }
+            );
+            report_empty_sum_test(result.ok_or(INVALID)?)?;
         }
         #[cfg(target_os = "linux")]
         (Some("dev"), Some(mode @ ("build-empty-sum" | "inspect-empty-sum"))) => {
@@ -2238,6 +2256,7 @@ fn print_usage() {
         let recheck_test_args = format!("{recheck_build_args} <recheck-test-sha256>");
         eprintln!("  steerbox dev request-empty-sum-recheck-test {recheck_test_args}");
         eprintln!("  steerbox dev decide-empty-sum-recheck-test {recheck_test_args} <approve-once|reject>");
+        eprintln!("  steerbox dev test-empty-sum-recheck {recheck_test_args}");
         eprintln!("  steerbox dev request-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256>");
         eprintln!("  steerbox dev decide-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256> <approve-once|reject>");
         eprintln!("  steerbox dev request-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> --proposal-dir <absolute-private-directory> --credential-source env --authorize-fee-once <review-sha256> --model-call-id <exact-call-id> --confirmed-tariff-json <CallReservation-json> --local-limit-nusd <positive-integer> --accept-unverified-input once --accept-actual-invoice once (one potentially billable request, never retry)");

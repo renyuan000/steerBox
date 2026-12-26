@@ -7,7 +7,7 @@ pub use parent::{
     begin_reproduction, build_recheck, disclosure_approval, inspect_repair_proposal, plan_repair,
     preflight_recheck, preflight_recheck_test, preflight_repair, publication_approval,
     publish_repair, recheck_build_approval, recheck_test_approval, record_failure,
-    request_repair_proposal, reserve_repair, start_repair_dispatch, RepairFeeOnce,
+    request_repair_proposal, reserve_repair, start_repair_dispatch, test_recheck, RepairFeeOnce,
     RepairProposalRequest, RepairReview,
 };
 
@@ -322,7 +322,10 @@ fn test_result(
     };
     let reason = if uncertain {
         let failure = receipt["failure"].as_object()?;
-        if !valid_failure(failure) {
+        if !valid_failure(failure)
+            || (receipt["failure"]["category"] == "authorization_unconfirmed"
+                && verified.intent["schema"] != "empty-sum-v1:repair-test:1")
+        {
             return None;
         }
         expected["failure"] = json!(failure);
@@ -539,6 +542,7 @@ fn valid_failure(f: &serde_json::Map<String, Value>) -> bool {
         _ => return false,
     };
     match (category, capture) {
+        ("authorization_unconfirmed", (None, None, None)) => matches!(stage, "checks" | "probe"),
         ("signal", (None, _, _)) => true,
         ("io", _) => unobserved || (code.is_some() && out != Some(LIMIT)),
         ("stdout_limit", (Some(_), Some(LIMIT), _)) => true,
@@ -646,6 +650,26 @@ mod tests {
             };
             assert!(reproduction_diagnostic(&other, &test, &receipt, reason, exit).is_none());
         }
+    }
+
+    #[test]
+    fn veto_before_launch_has_no_process_observations() {
+        let mut f = json!({
+            "stage":"checks", "category":"authorization_unconfirmed", "case":null,
+            "exit_code":null, "signal":null, "errno":null, "stdout_bytes":null,
+            "stderr_bytes":null,
+        });
+        let valid = |value: &Value| valid_failure(value.as_object().unwrap());
+        assert!(valid(&f));
+        f["stage"] = json!("probe");
+        assert!(!valid(&f));
+        f["case"] = json!("empty");
+        assert!(valid(&f));
+        f["stdout_bytes"] = json!(0);
+        assert!(!valid(&f));
+        f["stdout_bytes"] = Value::Null;
+        f["stage"] = json!("oracle");
+        assert!(!valid(&f));
     }
 
     #[test]

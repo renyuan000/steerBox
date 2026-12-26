@@ -231,6 +231,15 @@ impl Sources {
                         "outcome": "unknown",
                     });
                 }
+                if let Some(test) = run.repair_test() {
+                    self.review = true;
+                    row["repair_test"] = json!({
+                        "status": "started",
+                        "start_sequence": test.sequence,
+                        "review_required": true,
+                        "outcome": "unknown",
+                    });
+                }
                 row
             })
             .collect();
@@ -343,8 +352,9 @@ pub(crate) fn check_build_projection(config: &RuntimeConfig, events: &[EventEnve
         Some(&[]),
         &json!({"status": "no_evidence", "by_task": []}),
     );
-    assert_eq!(runs.len(), 1);
-    let run = &runs[0];
+    let mut builds = runs.iter().filter(|row| row.get("repair_build").is_some());
+    let run = builds.next().expect("repair build missing from report");
+    assert!(builds.next().is_none());
     assert_eq!(
         run["repair_build"],
         json!({
@@ -357,6 +367,25 @@ pub(crate) fn check_build_projection(config: &RuntimeConfig, events: &[EventEnve
     assert_eq!(run["repair_publication"]["start_sequence"], 11);
     assert_eq!(run["repair_reservation"]["status"], "dispatch_pending");
     assert_eq!(run["repair_reservation"]["review_required"], true);
+    if let Some(start) = events
+        .iter()
+        .find(|event| event.event_type == "task_run_repair_test_started")
+    {
+        assert_eq!(run["task_run_ref"], reference(&start.aggregate_id));
+        assert_eq!(
+            run["repair_test"],
+            json!({
+                "status": "started", "start_sequence": start.sequence_no.unwrap(),
+                "outcome": "unknown", "review_required": true,
+            })
+        );
+        assert_eq!(run["budget"]["steps_used"], 4);
+        assert_eq!(run["budget"]["tool_calls_used"], 3);
+        assert_eq!(run["budget"]["model_calls_used"], 1);
+        assert_eq!(run["attempts_used"], 2);
+    } else {
+        assert!(run.get("repair_test").is_none());
+    }
 }
 
 /// The model summarizer receives private evidence and must emit only safe diagnostic metadata.

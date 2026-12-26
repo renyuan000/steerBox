@@ -175,7 +175,9 @@ pub(super) struct Replay<'a> {
     // Publication holds the journal lock for nine consecutive events. An
     // interrupted prefix is replayable but cannot support a build start.
     publication_progress: Vec<&'a EventEnvelope>,
-    publication_ends: BTreeMap<&'a str, &'a EventEnvelope>,
+    // The validated publication end anchors the build, then the build start
+    // anchors the test even when unrelated tasks advance the journal.
+    verification_predecessors: BTreeMap<&'a str, &'a EventEnvelope>,
     // Keep these even after settlement. Only an actual claim makes the alias exclusive.
     ordinary_repair_aliases: BTreeSet<&'a str>,
     // Run -> pending call -> owning attempt. Settled IDs are guarded by check_send.
@@ -199,6 +201,7 @@ pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
         | "task_run_model_step_consumed"
         | "task_run_model_settled"
         | "task_run_repair_build_started"
+        | "task_run_repair_test_started"
         | "task_run_audit_blocked"
         | "task_run_evidence"
         | "task_run_cancelled"
@@ -360,31 +363,41 @@ impl<'a> Replay<'a> {
         if let Some((_, end)) =
             crate::recovery_input::verified_repair_publication_block(project, task, block)
         {
-            self.publication_ends.insert(id, end);
+            self.verification_predecessors.insert(id, end);
         }
     }
 
-    fn repair_build(
+    fn repair_verification_start(
         &mut self,
         runs: &mut BTreeMap<String, TaskRun>,
         event: &'a EventEnvelope,
     ) -> Option<()> {
         let id = event.task_run_id.as_deref()?;
         let run = runs.get_mut(id)?;
-        let end = self.publication_ends.get(id)?;
+        let prior = self.verification_predecessors.get(id)?;
         let sequence = event.sequence_no?;
         let at = utc(&event.occurred_at)?;
         if sequence <= self.last_sequence?
-            || sequence <= end.sequence_no?
-            || at < utc(&end.recorded_at)?
+            || sequence <= prior.sequence_no?
+            || at < utc(&prior.recorded_at)?
             || at > utc(&event.recorded_at)?
         {
             return None;
         }
-        let key = event.payload["verification_key"].as_str()?;
-        let digest = event.payload["build_intent_sha256"].as_str()?;
-        let mut expected =
-            run.repair_build_start(end.project_id.as_deref()?, key, digest, sequence)?;
+        let project = prior.project_id.as_deref()?;
+        let mut expected = match (prior.event_type.as_str(), event.event_type.as_str()) {
+            ("loop_completed", "task_run_repair_build_started") => run.repair_build_start(
+                project,
+                event.payload["verification_key"].as_str()?,
+                event.payload["build_intent_sha256"].as_str()?,
+                sequence,
+            )?,
+            ("task_run_repair_build_started", "task_run_repair_test_started") => {
+                let digest = event.payload["test_intent_sha256"].as_str()?;
+                run.repair_test_start(project, digest, sequence)?
+            }
+            _ => return None,
+        };
         expected.occurred_at.clone_from(&event.occurred_at);
         expected.recorded_at.clone_from(&event.recorded_at);
         if expected != *event || !self.seen.insert(&event.event_id) {
@@ -393,11 +406,19 @@ impl<'a> Replay<'a> {
         let mut next = run.budget.clone();
         next.consume_step().ok()?;
         next.consume_tool_call().ok()?;
-        run.repair_build = Some(crate::domain::RepairBuildStart {
-            sequence,
-            build_intent_sha256: digest.into(),
-            verification_key: key.into(),
-        });
+        if event.event_type == "task_run_repair_build_started" {
+            run.repair_build = Some(crate::domain::RepairBuildStart {
+                sequence,
+                build_intent_sha256: event.payload["build_intent_sha256"].as_str()?.into(),
+                verification_key: event.payload["verification_key"].as_str()?.into(),
+            });
+        } else {
+            run.repair_test = Some(crate::domain::RepairTestStart {
+                sequence,
+                test_intent_sha256: event.payload["test_intent_sha256"].as_str()?.into(),
+            });
+        }
+        self.verification_predecessors.insert(id, event);
         run.budget = next;
         run.heartbeat_at = Some(event.occurred_at.clone());
         run.object_version += 1;
@@ -459,8 +480,15 @@ impl<'a> Replay<'a> {
             || event.payload["schema"] == "empty-sum-v1:repair-build-start:1"
         {
             return self
-                .repair_build(runs, event)
+                .repair_verification_start(runs, event)
                 .ok_or_else(|| invalid_field(event, "repair_build", "invalid repair build start"));
+        }
+        if kind == "task_run_repair_test_started"
+            || event.payload["schema"] == "empty-sum-v1:repair-test-start:1"
+        {
+            return self
+                .repair_verification_start(runs, event)
+                .ok_or_else(|| invalid_field(event, "repair_test", "invalid repair test start"));
         }
         // Publication owns no model traffic. Remember earlier ordinary calls
         // too, so switching task and call IDs cannot hide a loop collision.

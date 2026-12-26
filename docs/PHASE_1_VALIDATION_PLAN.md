@@ -1,5 +1,34 @@
 # Phase 1 Validation Plan
 
+## P13 同任务修后测试与重开
+
+2026-12-26，基于 `0a1eccd` 加本次测试启动接线，先构建同版本调试 CLI，
+再按独立单次授权运行下列联合用例一次。1 项通过，429 项过滤，36.81 秒，无重试。
+该用例默认忽略，重新执行须单独授权。
+
+```sh
+cargo build --locked --offline -j 2 --bin steerbox
+cargo test --locked --offline -j 2 --lib loop_controller::empty_sum::testing::inspection::parent::preflight::invocation::tests::joint::offline_repair_through_recheck_test_once -- --exact --ignored --test-threads=1 --nocapture
+```
+
+临时项目实际隔离编译两个版本，各执行一次检查器和五项探针。修前检查器退出 101，
+空输入探针退出 42。一次内存合成中转返回修复，单独批准发布后修后检查器和全部探针退出 0。
+核对六笔独立 Once 审批的身份、摘要与消费，核对修后测试时序。21 条事件重建为一个
+Running 任务、两次尝试、四步、三次工具调用、一次模型调用和 80 个报告 token。
+按合成价目本地计 270 纳美元，实际账单未知。重开后只读测试预检拒绝，文件快照不变。
+本次未访问外网或真实模型，未确认安装版、持久成功终态或自主修复。
+
+常规回归覆盖启动后消费前中断、消费后否决、每次执行前拒绝、重建及重复启动拒绝。
+
+```sh
+cargo test --locked --offline -j 2 --lib --test empty_sum_reproduce_cli --test task_run_state --test state_store --test recovery_input --test recovery_rebuild_cli --test recovery_report_cli --test approval_contract -- --quiet --test-threads=1
+cargo test --locked --offline -j 2 --test empty_sum_model_source_cli -- --test-threads=2
+```
+
+首组 671 项通过、5 项默认忽略。第二组普通 CLI 19 项通过、1 项默认忽略、1 项失败。
+`candidate::unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay` 读取回执时报文件不存在，
+单独串行复验通过，15.14 秒。首次失败原因未确认，保留该异常记录。格式、严格 Clippy 和 diff 检查通过。
+
 ## P13 修后测试独立审批
 
 2026-12-26，库内合成回执与临时审批账本验证摘要错配、产物变化、宽范围批准、

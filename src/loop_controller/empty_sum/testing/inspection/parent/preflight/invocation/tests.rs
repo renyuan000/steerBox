@@ -10,6 +10,8 @@ use crate::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+mod joint;
+
 struct Relay<'a> {
     case: &'a str,
     calls: AtomicUsize,
@@ -886,7 +888,11 @@ pub(in super::super::super) fn check_invocation(
                 check_build_start(&after, start, &root, key, build_hash);
                 // Fork only synthetic inputs. Stop at durable staging without
                 // invoking the compiler or executing any candidate program.
-                for before_consumption in [true, false] {
+                // Separate forks for interruption before build consumption,
+                // before test consumption, and after both grants are consumed.
+                for (before_consumption, pause_test) in
+                    [(true, false), (false, true), (false, false)]
+                {
                     let fork = tempfile::tempdir().unwrap();
                     let mut staged = config.clone();
                     staged.data_root = fork.path().into();
@@ -1038,21 +1044,24 @@ pub(in super::super::super) fn check_invocation(
                         )
                         .unwrap();
                         if let Some(test_hash) = reviewed {
+                            let candidate_for = |ledger: &PinnedApprovalLedger<'_>| {
+                                super::super::recheck::candidate(
+                                    &staged,
+                                    build,
+                                    ledger,
+                                    &report,
+                                    &input,
+                                    &publication,
+                                    Some((key, build_hash)),
+                                )
+                            };
                             let decide = |hash: &str, decision| {
                                 source_patch::with_existing_inputs(
                                     &staged,
                                     workspace.path(),
                                     &workspace_ref,
                                     |ledger| {
-                                        let candidate = super::super::recheck::candidate(
-                                            &staged,
-                                            build,
-                                            ledger,
-                                            &report,
-                                            &input,
-                                            &publication,
-                                            Some((key, build_hash)),
-                                        )?;
+                                        let candidate = candidate_for(ledger)?;
                                         super::super::recheck::record_test(
                                             &staged, ledger, &candidate, hash, decision,
                                         )
@@ -1093,6 +1102,77 @@ pub(in super::super::super) fn check_invocation(
                             assert_eq!(decide(&test_hash, once()).unwrap(), granted);
                             assert_eq!(approvals(), approved);
                             assert!(decide(&test_hash, Some(ApprovalDecision::Reject)).is_none());
+                            if pause_test {
+                                let test_dir = dir.join("test");
+                                let checks = std::cell::Cell::new(0);
+                                let prior = EventLog::read_existing(staged.events_path()).unwrap();
+                                assert_eq!(prior.len(), 21);
+                                source_patch::with_existing_inputs(
+                                    &staged,
+                                    workspace.path(),
+                                    &workspace_ref,
+                                    |ledger| {
+                                        let candidate = candidate_for(ledger)?;
+                                        let staged_test = super::super::recheck::stage_test_with(
+                                            ledger,
+                                            &candidate,
+                                            &test_hash,
+                                            || {
+                                                checks.set(checks.get() + 1);
+                                                checks.get() < 3
+                                            },
+                                        );
+                                        assert!(staged_test.is_none());
+                                        assert_eq!(checks.get(), 3);
+                                        Some(())
+                                    },
+                                )
+                                .expect("reached test veto before approval consumption");
+                                assert_eq!(approvals(), approved);
+                                let plan: Value = serde_json::from_slice(
+                                    &fs::read(test_dir.join("planned.json")).unwrap(),
+                                )
+                                .unwrap();
+                                assert_eq!(plan["status"], "planned");
+                                assert_eq!(plan["test_intent_sha256"], test_hash);
+                                assert_eq!(
+                                    plan["approval_request_id"],
+                                    granted["approval_request_id"]
+                                );
+                                for role in ["checks", "probe"] {
+                                    let path = test_dir.join(role).join("program");
+                                    assert_eq!(
+                                        digest(&fs::read(path).unwrap()),
+                                        plan["test_intent"]["artifacts"][role]["sha256"]
+                                    );
+                                }
+                                for name in ["started.json", "tested.json", "uncertain.json"] {
+                                    assert!(!test_dir.join(name).try_exists().unwrap());
+                                }
+                                check_test_start(&staged, &root, &test_hash);
+                                let journal = fs::read(staged.events_path()).unwrap();
+                                // Reopen the locked inputs. The event alone must block
+                                // a new candidate before checking any staged test files.
+                                source_patch::with_existing_inputs(
+                                    &staged,
+                                    workspace.path(),
+                                    &workspace_ref,
+                                    |ledger| {
+                                        assert_eq!(ledger.events.len(), 22);
+                                        assert_eq!(&ledger.events[..21], prior.as_slice());
+                                        let grant =
+                                            &ledger.records["verify-after-repair:test:approval"];
+                                        assert_eq!(grant.status, ApprovalStatus::Approved);
+                                        assert_eq!(grant.scope, Some(ApprovalScope::Once));
+                                        assert!(candidate_for(ledger).is_none());
+                                        Some(())
+                                    },
+                                )
+                                .expect("reopen interrupted test history");
+                                assert_eq!(fs::read(staged.events_path()).unwrap(), journal);
+                                assert_eq!(approvals(), approved);
+                                continue;
+                            }
                             // Fork the synthetic request to check pause and idempotent rejection.
                             fs::write(staged.approvals_path(), requested).unwrap();
                             pause(&staged, &root);
@@ -1109,6 +1189,43 @@ pub(in super::super::super) fn check_invocation(
                                 EventLog::read_existing(staged.events_path()).unwrap().len(),
                                 21
                             );
+                            // Return to the approved synthetic branch. No program is launched.
+                            fs::write(staged.approvals_path(), &approved).unwrap();
+                            let launch = |expected: &str| {
+                                source_patch::with_existing_inputs(
+                                    &staged,
+                                    workspace.path(),
+                                    &workspace_ref,
+                                    |ledger| {
+                                        let candidate = candidate_for(ledger)?;
+                                        super::super::recheck::stage_test(
+                                            &staged, ledger, &candidate, expected,
+                                        )
+                                    },
+                                )
+                            };
+                            assert!(launch(&test_hash).is_none());
+                            fs::rename(staged.commands_path(), store.join("paused-branch.jsonl"))
+                                .unwrap();
+                            assert!(launch(build_hash).is_none());
+                            assert_eq!(approvals(), approved);
+                            let (exec, _) = launch(&test_hash).expect("stage the approved test");
+                            let called = std::cell::Cell::new(false);
+                            assert!(finish_checked(exec, Mode::Published, || {
+                                called.set(true);
+                                false
+                            })
+                            .is_none());
+                            assert!(called.get());
+                            assert!(dir.join("test/started.json").is_file());
+                            assert!(!dir.join("test/tested.json").exists());
+                            let consumed = approvals();
+                            assert!(
+                                consumed.starts_with(&approved) && consumed.len() > approved.len()
+                            );
+                            assert!(launch(&test_hash).is_none());
+                            assert_eq!(approvals(), consumed);
+                            check_test_start(&staged, &root, &test_hash);
                         }
                     } else {
                         assert_eq!(journal, after);
@@ -1146,6 +1263,52 @@ pub(in super::super::super) fn check_invocation(
             _ => {}
         }
     }
+}
+
+fn check_test_start(config: &RuntimeConfig, root: &str, hash: &str) {
+    let events = EventLog::read_existing(config.events_path()).unwrap();
+    assert_eq!(events.len(), 22);
+    let (start, prefix) = events.split_last().unwrap();
+    assert_eq!(start.event_type, "task_run_repair_test_started");
+    let state = StateStore::rebuild(&events).unwrap();
+    let run = state.task_run(root).unwrap();
+    let test = run.repair_test().unwrap();
+    assert_eq!(test.sequence, 22);
+    assert_eq!(test.test_intent_sha256, hash);
+    assert_eq!(run.repair_build().unwrap().sequence, 20);
+    assert_eq!(run.budget.steps_used, 4);
+    assert_eq!(run.budget.tool_calls_used, 3);
+    assert_eq!(run.budget.model_calls_used, 1);
+    assert_eq!(run.attempts.len(), 2);
+    assert_eq!(run.status, crate::domain::TaskRunStatus::Running);
+    crate::recovery_input::cold_start::check_build_projection(config, &events);
+    let mut duplicate = start.clone();
+    duplicate.sequence_no = Some(23);
+    assert!(StateStore::replay(events.iter().chain([&duplicate])).is_err());
+    for field in [
+        "schema",
+        "build_start_sequence",
+        "approval_request_id",
+        "verification_key",
+        "test_intent_sha256",
+        "build_intent_sha256",
+        "publication_sha256",
+        "extra",
+    ] {
+        let mut changed = start.clone();
+        changed.payload[field] = json!("invalid");
+        assert!(
+            StateStore::replay(prefix.iter().chain([&changed])).is_err(),
+            "{field}"
+        );
+    }
+    let mut early = start.clone();
+    early.occurred_at.clone_from(&events[0].occurred_at);
+    assert!(StateStore::replay(prefix.iter().chain([&early])).is_err());
+    let mut wrong = start.clone();
+    wrong.event_type = "unrelated".into();
+    assert!(StateStore::replay(prefix.iter().chain([&wrong])).is_err());
+    assert!(StateStore::replay(events[..19].iter().chain([start])).is_err());
 }
 
 fn check_build_tail(project: &str, root: &str, ledger: &PinnedApprovalLedger<'_>) {

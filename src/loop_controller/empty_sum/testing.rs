@@ -23,7 +23,8 @@ pub use inspection::{
     inspect_pair, inspect_repair_proposal, plan_repair, preflight_recheck, preflight_recheck_test,
     preflight_repair, publication_approval, publish_repair, recheck_build_approval,
     recheck_test_approval, record_failure, reproduce_inspect, request_repair_proposal,
-    reserve_repair, start_repair_dispatch, RepairFeeOnce, RepairProposalRequest, RepairReview,
+    reserve_repair, start_repair_dispatch, test_recheck, RepairFeeOnce, RepairProposalRequest,
+    RepairReview,
 };
 
 pub enum TestAction {
@@ -320,20 +321,37 @@ struct Execution {
 
 fn prepare(
     verified: VerifiedBuild,
-    ledger: PinnedApprovalLedger<'_>,
+    ledger: &PinnedApprovalLedger<'_>,
     request: &ApprovalRequest,
+    guard: Option<super::runner::RepairGuard<'_>>,
 ) -> Option<Execution> {
-    live_fixed_test(ledger.records, request).ok()?;
-    if !compiler::tools_match() {
+    let grant = live_fixed_test(ledger.records, request).ok()?;
+    if guard.is_some() != (verified.intent["schema"] == "empty-sum-v1:repair-test:1")
+        || !compiler::tools_match()
+    {
         return None;
     }
     let dir = verified.dir.join("test");
+    if let Some(guard) = &guard {
+        absent(&dir)?;
+        same_directory(verified.dir.parent()?, &verified.store)?;
+        same_directory(&verified.dir, &verified.root)?;
+        (guard.clear)().then_some(())?;
+        ledger.append_original_events(&request.project_id, std::slice::from_ref(guard.start))?;
+    }
     create_private(&dir)?;
     let stage = private_dir(&dir)?;
+    let planned = Utc::now();
+    if let Some(guard) = &guard {
+        let recorded = guard.start.recorded_at.parse::<DateTime<Utc>>().ok()?;
+        if planned < recorded || planned >= grant.request.expires_at {
+            return None;
+        }
+    }
     let mut evidence = json!({
         "schema":"empty-sum-v1:test-run:1", "approval_request_id":request.request_id,
         "test_intent_sha256": verified.sha256, "test_intent":verified.intent,
-        "status":"planned", "planned_at":Utc::now(),
+        "status":"planned", "planned_at":planned,
     });
     save(&dir, "planned.json", &evidence)?;
     let stage_program = |role: &str, bytes: &[u8]| {
@@ -359,6 +377,9 @@ fn prepare(
     same_directory(verified.dir.parent()?, &verified.store)?;
     same_directory(&verified.dir, &verified.root)?;
     same_directory(&dir, &stage)?;
+    if guard.as_ref().is_some_and(|guard| !(guard.clear)()) {
+        return None;
+    }
     consume_fixed_test(
         ledger.parent,
         ledger.metadata,
@@ -367,8 +388,12 @@ fn prepare(
         request,
     )
     .ok()?;
+    let started = Utc::now();
+    if guard.is_some() && (started < planned || started >= grant.request.expires_at) {
+        return None;
+    }
     evidence["status"] = json!("started");
-    evidence["started_at"] = json!(Utc::now());
+    evidence["started_at"] = json!(started);
     save(&dir, "started.json", &evidence)?;
     Some(Execution {
         dir,
@@ -515,7 +540,7 @@ fn test_for(
                 TestAction::Decide(decision) => Some(decision),
                 TestAction::Run => {
                     return Some(Outcome::Execute(Box::new(prepare(
-                        verified, ledger, &request,
+                        verified, &ledger, &request, None,
                     )?)))
                 }
                 TestAction::Preflight => return None,
@@ -559,6 +584,10 @@ fn finish(exec: Execution) -> Option<Value> {
 }
 
 fn finish_for(exec: Execution, mode: Mode) -> Option<Value> {
+    finish_checked(exec, mode, || true)
+}
+
+fn finish_checked(exec: Execution, mode: Mode, clear: impl Fn() -> bool) -> Option<Value> {
     let Execution {
         dir,
         stage,
@@ -573,7 +602,8 @@ fn finish_for(exec: Execution, mode: Mode) -> Option<Value> {
         same_directory(&dir, &stage)
     };
     check()?;
-    let result = test_executor::execute(&dir, &artifacts);
+    clear().then_some(())?;
+    let result = test_executor::execute(&dir, &artifacts, clear);
     check()?;
     let result = match result {
         Ok(result) => result,

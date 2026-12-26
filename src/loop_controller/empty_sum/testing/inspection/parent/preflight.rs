@@ -21,7 +21,7 @@ pub use invocation::{request_repair_proposal, RepairProposalRequest};
 pub use publication::{publication_approval, publish_repair};
 pub use recheck::{
     build_recheck, preflight_recheck, preflight_recheck_test, recheck_build_approval,
-    recheck_test_approval,
+    recheck_test_approval, test_recheck,
 };
 pub use review::{inspect_repair_proposal, RepairReview};
 

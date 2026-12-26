@@ -130,23 +130,22 @@ impl TaskRun {
         Some(event)
     }
 
-    /// Replay checks the completed publication in the journal and charges the budget.
-    pub(crate) fn repair_build_start(
+    // Both starts must bind to the same publication and running repair attempt.
+    fn repair_build_publication(
         &self,
         project: &str,
         key: &str,
         digest: &str,
         sequence: u64,
-    ) -> Option<EventEnvelope> {
+    ) -> Option<&super::RepairPublication> {
         let root = &self.task_run_id;
         let claim = self.repair_claim()?;
         let publication = self.repair_publication()?;
         let [_, child] = self.attempts.as_slice() else {
             return None;
         };
-        let verification = publication.sequence.checked_add(6)?;
         let completion = publication.sequence.checked_add(8)?;
-        if self.repair_build().is_some()
+        if self.repair_test().is_some()
             || self.status != TaskRunStatus::Running
             || child.status != AttemptStatus::Running
             || child.attempt_no != 2
@@ -168,6 +167,24 @@ impl TaskRun {
         {
             return None;
         }
+        Some(publication)
+    }
+
+    /// Replay checks the completed publication in the journal and charges the budget.
+    pub(crate) fn repair_build_start(
+        &self,
+        project: &str,
+        key: &str,
+        digest: &str,
+        sequence: u64,
+    ) -> Option<EventEnvelope> {
+        if self.repair_build().is_some() {
+            return None;
+        }
+        let publication = self.repair_build_publication(project, key, digest, sequence)?;
+        let verification = publication.sequence.checked_add(6)?;
+        let completion = publication.sequence.checked_add(8)?;
+        let root = &self.task_run_id;
         let mut event = EventEnvelope::new(
             "task_run",
             format!("{root}:repair:build_started"),
@@ -189,7 +206,54 @@ impl TaskRun {
         event.project_id = Some(project.into());
         event.task_id = Some(self.task_id.clone());
         event.task_run_id = Some(root.clone());
-        event.attempt_id = Some(child.attempt_id.clone());
+        event.attempt_id.clone_from(&self.current_attempt_id);
+        event.sequence_no = Some(sequence);
+        Some(event)
+    }
+
+    /// Only the recorded build can select the test session and approval.
+    pub(crate) fn repair_test_start(
+        &self,
+        project: &str,
+        digest: &str,
+        sequence: u64,
+    ) -> Option<EventEnvelope> {
+        let build = self.repair_build()?;
+        let key = &build.verification_key;
+        let publication = self.repair_build_publication(
+            project,
+            key,
+            &build.build_intent_sha256,
+            build.sequence,
+        )?;
+        let root = &self.task_run_id;
+        if !RepairClaim::is_root(root)
+            || sequence <= build.sequence
+            || !hex_digest(digest.strip_prefix("sha256:")?)
+        {
+            return None;
+        }
+        let mut event = EventEnvelope::new(
+            "task_run",
+            format!("{root}:repair:test_started"),
+            "task_run_repair_test_started",
+            root,
+            root,
+            json!({
+                "schema":"empty-sum-v1:repair-test-start:1",
+                "build_start_sequence":build.sequence,
+                "build_intent_sha256":build.build_intent_sha256,
+                "test_intent_sha256":digest,
+                "publication_sha256":publication.publication_sha256,
+                "verification_key":key,
+                "approval_request_id":format!("verify-{key}:test:approval"),
+            }),
+        )
+        .ok()?;
+        event.project_id = Some(project.into());
+        event.task_id = Some(self.task_id.clone());
+        event.task_run_id = Some(root.clone());
+        event.attempt_id.clone_from(&self.current_attempt_id);
         event.sequence_no = Some(sequence);
         Some(event)
     }

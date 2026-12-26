@@ -631,6 +631,7 @@ mod reproduction_history {
     const PREFLIGHT_RECHECK_TEST: &str = "preflight-empty-sum-recheck-test";
     const REQUEST_RECHECK_TEST: &str = "request-empty-sum-recheck-test";
     const DECIDE_RECHECK_TEST: &str = "decide-empty-sum-recheck-test";
+    const TEST_RECHECK: &str = "test-empty-sum-recheck";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -905,6 +906,10 @@ mod reproduction_history {
                 DECIDE_RECHECK_TEST,
                 "<publication-sha256> <new-verification-key> <recheck-build-sha256> <recheck-test-sha256> <approve-once|reject>",
             ),
+            (
+                TEST_RECHECK,
+                "<publication-sha256> <new-verification-key> <recheck-build-sha256> <recheck-test-sha256>",
+            ),
         ] {
             let expected = format!("steerbox dev {stage} {selectors} {suffix}");
             assert!(help.lines().any(|line| line.trim() == expected));
@@ -1000,10 +1005,14 @@ mod reproduction_history {
             (PREFLIGHT_RECHECK_TEST, 10),
             (REQUEST_RECHECK_TEST, 11),
             (DECIDE_RECHECK_TEST, 12),
+            (TEST_RECHECK, 11),
         ] {
             let mut values = values.to_vec();
-            let test_approval = matches!(stage, REQUEST_RECHECK_TEST | DECIDE_RECHECK_TEST);
-            let invalid = if test_approval {
+            let has_test_hash = matches!(
+                stage,
+                REQUEST_RECHECK_TEST | DECIDE_RECHECK_TEST | TEST_RECHECK
+            );
+            let invalid = if has_test_hash {
                 values.insert(10, ORIGINAL);
                 "invalid fixed recheck test arguments"
             } else {
@@ -1038,7 +1047,7 @@ mod reproduction_history {
             ] {
                 bad_value(8, key);
             }
-            if test_approval {
+            if has_test_hash {
                 for digest in [
                     "",
                     "--reproduce",
@@ -1120,6 +1129,13 @@ mod reproduction_history {
         assert_eq!(snapshot(private.path()), before);
         let test = format!("sha256:{:x}", Sha256::digest(b"absent recheck test"));
         request.push(&test);
+        repair_plan_refused(
+            &f,
+            TEST_RECHECK,
+            &request,
+            "fixed recheck test unconfirmed, inspect receipts and do not retry",
+        );
+        assert_eq!(snapshot(private.path()), before);
         let unconfirmed_test = "fixed recheck test approval unconfirmed, inspect approval history";
         repair_plan_refused(&f, REQUEST_RECHECK_TEST, &request, unconfirmed_test);
         for action in ["approve-once", "reject"] {

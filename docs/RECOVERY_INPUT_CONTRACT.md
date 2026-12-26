@@ -162,6 +162,12 @@ publication entries. Replaying this fence counts one more step and tool
 call. Inspect the approval ledger and build receipts separately. The event
 alone establishes neither consumption nor a compiler result.
 
+A [repair test start](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-test-start-v1)
+adds `task_runs[].repair_test` with the same fields and its own sequence.
+It keeps the build entry and charges another step and tool call. A pause
+between journaling and consumption can leave the grant approved. The start
+still prevents a second execution. Reconcile test receipts separately.
+
 For private recovery inputs, a replayed P13 publication binds the earlier
 loop-free model receipt to the same root and second attempt. Check the
 settled response, including the six usage counters and proposal reference.

@@ -549,6 +549,34 @@ rejections of the test itself. Leave rejection possible under a pause.
 No consumption, program execution, task advance or retry is authorized by
 the request operation.
 
+### Repair test start v1
+
+Linux `dev test-empty-sum-recheck` uses the eleven test request arguments.
+Reconcile the full history and the two artifacts, match the exact live
+Once decision, check vetoes and trial replay before persisting a single
+`task_run_repair_test_started` event. Use the build start v1 envelope
+bindings, event ID `<root>:repair:test_started` and closed payload
+
+```text
+{"schema":"empty-sum-v1:repair-test-start:1",
+ "build_start_sequence":<build start>, "build_intent_sha256":<digest>,
+ "test_intent_sha256":<digest>, "publication_sha256":<digest>,
+ "verification_key":<build key>, "approval_request_id":"verify-<key>:test:approval"}
+```
+
+Require the same running root and second attempt. Reserve this event schema
+for the exact type. Replay charges one step and one tool slot once, updates
+the version and heartbeat, and retains the claim, settlement, publication
+and build. No replay, approval or second key can start it again. Report
+`repair_test` with the same started, unknown and review fields as the build.
+Validate command vetoes and expiry again before consuming the grant and
+immediately before launching the checker and each probe. A veto at that
+boundary yields `authorization_unconfirmed` in the existing uncertain
+receipt, with no exit status or stream lengths for the blocked process.
+The executor digest changes with this check. Do not reuse an old test grant.
+An interrupted prefix requires
+review. A test result must be reconciled separately before closing the task.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

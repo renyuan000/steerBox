@@ -50,6 +50,7 @@ enum Category {
     InvalidMetadata,
     MetadataChanged,
     ToolUnverified,
+    AuthorizationUnconfirmed,
     Signal,
     StdoutLimit,
     StderrPresent,
@@ -154,15 +155,20 @@ fn isolated(program: &Path, target: &str, args: &[&str]) -> Command {
 
 // Regular anonymous files enforce the same file-size limit as the calibration
 // redirects. Reject a full buffer too: its final write might have been short.
-fn capture(stage: Stage, mut cmd: Command) -> ExecutionResult<(i32, Vec<u8>)> {
+fn capture(
+    stage: Stage,
+    mut cmd: Command,
+    clear: impl FnOnce() -> bool,
+) -> ExecutionResult<(i32, Vec<u8>)> {
     let mut stdout = anonymous_file(stage)?;
     let stderr = anonymous_file(stage)?;
     let io = |error| Failure::io(stage, error);
-    let status = cmd
-        .stdout(stdout.try_clone().map_err(io)?)
-        .stderr(stderr.try_clone().map_err(io)?)
-        .status()
-        .map_err(io)?;
+    cmd.stdout(stdout.try_clone().map_err(io)?)
+        .stderr(stderr.try_clone().map_err(io)?);
+    if !clear() {
+        return Err(Failure::new(stage, Category::AuthorizationUnconfirmed));
+    }
+    let status = cmd.status().map_err(io)?;
     // Observe the wrapper's actual status, never infer a signal from an exit code.
     let out = stdout.metadata();
     let err = stderr.metadata();
@@ -217,7 +223,7 @@ fn check(
             "checker",
         ])
         .args(args);
-    let (code, output) = capture(stage, cmd)?;
+    let (code, output) = capture(stage, cmd, || true)?;
     if code != 0 {
         return Err(Failure::observed(
             stage,
@@ -348,7 +354,11 @@ fn evaluate(
 
 /// The caller verifies the approved artifact hashes before handing off this
 /// exclusive directory. Any missing or contradictory observation is inconclusive.
-pub(super) fn execute(dir: &Path, verified: &[Metadata; 2]) -> ExecutionResult<Value> {
+pub(super) fn execute(
+    dir: &Path,
+    verified: &[Metadata; 2],
+    clear: impl Fn() -> bool,
+) -> ExecutionResult<Value> {
     if !dir.is_absolute() {
         return Err(Failure::new(Stage::Root, Category::InvalidMetadata));
     }
@@ -369,10 +379,11 @@ pub(super) fn execute(dir: &Path, verified: &[Metadata; 2]) -> ExecutionResult<V
     let (exit, transcript) = capture(
         Stage::Checks,
         isolated(&checks, "/out/checks", &["--test-threads=1"]),
+        &clear,
     )?;
     let result = evaluate(exit, &transcript, |args| {
         verify_artifact(Stage::ProbeArtifact, &probe, owner, second)?;
-        capture(Stage::Probe, isolated(&probe, "/out/probe", args))
+        capture(Stage::Probe, isolated(&probe, "/out/probe", args), &clear)
     })?;
     if metadata_changed(
         &root,
@@ -390,6 +401,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unconfirmed_authorization_stops_checks_and_each_probe_before_spawn() {
+        let calls = std::cell::Cell::new(0);
+        let clear = || {
+            calls.set(calls.get() + 1);
+            false
+        };
+        // Any attempt to spawn this command would produce an I/O error.
+        let denied = |stage| {
+            let mut cmd = Command::new("/dev/null/not-a-command");
+            cmd.env_clear().arg("SYNTHETIC_PRIVATE_ARGUMENT");
+            capture(stage, cmd, clear).unwrap_err()
+        };
+        let expected = |stage: &str, case: Option<&str>| {
+            json!({
+                "stage":stage, "category":"authorization_unconfirmed", "case":case,
+                "exit_code":null, "signal":null, "errno":null,
+                "stdout_bytes":null, "stderr_bytes":null,
+            })
+        };
+        assert_eq!(json!(denied(Stage::Checks)), expected("checks", None));
+        for (name, _) in CASES {
+            let failure = denied(Stage::Probe).for_case(name);
+            assert_eq!(json!(failure), expected("probe", Some(name)));
+        }
+        assert_eq!(calls.get(), 1 + CASES.len());
+    }
+
+    #[test]
     fn capture_diagnostics_record_status_and_lengths_without_output_contents() {
         let mut command = Command::new("/usr/bin/bash");
         command.env_clear().args([
@@ -398,7 +437,7 @@ mod tests {
             "-c",
             "printf 'SYNTHETIC_STDOUT'; printf 'SYNTHETIC_STDERR' >&2; exit 7",
         ]);
-        let failure = capture(Stage::Checks, command).unwrap_err();
+        let failure = capture(Stage::Checks, command, || true).unwrap_err();
         assert_eq!(
             json!(failure),
             json!({
@@ -415,7 +454,7 @@ mod tests {
         command
             .env_clear()
             .args(["--noprofile", "--norc", "-c", "kill -KILL $$"]);
-        let failure = capture(Stage::Probe, command)
+        let failure = capture(Stage::Probe, command, || true)
             .unwrap_err()
             .for_case("empty");
         assert_eq!(
@@ -429,7 +468,7 @@ mod tests {
 
         let mut missing = Command::new("/dev/null/not-a-command");
         missing.env_clear();
-        let failure = capture(Stage::Checks, missing).unwrap_err();
+        let failure = capture(Stage::Checks, missing, || true).unwrap_err();
         assert_eq!(
             json!(failure),
             json!({
@@ -443,7 +482,7 @@ mod tests {
         command
             .env_clear()
             .args(["--noprofile", "--norc", "-c", "printf '%65536s' ''"]);
-        let failure = capture(Stage::Results, command).unwrap_err();
+        let failure = capture(Stage::Results, command, || true).unwrap_err();
         assert_eq!(
             json!(failure),
             json!({
@@ -492,7 +531,10 @@ mod tests {
             )["category"],
             "invalid_metadata"
         );
-        let failure = execute(Path::new("relative"), &[pinned.clone(), pinned]).unwrap_err();
+        let failure = execute(Path::new("relative"), &[pinned.clone(), pinned], || {
+            panic!("invalid root reached the launch guard")
+        })
+        .unwrap_err();
         assert_eq!(json!(failure)["stage"], "root");
     }
 
