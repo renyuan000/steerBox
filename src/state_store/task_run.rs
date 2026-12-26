@@ -1,5 +1,5 @@
 use super::{check_identity, invalid_field, StateStoreError};
-use crate::domain::repair_claim::RepairClaim;
+use crate::domain::repair_claim::{RepairClaim, RepairSettlement};
 use crate::domain::{
     AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, RepairDispatch, TaskRun, TaskRunStatus,
 };
@@ -90,6 +90,47 @@ struct ModelSettled<'a> {
     input_tokens: Option<u64>,
     #[serde(deserialize_with = "Option::deserialize")]
     output_tokens: Option<u64>,
+}
+
+fn repair_usage<'a>(
+    run: &TaskRun,
+    event: &'a EventEnvelope,
+    terminal: &EventEnvelope,
+) -> Option<(ModelSettled<'a>, RepairSettlement)> {
+    let row = &event.payload;
+    let settlement = RepairSettlement::deserialize(row.get("repair_settlement")?).ok()?;
+    let usage = crate::provider_adapter::ProviderUsage {
+        prompt_tokens: row["input_tokens"].as_u64(),
+        completion_tokens: row["output_tokens"].as_u64(),
+        total_tokens: settlement.reported_total_tokens,
+        reasoning_tokens: settlement.reasoning_tokens,
+        cache_read_tokens: settlement.cache_read_tokens,
+        cache_write_tokens: settlement.cache_write_tokens,
+    };
+    let mut expected = run.repair_settlement_event(
+        terminal,
+        Some(&usage),
+        settlement.output_artifact_ref.as_deref(),
+        event.sequence_no?,
+    )?;
+    let at = utc(&event.occurred_at)?;
+    if at < utc(&terminal.recorded_at)? || at > utc(&event.recorded_at)? {
+        return None;
+    }
+    expected.occurred_at.clone_from(&event.occurred_at);
+    expected.recorded_at.clone_from(&event.recorded_at);
+    // Equality checks required nulls, the frozen price and the closed envelope.
+    if expected != *event {
+        return None;
+    }
+    Some((
+        ModelSettled {
+            model_call_id: row["model_call_id"].as_str()?,
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
+        },
+        settlement,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -376,7 +417,7 @@ impl<'a> Replay<'a> {
         if run.status != TaskRunStatus::Running {
             return Err(invalid("run already closed"));
         }
-        if run.repair_claim.is_some() {
+        if run.repair_claim.is_some() && kind != "task_run_model_settled" {
             if kind != "task_run_model_step_consumed" || run.repair_dispatch.is_some() {
                 return Err(invalid("repair reservation requires reconciliation"));
             }
@@ -544,8 +585,19 @@ impl<'a> Replay<'a> {
                 run.heartbeat_at = Some(event.occurred_at.clone());
             }
             ("task_run_model_settled", AttemptStatus::Running) => {
-                let usage = ModelSettled::deserialize(&event.payload)
-                    .map_err(|_| invalid("invalid model settlement payload"))?;
+                let usage = if run.repair_claim.is_some() {
+                    let terminal = self
+                        .repair_calls
+                        .get(id)
+                        .ok_or_else(|| invalid("missing repair model terminal"))?;
+                    let (usage, settlement) = repair_usage(run, event, terminal)
+                        .ok_or_else(|| invalid("invalid repair model settlement"))?;
+                    run.repair_settlement = Some(settlement);
+                    usage
+                } else {
+                    ModelSettled::deserialize(&event.payload)
+                        .map_err(|_| invalid("invalid model settlement payload"))?
+                };
                 let tokens = run
                     .reported_token_budget
                     .as_mut()

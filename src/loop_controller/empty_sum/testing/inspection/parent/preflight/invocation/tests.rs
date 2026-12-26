@@ -17,6 +17,24 @@ struct Relay<'a> {
     config: &'a RuntimeConfig,
 }
 
+fn pause(config: &RuntimeConfig, root: &str) {
+    let stop = UserCommand::new(
+        "stop",
+        "operator",
+        "project",
+        "goal",
+        root,
+        "other",
+        CommandKind::Pause,
+        "stop",
+        json!({}),
+    )
+    .unwrap();
+    UserCommandInbox::open(config.commands_path())
+        .submit(stop)
+        .unwrap();
+}
+
 impl ProviderTransport for &Relay<'_> {
     fn send(
         &self,
@@ -33,6 +51,9 @@ impl ProviderTransport for &Relay<'_> {
         assert_eq!(history.last().unwrap().event_type, "model_call_started");
         if self.case == "timeout" {
             return Err(TransportError::Timeout);
+        }
+        if self.case == "pause_in_flight" {
+            pause(self.config, &history.last().unwrap().aggregate_id);
         }
         let request: Value = serde_json::from_str(body).unwrap();
         let system = request["messages"][0]["content"].as_str().unwrap();
@@ -56,8 +77,16 @@ impl ProviderTransport for &Relay<'_> {
         });
         if self.case == "unknown" {
             reply.as_object_mut().unwrap().remove("usage");
+        } else if self.case == "empty_usage" {
+            reply["usage"] = json!({});
+        } else if self.case == "ok" {
+            reply["usage"]["total_tokens"] = json!(80);
+            reply["usage"]["prompt_tokens_details"] = json!({"cached_tokens":20});
+            reply["usage"]["completion_tokens_details"] = json!({"reasoning_tokens":7});
         } else if self.case == "overrun" {
             reply["usage"]["completion_tokens"] = json!(500);
+        } else if self.case == "overflow" {
+            reply["usage"]["completion_tokens"] = json!(u64::MAX / 4 + 1);
         }
         Ok(TransportResponse::body(200, reply.to_string()))
     }
@@ -88,12 +117,17 @@ pub(in super::super::super) fn check_invocation(
         "wrong_model",
         "wrong_path",
         "unknown",
+        "empty_usage",
         "overrun",
+        "overflow",
+        "cache_read_write",
         "pause",
+        "pause_in_flight",
         "expired",
         "model_started",
         "model_completed",
         "model_failed",
+        "model_settled",
     ] {
         let runtime = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
@@ -249,31 +283,26 @@ pub(in super::super::super) fn check_invocation(
         )
         .unwrap();
         if case == "pause" {
-            let stop = UserCommand::new(
-                "stop",
-                "operator",
-                "project",
-                "goal",
-                &root,
-                "other",
-                CommandKind::Pause,
-                "stop",
-                json!({}),
-            )
-            .unwrap();
-            UserCommandInbox::open(config.commands_path())
-                .submit(stop)
-                .unwrap();
+            pause(&config, &root);
         } else if case == "expired" {
             pending.approval.expires_at = Utc::now();
+        }
+        if case == "cache_read_write" {
+            // Chat reports no cache writes. Exercise the writer with both measured subsets.
+            check_cache_debit(&config, &workspace_ref, &pending.start, &store);
+            assert_eq!(relay.calls.load(Ordering::SeqCst), 0);
+            assert!(launch().is_none());
+            continue;
         }
         let result = pending.execute(workspace.path());
         let stopped = matches!(case, "pause" | "expired");
         assert_eq!(relay.calls.load(Ordering::SeqCst), usize::from(!stopped));
         assert!(launch().is_none());
         let events = EventLog::read_existing(config.events_path()).unwrap();
-        StateStore::rebuild(&events).unwrap();
-        assert_eq!(events.len(), if stopped { 8 } else { 9 }, "{case}");
+        let state = StateStore::rebuild(&events).unwrap();
+        let run = state.task_run(&root).unwrap();
+        assert_eq!(run.budget.model_calls_used, 1);
+        let tokens = run.reported_token_budget().unwrap();
         assert_eq!(
             fs::read(workspace.path().join(TARGET)).unwrap(),
             ORIGINAL_BYTES
@@ -282,16 +311,95 @@ pub(in super::super::super) fn check_invocation(
         assert_eq!(file.exists(), case == "ok", "{case}");
         if stopped {
             assert!(result.is_none());
+            assert_eq!(events.len(), 8);
+            assert_eq!(events[7].event_type, "model_call_started");
+            assert!(run.repair_settlement().is_none());
+            assert!(tokens.records().is_empty());
+            assert!(store.read_all().unwrap().is_empty());
+            assert!(store.read_failures().unwrap().is_empty());
             continue;
         }
+        let failed = matches!(case, "timeout" | "wrong_model");
+        let kind = if failed {
+            "model_call_failed"
+        } else {
+            "model_call_completed"
+        };
+        assert_eq!(events[8].event_type, kind, "{case}");
+        assert_eq!(store.read_failures().unwrap().len(), usize::from(failed));
+        let receipts = store.read_all().unwrap();
+        assert_eq!(receipts.len(), usize::from(!failed));
+        if case == "overflow" {
+            assert!(result.is_none());
+            assert_eq!(receipts[0].output_tokens, Some(u64::MAX / 4 + 1));
+            assert_eq!(events.len(), 9);
+            assert!(run.repair_settlement().is_none());
+            assert!(tokens.records().is_empty());
+            continue;
+        }
+        assert_eq!(events.len(), 10, "{case}");
+        let row = &events[9];
+        assert_eq!(row.event_id, format!("{root}:repair:model_settled"));
+        assert_eq!(row.event_type, "task_run_model_settled");
+        assert_eq!(row.sequence_no, Some(10));
+        assert_eq!(row.payload["model_call_id"], hold.claim.model_call_id);
+        let debit = &row.payload["repair_settlement"];
+        assert_eq!(debit, &json!(run.repair_settlement().unwrap()));
+        assert_eq!(debit["schema"], "empty-sum-v1:repair-settlement:1");
+        assert_eq!(debit["claim_intent_sha256"], hold.claim.intent_sha256);
+        assert_eq!(debit["dispatch_sequence"], 7);
+        assert_eq!(debit["terminal_sequence"], 9);
+        assert_eq!(debit["model_outcome"], kind);
+        assert_eq!(
+            debit.get("output_artifact_ref"),
+            Some(&json!(receipts.first().map(|r| &r.output_artifact_ref)))
+        );
+        assert_eq!(tokens.records().len(), 1);
+        let unknown = matches!(case, "unknown" | "empty_usage" | "timeout");
+        assert_eq!(tokens.blocked().is_some(), unknown);
+        assert_eq!(debit["usage_uncertain"], unknown);
+        assert_eq!(debit["cache_estimated"], !unknown);
+        assert_eq!(debit["overrun"], case == "overrun");
+        if unknown {
+            for field in ["input_tokens", "output_tokens"] {
+                assert_eq!(row.payload.get(field), Some(&Value::Null));
+            }
+            assert_eq!(debit["local_charge_nusd"], hold.claim.reserved_nusd);
+        } else {
+            let output: u64 = if case == "overrun" { 500 } else { 30 };
+            assert_eq!(row.payload["input_tokens"], 50);
+            assert_eq!(row.payload["output_tokens"], output);
+            assert_eq!(tokens.known_total_tokens(), 50 + output);
+            assert_eq!(debit["local_charge_nusd"], 50 * 3 + output * 4);
+        }
+        for (field, value) in [
+            ("reported_total_tokens", 80),
+            ("reasoning_tokens", 7),
+            ("cache_read_tokens", 20),
+        ] {
+            let expected = json!((case == "ok").then_some(value));
+            assert_eq!(debit.get(field), Some(&expected));
+        }
+        assert_eq!(debit.get("cache_write_tokens"), Some(&Value::Null));
         let result = result.unwrap();
         assert!(!result.to_string().contains("private-response"));
         assert_eq!(result["source_published"], false);
         assert_eq!(result["actual_cost"], "unknown");
-        let failed = matches!(case, "timeout" | "wrong_model");
-        assert_eq!(store.read_failures().unwrap().len(), usize::from(failed));
-        let receipts = store.read_all().unwrap();
-        assert_eq!(receipts.len(), usize::from(!failed));
+        assert_eq!(result["start_sequence"], 8);
+        assert_eq!(result["terminal_sequence"], 9);
+        assert_eq!(result["settlement_sequence"], 10);
+        if case != "ok" {
+            assert_eq!(result.get("proposal_sha256"), Some(&Value::Null));
+        }
+        for field in [
+            "model_outcome",
+            "local_charge_nusd",
+            "usage_uncertain",
+            "cache_estimated",
+            "overrun",
+        ] {
+            assert_eq!(result[field], debit[field], "{case}: {field}");
+        }
         match case {
             "ok" => {
                 let artifact = digest(&fs::read(file).unwrap());
@@ -304,4 +412,58 @@ pub(in super::super::super) fn check_invocation(
             _ => {}
         }
     }
+}
+
+fn check_cache_debit(
+    config: &RuntimeConfig,
+    workspace_ref: &str,
+    start: &EventEnvelope,
+    store: &ModelCallStore,
+) {
+    let usage = ProviderUsage {
+        prompt_tokens: Some(50),
+        completion_tokens: Some(30),
+        total_tokens: Some(80),
+        reasoning_tokens: Some(7),
+        cache_read_tokens: Some(20),
+        cache_write_tokens: Some(10),
+    };
+    let failure = Err((ProviderErrorClass::ResponseParse, Some(usage.clone())));
+    outcome::record(store, start, &failure).unwrap();
+    let complete = || {
+        finish(
+            config,
+            workspace_ref,
+            start,
+            "model_call_failed",
+            Some(&usage),
+            None,
+        )
+    };
+    let (sequence, debit) = complete().unwrap();
+    assert_eq!(sequence, 10);
+    assert_eq!(debit.terminal_sequence, 9);
+    assert_eq!(debit.model_outcome, "model_call_failed");
+    assert!(debit.output_artifact_ref.is_none());
+    assert_eq!(debit.local_charge_nusd, 20 * 2 + 20 + 10 * 3 + 30 * 4);
+    assert!(!debit.cache_estimated && !debit.usage_uncertain && !debit.overrun);
+    let failures = store.read_failures().unwrap();
+    assert_eq!(failures.len(), 1);
+    let record = &failures[0];
+    assert_eq!(record.cache_read_tokens, Some(20));
+    assert_eq!(record.cache_write_tokens, Some(10));
+    assert_eq!(debit.cache_read_tokens, record.cache_read_tokens);
+    assert_eq!(debit.cache_write_tokens, record.cache_write_tokens);
+    assert_eq!(debit.reasoning_tokens, Some(7));
+    assert_eq!(debit.reported_total_tokens, Some(80));
+    let events = EventLog::read_existing(config.events_path()).unwrap();
+    assert_eq!(events.len(), 10);
+    let state = StateStore::rebuild(&events).unwrap();
+    let run = state.task_run(&start.aggregate_id).unwrap();
+    assert_eq!(run.repair_settlement(), Some(&debit));
+    let tokens = run.reported_token_budget().unwrap();
+    assert_eq!(tokens.known_total_tokens(), 80);
+    let before = fs::read(config.events_path()).unwrap();
+    assert!(complete().is_none());
+    assert_eq!(fs::read(config.events_path()).unwrap(), before);
 }

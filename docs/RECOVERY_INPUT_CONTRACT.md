@@ -141,6 +141,11 @@ clears the missing-start counter. A matching outcome and model terminal
 can reconcile model coverage while the TaskRun still shows one unsettled
 call and `dispatch_pending`. Do not infer a paid invoice, successful patch,
 verified test or authorization to continue from model coverage.
+After a matching [local settlement](P13_FAILURE_FEEDBACK_CONTRACT.md#local-repair-settlement-v1)
+and journal corroboration, report `locally_settled`, `local_charge_nusd`,
+`usage_uncertain`, `cache_estimated` and `overrun`. A missing counter is
+distinct from zero. Missing or conflicting corroboration suppresses the
+local amount. All these states require review and preserve unknown actual cost.
 An invalid lifecycle yields no task projection even if saved State looks valid.
 
 For the original edit, a valid `model_call_verification_failed` closes the

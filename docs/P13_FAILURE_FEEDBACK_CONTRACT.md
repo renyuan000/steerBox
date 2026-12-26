@@ -300,6 +300,32 @@ and a journal interval starting at the recorded start and ending no later
 than the terminal when present. Missing settlement keeps the hold under
 review even when both the model journal and terminal agree.
 
+### Local repair settlement v1
+
+Only the matching terminal of the dedicated invocation permits a single
+`task_run_model_settled` event with ID `<root>:repair:model_settled`.
+Use the same envelope scope, root correlation and second Attempt. Require
+a later sequence and occurrence no earlier than terminal recording. The
+closed payload contains `model_call_id`, nullable `input_tokens` and
+`output_tokens`, and the closed object `repair_settlement`:
+
+- `schema=empty-sum-v1:repair-settlement:1`, `claim_intent_sha256`,
+  `dispatch_sequence`, `terminal_sequence`, `model_outcome` (terminal event type);
+- nullable `reported_total_tokens`, `reasoning_tokens`, `cache_read_tokens`,
+  `cache_write_tokens` and `output_artifact_ref` (response digest on success,
+  null on failure). All nullable fields must be present;
+- `local_charge_nusd`, `usage_uncertain`, `cache_estimated`, `overrun`.
+
+Recompute the debit with the immutable claim tariff. Missing or conflicting
+usage retains at least the original reservation. Keep any higher computable
+charge. Arithmetic overflow leaves an unresolved terminal. Preserve the six
+reported counters exactly, without inventing measured totals. Match them,
+the outcome and output digest against the sole model journal record. A
+terminal without a settlement remains a valid interrupted prefix. Reject a
+second settlement or ordinary settlement on the repair. A settled local
+estimate cannot authorize publication, retry or resumption. The actual
+invoice remains unknown, including when reported usage is complete.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

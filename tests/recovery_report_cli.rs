@@ -1023,6 +1023,212 @@ fn assert_repair_coverage_conflict(project: &Project) {
     let report = project.report_with_stores(&[], 2);
     assert_eq!(report["models"]["status"], "conflict");
     assert_eq!(report["models"]["by_task"], json!([]));
+    for run in report["task_runs"].as_array().unwrap() {
+        let reservation = &run["repair_reservation"];
+        assert_ne!(reservation["status"], "locally_settled");
+        assert!(reservation.get("local_charge_nusd").is_none());
+    }
+}
+
+fn repair_settlement(failed: bool) -> (Project, EventEnvelope, Value) {
+    let (project, start, end, mut record) = repair_invocation(failed);
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    assert_eq!(log.append(start).unwrap(), 8);
+    assert_eq!(log.append(end.clone()).unwrap(), 9);
+    let intent = end.payload["route_decision_id"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("route:")
+        .unwrap();
+    record["input_tokens"] = json!(10);
+    record["output_tokens"] = json!(4);
+    record["reported_total_tokens"] = json!(14);
+    record["reasoning_tokens"] = json!(2);
+    record["cache_read_tokens"] = json!(3);
+    record["cache_write_tokens"] = json!(1);
+    let mut event = end.clone();
+    event.event_type = "task_run_model_settled".into();
+    event.event_id = format!("{}:repair:model_settled", end.aggregate_id);
+    event.occurred_at = "2026-01-01T00:00:03Z".into();
+    event.recorded_at.clone_from(&event.occurred_at);
+    // Inclusive input: six uncached, three reads, one write. 6*2 + 3*1 + 1*3 + 4*4.
+    event.payload = json!({
+        "model_call_id":end.payload["model_call_id"], "input_tokens":10, "output_tokens":4,
+        "repair_settlement":{
+            "schema":"empty-sum-v1:repair-settlement:1", "claim_intent_sha256":intent,
+            "dispatch_sequence":7, "terminal_sequence":9, "model_outcome":end.event_type,
+            "reported_total_tokens":14, "reasoning_tokens":2,
+            "cache_read_tokens":3, "cache_write_tokens":1,
+            "output_artifact_ref":record["output_artifact_ref"],
+            "local_charge_nusd":34, "usage_uncertain":false, "cache_estimated":false,
+            "overrun":false,
+        }
+    });
+    (project, event, record)
+}
+
+fn append_valid_repair_settlement(project: &Project, event: EventEnvelope) {
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    assert_eq!(log.append(event).unwrap(), 10);
+    StateStore::rebuild(&log.read_all().unwrap()).unwrap();
+}
+
+#[test]
+fn cold_start_reconciles_repair_settlement_for_both_outcomes_without_an_invoice() {
+    for failed in [false, true] {
+        let (project, event, record) = repair_settlement(failed);
+        append_repair_outcome(&project, record);
+        append_valid_repair_settlement(&project, event);
+        let output = model_coverage(&project);
+        assert!(output.status.success());
+        let coverage: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(coverage["matched_success_calls"], u8::from(!failed));
+        assert_eq!(coverage["matched_failure_calls"], u8::from(failed));
+        let report = project.report_with_stores(&[], 2);
+        assert_eq!(report["models"]["status"], "reconciled");
+        assert_eq!(report["models"]["actual_cost"], "unknown");
+        assert_eq!(report["models"]["by_task"][0]["coverage"], coverage);
+        let run = &report["task_runs"][0];
+        let reservation = &run["repair_reservation"];
+        assert_eq!(reservation["status"], "locally_settled");
+        assert_eq!(reservation["local_charge_nusd"], 34);
+        assert_eq!(reservation["reserved_nusd"], 1600);
+        assert_eq!(reservation["usage_uncertain"], false);
+        assert_eq!(reservation["review_required"], true);
+        assert_eq!(run["reported_token_budget"]["settled_calls"], 1);
+        assert_eq!(run["reported_token_budget"]["known_total_tokens"], 14);
+        assert_eq!(run["model_accounting"]["charged_calls"], 1);
+        assert_eq!(run["model_accounting"]["without_settlement"], 0);
+    }
+}
+
+#[test]
+fn repair_settlement_preserves_unknown_usage_and_distinguishes_measured_zero() {
+    for measured_zero in [false, true] {
+        let (project, mut event, mut record) = repair_settlement(true);
+        for field in ["input_tokens", "output_tokens"] {
+            event.payload[field] = Value::Null;
+            record[field] = Value::Null;
+        }
+        let settled = &mut event.payload["repair_settlement"];
+        for field in [
+            "reported_total_tokens",
+            "reasoning_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ] {
+            settled[field] = Value::Null;
+            record[field] = Value::Null;
+        }
+        settled["local_charge_nusd"] = json!(1600);
+        settled["usage_uncertain"] = json!(true);
+        if measured_zero {
+            record["cache_read_tokens"] = json!(0);
+        }
+        append_repair_outcome(&project, record);
+        append_valid_repair_settlement(&project, event);
+        if measured_zero {
+            assert_repair_coverage_conflict(&project);
+        } else {
+            let report = project.report_with_stores(&[], 2);
+            let reservation = &report["task_runs"][0]["repair_reservation"];
+            assert_eq!(reservation["status"], "locally_settled");
+            assert_eq!(reservation["local_charge_nusd"], 1600);
+            assert_eq!(reservation["usage_uncertain"], true);
+            assert_eq!(report["models"]["actual_cost"], "unknown");
+        }
+    }
+}
+
+#[test]
+fn consistent_repair_evidence_keeps_the_full_debit_for_contradictory_totals() {
+    for failed in [false, true] {
+        let (project, mut event, mut record) = repair_settlement(failed);
+        record["reported_total_tokens"] = json!(514);
+        let fields = &mut event.payload["repair_settlement"];
+        fields["reported_total_tokens"] = json!(514);
+        fields["local_charge_nusd"] = json!(2034);
+        fields["usage_uncertain"] = json!(true);
+        fields["overrun"] = json!(true);
+        append_repair_outcome(&project, record);
+        append_valid_repair_settlement(&project, event);
+        let report = project.report_with_stores(&[], 2);
+        assert_eq!(report["models"]["status"], "unresolved");
+        assert_eq!(report["models"]["actual_cost"], "unknown");
+        let run = &report["task_runs"][0];
+        assert_eq!(run["model_accounting"]["review_required"], true);
+        let reservation = &run["repair_reservation"];
+        assert_eq!(reservation["local_charge_nusd"], 2034);
+        assert_eq!(reservation["status"], "locally_settled");
+        assert_eq!(reservation["usage_uncertain"], true);
+        assert_eq!(reservation["overrun"], true);
+    }
+}
+
+#[test]
+fn repair_settlement_replay_rejects_a_changed_local_price() {
+    let (project, mut event, record) = repair_settlement(false);
+    append_repair_outcome(&project, record);
+    event.payload["repair_settlement"]["local_charge_nusd"] = json!(35);
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    assert_eq!(log.append(event).unwrap(), 10);
+    assert!(StateStore::rebuild(&log.read_all().unwrap()).is_err());
+    assert_repair_coverage_conflict(&project);
+}
+
+#[test]
+fn repair_settlement_requires_every_usage_counter_and_output_digest_to_match() {
+    for failed in [false, true] {
+        for (field, value) in [
+            ("input_tokens", json!(11)),
+            ("output_tokens", json!(5)),
+            ("reported_total_tokens", Value::Null),
+            ("reasoning_tokens", json!(1)),
+            ("cache_read_tokens", json!(2)),
+            ("cache_write_tokens", json!(0)),
+            (
+                "output_artifact_ref",
+                json!(reference("private-other-output")),
+            ),
+        ] {
+            let (project, event, mut record) = repair_settlement(failed);
+            record[field] = value;
+            append_repair_outcome(&project, record);
+            append_valid_repair_settlement(&project, event);
+            assert_repair_coverage_conflict(&project);
+        }
+    }
+}
+
+#[test]
+fn repair_settlement_requires_one_journal_row_in_the_correct_direction() {
+    for failed in [false, true] {
+        let (project, event, record) = repair_settlement(failed);
+        append_valid_repair_settlement(&project, event);
+        assert_repair_coverage_conflict(&project);
+
+        let (_, _, mut opposite) = repair_settlement(!failed);
+        // The temporary project's claim digest differs. Keep the original binding.
+        for field in ["route_decision_id", "resolved_prompt_pack_id"] {
+            opposite[field] = record[field].clone();
+        }
+        append_repair_outcome(&project, opposite);
+        assert_repair_coverage_conflict(&project);
+        let [ok, failure, ..] =
+            ModelCallStore::storage_paths_for(project.config.model_calls_path());
+        // Bypass writer exclusivity to simulate conflicting historical journals.
+        append_jsonl(if failed { &failure } else { &ok }, &record).unwrap();
+        assert_repair_coverage_conflict(&project);
+
+        let (project, event, record) = repair_settlement(failed);
+        append_valid_repair_settlement(&project, event);
+        let [ok, failure, ..] =
+            ModelCallStore::storage_paths_for(project.config.model_calls_path());
+        for _ in 0..2 {
+            append_jsonl(if failed { &failure } else { &ok }, &record).unwrap();
+        }
+        assert_repair_coverage_conflict(&project);
+    }
 }
 
 #[test]

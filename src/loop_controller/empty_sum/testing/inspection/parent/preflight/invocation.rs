@@ -1,10 +1,10 @@
 //! Trusted host boundary. A recorded start cannot be exchanged for a new request.
 use super::*;
 use crate::anthropic_adapter::AnthropicTransport;
+use crate::domain::repair_claim::RepairSettlement;
 use crate::http_transport::{CredentialResolver, HttpAnthropicTransport, HttpProviderTransport};
 use crate::loop_controller::source_patch;
-use crate::model_economics::reservation::CallReservation;
-use crate::provider_adapter::{ProviderErrorClass, ProviderTransport};
+use crate::provider_adapter::{ProviderErrorClass, ProviderTransport, ProviderUsage};
 use crate::recovery_input::proposal::ProposalDestination;
 use crate::runtime_config::FrozenRepair;
 
@@ -72,7 +72,6 @@ struct Pending<P: ProviderTransport, A: AnthropicTransport> {
     wire: FrozenRepair<P, A>,
     wire_model: String,
     protocol: String,
-    tariff: CallReservation,
     output: ProposalDestination,
     approval: ApprovalRequest,
     start: EventEnvelope,
@@ -102,11 +101,15 @@ fn begin<P: ProviderTransport, A: AnthropicTransport>(
         .clone();
     let workspace_ref = source_patch::identity(config, workspace).ok()?;
     let protocol = report["protocol"].as_str()?.to_owned();
-    let tariff = fee.tariff.clone();
-    let audit_ids = ["model_started", "model_completed", "model_failed"]
-        .map(|suffix| format!("{root}:repair:{suffix}"));
+    let audit_ids = [
+        "model_started",
+        "model_completed",
+        "model_failed",
+        "model_settled",
+    ]
+    .map(|suffix| format!("{root}:repair:{suffix}"));
     if wire.input_hash() != report["input_hash"].as_str()?
-        || !ledger.can_append_original_events(3)
+        || !ledger.can_append_original_events(4)
         || ledger
             .events
             .iter()
@@ -133,7 +136,6 @@ fn begin<P: ProviderTransport, A: AnthropicTransport>(
         wire,
         wire_model: request.model,
         protocol,
-        tariff,
         output,
         approval,
         start,
@@ -157,17 +159,22 @@ impl<P: ProviderTransport, A: AnthropicTransport> Pending<P, A> {
             }
         });
         outcome::record(&store, &self.start, &response)?;
-        let kind = if response.is_ok() {
-            "model_call_completed"
-        } else {
-            "model_call_failed"
+        let (kind, usage, artifact) = match &response {
+            Ok(reply) => (
+                "model_call_completed",
+                reply.usage.as_ref(),
+                Some(digest(reply.text.as_bytes())),
+            ),
+            Err((_, usage)) => ("model_call_failed", usage.as_ref(), None),
         };
-        let terminal = finish(&self.config, &self.workspace_ref, &self.start, kind)?;
-        let usage = match &response {
-            Ok(reply) => reply.usage.as_ref(),
-            Err((_, usage)) => usage.as_ref(),
-        };
-        let price = self.tariff.settle(usage)?;
+        let (settlement_sequence, price) = finish(
+            &self.config,
+            &self.workspace_ref,
+            &self.start,
+            kind,
+            usage,
+            artifact.as_deref(),
+        )?;
         let mut proposal = None;
         if let Ok(reply) = response {
             if !price.usage_uncertain
@@ -189,15 +196,16 @@ impl<P: ProviderTransport, A: AnthropicTransport> Pending<P, A> {
                     return None;
                 }
                 self.output.publish(&reply.text).ok()?;
-                proposal = Some(digest(reply.text.as_bytes()));
+                proposal = artifact;
             }
         }
         Some(json!({
             "schema":"empty-sum-v1:repair-response:1", "review_required":true,
-            "model_outcome":kind, "start_sequence":self.start.sequence_no,
-            "terminal_sequence":terminal, "proposal_sha256":proposal,
+            "model_outcome":price.model_outcome, "start_sequence":self.start.sequence_no,
+            "terminal_sequence":price.terminal_sequence, "settlement_sequence":settlement_sequence,
+            "proposal_sha256":proposal,
             "source_published":false, "actual_cost":"unknown",
-            "local_charge_nusd":price.charged_nusd,"usage_uncertain":price.usage_uncertain,
+            "local_charge_nusd":price.local_charge_nusd,"usage_uncertain":price.usage_uncertain,
             "cache_estimated":price.cache_estimated,"overrun":price.overrun,
         }))
     }
@@ -208,7 +216,9 @@ fn finish(
     workspace_ref: &str,
     start: &EventEnvelope,
     kind: &str,
-) -> Option<u64> {
+    usage: Option<&ProviderUsage>,
+    output_artifact_ref: Option<&str>,
+) -> Option<(u64, RepairSettlement)> {
     let (_lock, pinned, history) = source_patch::original_history(config, workspace_ref, TARGET)?;
     let index = usize::try_from(start.sequence_no?).ok()?.checked_sub(1)?;
     if history.get(index)? != start {
@@ -217,16 +227,23 @@ fn finish(
     let project = start.project_id.as_deref()?;
     let sequence = (history.len() as u64).checked_add(1)?;
     let state = StateStore::rebuild(&history).ok()?;
-    let end = state
-        .task_run(&start.aggregate_id)?
-        .repair_call_event(project, kind, sequence)?;
-    StateStore::replay(history.iter().chain([&end])).ok()?;
+    let run = state.task_run(&start.aggregate_id)?;
+    let end = run.repair_call_event(project, kind, sequence)?;
+    let next = sequence.checked_add(1)?;
+    let pending = match run.repair_settlement_event(&end, usage, output_artifact_ref, next) {
+        Some(settled) => vec![end, settled],
+        // Preserve the terminal on arithmetic overflow, with no debit or proposal.
+        None if run.repair_claim()?.reservation.settle(usage).is_none() => vec![end],
+        None => return None,
+    };
+    let replay = StateStore::replay(history.iter().chain(&pending)).ok()?;
     source_patch::append_original_events(
         &config.events_path(),
         &pinned,
         &history,
         project,
-        &[end],
+        &pending,
     )?;
-    Some(sequence)
+    let price = replay.task_run(&start.aggregate_id)?.repair_settlement()?;
+    Some((next, price.clone()))
 }

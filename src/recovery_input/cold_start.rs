@@ -113,7 +113,11 @@ impl Sources {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|row| Some((row["task_run_ref"].as_str()?, row["unresolved"].as_bool()?)))
+            .filter_map(|row| {
+                let unresolved = row["unresolved"].as_bool()?;
+                let complete = row["evidence_complete"].as_bool().unwrap_or(!unresolved);
+                Some((row["task_run_ref"].as_str()?, (complete, unresolved)))
+            })
             .collect();
         let accounting = if evidence_available {
             accounting::index(events, calls, failures)
@@ -135,14 +139,19 @@ impl Sources {
                 charges.conflict |= charges.total != run.budget.model_calls_used as usize;
                 let missing = tokens.map(|_| charges.without_settlement);
                 let without_evidence = evidence_available.then_some(charges.without_evidence);
-                let unresolved = charges.without_start != 0
+                let (complete, needs_review) = coverage
+                    .get(run_ref.as_str())
+                    .copied()
+                    .unwrap_or((charges.total == 0, charges.total != 0));
+                let evidence_incomplete = charges.without_start != 0
                     || missing.is_some_and(|n| n != 0)
                     || without_evidence != Some(0)
-                    || coverage
-                        .get(run_ref.as_str())
-                        .copied()
-                        .unwrap_or(charges.total != 0)
-                    || charges.conflict
+                    || !complete
+                    || charges.conflict;
+                // A provider's counters may contradict each other even when
+                // every journal agrees. Keep the local debit visible for review.
+                let unresolved = evidence_incomplete
+                    || needs_review
                     || tokens.is_some_and(|b| b.blocked().is_some());
                 self.review |= unresolved;
                 let mut row = json!({
@@ -183,13 +192,26 @@ impl Sources {
                     } else {
                         "reserved"
                     };
-                    row["repair_reservation"] = json!({
+                    let mut reservation = json!({
                         "status": status,
                         "model_call_ref": reference(&claim.model_call_id),
                         "failure_sequence": claim.failure_sequence,
                         "reserved_nusd": claim.reserved_nusd,
                         "review_required": true,
                     });
+                    // Replay verifies the tariff. Model coverage must also corroborate
+                    // the sole outcome, all six counters and the response digest.
+                    if let Some(settled) = run
+                        .repair_settlement()
+                        .filter(|_| charges.total == 1 && !evidence_incomplete)
+                    {
+                        reservation["status"] = json!("locally_settled");
+                        reservation["local_charge_nusd"] = json!(settled.local_charge_nusd);
+                        reservation["usage_uncertain"] = json!(settled.usage_uncertain);
+                        reservation["cache_estimated"] = json!(settled.cache_estimated);
+                        reservation["overrun"] = json!(settled.overrun);
+                    }
+                    row["repair_reservation"] = reservation;
                 }
                 row
             })

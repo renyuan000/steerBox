@@ -74,6 +74,7 @@ pub(super) fn summarize(
         };
         rows.push(json!({
             "task_run_ref": id.map(super::reference),
+            "evidence_complete": evidence.complete(),
             "coverage": evidence,
             "usage": usage,
             "unresolved": unresolved,

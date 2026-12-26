@@ -354,6 +354,9 @@ Linux 可信宿主库入口 `empty_sum::start_repair_dispatch` 还要求单独�
 返回值中的 `local_charge_nusd` 是本地估算，`actual_cost` 仍为 `unknown`。
 只有 `proposal_sha256` 非空时才有已确认的私有 `proposal.json`，内容是待审核的模型决策。
 此入口不改工作区、不运行构建或测试。现有 CLI 的披露决定不会触发这次调用。
+重启后，恢复报告仅在事件与模型账本相符时显示 `locally_settled` 和本地估算。
+缺少可靠用量时保留至少整笔预留，`usage_uncertain` 为真。超额时保留完整估算，
+`overrun` 为真。即使已有本地结算，也须人工复核，不能据此重发或发布源码。
 
 ### 固定样例构建审批
 

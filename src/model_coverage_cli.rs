@@ -282,7 +282,8 @@ pub(super) fn reconcile<'a>(
     let mut reports = BTreeMap::<_, Coverage>::new();
     let mut evidence = BTreeMap::<String, Evidence>::new();
     let repairs = RepairIdentities::collect(events);
-    let mut replayed = false;
+    let mut replayed: Option<StateStore> = None;
+    let mut settlements = BTreeSet::new();
     let mut chains = BTreeMap::<_, Vec<_>>::new();
     let mut draft_steps = BTreeMap::new();
     let mut sequence_counts = BTreeMap::<u64, usize>::new();
@@ -301,6 +302,18 @@ pub(super) fn reconcile<'a>(
                 || event.loop_run_id.is_some())
         {
             return Err(CONFLICT);
+        }
+        if kind == "task_run_model_settled" && event.payload.get("repair_settlement").is_some() {
+            let id = event.payload["model_call_id"].as_str().ok_or(CONFLICT)?;
+            if !evidence
+                .get(id)
+                .and_then(|row| row.terminal)
+                .is_some_and(repair_call)
+                || !settlements.insert(id)
+            {
+                return Err(CONFLICT);
+            }
+            continue;
         }
         if kind == "markdown_draft_rejected" {
             if let (Some(run), Some(id)) = (
@@ -423,10 +436,9 @@ pub(super) fn reconcile<'a>(
             {
                 return Err(CONFLICT);
             }
-            if repair && !replayed {
-                // One full replay checks every dedicated event against its dispatch.
-                StateStore::rebuild(events).map_err(|_| CONFLICT)?;
-                replayed = true;
+            if repair && replayed.is_none() {
+                // One full replay verifies dispatch, terminal and the frozen tariff.
+                replayed = Some(StateStore::rebuild(events).map_err(|_| CONFLICT)?);
             }
             let entry = evidence.entry(key).or_default();
             if entry.terminal.is_some() || entry.start.replace(event).is_some() {
@@ -489,6 +501,15 @@ pub(super) fn reconcile<'a>(
             &r.task_id,
             Some(r.input_context_hash.as_str()),
             (r.started_at.as_str(), r.completed_at.as_deref()),
+            [
+                r.input_tokens,
+                r.output_tokens,
+                r.reported_total_tokens,
+                r.reasoning_tokens,
+                r.cache_read_tokens,
+                r.cache_write_tokens,
+            ],
+            Some(r.output_artifact_ref.as_str()),
             Some(r),
         )
     });
@@ -504,14 +525,66 @@ pub(super) fn reconcile<'a>(
             &r.task_id,
             r.input_context_hash.as_deref(),
             (r.started_at.as_str(), Some(r.ended_at.as_str())),
+            [
+                r.input_tokens,
+                r.output_tokens,
+                r.reported_total_tokens,
+                r.reasoning_tokens,
+                r.cache_read_tokens,
+                r.cache_write_tokens,
+            ],
+            r.output_artifact_ref.as_deref(),
             None,
         )
     });
-    for (id, task, route, pack, model, provider, endpoint, task_id, input, times, success) in
-        ok.chain(failed)
+    for (
+        id,
+        task,
+        route,
+        pack,
+        model,
+        provider,
+        endpoint,
+        task_id,
+        input,
+        times,
+        usage,
+        artifact,
+        success,
+    ) in ok.chain(failed)
     {
         if !seen.insert(id.as_str()) {
             return Err(CONFLICT);
+        }
+        if settlements.remove(id.as_str()) {
+            let run = replayed
+                .as_ref()
+                .and_then(|s| s.task_run(task))
+                .ok_or(CONFLICT)?;
+            let settled = run.repair_settlement().ok_or(CONFLICT)?;
+            let [tokens] = run.reported_token_budget().ok_or(CONFLICT)?.records() else {
+                return Err(CONFLICT);
+            };
+            let outcome = if success.is_some() {
+                "model_call_completed"
+            } else {
+                "model_call_failed"
+            };
+            let reported = [
+                tokens.input_tokens(),
+                tokens.output_tokens(),
+                settled.reported_total_tokens,
+                settled.reasoning_tokens,
+                settled.cache_read_tokens,
+                settled.cache_write_tokens,
+            ];
+            if tokens.model_call_id() != id.as_str()
+                || settled.model_outcome != outcome
+                || settled.output_artifact_ref.as_deref() != artifact
+                || usage != reported
+            {
+                return Err(CONFLICT);
+            }
         }
         let row = evidence.get(id);
         let start = row.and_then(|row| row.start);
@@ -591,6 +664,10 @@ pub(super) fn reconcile<'a>(
         } else {
             report.matched_failure_calls += 1;
         }
+    }
+    // Each settlement needs a journal row even if other calls are still pending.
+    if !settlements.is_empty() {
+        return Err(CONFLICT);
     }
     // Check the final counts so duplicates after the terminal also invalidate the chain.
     for (key, (id, sequences)) in draft_steps {

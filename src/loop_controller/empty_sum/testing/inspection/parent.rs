@@ -526,6 +526,58 @@ mod tests {
             assert!(replay(std::slice::from_ref(&end)).is_err());
             replay(&[start.clone(), end.clone()]).unwrap();
             assert!(replay(&[start.clone(), end.clone(), make(terminal, 10)]).is_err());
+            let artifact = (terminal == "model_call_completed").then(|| digest(b"reply"));
+            let settlement = run
+                .repair_settlement_event(&end, None, artifact.as_deref(), 10)
+                .unwrap();
+            assert!(replay(&[start.clone(), settlement.clone()]).is_err());
+            let settled = replay(&[start.clone(), end.clone(), settlement.clone()]).unwrap();
+            let recovered = settled.task_run(&root).unwrap();
+            let debit = recovered.repair_settlement().unwrap();
+            assert!(debit.usage_uncertain);
+            assert_eq!(debit.local_charge_nusd, claim.reserved_nusd);
+            assert_eq!(
+                recovered.reported_token_budget().unwrap().records().len(),
+                1
+            );
+            assert!(recovered
+                .reported_token_budget()
+                .unwrap()
+                .blocked()
+                .is_some());
+            let mut duplicate = settlement.clone();
+            duplicate.sequence_no = Some(11);
+            duplicate.event_id.push('x');
+            assert!(replay(&[start.clone(), end.clone(), settlement.clone(), duplicate]).is_err());
+            let invalid_debits: &[fn(&mut EventEnvelope)] = &[
+                |e| e.payload["repair_settlement"]["local_charge_nusd"] = json!(0),
+                |e| e.payload["repair_settlement"]["usage_uncertain"] = json!(false),
+                |e| e.payload["repair_settlement"]["terminal_sequence"] = json!(8),
+                |e| e.payload["repair_settlement"]["schema"] = json!("unknown"),
+                |e| e.payload["repair_settlement"]["extra"] = Value::Null,
+                |e| {
+                    e.payload["repair_settlement"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("reasoning_tokens");
+                },
+                |e| {
+                    e.payload.as_object_mut().unwrap().remove("input_tokens");
+                },
+                |e| {
+                    e.payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("repair_settlement");
+                },
+                |e| e.attempt_id = None,
+                |e| e.occurred_at = "2000-01-01T00:00:00Z".into(),
+            ];
+            for change in invalid_debits {
+                let mut bad = settlement.clone();
+                change(&mut bad);
+                assert!(replay(&[start.clone(), end.clone(), bad]).is_err());
+            }
             let mutations: &[fn(&mut EventEnvelope)] = &[
                 |e| e.sequence_no = Some(8),
                 |e| e.attempt_id = None,

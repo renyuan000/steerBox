@@ -1,6 +1,7 @@
 //! A single fixed-recipe hold. This is not authority to send a request.
 use super::{AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, TaskRun, TaskRunStatus};
 use crate::model_economics::reservation::CallReservation;
+use crate::provider_adapter::ProviderUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -21,6 +22,27 @@ pub struct RepairClaim {
     pub intent_sha256: String,
 }
 
+/// Additional counters and local estimate. Input and output remain in the
+/// ordinary token ledger. A settlement never certifies a provider invoice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepairSettlement {
+    pub schema: String,
+    pub claim_intent_sha256: String,
+    pub dispatch_sequence: u64,
+    pub terminal_sequence: u64,
+    pub model_outcome: String,
+    pub reported_total_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub output_artifact_ref: Option<String>,
+    pub local_charge_nusd: u64,
+    pub usage_uncertain: bool,
+    pub cache_estimated: bool,
+    pub overrun: bool,
+}
+
 fn hex_digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -29,6 +51,76 @@ fn hex_digest(value: &str) -> bool {
 }
 
 impl TaskRun {
+    pub(crate) fn repair_settlement_event(
+        &self,
+        terminal: &EventEnvelope,
+        usage: Option<&ProviderUsage>,
+        output_artifact_ref: Option<&str>,
+        sequence: u64,
+    ) -> Option<EventEnvelope> {
+        let claim = self.repair_claim()?;
+        let root = &self.task_run_id;
+        if self.repair_settlement.is_some()
+            || terminal.task_run_id.as_ref()? != root
+            || terminal.sequence_no? >= sequence
+        {
+            return None;
+        }
+        match (terminal.event_type.as_str(), output_artifact_ref) {
+            ("model_call_completed", Some(hash))
+                if hash.strip_prefix("sha256:").is_some_and(hex_digest) => {}
+            ("model_call_failed", None) => {}
+            _ => return None,
+        }
+        // A response with no reported counters has the same wire evidence
+        // as an absent usage object. Both must replay to the same debit.
+        let usage = usage.filter(|u| {
+            u.prompt_tokens.is_some()
+                || u.completion_tokens.is_some()
+                || u.total_tokens.is_some()
+                || u.reasoning_tokens.is_some()
+                || u.cache_read_tokens.is_some()
+                || u.cache_write_tokens.is_some()
+        });
+        let price = claim.reservation.settle(usage)?;
+        let settlement = RepairSettlement {
+            schema: "empty-sum-v1:repair-settlement:1".into(),
+            claim_intent_sha256: claim.intent_sha256.clone(),
+            dispatch_sequence: self.repair_dispatch()?.sequence,
+            terminal_sequence: terminal.sequence_no?,
+            model_outcome: terminal.event_type.clone(),
+            reported_total_tokens: usage.and_then(|u| u.total_tokens),
+            reasoning_tokens: usage.and_then(|u| u.reasoning_tokens),
+            cache_read_tokens: usage.and_then(|u| u.cache_read_tokens),
+            cache_write_tokens: usage.and_then(|u| u.cache_write_tokens),
+            output_artifact_ref: output_artifact_ref.map(str::to_owned),
+            local_charge_nusd: price.charged_nusd,
+            usage_uncertain: price.usage_uncertain,
+            cache_estimated: price.cache_estimated,
+            overrun: price.overrun,
+        };
+        let mut event = EventEnvelope::new(
+            "task_run",
+            format!("{root}:repair:model_settled"),
+            "task_run_model_settled",
+            root,
+            root,
+            json!({
+                "model_call_id":claim.model_call_id,
+                "input_tokens":usage.and_then(|u| u.prompt_tokens),
+                "output_tokens":usage.and_then(|u| u.completion_tokens),
+                "repair_settlement":settlement,
+            }),
+        )
+        .ok()?;
+        event.project_id.clone_from(&terminal.project_id);
+        event.task_id = Some(self.task_id.clone());
+        event.task_run_id = Some(root.clone());
+        event.attempt_id = Some(self.attempts.get(1)?.attempt_id.clone());
+        event.sequence_no = Some(sequence);
+        Some(event)
+    }
+
     /// Only the bound dispatch may create a loop-free model audit envelope.
     pub(crate) fn repair_call_event(
         &self,

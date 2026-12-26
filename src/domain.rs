@@ -986,6 +986,8 @@ pub struct TaskRun {
     pub(crate) repair_claim: Option<repair_claim::RepairClaim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) repair_dispatch: Option<RepairDispatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repair_settlement: Option<repair_claim::RepairSettlement>,
     pub status: TaskRunStatus,
     pub verification_status: String,
     pub artifact_refs: Vec<String>,
@@ -1019,6 +1021,7 @@ impl TaskRun {
             reported_token_budget: None,
             repair_claim: None,
             repair_dispatch: None,
+            repair_settlement: None,
             status: TaskRunStatus::Running,
             verification_status: "not_run".into(),
             artifact_refs: Vec::new(),
@@ -1038,6 +1041,10 @@ impl TaskRun {
 
     pub fn repair_dispatch(&self) -> Option<&RepairDispatch> {
         self.repair_dispatch.as_ref()
+    }
+
+    pub fn repair_settlement(&self) -> Option<&repair_claim::RepairSettlement> {
+        self.repair_settlement.as_ref()
     }
 
     pub fn reported_token_budget(
