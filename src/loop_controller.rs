@@ -876,8 +876,8 @@ impl ReadOnlyLoopController {
     /// Explicitly retrieves scoped memory candidate metadata for the current loop.
     ///
     /// This does not inject candidates into prompts or runtime context, validate source
-    /// events, promote candidates, or grant authorization. The retrieval is recorded only
-    /// as metadata in EventLog; if that audit write fails, no result is returned.
+    /// events, promote candidates, or authorize later use. The current goal's
+    /// policy and audit must allow retrieval before the candidate store is read.
     pub fn retrieve_memory_candidates(
         &mut self,
         store: &MemoryStore,
@@ -899,6 +899,32 @@ impl ReadOnlyLoopController {
         }
 
         let retrieval_id = retrieval_id.into();
+        let run = &self.loop_run.loop_run_id;
+        let request = PolicyRequest {
+            policy_event_id: self
+                .event_log
+                .controller_id(run, &format!("{retrieval_id}:policy"))?,
+            tool_id: crate::tool_registry::MEMORY_CANDIDATE_RETRIEVAL_TOOL.into(),
+            project_id: self.goal.project_id.clone(),
+            goal_id: self.goal.goal_id.clone(),
+            task_run_id: self.task_run.task_run_id.clone(),
+            loop_run_id: run.clone(),
+            step_id: retrieval_id.clone(),
+            correlation_id: run.clone(),
+            human_steering_mode: self.goal.human_steering_mode,
+        };
+        let registry = ToolRegistry::memory_candidate_retrieval()
+            .map_err(|_| LoopControllerError::ProjectMemoryUnavailable)?;
+        let gate = PolicyGate::new();
+        let policy = gate.evaluate(&registry, &self.goal, &request);
+        let policy_seq = gate.record_decision(&mut self.event_log, &request, &policy)?;
+        if policy.decision != PolicyDecision::Allow {
+            return Err(LoopControllerError::PolicyDenied {
+                decision: policy.decision,
+                reason: policy.reason,
+                audit_seq: Some(policy_seq),
+            });
+        }
         let attempt_id = self.task_run.current_attempt_id.clone();
         append_loop_event(
             &mut self.event_log,

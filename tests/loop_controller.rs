@@ -26,7 +26,7 @@ use steerbox::policy_gate::{PolicyDecision, PolicyGate};
 use steerbox::stream_reporter::{ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject};
 use steerbox::tool_call_store::ToolCallRecordStore;
 use steerbox::tool_executor::{ReadOnlyToolExecutor, ToolCallInput, WorkspaceToolExecutor};
-use steerbox::tool_registry::ToolRegistry;
+use steerbox::tool_registry::{ToolRegistry, MEMORY_CANDIDATE_RETRIEVAL_TOOL};
 use steerbox::user_command_inbox::{
     CommandDrainStopReason, CommandKind, CommandPollResult, CommandPoller, CommandRead,
     CommandStatus, NonBlockingCommandReader, UserCommand, UserCommandInbox, UserCommandInboxError,
@@ -742,16 +742,18 @@ fn controller_retrieves_memory_candidates_only_when_explicitly_requested() {
             .expect("memory candidate appends");
     }
 
+    let mut goal = GoalContract::new(
+        "goal-memory-runtime",
+        "project-memory-runtime",
+        "inspect repository",
+        vec![".".into()],
+        Vec::new(),
+        vec!["completed".into()],
+    );
+    goal.allowed_tools = vec![MEMORY_CANDIDATE_RETRIEVAL_TOOL.into()];
     let mut controller = ReadOnlyLoopController::start(
         EventLog::open(&event_path).expect("event log opens"),
-        GoalContract::new(
-            "goal-memory-runtime",
-            "project-memory-runtime",
-            "inspect repository",
-            vec![".".into()],
-            Vec::new(),
-            vec!["completed".into()],
-        ),
+        goal,
         "loop-memory-runtime",
         "task-run-memory-runtime",
         LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
@@ -780,6 +782,20 @@ fn controller_retrieves_memory_candidates_only_when_explicitly_requested() {
         .expect("event log reopens")
         .read_all()
         .expect("events read");
+    let policy = events
+        .iter()
+        .find(|event| event.event_type == "policy_decision")
+        .expect("candidate retrieval policy is recorded");
+    assert_eq!(policy.payload["decision"], "allow");
+    assert_eq!(policy.payload["tool_id"], MEMORY_CANDIDATE_RETRIEVAL_TOOL);
+    assert!(
+        policy.sequence_no
+            < events
+                .iter()
+                .find(|event| { event.event_type == "memory_retrieval_requested" })
+                .unwrap()
+                .sequence_no
+    );
     let retrieval_events = events
         .iter()
         .filter(|event| event.event_type.starts_with("memory_retrieval_"))
@@ -1107,13 +1123,28 @@ fn controller_rejects_memory_query_outside_current_loop_scope_without_event() {
         controller.retrieve_memory_candidates(&memory_store, &query, "memory-read-foreign"),
         Err(LoopControllerError::MemoryQueryScopeMismatch)
     ));
+    for (goal, task, retrieval_id) in [
+        (
+            Some("other-goal"),
+            Some("task-run-memory-scope"),
+            "wrong-goal",
+        ),
+        (Some("goal-memory-scope"), Some("other-task"), "wrong-task"),
+    ] {
+        let query = MemoryQuery::new("project-memory-scope", goal, task).unwrap();
+        assert!(matches!(
+            controller.retrieve_memory_candidates(&memory_store, &query, retrieval_id),
+            Err(LoopControllerError::MemoryQueryScopeMismatch)
+        ));
+    }
     let events = EventLog::open(&event_path)
         .expect("event log reopens")
         .read_all()
         .expect("events read");
     assert!(!events
         .iter()
-        .any(|event| event.event_type.starts_with("memory_retrieval_")));
+        .any(|event| event.event_type == "policy_decision"
+            || event.event_type.starts_with("memory_retrieval_")));
 }
 
 #[test]
@@ -1154,8 +1185,185 @@ fn controller_fails_closed_when_memory_retrieval_audit_cannot_be_written() {
 
     assert!(matches!(
         controller.retrieve_memory_candidates(&memory_store, &query, "memory-read-failure"),
-        Err(LoopControllerError::EventLog(_))
+        Err(LoopControllerError::PolicyGate(_))
     ));
+}
+
+#[test]
+fn candidate_retrieval_enforces_current_goal_tool_policy_before_store_access() {
+    for (allow, forbid, permitted) in [
+        (vec![], vec![], true),
+        (vec![MEMORY_CANDIDATE_RETRIEVAL_TOOL], vec![], true),
+        (vec!["git_status"], vec![], false),
+        (vec!["retrieve_project_memory"], vec![], false),
+        (
+            vec![MEMORY_CANDIDATE_RETRIEVAL_TOOL],
+            vec![MEMORY_CANDIDATE_RETRIEVAL_TOOL],
+            false,
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let events_path = directory.path().join("events.jsonl");
+        let store_parent = directory.path().join("candidate-store");
+        let store = MemoryStore::open(store_parent.join("candidates.jsonl"));
+        let mut goal = GoalContract::new(
+            "goal",
+            "project",
+            "review candidates",
+            vec![],
+            vec![],
+            vec![],
+        );
+        goal.allowed_tools = allow.iter().map(|value| (*value).to_owned()).collect();
+        goal.forbidden_tools = forbid.iter().map(|value| (*value).to_owned()).collect();
+        let mut controller = ReadOnlyLoopController::start(
+            EventLog::open(&events_path).unwrap(),
+            goal,
+            "loop",
+            "task",
+            LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+        )
+        .unwrap();
+        let query = MemoryQuery::new("project", Some("goal"), Some("task")).unwrap();
+        let result = controller.retrieve_memory_candidates(&store, &query, "review-1");
+        let events = EventLog::read_existing(&events_path).unwrap();
+        let policy = events
+            .iter()
+            .find(|event| event.event_type == "policy_decision")
+            .unwrap();
+        assert_eq!(policy.payload["tool_id"], MEMORY_CANDIDATE_RETRIEVAL_TOOL);
+        if permitted {
+            assert!(result.unwrap().is_empty());
+            assert_eq!(policy.payload["decision"], "allow");
+            assert!(store_parent.join("candidates.jsonl.lock").exists());
+            let types: Vec<_> = events
+                .iter()
+                .filter_map(|event| {
+                    (event.event_type == "policy_decision"
+                        || event.event_type.starts_with("memory_retrieval_"))
+                    .then_some(event.event_type.as_str())
+                })
+                .collect();
+            assert_eq!(
+                types,
+                [
+                    "policy_decision",
+                    "memory_retrieval_requested",
+                    "memory_retrieval_filtered",
+                    "memory_retrieval_used"
+                ]
+            );
+        } else {
+            let (reason, audit_seq) = match result {
+                Err(LoopControllerError::PolicyDenied {
+                    decision: PolicyDecision::Block,
+                    reason,
+                    audit_seq: Some(sequence),
+                }) => (reason, sequence),
+                other => panic!("expected audited policy block, got {other:?}"),
+            };
+            assert_eq!(policy.payload["decision"], "block");
+            assert_eq!(policy.sequence_no, Some(audit_seq));
+            assert_eq!(policy.payload["reason"], reason);
+            assert!(!store_parent.exists());
+            assert!(!events
+                .iter()
+                .any(|event| event.event_type.starts_with("memory_retrieval_")));
+        }
+    }
+    assert!(ToolRegistry::baseline()
+        .unwrap()
+        .get(MEMORY_CANDIDATE_RETRIEVAL_TOOL)
+        .is_none());
+}
+
+#[test]
+fn candidate_retrieval_policy_audit_failure_does_not_open_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let events_path = directory.path().join("events.jsonl");
+    let store_parent = directory.path().join("candidate-store");
+    let store = MemoryStore::open(store_parent.join("candidates.jsonl"));
+    let goal = GoalContract::new("goal", "project", "review", vec![], vec![], vec![]);
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&events_path).unwrap(),
+        goal,
+        "loop",
+        "task",
+        LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+    )
+    .unwrap();
+    let backup = directory.path().join("events-before.jsonl");
+    fs::rename(&events_path, &backup).unwrap();
+    fs::create_dir(&events_path).unwrap();
+    let query = MemoryQuery::new("project", None, None).unwrap();
+    assert!(matches!(
+        controller.retrieve_memory_candidates(&store, &query, "review-1"),
+        Err(LoopControllerError::PolicyGate(_))
+    ));
+    assert!(!store_parent.exists());
+    let events = EventLog::read_existing(&backup).unwrap();
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "policy_decision"
+            || event.event_type.starts_with("memory_retrieval_")));
+}
+
+#[test]
+fn candidate_retrieval_later_audit_failure_keeps_only_confirmed_prefix() {
+    for failed_stage in ["filtered", "used"] {
+        let directory = tempfile::tempdir().unwrap();
+        let events_path = directory.path().join("events.jsonl");
+        let mut log = EventLog::open(&events_path).unwrap();
+        for id in [
+            format!("review-1:{failed_stage}"),
+            format!("@loop:loop:review-1:{failed_stage}"),
+        ] {
+            let seed = steerbox::domain::EventEnvelope::new(
+                "test",
+                id,
+                "synthetic_id_owner",
+                "fixture",
+                "fixture",
+                serde_json::json!({}),
+            )
+            .unwrap();
+            log.append(seed).unwrap();
+        }
+        let goal = GoalContract::new("goal", "project", "review", vec![], vec![], vec![]);
+        let mut controller = ReadOnlyLoopController::start(
+            log,
+            goal,
+            "loop",
+            "task",
+            LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+        )
+        .unwrap();
+        let store = MemoryStore::open(directory.path().join("memory.jsonl"));
+        let query = MemoryQuery::new("project", None, None).unwrap();
+        assert!(matches!(
+            controller.retrieve_memory_candidates(&store, &query, "review-1"),
+            Err(LoopControllerError::EventLog(_))
+        ));
+        let events = EventLog::read_existing(&events_path).unwrap();
+        let relevant: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.event_type == "policy_decision"
+                    || event.event_type.starts_with("memory_retrieval_")
+            })
+            .map(|event| event.event_type.as_str())
+            .collect();
+        let expected = if failed_stage == "filtered" {
+            vec!["policy_decision", "memory_retrieval_requested"]
+        } else {
+            vec![
+                "policy_decision",
+                "memory_retrieval_requested",
+                "memory_retrieval_filtered",
+            ]
+        };
+        assert_eq!(relevant, expected);
+    }
 }
 
 #[test]

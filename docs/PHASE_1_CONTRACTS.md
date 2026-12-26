@@ -671,6 +671,64 @@ LoopBudget {
 7. `InterruptRequest` 只在安全边界应用；应用前后必须写入 `interrupt_requested` / `interrupt_applied`，若副作用状态不确定则写入 `side_effect_uncertain` 并等待人工决定。
 8. `LoopBudget` 的计数属于 TaskRun/Attempt lineage；用户插话、plan revision、fallback、resume 或人工接管都不能清零。任一上限达到后必须停止继续动作，并写入 `loop_budget_exhausted` 或 `no_progress_detected`。
 
+### 受限只读动作无进展 v1（合同草案，待实现）
+
+本节定义后续最小切片，不表示现有控制器、生命周期重放或恢复入口已经满足。
+该切片只覆盖带 `expected_sha256` 的 `ReadFileVersion`：在既有策略和范围门禁后，
+完整读取有界源码，并由独立的 `file_write_verification` 再次核对同一路径和摘要。
+只有两次读取均成功、内容完整且未截断、验证通过、结果和身份可核对时才允许比较。
+比较使用同一 project、TaskRun、工作区、有效目标范围、工具、规范化相对路径、
+源摘要和验证绑定；模型提供的 action ID 与 step ID 不作为动作等价依据。
+检查发生在工具执行之后，只能阻止后续自动动作，不能声称第二次读取未发生。
+
+首次完整结果只建立基线。后续完整结果与基线相同，且中间没有尚未分类的目标、
+范围、文件、副作用、其他工具或人工控制变化，才可计为一次重复且无新证据。
+两次匹配只能证明各次读到的完整字节符合摘要，不能排除期间 A→B→A 或并发写入；
+无法由可信观察确认中间变化时必须保持 Unknown。
+参数或绑定变化不自动构成进展，也不自动清零；只有已核验的新状态、新证据、
+文件边界或验证结果变化等满足上方处理边界的事实，才可按已记录的规则处理进展。
+缺少基线、版本漂移、截断、读取或验证失败、脱敏失败、审计不完整和无法确认
+中间变化均为 Unknown；Unknown 不能作为无进展、不能清零既有计数，也不能凭空
+证明已有进展。普通无摘要读取、Git 状态和差异、搜索及 Markdown 链接检查不在
+本版本可比较范围内。
+
+建议以 `task_run_readonly_observed` 作为版本化生命周期事件；名称及闭合 payload
+在实现前须固定。事件绑定当前 project、TaskRun、Running Attempt、step、模型调用、
+工具完成和独立验证事件，并标记 baseline、repeat 或 unknown；每个逻辑 step 最多
+一条。记录可重放比较所需的最小绑定和安全引用，不写入源文、模型正文或原始工具输出；
+路径等元数据和摘要须符合数据分类规则，普通哈希不提供保密性。现有工具审计不包含
+完整动作与结果，新的本地记录只证明受信执行器报告的事实，不证明独立来源真实性，
+也不防同 UID 联合篡改。
+
+每个逻辑 step 的动作观察至多更新一次相应计数，重放从已确认前态和事件重算，
+不得接受调用方伪造的计数、重复 step、错 Attempt 或超过预算的增量。动作观察与
+现有模型请求指纹检测须区分，不能把同一步重复扣入同一计数；实现前须固定首次基线、
+计数起算及同时达到两个上限时的优先级。仅已核验的实际进展可按合同重置连续计数；
+Unknown、重规划、插话、暂停和切换 Attempt 不可清零。生命周期事件成功确认后才
+推进投影、heartbeat 和 object version，审计失败不得继续自动动作。
+
+已执行的模型调用和工具调用按原路径分别记账。进入下一轮前，先确认本次调用账本、
+step 与验证证据，并按现有 `task_run_model_settled` 规则将可结算用量结算一次；
+仅 Token 预算已启用时写该结算事件；未启用时保留模型账本的可得用量，不伪造事件。
+实际启动的读取与独立验证各按既有规则扣一次工具额度；观察事件不额外扣工具额度。
+未知用量保持未知，不借用前一次用量，也不得因观察事件重放再次结算。再持久记录
+动作观察；达到上限时写入唯一 `no_progress_detected` 并停止后续调用，正常关闭路径
+按上位合同进入 `waiting_human`、`blocked` 或 `failed`。若停止审计
+失败，保留原停止原因与审计错误，不补造成功终态，不重复发送或重复结算；暂停、
+取消及审计不确定的既有优先级仍须保留。
+
+新事件须纳入 TaskRun 严格重放及快照版本定位。旧日志缺少该事件仍按旧语义读取，
+比较基线为 Unknown，不能把缺失解释为零次重复或续跑授权。重启时仅从封口的事件
+历史和已核对的 State 重建已确认基线、计数及其引用；工具已完成但观察缺失、事件
+或停止审计结果不确定、用量未对账的前缀均需人工复核，不自动重放或续跑。恢复检查、
+Running 投影和已恢复计数均不授予执行权限；跨进程续跑仍须另行满足身份、预算、
+副作用与人工授权门禁。
+
+验收须包含完整同版本重复、参数和已验证证据变化、Unknown 不清零、唯一事件和计数、
+模型用量不重复结算、每次实际工具调用各扣账一次、停止审计失败及每个中断前缀；还须覆盖篡改引用、顺序、
+Attempt、计数、重复事件、旧日志和旧 State 前缀重建。所有用例使用合成数据，
+不以本合同草案或测试 fixture 声称完整 P6、崩溃恢复或真实 provider 验收完成。
+
 `reject_action` 的命令载荷只有 `approval_request_id`。目标仍为 Loop，审批必须匹配项目、
 Loop 和 TaskRun，且为有效的 metadata-only 待审请求。固定构建、测试使用独立决策入口。
 审批锁内核对目标并写入 `interrupt_requested`，拒绝快照同步后才写 `action_rejected`、
@@ -769,6 +827,8 @@ Linux 可信操作员通过[单次费用确认](P13_FAILURE_FEEDBACK_CONTRACT.md
 批准前须检查人工否决，拒绝不得被同一意图的另一把验证键覆盖。
 [同任务测试启动](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-test-start-v1)先持久记录并扣除一步和一次工具调用，
 再消费测试许可。每个被测进程启动前重查否决和有效期。中断后保留现场，禁止重放执行。
+[只读结果核验](P13_FAILURE_FEEDBACK_CONTRACT.md#repair-verification-inspection-v1)重读两侧回执并关联任务、
+测试输入和审批时序；结果不改变任务状态。
 
 该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
 资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，
@@ -845,6 +905,21 @@ Phase 1 采用 `docs/MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md` 作为 memory scop
 - Wiki 只能作为带 source citation 的派生知识视图；`WikiPageCandidate` 不等同于事实或全局规则。
 
 Phase 1 允许实现：durable event/state/checkpoint、run 级 working memory、项目级 candidate、确定性 metadata retrieval 和 local verified recipe candidate chain。向量库、图数据库、全局自动提升、跨项目隐式可见和无审批自进化均属于后续阶段。
+
+### 候选记忆检索策略 v1
+
+可信宿主显式调用 `retrieve_memory_candidates` 时，在既有命令、生命周期及查询
+project/goal/task 范围检查后，使用独立 host-only 工具 `retrieve_memory_candidates`
+评估当前 Goal 的 PolicyGate，并在读取候选 store 之前持久记录 `policy_decision`。
+仅审计成功的 Allow 可继续；其他决策、审计失败均不读取 store 或返回候选。空
+`allowed_tools` 沿用现有 PolicyGate 语义；非空白名单须明确包含此工具，
+`forbidden_tools` 优先阻断。不自动修改 Goal 白名单，该工具不加入模型基线。
+
+成功路径仍依次记录 `memory_retrieval_requested`、`memory_retrieval_filtered`、
+`memory_retrieval_used`，保留原 scope、过滤、排序和 `returned_metadata_only`
+语义；策略事件使用独立 ID。事件并非原子事务，失败可留下已确认的前缀，
+不得伪造成功结果。候选对象可含脱敏摘要，但策略与检索审计不得复制摘要或
+来源正文；候选不等同已激活记忆，不自动注入模型或授予其他权限。
 
 ## 当前结论
 

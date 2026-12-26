@@ -136,6 +136,7 @@ pub struct ToolRegistry {
 
 pub const PROJECT_MEMORY_PROMOTION_TOOL: &str = "promote_project_memory";
 pub const PROJECT_MEMORY_RETRIEVAL_TOOL: &str = "retrieve_project_memory";
+pub const MEMORY_CANDIDATE_RETRIEVAL_TOOL: &str = "retrieve_memory_candidates";
 
 /// Built-in advisory content. Reading a recipe grants no tool permission.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -314,6 +315,18 @@ impl ToolRegistry {
             "Retrieve project memory",
             "Read one currently applicable project memory",
             "project-memory-retrieval",
+        ))?;
+        Ok(registry)
+    }
+
+    /// Host-only candidate retrieval; separate from active project memory.
+    pub(crate) fn memory_candidate_retrieval() -> Result<Self, ToolRegistryError> {
+        let mut registry = Self::new();
+        registry.register(readonly_profile(
+            MEMORY_CANDIDATE_RETRIEVAL_TOOL,
+            "Retrieve memory candidates",
+            "Read scoped memory candidates for host review",
+            "memory-candidate-retrieval",
         ))?;
         Ok(registry)
     }
