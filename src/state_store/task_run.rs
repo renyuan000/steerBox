@@ -130,6 +130,7 @@ pub(super) struct Replay<'a> {
     loop_bindings: BTreeMap<&'a str, &'a EventEnvelope>,
     repair_history: BTreeMap<&'a str, Vec<&'a EventEnvelope>>,
     claimed_runs: BTreeMap<&'a str, &'a EventEnvelope>,
+    repair_calls: BTreeMap<&'a str, &'a EventEnvelope>,
     // Keep these even after settlement. Only an actual claim makes the alias exclusive.
     ordinary_repair_aliases: BTreeSet<&'a str>,
     // Run -> pending call -> owning attempt. Settled IDs are guarded by check_send.
@@ -199,6 +200,44 @@ fn requires_repair_claim(history: &[&EventEnvelope], run: &TaskRun) -> bool {
 }
 
 impl<'a> Replay<'a> {
+    fn repair_call(
+        &mut self,
+        runs: &BTreeMap<String, TaskRun>,
+        event: &'a EventEnvelope,
+    ) -> Option<()> {
+        let id = event.task_run_id.as_deref()?;
+        let prior = self.repair_calls.get(id)?;
+        let kind = event.event_type.as_str();
+        let sequence = event.sequence_no?;
+        let at = utc(&event.occurred_at)?;
+        if !matches!(
+            (prior.event_type.as_str(), kind),
+            ("task_run_model_step_consumed", "model_call_started")
+                | (
+                    "model_call_started",
+                    "model_call_completed" | "model_call_failed"
+                )
+        ) || prior.correlation_id != event.correlation_id
+            || sequence <= self.last_sequence?
+            || at < utc(&prior.recorded_at)?
+            || at > utc(&event.recorded_at)?
+            || !self.seen.insert(&event.event_id)
+        {
+            return None;
+        }
+        let mut expected =
+            runs.get(id)?
+                .repair_call_event(prior.project_id.as_deref()?, kind, sequence)?;
+        expected.occurred_at.clone_from(&event.occurred_at);
+        expected.recorded_at.clone_from(&event.recorded_at);
+        if expected != *event {
+            return None;
+        }
+        self.last_sequence = Some(sequence);
+        self.repair_calls.insert(id, event);
+        Some(())
+    }
+
     pub(super) fn check_loops(
         &self,
         loops: &BTreeMap<String, super::LoopState>,
@@ -232,6 +271,20 @@ impl<'a> Replay<'a> {
         event: &'a EventEnvelope,
     ) -> Result<(), StateStoreError> {
         let kind = event.event_type.as_str();
+        if event.payload.get("schema").and_then(|v| v.as_str())
+            == Some("empty-sum-v1:repair-call:1")
+            || (matches!(
+                kind,
+                "model_call_started" | "model_call_completed" | "model_call_failed"
+            ) && event
+                .task_run_id
+                .as_deref()
+                .is_some_and(|id| self.claimed_runs.contains_key(id)))
+        {
+            return self
+                .repair_call(runs, event)
+                .ok_or_else(|| invalid_field(event, "repair_call", "invalid repair invocation"));
+        }
         if !is_lifecycle_event(event) {
             return Ok(());
         }
@@ -335,6 +388,7 @@ impl<'a> Replay<'a> {
                 repair_dispatch(run, held, event)
                     .ok_or_else(|| invalid("invalid repair dispatch"))?,
             );
+            self.repair_calls.insert(id, event);
         }
         let attempt = required_id(event, "attempt_id", event.attempt_id.as_deref())?;
         let payload = event

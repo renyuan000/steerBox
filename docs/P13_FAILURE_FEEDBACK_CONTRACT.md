@@ -252,6 +252,54 @@ writes are not an atomic transaction. An interrupted start requires review.
 The initial library entry handles only this local transition. It offers no
 CLI dispatch, transport, reusable permit or proof of delivery.
 
+### Single repair model invocation v1
+
+The Linux trusted host may request a proposal as an alternative to the
+local-only start. Require an independently approved fee decision, the same
+fresh charge and consumption, and a private destination separate from the
+workspace and runtime. Prepare the selected protocol and confirm its exact
+input hash before charging. Recheck the command inbox at the action boundary.
+Only the in-process owner of the fresh start may enter transport once. Release
+the event, approval and journal locks before transport. No fallback or retry.
+
+Use v1 `model_call_started` and one of `model_call_completed` or
+`model_call_failed` on the task_run aggregate without a loop. Use IDs
+`<root>:repair:model_started`, `<root>:repair:model_completed` and
+`<root>:repair:model_failed` respectively. Bind the same project, task,
+root, second Attempt and correlation as the charge. Require ordered sequence
+numbers and times. Use the same closed payload for all three records:
+`schema=empty-sum-v1:repair-call:1`, `dispatch_sequence`, `review_sha256`,
+`input_hash`, `reported_token_limit`, `model_call_id`, `provider_id`,
+`endpoint_id`, `model_id`, `route_decision_id`, `resolved_prompt_pack_id`.
+Reconstruct these fields from the dispatch and claim. A start records the
+attempt to enter transport, never confirmed delivery. Log a terminal only
+after the one matching model journal outcome is confirmed. A completed model
+reply does not imply an acceptable proposal, a passing test or task success.
+Use only fixed failure categories and numeric usage. Do not persist model
+prose, response identifiers or raw failures in events or model journals.
+
+Keep an unresolved charge on interruption, uncertain audit or missing usage.
+The reservation is a local estimate. Retain reported overruns in full.
+Only an exact, finished response with acceptable usage and a scope-checked
+single-file patch may enter private proposal storage. No implicit publication,
+build, test or second model request is permitted.
+
+For command checks use the configured project and the root TaskRun or
+`<root>-repair` control target. The separate disclosure session is
+`disclose-<root>`. Treat a relevant pause, cancellation, takeover, rejection
+of the disclosure or unresolved human decision as a veto. Do not apply
+commands, renew the stored approval deadline or infer consent from Resume.
+Check before charging, before recording the start, before transport and
+around private staging. These are snapshots, not an atomic cancellation
+of an in-flight provider request.
+
+Coverage identifies dedicated calls from the original claim and charge
+even if both model envelopes lose their schema. Require full lifecycle
+replay, the exact task and input hash on the journal, non-streaming success
+and a journal interval starting at the recorded start and ending no later
+than the terminal when present. Missing settlement keeps the hold under
+review even when both the model journal and terminal agree.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

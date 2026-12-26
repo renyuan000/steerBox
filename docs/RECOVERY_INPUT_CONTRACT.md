@@ -135,6 +135,12 @@ to `dispatch_pending` and keeps `review_required=true`. A local charge uses one
 step and one model call. Without separate start, settlement and model evidence,
 each corresponding missing count is one. Preserve the full reservation and
 unknown cost. Do not send again or infer delivery from this record.
+The dedicated [P13 call](P13_FAILURE_FEEDBACK_CONTRACT.md#single-repair-model-invocation-v1)
+is bound to the second Attempt without creating a Loop. A matching start
+clears the missing-start counter. A matching outcome and model terminal
+can reconcile model coverage while the TaskRun still shows one unsettled
+call and `dispatch_pending`. Do not infer a paid invoice, successful patch,
+verified test or authorization to continue from model coverage.
 An invalid lifecycle yields no task projection even if saved State looks valid.
 
 For the original edit, a valid `model_call_verification_failed` closes the

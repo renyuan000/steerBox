@@ -791,6 +791,445 @@ fn repair_claim_and_dispatch() -> (Project, EventEnvelope) {
     (project, dispatch)
 }
 
+fn repair_invocation(failed: bool) -> (Project, EventEnvelope, EventEnvelope, Value) {
+    let (project, mut dispatch) = repair_claim_and_dispatch();
+    let root = dispatch.aggregate_id.clone();
+    dispatch.correlation_id = root.clone();
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    let sequence = log.append(dispatch.clone()).unwrap();
+    assert_eq!(sequence, 7);
+    let preview = &dispatch.payload["repair_dispatch"]["preview"];
+    let intent = preview["claim_intent_sha256"].as_str().unwrap();
+    let mut start = dispatch.clone();
+    start.event_type = "model_call_started".into();
+    start.event_id = format!("{root}:repair:model_started");
+    start.occurred_at = "2026-01-01T00:00:01Z".into();
+    start.recorded_at.clone_from(&start.occurred_at);
+    start.payload = json!({
+        "schema":"empty-sum-v1:repair-call:1", "dispatch_sequence":sequence,
+        "review_sha256":preview["review_sha256"], "input_hash":preview["input_hash"],
+        "reported_token_limit":500, "model_call_id":dispatch.payload["model_call_id"],
+        "provider_id":"private-provider", "endpoint_id":"foreground:private-model",
+        "model_id":"private-model", "route_decision_id":format!("route:{intent}"),
+        "resolved_prompt_pack_id":format!("empty-sum-v1:repair:{intent}"),
+    });
+    let mut end = start.clone();
+    let outcome = if failed { "failed" } else { "completed" };
+    end.event_type = format!("model_call_{outcome}");
+    end.event_id = format!("{root}:repair:model_{outcome}");
+    end.occurred_at = "2026-01-01T00:00:02Z".into();
+    end.recorded_at.clone_from(&end.occurred_at);
+    let mut record = json!({
+        "task_id":start.task_id, "task_run_id":root, "agent_role":"implementer",
+        "model_call_id":start.payload["model_call_id"], "model_id":start.payload["model_id"],
+        "provider_id":start.payload["provider_id"], "endpoint_id":start.payload["endpoint_id"],
+        "route_decision_id":start.payload["route_decision_id"],
+        "resolved_prompt_pack_id":start.payload["resolved_prompt_pack_id"],
+        "input_context_hash":preview["input_hash"], "started_at":start.occurred_at,
+        "input_tokens":3, "output_tokens":2,
+    });
+    if failed {
+        record["schema_version"] = json!(1);
+        record["failure_stage"] = json!("provider_request");
+        record["failure_class"] = json!("timeout");
+        record["ended_at"] = json!(end.occurred_at);
+    } else {
+        record["output_artifact_ref"] = json!(reference("private-output"));
+        record["streaming"] = json!(false);
+        record["finish_reason"] = json!("stop");
+        record["tool_call_count"] = json!(0);
+        record["verification_status"] = json!("not_run");
+        record["created_at"] = json!(end.occurred_at);
+        record["completed_at"] = json!(end.occurred_at);
+    }
+    (project, start, end, record)
+}
+
+fn append_repair_outcome(project: &Project, record: Value) {
+    let store = ModelCallStore::open(project.config.model_calls_path()).unwrap();
+    if record.get("failure_stage").is_some() {
+        store
+            .append_failure(&serde_json::from_value(record).unwrap())
+            .unwrap();
+    } else {
+        store
+            .append(&serde_json::from_value(record).unwrap())
+            .unwrap();
+    }
+}
+
+fn model_coverage(project: &Project) -> Output {
+    let before = snapshot(project.root.path());
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .current_dir(project.root.path())
+        .args(["model-call", "coverage"])
+        .arg(project.config.config_path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        snapshot(project.root.path()),
+        before,
+        "coverage wrote files"
+    );
+    output
+}
+
+fn check_coverage_without_lf(project: &Project, path: &Path, source: &str, repair: bool) {
+    let sealed = model_coverage(project);
+    assert!(sealed.status.success(), "sealed {source}");
+    let bytes = fs::read(path).unwrap();
+    let tail = bytes.strip_suffix(b"\n").unwrap();
+    fs::write(path, tail).unwrap();
+    let output = model_coverage(project);
+    if repair {
+        assert!(!output.status.success(), "unsealed {source}");
+        assert!(output.stdout.is_empty());
+        let report = project.report_with_stores(&[], 2);
+        assert_eq!(report["sources"][source], "invalid");
+        assert_eq!(report["models"]["status"], "unavailable");
+    } else {
+        assert!(output.status.success(), "legacy {source}");
+        assert_eq!(output.stdout, sealed.stdout);
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn repair_call_coverage_requires_sealed_events_and_both_journals_without_locks() {
+    for failed in [false, true] {
+        let (project, start, end, record) = repair_invocation(failed);
+        let events = project.config.events_path();
+        let [ok, failures, ok_lock, failure_lock] =
+            ModelCallStore::storage_paths_for(project.config.model_calls_path());
+        let mut log = EventLog::open(&events).unwrap();
+        log.append(start).unwrap();
+        // Seed the outcome without creating either model lock.
+        let (path, source) = if failed {
+            (&failures, "model_failures")
+        } else {
+            (&ok, "model_calls")
+        };
+        append_jsonl(path, &record).unwrap();
+        log.append(end).unwrap();
+        drop(log);
+        assert!(!ok_lock.exists() && !failure_lock.exists());
+        check_coverage_without_lf(&project, &events, "events", true);
+        check_coverage_without_lf(&project, path, source, true);
+    }
+}
+
+#[test]
+fn repair_call_coverage_enforces_lf_from_claim_or_dispatch_only() {
+    let (project, claim) = repair_parent_and_claim();
+    let events = project.config.events_path();
+    let [ok, failure, ..] = ModelCallStore::storage_paths_for(project.config.model_calls_path());
+    let (_, dispatch) = repair_claim_and_dispatch();
+    for failed in [false, true] {
+        let (_, _, _, mut record) = repair_invocation(failed);
+        record["task_run_id"] = json!(TASK_ID);
+        record["model_call_id"] = json!(if failed { "old-failure" } else { "old-success" });
+        append_jsonl(if failed { &failure } else { &ok }, &record).unwrap();
+    }
+    let prefix = fs::read(&events).unwrap();
+    for binding in [None, Some(claim), Some(dispatch)] {
+        fs::write(&events, &prefix).unwrap();
+        if let Some(row) = &binding {
+            EventLog::open(&events)
+                .unwrap()
+                .append(row.clone())
+                .unwrap();
+        }
+        for (path, source) in [
+            (&events, "events"),
+            (&ok, "model_calls"),
+            (&failure, "model_failures"),
+        ] {
+            check_coverage_without_lf(&project, path, source, binding.is_some());
+        }
+    }
+}
+
+#[test]
+fn cold_start_reconciles_loop_free_repair_call_prefixes_and_both_outcomes() {
+    for failed in [false, true] {
+        let (project, start, end, record) = repair_invocation(failed);
+        let mut log = EventLog::open(project.config.events_path()).unwrap();
+        assert_eq!(log.append(start).unwrap(), 8);
+        let check = |journal: bool, terminal: bool| {
+            let report = project.report_with_stores(&[], 2);
+            assert_eq!(report["sources"]["events"], "complete");
+            assert_eq!(report["loops"], json!([]));
+            assert_eq!(report["models"]["actual_cost"], "unknown");
+            assert_eq!(
+                report["models"]["status"],
+                if journal && terminal {
+                    "reconciled"
+                } else {
+                    "unresolved"
+                }
+            );
+            let model = &report["models"]["by_task"][0];
+            let run = &report["task_runs"][0];
+            assert_eq!(model["task_run_ref"], run["task_run_ref"]);
+            assert_eq!(run["repair_reservation"]["status"], "dispatch_pending");
+            assert_eq!(run["repair_reservation"]["review_required"], true);
+            assert_eq!(run["reported_token_budget"]["settled_calls"], 0);
+            let accounting = &run["model_accounting"];
+            assert_eq!(accounting["charged_calls"], 1);
+            assert_eq!(accounting["without_start"], 0);
+            assert_eq!(accounting["without_evidence"], u8::from(!journal));
+            assert_eq!(accounting["without_settlement"], 1);
+            assert_eq!(accounting["conflict"], false);
+            assert_eq!(accounting["review_required"], true);
+            let coverage = &model["coverage"];
+            assert_eq!(
+                coverage,
+                &json!({
+                    "resolved_started_calls":1,
+                    "started_without_record":u8::from(!journal),
+                    "started_without_model_terminal":u8::from(!terminal),
+                    "matched_failure_calls":u8::from(journal && failed),
+                    "matched_success_calls":u8::from(journal && !failed),
+                    "record_without_start":0, "terminal_without_start":0,
+                    "audit_write_failures":0, "unclassified_legacy_events":0,
+                })
+            );
+            let output = model_coverage(&project);
+            assert!(output.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                *coverage
+            );
+        };
+        check(false, false);
+        append_repair_outcome(&project, record);
+        check(true, false);
+        assert_eq!(log.append(end).unwrap(), 9);
+        check(true, true);
+
+        // The coverage check must replay the whole log, including unrelated
+        // lifecycle events after an otherwise complete repair invocation.
+        let orphan = retry_event(&project, "task_run_heartbeat", Some(PARENT), json!({}));
+        log.append(orphan).unwrap();
+        assert_repair_coverage_conflict(&project);
+    }
+}
+
+fn assert_repair_coverage_conflict(project: &Project) {
+    let output = model_coverage(project);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let report = project.report_with_stores(&[], 2);
+    assert_eq!(report["models"]["status"], "conflict");
+    assert_eq!(report["models"]["by_task"], json!([]));
+}
+
+#[test]
+fn ordinary_coverage_keeps_its_existing_rules_without_repair_call_events() {
+    let project = completed_retry_with_journal(3, 2, true);
+    let before = model_coverage(&project);
+    assert!(before.status.success());
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    // A heartbeat after task completion fails replay, independently of the loop's call evidence.
+    let heartbeat = retry_event(&project, "task_run_heartbeat", Some(RETRY), json!({}));
+    log.append(heartbeat).unwrap();
+    assert!(StateStore::rebuild(&log.read_all().unwrap()).is_err());
+    let after = model_coverage(&project);
+    assert!(after.status.success());
+    assert_eq!(after.stdout, before.stdout);
+}
+
+#[test]
+fn cold_start_rejects_repair_call_journal_identity_drift() {
+    for (field, value) in [
+        ("model_call_id", json!("private-other-call")),
+        ("task_id", json!("private-other-task")),
+        ("task_run_id", json!("private-other-run")),
+        (
+            "input_context_hash",
+            json!(reference("private-other-input")),
+        ),
+        ("provider_id", json!("private-other-provider")),
+        ("endpoint_id", json!("foreground:other")),
+        ("model_id", json!("private-other-model")),
+        ("route_decision_id", json!("private-other-route")),
+        ("resolved_prompt_pack_id", json!("private-other-pack")),
+    ] {
+        for failed in [false, true] {
+            let (project, start, end, mut record) = repair_invocation(failed);
+            record[field] = value.clone();
+            let mut log = EventLog::open(project.config.events_path()).unwrap();
+            log.append(start).unwrap();
+            append_repair_outcome(&project, record);
+            log.append(end).unwrap();
+            StateStore::rebuild(&log.read_all().unwrap()).unwrap();
+            assert_repair_coverage_conflict(&project);
+        }
+    }
+    // Failure records allow an absent hash in general, but a repair must bind it.
+    let (project, start, _, mut record) = repair_invocation(true);
+    record.as_object_mut().unwrap().remove("input_context_hash");
+    EventLog::open(project.config.events_path())
+        .unwrap()
+        .append(start)
+        .unwrap();
+    append_repair_outcome(&project, record);
+    assert_repair_coverage_conflict(&project);
+}
+
+#[test]
+fn cold_start_repair_call_cannot_be_disguised_as_an_ordinary_loop() {
+    for keep in ["both", "task_only", "call_only"] {
+        let (project, mut start, mut end, mut record) = repair_invocation(false);
+        start.payload.as_object_mut().unwrap().remove("schema");
+        start.loop_run_id = Some(LOOP_ID.into());
+        if keep == "task_only" {
+            record["model_call_id"] = json!(CALL);
+            start.payload["model_call_id"] = json!(CALL);
+        } else if keep == "call_only" {
+            record["task_run_id"] = json!(TASK_ID);
+            start.task_run_id = Some(TASK_ID.into());
+        }
+        end.task_run_id.clone_from(&start.task_run_id);
+        end.loop_run_id.clone_from(&start.loop_run_id);
+        end.payload = start.payload.clone();
+        let mut log = EventLog::open(project.config.events_path()).unwrap();
+        log.append(start).unwrap();
+        append_repair_outcome(&project, record);
+        log.append(end).unwrap();
+        assert_repair_coverage_conflict(&project);
+    }
+}
+
+#[test]
+fn cold_start_repair_call_journal_requires_a_dedicated_start() {
+    for failed in [false, true] {
+        let (project, _, _, record) = repair_invocation(failed);
+        append_repair_outcome(&project, record);
+        assert_repair_coverage_conflict(&project);
+    }
+}
+
+#[test]
+fn ordinary_repair_call_lookalike_is_allowed_until_a_real_claim_appears() {
+    let (project, claim) = repair_parent_and_claim();
+    let (_source, mut start, mut end, record) = repair_invocation(false);
+    assert_eq!(start.task_run_id, claim.task_run_id);
+    assert_eq!(
+        record["model_call_id"],
+        claim.payload["repair_claim"]["model_call_id"]
+    );
+    for event in [&mut start, &mut end] {
+        event.project_id.clone_from(&claim.project_id);
+        event.loop_run_id = Some(LOOP_ID.into());
+        event.payload.as_object_mut().unwrap().remove("schema");
+    }
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    log.append(start.clone()).unwrap();
+    append_repair_outcome(&project, record.clone());
+    log.append(end.clone()).unwrap();
+    let output = model_coverage(&project);
+    assert!(output.status.success());
+    let coverage: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(coverage["matched_success_calls"], 1);
+    let report = project.report_with_stores(&[], 2);
+    assert_eq!(report["models"]["status"], "reconciled");
+
+    // The claim comes after both model events, with no dispatch to identify the call.
+    log.append(claim).unwrap();
+    assert_repair_coverage_conflict(&project);
+
+    // A surviving dispatch must also prevent a downgrade if the claim is missing.
+    let orphan = Project::new();
+    let (_, mut dispatch) = repair_claim_and_dispatch();
+    dispatch.project_id.clone_from(&start.project_id);
+    let mut orphan_log = EventLog::open(orphan.config.events_path()).unwrap();
+    orphan_log.append(dispatch).unwrap();
+    orphan_log.append(start).unwrap();
+    append_repair_outcome(&orphan, record);
+    orphan_log.append(end).unwrap();
+    assert_repair_coverage_conflict(&orphan);
+}
+
+#[test]
+fn cold_start_rejects_repair_call_streaming_or_mismatched_journal_times() {
+    for failed in [false, true] {
+        let finish = if failed { "ended_at" } else { "completed_at" };
+        let mut changes = vec![
+            ("started_at", json!("2026-01-01T00:00:00Z")),
+            (finish, json!("2026-01-01T00:00:00.999Z")),
+            (finish, json!("2026-01-01T00:00:02.001Z")),
+            (finish, json!("invalid-time")),
+        ];
+        if !failed {
+            changes.push(("completed_at", Value::Null));
+            changes.push(("streaming", json!(true)));
+        }
+        for (field, value) in changes {
+            let (project, start, end, mut record) = repair_invocation(failed);
+            record[field] = value;
+            let mut log = EventLog::open(project.config.events_path()).unwrap();
+            log.append(start).unwrap();
+            append_repair_outcome(&project, record);
+            log.append(end).unwrap();
+            StateStore::rebuild(&log.read_all().unwrap()).unwrap();
+            assert_repair_coverage_conflict(&project);
+        }
+    }
+}
+
+#[test]
+fn cold_start_rejects_repair_call_without_dispatch_or_matching_schema() {
+    let (_source, start, end, record) = repair_invocation(false);
+    let orphan = Project::new();
+    let mut log = EventLog::open(orphan.config.events_path()).unwrap();
+    log.append(start).unwrap();
+    append_repair_outcome(&orphan, record);
+    log.append(end).unwrap();
+    assert_repair_coverage_conflict(&orphan);
+
+    for change in [
+        "call",
+        "hash",
+        "ordinary_start",
+        "ordinary_terminal",
+        "ordinary_pair",
+        "loop",
+    ] {
+        let (project, mut start, mut end, mut record) = repair_invocation(false);
+        match change {
+            // Even internally consistent evidence must match the original dispatch.
+            "call" => {
+                record["model_call_id"] = json!("private-other-call");
+                start.payload["model_call_id"] = record["model_call_id"].clone();
+                end.payload = start.payload.clone();
+            }
+            "hash" => {
+                record["input_context_hash"] = json!(reference("private-other-input"));
+                start.payload["input_hash"] = record["input_context_hash"].clone();
+                end.payload = start.payload.clone();
+            }
+            "ordinary_start" => start.payload["schema"] = json!("other"),
+            "ordinary_terminal" => end.payload["schema"] = json!("other"),
+            "ordinary_pair" => {
+                start.payload.as_object_mut().unwrap().remove("schema");
+                end.payload = start.payload.clone();
+            }
+            "loop" => {
+                start.loop_run_id = Some(LOOP_ID.into());
+                end.loop_run_id = Some(LOOP_ID.into());
+            }
+            _ => unreachable!(),
+        }
+        let mut log = EventLog::open(project.config.events_path()).unwrap();
+        log.append(start).unwrap();
+        append_repair_outcome(&project, record);
+        log.append(end).unwrap();
+        assert_repair_coverage_conflict(&project);
+    }
+}
+
 #[test]
 fn cold_start_reports_repair_reservation_without_a_send_or_charge() {
     let (project, claim) = repair_parent_and_claim();

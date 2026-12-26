@@ -537,16 +537,24 @@ fn append_io_error(stage: &str, error: std::io::Error) -> AuditStoreError {
 pub fn read_jsonl<T: for<'de> Deserialize<'de>>(
     path: impl AsRef<Path>,
 ) -> Result<Vec<T>, AuditStoreError> {
+    read_jsonl_with_seal(path).map(|(records, _)| records)
+}
+
+/// Read without creating files or locks. The flag reports whether the same
+/// scan ended at an LF boundary. Missing and empty histories are sealed.
+pub fn read_jsonl_with_seal<T: for<'de> Deserialize<'de>>(
+    path: impl AsRef<Path>,
+) -> Result<(Vec<T>, bool), AuditStoreError> {
     let mut records = Vec::new();
-    for_each_jsonl(path, |record| records.push(record))?;
-    Ok(records)
+    let sealed = visit_jsonl(path, true, |record| records.push(record))?;
+    Ok((records, sealed))
 }
 
 fn for_each_jsonl<T: for<'de> Deserialize<'de>>(
     path: impl AsRef<Path>,
     visit: impl FnMut(T),
 ) -> Result<(), AuditStoreError> {
-    visit_jsonl(path, true, visit)
+    visit_jsonl(path, true, visit).map(|_| ())
 }
 
 /// External statements require one record per line, unlike legacy audit logs.
@@ -562,35 +570,45 @@ fn visit_jsonl<T: for<'de> Deserialize<'de>>(
     path: impl AsRef<Path>,
     skip_blank_lines: bool,
     mut visit: impl FnMut(T),
-) -> Result<(), AuditStoreError> {
+) -> Result<bool, AuditStoreError> {
     let Some(parent) = AuditParent::open(path.as_ref(), false).map_err(io_error)? else {
-        return Ok(());
+        return Ok(true);
     };
     let Some(file) = parent.open_read().map_err(io_error)? else {
-        return Ok(());
+        return Ok(true);
     };
-    let reader = BufReader::new(file);
-    reader
-        .lines()
-        .enumerate()
-        .filter_map(|(index, line)| match line {
-            Ok(line) if skip_blank_lines && line.trim().is_empty() => None,
-            Ok(line) => {
-                Some(
-                    serde_json::from_str(&line).map_err(|error| AuditStoreError::InvalidJson {
-                        line: index + 1,
-                        message: error.to_string(),
-                    }),
-                )
-            }
-            Err(error) => Some(Err(AuditStoreError::Io {
+    let mut reader = BufReader::new(file);
+    let mut text = String::new();
+    let mut line = 0;
+    let mut sealed = true;
+    loop {
+        text.clear();
+        let count = reader
+            .read_line(&mut text)
+            .map_err(|error| AuditStoreError::Io {
                 message: format!("audit read failed: {:?}", error.kind()),
-            })),
-        })
-        .try_for_each(|record| {
-            visit(record?);
-            Ok(())
-        })
+            })?;
+        if count == 0 {
+            return Ok(sealed);
+        }
+        line += 1;
+        sealed = text.ends_with('\n');
+        // Match BufRead::lines for legacy callers, including CRLF.
+        if sealed {
+            text.pop();
+            if text.ends_with('\r') {
+                text.pop();
+            }
+        }
+        if skip_blank_lines && text.trim().is_empty() {
+            continue;
+        }
+        let record = serde_json::from_str(&text).map_err(|error| AuditStoreError::InvalidJson {
+            line,
+            message: error.to_string(),
+        })?;
+        visit(record);
+    }
 }
 
 fn io_error(error: std::io::Error) -> AuditStoreError {

@@ -3,11 +3,12 @@ use crate::profile_cli::{private_fields, safe_id};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use steerbox::audit_store::read_jsonl;
+use steerbox::audit_store::read_jsonl_with_seal;
 use steerbox::domain::EventEnvelope;
 use steerbox::model_call_store::ModelCallStore;
 use steerbox::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use steerbox::runtime_config::RuntimeConfig;
+use steerbox::state_store::StateStore;
 
 const CONFLICT: &str = "duplicate or conflicting model call evidence";
 const DRAFT_REJECTED: &str = "model_call_draft_rejected";
@@ -94,6 +95,65 @@ fn same_context(a: &EventEnvelope, b: &EventEnvelope) -> bool {
         && a.attempt_id == b.attempt_id
         && a.project_id == b.project_id
         && a.goal_id == b.goal_id
+}
+
+fn repair_call(event: &EventEnvelope) -> bool {
+    event.payload["schema"] == "empty-sum-v1:repair-call:1"
+}
+
+fn repair_binding(event: &EventEnvelope) -> Option<&serde_json::Value> {
+    let payload = &event.payload;
+    match event.event_type.as_str() {
+        "attempt_started" if payload["repair_claim"].is_object() => Some(&payload["repair_claim"]),
+        "task_run_model_step_consumed" if payload["repair_dispatch"].is_object() => Some(payload),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct RepairIdentities<'a> {
+    tasks: BTreeSet<&'a str>,
+    calls: BTreeSet<&'a str>,
+}
+
+impl<'a> RepairIdentities<'a> {
+    // A claim can follow conflicting evidence. Index the actual reservations
+    // before classifying calls, without reserving lookalike ordinary IDs.
+    fn collect(events: &'a [EventEnvelope]) -> Self {
+        let mut ids = Self::default();
+        for event in events {
+            let Some(binding) = repair_binding(event) else {
+                continue;
+            };
+            ids.tasks.extend(event.task_run_id.as_deref());
+            ids.calls.extend(binding["model_call_id"].as_str());
+        }
+        ids
+    }
+
+    fn matches(&self, task: Option<&str>, call: Option<&str>) -> bool {
+        task.is_some_and(|id| self.tasks.contains(id))
+            || call.is_some_and(|id| self.calls.contains(id))
+    }
+}
+
+fn repair_times_match(
+    start: &EventEnvelope,
+    terminal: Option<&EventEnvelope>,
+    started_at: &str,
+    ended_at: Option<&str>,
+) -> bool {
+    let utc = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .ok()
+            .filter(|time| time.offset().local_minus_utc() == 0)
+    };
+    let (Some(began), Some(ended)) = (utc(started_at), ended_at.and_then(utc)) else {
+        return false;
+    };
+    started_at == start.occurred_at
+        && began <= ended
+        && terminal.is_none_or(|event| utc(&event.occurred_at).is_some_and(|at| ended <= at))
 }
 
 fn draft_envelope(event: &EventEnvelope, run: &str, draft_step: &str) -> bool {
@@ -221,6 +281,8 @@ pub(super) fn reconcile<'a>(
     let group = |id: Option<&'a str>| id.filter(|s| by_task && !s.trim().is_empty());
     let mut reports = BTreeMap::<_, Coverage>::new();
     let mut evidence = BTreeMap::<String, Evidence>::new();
+    let repairs = RepairIdentities::collect(events);
+    let mut replayed = false;
     let mut chains = BTreeMap::<_, Vec<_>>::new();
     let mut draft_steps = BTreeMap::new();
     let mut sequence_counts = BTreeMap::<u64, usize>::new();
@@ -230,6 +292,16 @@ pub(super) fn reconcile<'a>(
             *sequence_counts.entry(seq).or_default() += 1;
         }
         let kind = event.event_type.as_str();
+        let repair = repair_call(event);
+        if repair
+            && (!matches!(
+                kind,
+                "model_call_started" | "model_call_completed" | "model_call_failed"
+            ) || event.aggregate_type != "task_run"
+                || event.loop_run_id.is_some())
+        {
+            return Err(CONFLICT);
+        }
         if kind == "markdown_draft_rejected" {
             if let (Some(run), Some(id)) = (
                 event.loop_run_id.as_deref(),
@@ -263,7 +335,7 @@ pub(super) fn reconcile<'a>(
                 .is_some_and(|s| !s.trim().is_empty())
         };
         let markdown = matches!(kind, DRAFT_REJECTED | VERIFICATION_FAILED);
-        if kind == VERIFICATION_FAILED && CALL_IDS.iter().any(|field| !valid(field)) {
+        if (repair || kind == VERIFICATION_FAILED) && CALL_IDS.iter().any(|field| !valid(field)) {
             return Err(CONFLICT);
         }
         if kind == DRAFT_REJECTED {
@@ -314,7 +386,11 @@ pub(super) fn reconcile<'a>(
         let report = reports
             .entry(group(event.task_run_id.as_deref()))
             .or_default();
-        let Some(key) = event_key(event)? else {
+        let key = event_key(event)?;
+        if repairs.matches(event.task_run_id.as_deref(), key.as_deref()) != repair {
+            return Err(CONFLICT);
+        }
+        let Some(key) = key else {
             report.unclassified_legacy_events += 1;
             continue;
         };
@@ -335,16 +411,22 @@ pub(super) fn reconcile<'a>(
             if !valid("model_id")
                 || !valid("route_decision_id")
                 || !valid("resolved_prompt_pack_id")
-                || event
-                    .loop_run_id
-                    .as_deref()
-                    .is_none_or(|id| id.trim().is_empty())
+                || (!repair
+                    && event
+                        .loop_run_id
+                        .as_deref()
+                        .is_none_or(|id| id.trim().is_empty()))
                 || event
                     .task_run_id
                     .as_deref()
                     .is_none_or(|id| id.trim().is_empty())
             {
                 return Err(CONFLICT);
+            }
+            if repair && !replayed {
+                // One full replay checks every dedicated event against its dispatch.
+                StateStore::rebuild(events).map_err(|_| CONFLICT)?;
+                replayed = true;
             }
             let entry = evidence.entry(key).or_default();
             if entry.terminal.is_some() || entry.start.replace(event).is_some() {
@@ -362,13 +444,14 @@ pub(super) fn reconcile<'a>(
                 return Err(CONFLICT);
             }
             if let Some(start) = entry.start {
-                if !same_context(start, event)
+                if repair != repair_call(start)
+                    || !same_context(start, event)
                     || step(start).zip(step(event)).is_some_and(|(a, b)| a != b)
                 {
                     return Err(CONFLICT);
                 }
                 for field in CALL_IDS {
-                    if !markdown && matches!(field, "provider_id" | "endpoint_id") {
+                    if !markdown && !repair && matches!(field, "provider_id" | "endpoint_id") {
                         continue;
                     }
                     if event.payload.get(field).is_some()
@@ -378,7 +461,7 @@ pub(super) fn reconcile<'a>(
                         return Err(CONFLICT);
                     }
                 }
-            } else if markdown {
+            } else if markdown || repair {
                 return Err(CONFLICT);
             } else {
                 report.terminal_without_start += 1;
@@ -403,6 +486,9 @@ pub(super) fn reconcile<'a>(
             &r.model_id,
             &r.provider_id,
             &r.endpoint_id,
+            &r.task_id,
+            Some(r.input_context_hash.as_str()),
+            (r.started_at.as_str(), r.completed_at.as_deref()),
             Some(r),
         )
     });
@@ -415,18 +501,38 @@ pub(super) fn reconcile<'a>(
             &r.model_id,
             &r.provider_id,
             &r.endpoint_id,
+            &r.task_id,
+            r.input_context_hash.as_deref(),
+            (r.started_at.as_str(), Some(r.ended_at.as_str())),
             None,
         )
     });
-    for (id, task, route, pack, model, provider, endpoint, success) in ok.chain(failed) {
+    for (id, task, route, pack, model, provider, endpoint, task_id, input, times, success) in
+        ok.chain(failed)
+    {
         if !seen.insert(id.as_str()) {
             return Err(CONFLICT);
         }
         let row = evidence.get(id);
         let start = row.and_then(|row| row.start);
         let terminal = row.and_then(|row| row.terminal);
+        if repairs.matches(Some(task), Some(id)) {
+            let begun = start.filter(|event| repair_call(event)).ok_or(CONFLICT)?;
+            if success.is_some_and(|record| record.streaming)
+                || !repair_times_match(begun, terminal, times.0, times.1)
+            {
+                return Err(CONFLICT);
+            }
+        }
         for event in start.into_iter().chain(terminal) {
             if event.task_run_id.as_ref() != Some(task) {
+                return Err(CONFLICT);
+            }
+            if repair_call(event)
+                && (event.task_id.as_ref() != Some(task_id)
+                    || input.is_none()
+                    || event.payload["input_hash"].as_str() != input)
+            {
                 return Err(CONFLICT);
             }
             for (field, value) in [
@@ -531,10 +637,19 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
 
 pub(super) fn report_json(config: &RuntimeConfig, by_task: bool) -> Result<String, Box<dyn Error>> {
     let [ok, failed, ..] = ModelCallStore::storage_paths_for(config.model_calls_path());
-    let events = read_jsonl(config.events_path()).map_err(|_| "invalid event history")?;
-    let calls: Vec<ModelCallRecord> = read_jsonl(ok).map_err(|_| "invalid model call history")?;
-    let failures: Vec<ModelCallFailureRecord> =
-        read_jsonl(failed).map_err(|_| "invalid model call history")?;
+    let (events, events_sealed) =
+        read_jsonl_with_seal(config.events_path()).map_err(|_| "invalid event history")?;
+    let repair = events.iter().any(|event| repair_binding(event).is_some());
+    if repair && !events_sealed {
+        return Err("invalid event history".into());
+    }
+    let (calls, calls_sealed) =
+        read_jsonl_with_seal::<ModelCallRecord>(ok).map_err(|_| "invalid model call history")?;
+    let (failures, failures_sealed) = read_jsonl_with_seal::<ModelCallFailureRecord>(failed)
+        .map_err(|_| "invalid model call history")?;
+    if repair && (!calls_sealed || !failures_sealed) {
+        return Err("invalid model call history".into());
+    }
     if calls.iter().any(|c| c.validate().is_err()) || failures.iter().any(|c| c.validate().is_err())
     {
         return Err("invalid model call history".into());

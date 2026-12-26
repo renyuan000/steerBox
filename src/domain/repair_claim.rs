@@ -28,6 +28,46 @@ fn hex_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+impl TaskRun {
+    /// Only the bound dispatch may create a loop-free model audit envelope.
+    pub(crate) fn repair_call_event(
+        &self,
+        project: &str,
+        kind: &str,
+        sequence: u64,
+    ) -> Option<EventEnvelope> {
+        let suffix = match kind {
+            "model_call_started" => "model_started",
+            "model_call_completed" => "model_completed",
+            "model_call_failed" => "model_failed",
+            _ => return None,
+        };
+        let claim = self.repair_claim()?;
+        let charge = self.repair_dispatch()?;
+        let identity = &claim.reservation.identity;
+        let root = &self.task_run_id;
+        let attempt = self.attempts.get(1)?;
+        let mut event = EventEnvelope::new(
+            "task_run", format!("{root}:repair:{suffix}"), kind, root, root,
+            json!({
+                "schema":"empty-sum-v1:repair-call:1",
+                "dispatch_sequence":charge.sequence,"review_sha256":charge.review_sha256,
+                "input_hash":charge.input_hash, "reported_token_limit":self.reported_token_budget()?.limit(),
+                "model_call_id":claim.model_call_id, "provider_id":identity.provider_id,
+                "endpoint_id":identity.endpoint_id,"model_id":identity.model_id,
+                "route_decision_id":attempt.route_decision_id.as_ref()?,
+                "resolved_prompt_pack_id":attempt.resolved_prompt_pack_id.as_ref()?,
+            }),
+        ).ok()?;
+        event.project_id = Some(project.into());
+        event.task_id = Some(self.task_id.clone());
+        event.task_run_id = Some(root.clone());
+        event.attempt_id = Some(attempt.attempt_id.clone());
+        event.sequence_no = Some(sequence);
+        Some(event)
+    }
+}
+
 impl RepairClaim {
     pub(crate) fn is_root(id: &str) -> bool {
         id.strip_prefix("p13-").is_some_and(hex_digest)
