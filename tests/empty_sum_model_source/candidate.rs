@@ -57,6 +57,20 @@ fn success_diagnostics_use_fixed_stages_and_never_echo_output() {
     assert!(!text.contains("PRIVATE"));
 }
 
+fn timed_candidate_test(fixture: &Fixture, hash: &str) -> (Output, Value) {
+    let wall_before = chrono::Utc::now();
+    let monotonic_before = std::time::Instant::now();
+    let result = fixture
+        .verification_command("test-empty-sum", VERIFY, hash)
+        .output();
+    let elapsed = monotonic_before.elapsed();
+    let wall_after = chrono::Utc::now();
+    let clock = decision_clock_diagnostic(wall_before, wall_after, elapsed);
+    let output =
+        result.unwrap_or_else(|_| panic!("stage=test_execute launch_failed clock={clock}"));
+    (output, clock)
+}
+
 fn drift(path: &Path) -> Vec<u8> {
     let original = fs::read(path).unwrap();
     let changed = if path
@@ -345,10 +359,13 @@ fn run_candidate(source: &str, verdict: &str, exit: i32) {
     assert!(!candidate.dir.join("test").exists());
     assert_eq!(consumed(fixture, "test"), 0);
     let test_dir = candidate.dir.join("test");
-    let output = fixture
-        .verification_command("test-empty-sum", VERIFY, test_hash)
-        .output()
-        .unwrap_or_else(|_| panic!("test launch failed: {}", test_diagnostics(&test_dir)));
+    let test_id = format!("verify-{VERIFY}:test:approval");
+    let approval_before = approval_diagnostic(
+        ApprovalStore::inspect(&ledger).map_err(|_| ()),
+        &test_id,
+        chrono::Utc::now(),
+    );
+    let (output, clock) = timed_candidate_test(fixture, test_hash);
     let stderr_class = match output.stderr.as_slice() {
         b"" => "empty",
         b"steerbox: fixed functional verification failed\n" => "functional_failed",
@@ -357,13 +374,17 @@ fn run_candidate(source: &str, verdict: &str, exit: i32) {
         }
         _ => "unknown",
     };
-    let test_id = format!("verify-{VERIFY}:test:approval");
     let test_consumed = ApprovalStore::inspect(&ledger).ok().and_then(|records| {
         records
             .iter()
             .find(|record| record.request.request_id == test_id)
             .map(|record| record.status == ApprovalStatus::Consumed)
     });
+    let approval_after = approval_diagnostic(
+        ApprovalStore::inspect(&ledger).map_err(|_| ()),
+        &test_id,
+        chrono::Utc::now(),
+    );
     let diagnostics = || {
         let mut report = test_diagnostics(&test_dir);
         report["exit_code"] = json!(output.status.code());
@@ -371,6 +392,10 @@ fn run_candidate(source: &str, verdict: &str, exit: i32) {
         report["stdout_bytes"] = json!(output.stdout.len());
         report["stderr_bytes"] = json!(output.stderr.len());
         report["test_consumed"] = json!(test_consumed);
+        report["approval_before"] = approval_before.clone();
+        report["approval_after"] = approval_after.clone();
+        report["stage"] = json!("test_execute");
+        report["clock"] = clock.clone();
         report
     };
     assert_eq!(output.status.code(), Some(exit), "{}", diagnostics());
@@ -484,10 +509,7 @@ fn unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay() {
     let hash = report["test_intent_sha256"].as_str().unwrap();
     fixture.approve_verification("test", VERIFY, hash);
     let dir = candidate.dir.join("test");
-    let output = fixture
-        .verification_command("test-empty-sum", VERIFY, hash)
-        .output()
-        .unwrap_or_else(|_| panic!("test launch failed: {}", test_diagnostics(&dir)));
+    let (output, clock) = timed_candidate_test(fixture, hash);
     let diagnostics = || {
         use std::os::unix::process::ExitStatusExt;
 
@@ -520,6 +542,8 @@ fn unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay() {
         details["stdout_bytes"] = json!(output.stdout.len());
         details["stderr_bytes"] = json!(output.stderr.len());
         details["test_approval"] = json!(approval);
+        details["stage"] = json!("test_execute");
+        details["clock"] = clock.clone();
         details["finalization_pending"] =
             json!(fs::symlink_metadata(dir.join("finalization-pending.json"))
                 .is_ok_and(|meta| meta.is_file()));

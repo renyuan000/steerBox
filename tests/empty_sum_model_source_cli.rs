@@ -696,7 +696,7 @@ fn diagnostic_failure(dir: &Path) -> Option<Value> {
             "probe", "oracle", "suite", "final_root", "final_checks_artifact", "final_probe_artifact",
         ]),
         "category": label("category", &[
-            "io", "missing", "invalid_metadata", "metadata_changed", "tool_unverified",
+            "io", "missing", "invalid_metadata", "metadata_changed", "tool_unverified", "authorization_unconfirmed",
             "signal", "stdout_limit", "stderr_present", "output_changed", "unexpected_exit", "invalid_label",
         ]),
         "case": label("case", &["empty", "singleton", "mixed_signs", "negatives", "nonempty_zero"]),
@@ -757,6 +757,13 @@ fn test_diagnostics_only_display_known_labels_and_numeric_metadata() {
     for key in ["stage", "category", "case"] {
         assert_eq!(report["failure"][key], Value::Null);
     }
+    fs::write(
+        dir.join("uncertain.json"),
+        br#"{"failure":{"stage":"probe","category":"authorization_unconfirmed"}}"#,
+    )
+    .unwrap();
+    let report = test_diagnostics(dir);
+    assert_eq!(report["failure"]["category"], "authorization_unconfirmed");
 }
 
 #[cfg(target_os = "linux")]
