@@ -566,7 +566,7 @@ impl ReadOnlyLoopController {
         loop_run_id: impl Into<String>,
         mut task_run: TaskRun,
     ) -> Result<Self, LoopControllerError> {
-        if task_run.repair_claim().is_some() {
+        if task_run.repair_claim().is_some() || task_run.repair_dispatch().is_some() {
             return Err(LoopControllerError::RunIdentityConflict);
         }
         let loop_run_id = loop_run_id.into();

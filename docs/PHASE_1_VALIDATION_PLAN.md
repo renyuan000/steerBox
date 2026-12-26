@@ -18,6 +18,16 @@ cargo test --locked --offline -j 2 --lib --test model_call_store --test model_ca
 
 ## P13 调用扣账重放
 
+2026-12-26 追加复核。修复前 `repair_claim_rejects_cross_task_model_charge_in_both_orders`
+在先预留、后由其他任务扣同一调用编号时失败。修复后两个顺序均拒绝，
+不同编号和没有预留的普通任务仍可重建。仅有孤立调度字段的快照不能启动普通控制器，
+拒绝前后日志字节不变。控制器审计、冷启动报告、尝试父链、状态重建分别通过
+133 + 43 + 5 + 35 项，格式与严格 Clippy 通过。
+
+```sh
+cargo test --locked --offline -j 2 --test model_call_controller_audit --test task_run_state --test recovery_report_cli --test task_attempt_lineage -- --quiet --test-threads=1
+```
+
 2026-12-26，合成事件在重开后区分 `reserved` 和 `dispatch_pending`。后者只扣一步和
 一次调用，使用量未结算，实际费用未知。复核父诊断、预检摘要、披露请求 ID、时间和子尝试。
 重复扣账、通用结算、伪造诊断后重算摘要均被拒绝，已保存的正确投影不能覆盖无效事件。

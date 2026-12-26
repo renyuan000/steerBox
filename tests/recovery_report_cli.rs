@@ -2057,3 +2057,73 @@ fn invalid_arguments_exit_one() {
         project.invoke(args, 1);
     }
 }
+
+#[test]
+fn repair_claim_rejects_cross_task_model_charge_in_both_orders() {
+    let (project, claim) = repair_parent_and_claim();
+    let parent = EventLog::open(project.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let mut start = retry_event(
+        &project,
+        "task_run_started",
+        None,
+        json!({"budget":LoopBudget::new(4, 3, 1, 2, 0, 2, 2, 2)}),
+    );
+    // retry_event otherwise gives both task starts the same event ID.
+    start.event_id = "private-ordinary-start".into();
+    let attempt = retry_event(
+        &project,
+        "attempt_started",
+        Some(PARENT),
+        json!({
+            "reason":"initial", "route_decision_id":"private-route",
+            "resolved_prompt_pack_id":"private-pack",
+        }),
+    );
+    let charge = retry_event(
+        &project,
+        "task_run_model_step_consumed",
+        Some(PARENT),
+        json!({"model_call_id":claim.payload["repair_claim"]["model_call_id"]}),
+    );
+    assert_ne!(charge.task_run_id, claim.task_run_id);
+    let rebuild = |mut rows: Vec<EventEnvelope>| {
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.sequence_no = Some(index as u64 + 1);
+        }
+        StateStore::rebuild(&rows)
+    };
+    let ordinary = rebuild(vec![start.clone(), attempt.clone(), charge.clone()]).unwrap();
+    assert_eq!(
+        ordinary.task_run(TASK_ID).unwrap().budget.model_calls_used,
+        1
+    );
+
+    // The claim binds the parent finish at sequence 5. Only the last two events swap.
+    let mut prefix = parent;
+    prefix.extend([start, attempt]);
+    let mut other = charge.clone();
+    other.payload["model_call_id"] = json!(format!("call-p13-{}-repair-step-1", "a".repeat(64)));
+    assert_ne!(
+        other.payload["model_call_id"],
+        charge.payload["model_call_id"]
+    );
+    for claim_first in [true, false] {
+        let replay = |step: &EventEnvelope| {
+            let mut rows = prefix.clone();
+            if claim_first {
+                rows.extend([claim.clone(), step.clone()]);
+            } else {
+                rows.extend([step.clone(), claim.clone()]);
+            }
+            rebuild(rows)
+        };
+        let state = replay(&other).unwrap();
+        let held = state.task_run(&claim.aggregate_id).unwrap();
+        assert!(held.repair_claim().is_some());
+        assert_eq!(state.task_run(TASK_ID).unwrap().budget.model_calls_used, 1);
+        assert!(replay(&charge).is_err(), "claim_first={claim_first}");
+    }
+}

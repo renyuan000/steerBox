@@ -130,6 +130,8 @@ pub(super) struct Replay<'a> {
     loop_bindings: BTreeMap<&'a str, &'a EventEnvelope>,
     repair_history: BTreeMap<&'a str, Vec<&'a EventEnvelope>>,
     claimed_runs: BTreeMap<&'a str, &'a EventEnvelope>,
+    // Keep these even after settlement. Only an actual claim makes the alias exclusive.
+    ordinary_repair_aliases: BTreeSet<&'a str>,
     // Run -> pending call -> owning attempt. Settled IDs are guarded by check_send.
     pending_calls: BTreeMap<&'a str, BTreeMap<&'a str, &'a str>>,
     // A tool step is charged once for the lifetime of its task run.
@@ -382,6 +384,7 @@ impl<'a> Replay<'a> {
                     || parent.attempt_id != run.current_attempt_id
                     || !ordered
                     || self.loop_bindings.contains_key(id)
+                    || self.ordinary_repair_aliases.contains(id)
                     || self
                         .pending_calls
                         .get(id)
@@ -452,8 +455,15 @@ impl<'a> Replay<'a> {
                             .ok_or_else(|| invalid("missing repair call"))?,
                     }
                 } else {
-                    ModelStep::deserialize(&event.payload)
-                        .map_err(|_| invalid("invalid model step payload"))?
+                    let ordinary = ModelStep::deserialize(&event.payload)
+                        .map_err(|_| invalid("invalid model step payload"))?;
+                    if let Some(root) = RepairClaim::call_root(ordinary.model_call_id) {
+                        if self.claimed_runs.contains_key(root) {
+                            return Err(invalid("model call conflicts with repair reservation"));
+                        }
+                        self.ordinary_repair_aliases.insert(root);
+                    }
+                    ordinary
                 };
                 if step.model_call_id.trim().is_empty()
                     || current.route_decision_id.is_none()

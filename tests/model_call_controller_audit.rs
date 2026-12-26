@@ -4040,6 +4040,49 @@ fn seed_repair_claim(directory: &TestDirectory, root: &str, repair_claim: Value)
 }
 
 #[test]
+fn orphan_repair_dispatch_blocks_ordinary_start_before_logging() {
+    use steerbox::domain::TaskRun;
+
+    let directory = TestDirectory::new();
+    let log = EventLog::open(directory.events()).unwrap();
+    let before = fs::read(directory.events()).unwrap();
+    let ordinary = TaskRun::new(
+        "task-run-model-audit",
+        "task-model-audit",
+        LoopBudget::new(2, 0, 1, 1, 0, 1, 1, 1),
+    )
+    .unwrap();
+    let mut snapshot = serde_json::to_value(&ordinary).unwrap();
+    snapshot["repair_dispatch"] = json!({
+        "sequence": 7,
+        "review_sha256": format!("sha256:{}", "a".repeat(64)),
+        "profile_sha256": format!("sha256:{}", "b".repeat(64)),
+        "input_hash": format!("sha256:{}", "c".repeat(64)),
+        "protocol": "openai-compatible-chat",
+    });
+    let orphan: TaskRun = serde_json::from_value(snapshot).unwrap();
+    assert!(orphan.repair_claim().is_none());
+    assert!(orphan.repair_dispatch().is_some());
+    let goal = GoalContract::new(
+        "goal-model-audit",
+        "project-model-audit",
+        "inspect the repository",
+        vec![".".into()],
+        Vec::new(),
+        vec!["model_result_recorded".into()],
+    );
+    let start = |log, run| {
+        ReadOnlyLoopController::start_with_task_run(log, goal.clone(), "loop-model-audit", run)
+    };
+    assert!(matches!(
+        start(log, orphan),
+        Err(LoopControllerError::RunIdentityConflict)
+    ));
+    assert_eq!(fs::read(directory.events()).unwrap(), before);
+    start(EventLog::open(directory.events()).unwrap(), ordinary).unwrap();
+}
+
+#[test]
 fn repair_claim_without_call_id_blocks_observation_before_start_history() {
     let directory = TestDirectory::new();
     let root = format!("p13-{}", "a".repeat(64));
