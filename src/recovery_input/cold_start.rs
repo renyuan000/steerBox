@@ -432,6 +432,7 @@ pub fn inspect(
     );
     let tools = sources.journal("tools", &config.tool_calls_path());
     let effects = sources.journal("side_effects", &config.side_effects_path());
+    let checkpoints = sources.journal("checkpoints", &config.checkpoints_path());
     let (mut actions, action_review) = actions::summarize(
         tools.as_deref().unwrap_or_default(),
         effects.as_deref().unwrap_or_default(),
@@ -441,6 +442,15 @@ pub fn inspect(
         .zip(tools.as_deref())
         .map(|(history, rows)| actions::tool_event_gap(history, rows));
     actions["tool_event_gap"] = json!(tool_gap);
+    let markdown = actions::markdown_checkpoints(
+        &config.project_ref,
+        events.as_deref(),
+        tools.as_deref(),
+        effects.as_deref(),
+        checkpoints.as_deref(),
+    );
+    sources.review |= !markdown.is_empty();
+    actions["pending_markdown_checkpoints"] = json!(markdown);
     // A recovery notice can survive even when the following ledger append
     // did not. Neither a terminal loop nor an empty ledger resolves it.
     let alerts = events.as_deref().map(|history| {

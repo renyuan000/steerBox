@@ -1,5 +1,5 @@
 use super::reference;
-use crate::audit_store::{SideEffectAuditStatus, SideEffectRecord};
+use crate::audit_store::{CheckpointWithIntent, SideEffectAuditStatus, SideEffectRecord};
 use crate::domain::{EventEnvelope, ToolCallRecord};
 use crate::tool_registry::SideEffectClass;
 use serde_json::{json, Value};
@@ -90,6 +90,418 @@ fn effect_complete(rows: &[&SideEffectRecord]) -> bool {
             .iter()
             .all(|row| row.audit_status() == SideEffectAuditStatus::Completed),
     }
+}
+
+#[derive(Default)]
+struct MarkdownEvidence<'a> {
+    starts: Vec<&'a EventEnvelope>,
+    ends: Vec<&'a EventEnvelope>,
+    verification_requests: Vec<&'a EventEnvelope>,
+    verification_completions: Vec<&'a EventEnvelope>,
+    verified: Vec<&'a EventEnvelope>,
+    verification_failures: Vec<&'a EventEnvelope>,
+    tools: Vec<&'a ToolCallRecord>,
+    verifier_tools: Vec<&'a ToolCallRecord>,
+    effects: Vec<&'a SideEffectRecord>,
+    checkpoints: Vec<&'a CheckpointWithIntent>,
+    after_checkpoints: Vec<&'a CheckpointWithIntent>,
+}
+
+// Metadata association only: no workspace reads and no recovery authorization.
+pub(super) fn markdown_checkpoints(
+    project: &str,
+    events: Option<&[EventEnvelope]>,
+    tools: Option<&[ToolCallRecord]>,
+    effects: Option<&[SideEffectRecord]>,
+    checkpoints: Option<&[CheckpointWithIntent]>,
+) -> Vec<Value> {
+    let mut groups = BTreeMap::<(String, String), MarkdownEvidence>::new();
+    let mut owners = HashMap::<&str, Vec<_>>::new();
+    for event in events.unwrap_or_default() {
+        if event.event_type == "loop_started" {
+            owners
+                .entry(event.aggregate_id.as_str())
+                .or_default()
+                .push(event);
+        }
+        let (suffix, kind) = match event.event_type.as_str() {
+            "model_action_started" if event.payload["tool_id"] == "edit_markdown" => {
+                (":action_started", 0)
+            }
+            "file_change_recorded" if event.payload["tool_id"] == "edit_markdown" => {
+                (":file_change_recorded", 1)
+            }
+            "tool_call_requested" if event.payload["tool_id"] == "markdown_link_check" => {
+                (":verification:tool_requested", 2)
+            }
+            "tool_call_completed" if event.payload["tool_id"] == "markdown_link_check" => {
+                (":verification:tool_completed", 3)
+            }
+            "model_action_verified" if event.payload["tool_id"] == "edit_markdown" => {
+                (":action_verified", 4)
+            }
+            "model_action_failed"
+                if event.payload["tool_id"] == "edit_markdown"
+                    && event.payload["phase"] == "verification" =>
+            {
+                (":verification_failed", 5)
+            }
+            _ => continue,
+        };
+        let Some(run) = event.loop_run_id.as_deref() else {
+            continue;
+        };
+        let local = event.local_event_id();
+        let prefix = format!("invocation:{}:", event.sequence_no.unwrap_or_default());
+        let Some(step) = local
+            .strip_prefix(&prefix)
+            .unwrap_or(local)
+            .strip_suffix(suffix)
+        else {
+            continue;
+        };
+        let group = groups.entry((run.to_owned(), step.to_owned())).or_default();
+        match kind {
+            0 => group.starts.push(event),
+            1 => group.ends.push(event),
+            2 => group.verification_requests.push(event),
+            3 => group.verification_completions.push(event),
+            4 => group.verified.push(event),
+            _ => group.verification_failures.push(event),
+        }
+    }
+    for row in tools
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.tool_id == "edit_markdown")
+    {
+        groups
+            .entry((row.loop_run_id.clone(), row.step_id.clone()))
+            .or_default()
+            .tools
+            .push(row);
+    }
+    for row in tools
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.tool_id == "markdown_link_check")
+    {
+        if let Some(step) = row.step_id.strip_suffix(":verification") {
+            groups
+                .entry((row.loop_run_id.clone(), step.to_owned()))
+                .or_default()
+                .verifier_tools
+                .push(row);
+        }
+    }
+    for row in effects
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.tool_id == "edit_markdown")
+    {
+        if let Some(step) = row.side_effect_id.strip_suffix(":side-effect") {
+            groups
+                .entry((row.loop_run_id.clone(), step.to_owned()))
+                .or_default()
+                .effects
+                .push(row);
+        }
+    }
+    for row in checkpoints.unwrap_or_default() {
+        let cp = &row.checkpoint;
+        if let Some(step) = cp.checkpoint_id.strip_suffix(":checkpoint:before-write") {
+            groups
+                .entry((cp.loop_run_id.clone(), step.to_owned()))
+                .or_default()
+                .checkpoints
+                .push(row);
+        } else if let Some(step) = cp.checkpoint_id.strip_suffix(":checkpoint:after-write") {
+            groups
+                .entry((cp.loop_run_id.clone(), step.to_owned()))
+                .or_default()
+                .after_checkpoints
+                .push(row);
+        }
+    }
+    let mut result = Vec::new();
+    for ((run, step), group) in groups {
+        if group.starts.is_empty()
+            && group.ends.is_empty()
+            && group.tools.is_empty()
+            && group.effects.is_empty()
+            && group.checkpoints.is_empty()
+            && group.after_checkpoints.is_empty()
+            && group.verified.is_empty()
+            && group.verification_failures.is_empty()
+        {
+            continue;
+        }
+        let start = match group.starts.as_slice() {
+            [start] => Some(*start),
+            _ => None,
+        };
+        let owner = owners
+            .get(run.as_str())
+            .and_then(|rows| match rows.as_slice() {
+                [row] => tool_identity(row),
+                _ => None,
+            });
+        let bound = start.and_then(|event| {
+            let seq = event.sequence_no?;
+            let identity =
+                crate::loop_controller::tool_call_identity(&run, seq, &step, "edit_markdown")
+                    .ok()?;
+            let [first, ..] = group.tools.as_slice() else {
+                return None;
+            };
+            (events.is_some()
+                && tools.is_some()
+                && owner.is_some()
+                && owner.is_some_and(|(owner_project, _, _)| owner_project == project)
+                && owners.get(run.as_str()).is_some_and(|rows| {
+                    matches!(rows.as_slice(), [owner] if owner.sequence_no.is_some_and(|n| n < seq))
+                })
+                && tool_identity(event) == owner
+                && first.status == "started"
+                && first.tool_call_id == identity
+                && first.loop_run_id == run
+                && first.step_id == step
+                && owner
+                    == Some((
+                        first.project_id.as_str(),
+                        first.goal_id.as_str(),
+                        first.task_run_id.as_str(),
+                    ))
+                && known_class(&first.tool_id, &first.side_effect_class)
+                && group.tools.len() <= 2
+                && group
+                    .tools
+                    .iter()
+                    .filter(|row| row.status == "started")
+                    .count()
+                    == 1
+                && group.tools.iter().all(|row| {
+                    row.tool_call_id == identity
+                        && row.project_id == first.project_id
+                        && row.goal_id == first.goal_id
+                        && row.task_run_id == first.task_run_id
+                        && row.loop_run_id == run
+                        && row.step_id == step
+                        && row.side_effect_class == first.side_effect_class
+                }))
+            .then_some((event, *first))
+        });
+        let finished = bound.is_some_and(|(event, tool)| {
+            let [end] = group.ends.as_slice() else {
+                return false;
+            };
+            let ([request], [check], [verified]) = (
+                group.verification_requests.as_slice(),
+                group.verification_completions.as_slice(),
+                group.verified.as_slice(),
+            ) else {
+                return false;
+            };
+            let (
+                Some(write_seq),
+                Some(end_seq),
+                Some(request_seq),
+                Some(check_seq),
+                Some(verified_seq),
+            ) = (
+                event.sequence_no,
+                end.sequence_no,
+                request.sequence_no,
+                check.sequence_no,
+                verified.sequence_no,
+            )
+            else {
+                return false;
+            };
+            let verifier_step = format!("{step}:verification");
+            let Ok(verifier_id) = crate::loop_controller::tool_call_identity(
+                &run,
+                request_seq,
+                &verifier_step,
+                "markdown_link_check",
+            ) else {
+                return false;
+            };
+            tool_complete(&group.tools)
+                && effect_complete(&group.effects)
+                && group.verification_failures.is_empty()
+                && tool_complete(&group.verifier_tools)
+                && group.verifier_tools.iter().all(|row| {
+                    row.tool_call_id == verifier_id
+                        && row.project_id == tool.project_id
+                        && row.goal_id == tool.goal_id
+                        && row.task_run_id == tool.task_run_id
+                        && row.loop_run_id == run
+                        && row.step_id == verifier_step
+                        && row.tool_id == "markdown_link_check"
+                })
+                && group
+                    .effects
+                    .iter()
+                    .all(|effect| effect.goal_id == tool.goal_id)
+                && group.effects.iter().all(|effect| {
+                    chrono::DateTime::parse_from_rfc3339(&effect.created_at)
+                        .ok()
+                        .zip(chrono::DateTime::parse_from_rfc3339(&request.occurred_at).ok())
+                        .is_some_and(|(effect_time, request_time)| effect_time <= request_time)
+                })
+                && tool_identity(end) == owner
+                && super::reconcile::same_call_context(event, end)
+                && end.sequence_no > event.sequence_no
+                && end
+                    .payload
+                    .get("tool_call_id")
+                    .is_none_or(|id| id.as_str() == Some(tool.tool_call_id.as_str()))
+                && end.payload.get("action_id") == event.payload.get("action_id")
+                && [*request, *check, *verified].iter().all(|row| {
+                    tool_identity(row) == owner && super::reconcile::same_call_context(event, row)
+                })
+                && write_seq < end_seq
+                && end_seq < request_seq
+                && request_seq < check_seq
+                && check_seq < verified_seq
+                && event.payload["action_id"].as_str().is_some_and(valid_id)
+                && verified.payload["action_id"] == event.payload["action_id"]
+                && verified.payload["verifier_tool_id"] == "markdown_link_check"
+                && verified.payload["verification_sequence"].as_u64() == Some(check_seq)
+                && check.payload["executed"] == true
+                && check.payload["recipe_ref"] == "markdown-link-check"
+                && verified.payload["recipe_ref"] == "markdown-edit-workspace"
+                && end.payload["recipe_ref"] == "markdown-edit-workspace"
+                && check
+                    .payload
+                    .get("tool_call_id")
+                    .is_none_or(|value| value.as_str() == Some(verifier_id.as_str()))
+        });
+        let matched = bound.is_some_and(|(event, tool)| {
+            let [record] = group.checkpoints.as_slice() else {
+                return false;
+            };
+            let cp = &record.checkpoint;
+            let before = cp
+                .diff_boundary
+                .strip_prefix("before=")
+                .and_then(|s| s.strip_suffix(";after=pending"));
+            let path_valid = cp.files.first().is_some_and(|file| {
+                let path = std::path::Path::new(file);
+                valid_id(file)
+                    && path
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    && (file.ends_with(".md")
+                        || file.ends_with(".markdown")
+                        || path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md")))
+            });
+            let refs = match cp.side_effect_refs.as_slice() {
+                [first] => first == &format!("{step}:side-effect"),
+                [first, snapshot] => {
+                    first == &format!("{step}:side-effect")
+                        && snapshot.strip_prefix("snapshot:").is_some_and(|id| {
+                            !id.is_empty()
+                                && id.len() <= 80
+                                && id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        })
+                }
+                _ => false,
+            };
+            let effect_matches = match group.effects.as_slice() {
+                [start] => start.status == "started",
+                [start, end] => start.status == "started" && end.status == "completed",
+                _ => false,
+            } && group.effects.iter().all(|effect| {
+                effect.goal_id == tool.goal_id
+                    && effect.loop_run_id == run
+                    && effect.side_effect_id == format!("{step}:side-effect")
+                    && effect.tool_id == "edit_markdown"
+                    && known_class(&effect.tool_id, &effect.class)
+            }) && group
+                .effects
+                .first()
+                .and_then(|effect| chrono::DateTime::parse_from_rfc3339(&effect.created_at).ok())
+                .zip(chrono::DateTime::parse_from_rfc3339(&event.occurred_at).ok())
+                .is_some_and(|(effect, started)| effect >= started)
+                && group.effects.windows(2).all(|pair| {
+                    chrono::DateTime::parse_from_rfc3339(&pair[0].created_at)
+                        .ok()
+                        .zip(chrono::DateTime::parse_from_rfc3339(&pair[1].created_at).ok())
+                        .is_some_and(|(first, second)| first <= second)
+                });
+            event.payload["action_id"].as_str().is_some_and(valid_id)
+                && effect_matches
+                && cp.goal_id == tool.goal_id
+                && cp.step_id.as_deref() == Some(step.as_str())
+                && chrono::DateTime::parse_from_rfc3339(&cp.created_at)
+                    .ok()
+                    .zip(chrono::DateTime::parse_from_rfc3339(&event.occurred_at).ok())
+                    .is_some_and(|(checkpoint, started)| checkpoint <= started)
+                && cp.recoverability == "local_workspace_restore_or_escalate"
+                && cp.files.len() == 1
+                && path_valid
+                && before.is_some_and(|hash| {
+                    crate::workspace_snapshot::validate_content_hash(hash).is_ok()
+                })
+                && record.expected_after_hash.as_deref().is_some_and(|hash| {
+                    crate::workspace_snapshot::validate_content_hash(hash).is_ok()
+                })
+                && refs
+        });
+        let observed = bound.is_some_and(|(event, _)| {
+            let ([intent], [after], [end], [verified]) = (
+                group.checkpoints.as_slice(),
+                group.after_checkpoints.as_slice(),
+                group.ends.as_slice(),
+                group.verified.as_slice(),
+            ) else {
+                return false;
+            };
+            let before = &intent.checkpoint;
+            let cp = &after.checkpoint;
+            let Some(expected) = intent.expected_after_hash.as_deref() else {
+                return false;
+            };
+            let Some(hash) = before.diff_boundary.strip_suffix(";after=pending") else {
+                return false;
+            };
+            let expected_boundary = format!("{hash};after={expected}");
+            let before_time = chrono::DateTime::parse_from_rfc3339(&before.created_at).ok();
+            let after_time = chrono::DateTime::parse_from_rfc3339(&cp.created_at).ok();
+            let end_time = chrono::DateTime::parse_from_rfc3339(&end.occurred_at).ok();
+            let verified_time = chrono::DateTime::parse_from_rfc3339(&verified.occurred_at).ok();
+            cp.goal_id == before.goal_id
+                && cp.loop_run_id == before.loop_run_id
+                && cp.step_id == before.step_id
+                && cp.files == before.files
+                && cp.side_effect_refs == before.side_effect_refs
+                && cp.recoverability == "verified_local_workspace_restore_or_escalate"
+                && cp.diff_boundary == expected_boundary
+                && after.expected_after_hash.is_none()
+                && end.payload["path"].as_str() == cp.files.first().map(String::as_str)
+                && super::reconcile::same_call_context(event, end)
+                && before_time.zip(after_time).is_some_and(|(a, b)| a <= b)
+                && end_time.zip(after_time).is_some_and(|(a, b)| a <= b)
+                && after_time.zip(verified_time).is_some_and(|(a, b)| a <= b)
+        });
+        if finished && matched && observed {
+            continue;
+        }
+        result.push(json!({
+            "loop_run_ref": reference(&run), "step_ref": reference(&step),
+            "checkpoint_status": if matched { "matched" } else { "unknown" },
+            "checkpoint_ref": matched.then(|| reference(&group.checkpoints[0].checkpoint.checkpoint_id)),
+            "verification_status": "unconfirmed",
+            "workspace_state": "unknown", "review_required": true, "resume_authorized": false,
+        }));
+    }
+    result
 }
 
 // Require explicit identities even when a payload supplies a fallback value.

@@ -176,6 +176,14 @@ namespace and consumption. Compare the publication digest on all four write
 events. A matching history still requires `PendingAudit` and grants no
 automatic retry. Conflicts take precedence over that pending verdict.
 
+Cold-start reports also expose `pending_markdown_checkpoints` for recognizable
+incomplete Markdown writes. Each entry contains redacted loop and step
+references, a checkpoint association status, and an unconfirmed verification
+status. A matched checkpoint is metadata association only: the report does not
+read workspace bytes, establish that a snapshot is restorable, or authorize
+resume. Missing, conflicting or unparseable evidence stays subject to review.
+An isolated link-check record alone cannot prove that it belonged to a write.
+
 For the original edit, a valid `model_call_verification_failed` closes the
 model call, not the step. If the log stops there before `step_failed`, report
 `PendingAudit` even when usage is accounted for. A conflicting model record

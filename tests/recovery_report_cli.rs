@@ -2551,6 +2551,143 @@ fn completed_write_requires_its_own_effect_chain() {
     }
 }
 
+#[test]
+fn pending_markdown_checkpoint_diagnostic_is_read_only_and_conservative() {
+    for scenario in [
+        "matched",
+        "missing",
+        "wrong_goal",
+        "wrong_step",
+        "wrong_hash",
+        "wrong_path",
+        "wrong_time",
+        "wrong_project",
+        "missing_effect",
+        "wrong_effect",
+        "duplicate_effect",
+        "bad_effect_order",
+        "duplicate",
+        "corrupt",
+        "unsealed",
+        "legacy",
+        "checkpoint_only",
+        "missing_tool",
+    ] {
+        let project = Project::new();
+        let mut log = EventLog::open(project.config.events_path()).unwrap();
+        for (kind, suffix) in [
+            ("loop_started", "start"),
+            ("model_action_started", "action_started"),
+        ] {
+            if scenario == "checkpoint_only" && kind == "model_action_started" {
+                continue;
+            }
+            let mut event = EventEnvelope::new(
+                "loop_run",
+                format!("private-step:{suffix}"),
+                kind,
+                LOOP_ID,
+                "private-correlation",
+                json!({"tool_id":"edit_markdown","action_id":"private-action"}),
+            )
+            .unwrap();
+            event.project_id = Some(if scenario == "wrong_project" {
+                "private-other-project".into()
+            } else {
+                project.config.project_ref.clone()
+            });
+            event.goal_id = Some("private-goal".into());
+            event.task_run_id = Some(TASK_ID.into());
+            event.loop_run_id = Some(LOOP_ID.into());
+            log.append(event).unwrap();
+        }
+        StateStore::rebuild(&log.read_all().unwrap())
+            .unwrap()
+            .persist(project.config.state_path())
+            .unwrap();
+        if scenario != "checkpoint_only" && scenario != "missing_tool" {
+            append_jsonl(project.config.tool_calls_path(), &json!({
+                "tool_call_id":format!("{LOOP_ID}:tool:2:private-step:edit_markdown"),
+                "tool_id":"edit_markdown", "project_id":if scenario == "wrong_project" { "private-other-project" } else { &project.config.project_ref },
+                "goal_id":"private-goal", "task_run_id":TASK_ID, "loop_run_id":LOOP_ID,
+                "step_id":"private-step", "side_effect_class":"workspacewrite", "status":"started",
+                "summary":"private-summary", "created_at":"2026-01-01T00:00:00Z"
+            })).unwrap();
+        }
+        if scenario != "missing_effect"
+            && scenario != "checkpoint_only"
+            && scenario != "missing_tool"
+        {
+            let effect = json!({
+                "side_effect_id":"private-step:side-effect",
+                "goal_id":if scenario == "wrong_effect" { "private-other" } else { "private-goal" },
+                "loop_run_id":LOOP_ID, "tool_id":"edit_markdown", "class":"workspace_write",
+                "status":if scenario == "bad_effect_order" { "completed" } else { "started" },
+                "summary":"private-summary", "created_at":chrono::Utc::now().to_rfc3339()
+            });
+            append_jsonl(project.config.side_effects_path(), &effect).unwrap();
+            if scenario == "duplicate_effect" {
+                append_jsonl(project.config.side_effects_path(), &effect).unwrap();
+            }
+        }
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let mut checkpoint = json!({
+            "checkpoint_id":"private-step:checkpoint:before-write", "goal_id":"private-goal",
+            "loop_run_id":LOOP_ID, "step_id":"private-step", "files":["private-document.md"],
+            "diff_boundary":format!("before={hash};after=pending"),
+            "recoverability":"local_workspace_restore_or_escalate",
+            "side_effect_refs":["private-step:side-effect"], "created_at":"2026-01-01T00:00:00Z",
+            "expected_after_hash":hash
+        });
+        match scenario {
+            "wrong_goal" => checkpoint["goal_id"] = json!("private-other"),
+            "wrong_step" => checkpoint["step_id"] = json!("private-other"),
+            "wrong_hash" => checkpoint["expected_after_hash"] = json!("invalid"),
+            "wrong_path" => checkpoint["files"] = json!(["../private-document.md"]),
+            "wrong_time" => checkpoint["created_at"] = json!("9999-01-01T00:00:00Z"),
+            "legacy" => {
+                checkpoint
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("expected_after_hash");
+            }
+            _ => {}
+        }
+        let path = project.config.checkpoints_path();
+        if scenario != "missing" {
+            append_jsonl(&path, &checkpoint).unwrap();
+            if scenario == "duplicate" {
+                append_jsonl(&path, &checkpoint).unwrap();
+            }
+            if scenario == "corrupt" {
+                fs::write(&path, b"{invalid}\n").unwrap();
+            }
+            if scenario == "unsealed" {
+                fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+            }
+        }
+        let report = project.report_with_stores(&[], 2);
+        let rows = report["actions"]["pending_markdown_checkpoints"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{scenario}");
+        assert_eq!(
+            rows[0]["checkpoint_status"],
+            if scenario == "matched" {
+                "matched"
+            } else {
+                "unknown"
+            },
+            "{scenario}"
+        );
+        assert_eq!(rows[0]["workspace_state"], "unknown");
+        assert_eq!(rows[0]["verification_status"], "unconfirmed");
+        assert_eq!(rows[0]["review_required"], true);
+        assert_eq!(rows[0]["resume_authorized"], false);
+        assert_eq!(rows[0]["checkpoint_ref"].is_string(), scenario == "matched");
+    }
+}
+
 fn check_write_evidence(tool: &str, owner: &str) -> Project {
     let project = Project::new();
     let (start, end) = if tool == "edit_source" {
@@ -2565,19 +2702,31 @@ fn check_write_evidence(tool: &str, owner: &str) -> Project {
         )
     };
     let mut log = steerbox::event_log::EventLog::open(project.config.events_path()).unwrap();
-    for (kind, suffix) in [
-        ("loop_started", "start"),
-        start,
-        end,
-        ("loop_completed", "end"),
-    ] {
+    let mut events = vec![("loop_started", "start"), start, end];
+    if tool == "edit_markdown" {
+        events.extend([
+            ("tool_call_requested", "verification:tool_requested"),
+            ("tool_call_completed", "verification:tool_completed"),
+            ("model_action_verified", "action_verified"),
+        ]);
+    }
+    events.push(("loop_completed", "end"));
+    for (kind, suffix) in events {
+        let event_tool = if matches!(kind, "tool_call_requested" | "tool_call_completed") {
+            "markdown_link_check"
+        } else {
+            tool
+        };
         let mut event = EventEnvelope::new(
             "loop_run",
             format!("private-step:{suffix}"),
             kind,
             LOOP_ID,
             "private-correlation",
-            json!({"tool_id":tool,"side_effect_class":"workspace_write"}),
+            json!({"tool_id":event_tool,"side_effect_class":if event_tool == "markdown_link_check" { "none" } else { "workspace_write" },
+                "action_id":"private-action", "verifier_tool_id":"markdown_link_check", "verification_sequence":5,
+                "path":"private-document.md", "executed":true,
+                "recipe_ref":if event_tool == "markdown_link_check" { "markdown-link-check" } else { "markdown-edit-workspace" }}),
         )
         .unwrap();
         event.project_id = Some(project.config.project_ref.clone());
@@ -2590,6 +2739,26 @@ fn check_write_evidence(tool: &str, owner: &str) -> Project {
         .unwrap()
         .persist(project.config.state_path())
         .unwrap();
+    if tool == "edit_markdown" {
+        let events = log.read_all().unwrap();
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let before = json!({
+            "checkpoint_id":"private-step:checkpoint:before-write", "goal_id":"private-goal",
+            "loop_run_id":LOOP_ID, "step_id":"private-step", "files":["private-document.md"],
+            "diff_boundary":format!("before={hash};after=pending"),
+            "recoverability":"local_workspace_restore_or_escalate", "side_effect_refs":["private-step:side-effect"],
+            "created_at":"2026-01-01T00:00:00Z", "expected_after_hash":hash
+        });
+        let after = json!({
+            "checkpoint_id":"private-step:checkpoint:after-write", "goal_id":"private-goal",
+            "loop_run_id":LOOP_ID, "step_id":"private-step", "files":["private-document.md"],
+            "diff_boundary":format!("before={hash};after={hash}"),
+            "recoverability":"verified_local_workspace_restore_or_escalate", "side_effect_refs":["private-step:side-effect"],
+            "created_at":events[2].occurred_at
+        });
+        append_jsonl(project.config.checkpoints_path(), &before).unwrap();
+        append_jsonl(project.config.checkpoints_path(), &after).unwrap();
+    }
     for status in ["started", "completed"] {
         append_jsonl(
             project.config.tool_calls_path(),
@@ -2603,17 +2772,41 @@ fn check_write_evidence(tool: &str, owner: &str) -> Project {
         )
         .unwrap();
     }
+    if tool == "edit_markdown" {
+        for status in ["started", "completed"] {
+            append_jsonl(project.config.tool_calls_path(), &json!({
+                "tool_call_id":format!("{LOOP_ID}:tool:4:private-step:verification:markdown_link_check"),
+                "tool_id":"markdown_link_check", "project_id":project.config.project_ref,
+                "goal_id":"private-goal", "task_run_id":TASK_ID, "loop_run_id":LOOP_ID,
+                "step_id":"private-step:verification", "side_effect_class":"none", "status":status,
+                "summary":"private-summary", "created_at":"2026-01-01T00:00:00Z"
+            })).unwrap();
+        }
+        append_jsonl(project.config.side_effects_path(), &json!({
+            "side_effect_id":"private-step:verification:side-effect", "goal_id":"private-goal",
+            "loop_run_id":LOOP_ID, "tool_id":"markdown_link_check", "class":"none",
+            "status":"completed", "summary":"private-summary", "created_at":"2026-01-01T00:00:00Z"
+        })).unwrap();
+    }
     let report = project.report_with_stores(&[], 2);
     assert_eq!(report["actions"]["tool_event_gap"], false);
     assert_eq!(report["actions"]["write_evidence_gap"], true);
     for status in ["started", "completed"] {
+        let effect_time = if tool == "edit_markdown" {
+            let events = log.read_all().unwrap();
+            events[if status == "started" { 1 } else { 2 }]
+                .occurred_at
+                .clone()
+        } else {
+            chrono::Utc::now().to_rfc3339()
+        };
         append_jsonl(
             project.config.side_effects_path(),
             &json!({
                 "side_effect_id":"private-step:side-effect", "goal_id":"private-goal",
                 "loop_run_id":owner, "tool_id":tool,
                 "class":"workspace_write", "status":status, "summary":"private-summary",
-                "created_at":"2026-01-01T00:00:00Z"
+                "created_at":effect_time
             }),
         )
         .unwrap();
@@ -2622,6 +2815,221 @@ fn check_write_evidence(tool: &str, owner: &str) -> Project {
     assert_eq!(report["actions"]["tool_event_gap"], false);
     assert_eq!(report["actions"]["write_evidence_gap"], owner != LOOP_ID);
     project
+}
+
+#[test]
+fn markdown_write_stays_pending_until_verification_is_bound() {
+    for scenario in [
+        "unverified",
+        "missing_verified_event",
+        "missing_sequence",
+        "wrong_verification_sequence",
+        "wrong_action_id",
+        "missing_verifier_ledger",
+        "not_executed",
+        "wrong_recipe",
+        "missing_checkpoint",
+        "duplicate_checkpoint",
+        "duplicate_after_checkpoint",
+        "mismatched_after_checkpoint",
+        "effect_time_reversed",
+        "effect_after_verification",
+        "effect_after_request",
+    ] {
+        let project = check_write_evidence("edit_markdown", LOOP_ID);
+        let events_path = project.config.events_path();
+        let mut events = steerbox::audit_store::read_jsonl::<Value>(&events_path).unwrap();
+        match scenario {
+            "unverified" => events.truncate(3),
+            "missing_verified_event" => events.truncate(5),
+            "missing_sequence" => {
+                events[5]["payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("verification_sequence");
+            }
+            "wrong_verification_sequence" => {
+                events[5]["payload"]["verification_sequence"] = json!(4)
+            }
+            "wrong_action_id" => events[5]["payload"]["action_id"] = json!("private-other"),
+            "not_executed" => events[4]["payload"]["executed"] = json!(false),
+            "wrong_recipe" => events[4]["payload"]["recipe_ref"] = json!("private-other"),
+            "effect_after_request" => {
+                let request = chrono::DateTime::parse_from_rfc3339(
+                    events[3]["occurred_at"].as_str().unwrap(),
+                )
+                .unwrap();
+                events[5]["occurred_at"] =
+                    json!((request + chrono::Duration::seconds(2)).to_rfc3339());
+            }
+            _ => {}
+        }
+        let mut bytes = Vec::new();
+        for event in &events {
+            serde_json::to_writer(&mut bytes, event).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(&events_path, bytes).unwrap();
+        let history = EventLog::read_existing(&events_path).unwrap();
+        StateStore::rebuild(&history)
+            .unwrap()
+            .persist(project.config.state_path())
+            .unwrap();
+        if matches!(scenario, "unverified" | "missing_verifier_ledger") {
+            let path = project.config.tool_calls_path();
+            let rows = steerbox::audit_store::read_jsonl::<Value>(&path).unwrap();
+            let mut bytes = Vec::new();
+            for row in rows.iter().filter(|row| row["tool_id"] == "edit_markdown") {
+                serde_json::to_writer(&mut bytes, row).unwrap();
+                bytes.push(b'\n');
+            }
+            fs::write(path, bytes).unwrap();
+        }
+        if scenario == "missing_checkpoint" {
+            fs::remove_file(project.config.checkpoints_path()).unwrap();
+        }
+        if scenario == "duplicate_checkpoint" {
+            let path = project.config.checkpoints_path();
+            let rows = steerbox::audit_store::read_jsonl::<Value>(&path).unwrap();
+            append_jsonl(path, &rows[0]).unwrap();
+        }
+        if scenario == "duplicate_after_checkpoint" {
+            let path = project.config.checkpoints_path();
+            let rows = steerbox::audit_store::read_jsonl::<Value>(&path).unwrap();
+            append_jsonl(path, &rows[1]).unwrap();
+        }
+        if scenario == "mismatched_after_checkpoint" {
+            let path = project.config.checkpoints_path();
+            let mut rows = steerbox::audit_store::read_jsonl::<Value>(&path).unwrap();
+            rows[1]["files"] = json!(["private-other.md"]);
+            let mut bytes = Vec::new();
+            for row in rows {
+                serde_json::to_writer(&mut bytes, &row).unwrap();
+                bytes.push(b'\n');
+            }
+            fs::write(path, bytes).unwrap();
+        }
+        if matches!(
+            scenario,
+            "effect_time_reversed" | "effect_after_verification" | "effect_after_request"
+        ) {
+            let path = project.config.side_effects_path();
+            let mut rows = steerbox::audit_store::read_jsonl::<Value>(&path).unwrap();
+            rows.last_mut().unwrap()["created_at"] = if scenario == "effect_after_request" {
+                let request = chrono::DateTime::parse_from_rfc3339(
+                    events[3]["occurred_at"].as_str().unwrap(),
+                )
+                .unwrap();
+                json!((request + chrono::Duration::seconds(1)).to_rfc3339())
+            } else if scenario == "effect_time_reversed" {
+                json!("2000-01-01T00:00:00Z")
+            } else {
+                json!("9999-01-01T00:00:00Z")
+            };
+            let mut bytes = Vec::new();
+            for row in rows {
+                serde_json::to_writer(&mut bytes, &row).unwrap();
+                bytes.push(b'\n');
+            }
+            fs::write(path, bytes).unwrap();
+        }
+        let report = project.report_with_stores(&[], 2);
+        let pending = report["actions"]["pending_markdown_checkpoints"]
+            .as_array()
+            .unwrap();
+        assert_eq!(pending.len(), 1, "{scenario}");
+        if matches!(
+            scenario,
+            "missing_checkpoint" | "duplicate_checkpoint" | "effect_time_reversed"
+        ) {
+            assert_eq!(pending[0]["checkpoint_status"], "unknown", "{scenario}");
+        }
+        assert_eq!(pending[0]["workspace_state"], "unknown");
+        assert_eq!(pending[0]["resume_authorized"], false);
+    }
+}
+
+#[test]
+fn independent_markdown_link_check_with_verification_step_is_read_only() {
+    let project = Project::new();
+    let mut log = EventLog::open(project.config.events_path()).unwrap();
+    for (kind, suffix) in [
+        ("loop_started", "start"),
+        ("tool_call_requested", "verification:tool_requested"),
+        ("tool_call_completed", "verification:tool_completed"),
+        ("loop_completed", "end"),
+    ] {
+        let mut event = EventEnvelope::new(
+            "loop_run",
+            format!("private-step:{suffix}"),
+            kind,
+            LOOP_ID,
+            "private-correlation",
+            json!({"tool_id":"markdown_link_check", "side_effect_class":"none"}),
+        )
+        .unwrap();
+        event.project_id = Some(project.config.project_ref.clone());
+        event.goal_id = Some("private-goal".into());
+        event.task_run_id = Some(TASK_ID.into());
+        event.loop_run_id = Some(LOOP_ID.into());
+        log.append(event).unwrap();
+    }
+    StateStore::rebuild(&log.read_all().unwrap())
+        .unwrap()
+        .persist(project.config.state_path())
+        .unwrap();
+    for status in ["started", "completed"] {
+        append_jsonl(project.config.tool_calls_path(), &json!({
+            "tool_call_id":format!("{LOOP_ID}:tool:2:private-step:verification:markdown_link_check"),
+            "tool_id":"markdown_link_check", "project_id":project.config.project_ref,
+            "goal_id":"private-goal", "task_run_id":TASK_ID, "loop_run_id":LOOP_ID,
+            "step_id":"private-step:verification", "side_effect_class":"none", "status":status,
+            "summary":"private-summary", "created_at":"2026-01-01T00:00:00Z"
+        })).unwrap();
+    }
+    let report = project.report_with_stores(&[], 0);
+    assert_eq!(report["actions"]["tool_event_gap"], false);
+    assert_eq!(report["actions"]["pending_markdown_checkpoints"], json!([]));
+}
+
+#[test]
+fn orphan_markdown_verification_or_after_checkpoint_requires_review() {
+    for scenario in ["verification_only", "after_checkpoint_only"] {
+        let project = Project::new();
+        project.history(&["loop_started"], true);
+        if scenario == "verification_only" {
+            let mut log = EventLog::open(project.config.events_path()).unwrap();
+            let mut event = EventEnvelope::new(
+                "loop_run",
+                "private-step:action_verified",
+                "model_action_verified",
+                LOOP_ID,
+                "private-correlation",
+                json!({"tool_id":"edit_markdown"}),
+            )
+            .unwrap();
+            event.project_id = Some(project.config.project_ref.clone());
+            event.goal_id = Some("private-goal".into());
+            event.task_run_id = Some(TASK_ID.into());
+            event.loop_run_id = Some(LOOP_ID.into());
+            log.append(event).unwrap();
+        } else {
+            append_jsonl(project.config.checkpoints_path(), &json!({
+                "checkpoint_id":"private-step:checkpoint:after-write", "goal_id":"private-goal",
+                "loop_run_id":LOOP_ID, "step_id":"private-step", "files":["private-document.md"],
+                "diff_boundary":"before=unknown;after=unknown", "recoverability":"verified_local_workspace_restore_or_escalate",
+                "side_effect_refs":["private-step:side-effect"], "created_at":"2026-01-01T00:00:00Z"
+            })).unwrap();
+        }
+        let report = project.report_with_stores(&[], 2);
+        let rows = report["actions"]["pending_markdown_checkpoints"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{scenario}");
+        assert_eq!(rows[0]["checkpoint_status"], "unknown");
+        assert_eq!(rows[0]["review_required"], true);
+        assert_eq!(rows[0]["resume_authorized"], false);
+    }
 }
 
 #[test]
