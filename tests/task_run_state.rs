@@ -947,6 +947,65 @@ fn ordinary_provider_retry_can_share_a_p13_shaped_task_and_loop_id() {
 }
 
 #[test]
+fn legacy_provider_retry_with_unbound_start_can_reopen_a_p13_shaped_run() {
+    use steerbox::domain::GoalContract;
+    use steerbox::loop_controller::ReadOnlyLoopController;
+
+    let root = format!("p13-{}", "a".repeat(64));
+    let child = format!("{root}:attempt:recovery:1");
+    let mut rows = model_history();
+    rows.extend_from_slice(&history()[3..5]);
+    rows[4].payload["verification_status"] = json!("provider_recovery");
+    bind_retry(&mut rows, &root, &child);
+    for row in &mut rows {
+        row.loop_run_id = Some(root.clone());
+    }
+    rows[0].loop_run_id = None;
+
+    // The provider and the fixed reproduction can also share this event ID.
+    rows[0].event_id = format!("{root}:task_run_started");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let mut log = EventLog::open(&path).unwrap();
+    for row in rows.iter().cloned() {
+        log.append(row).unwrap();
+    }
+    drop(log);
+    let log = EventLog::open(&path).unwrap();
+    let state = StateStore::rebuild(&log.read_all().unwrap()).unwrap();
+    let run = state.task_run(&root).unwrap();
+    assert_eq!(run.status, TaskRunStatus::Running);
+    assert_eq!(run.current_attempt_id.as_ref(), Some(&child));
+    assert_eq!(run.attempts[1].reason, AttemptReason::Retry);
+    assert_eq!(run.attempts[1].status, AttemptStatus::Running);
+    assert!(run.repair_claim().is_none());
+
+    let goal = GoalContract::new(
+        "goal",
+        "project",
+        "inspect",
+        vec![".".into()],
+        vec![],
+        vec!["done".into()],
+    );
+    let controller = ReadOnlyLoopController::start_with_task_run(log, goal, &root, run.clone())
+        .expect("an omitted legacy loop binding must not reserve a P13 repair");
+    assert_eq!(controller.task_run(), run);
+    drop(controller);
+
+    let after = EventLog::read_existing(&path).unwrap();
+    assert_eq!(after.len(), rows.len() + 1);
+    assert_eq!(&after[..rows.len()], rows.as_slice());
+    let started = &after[rows.len()];
+    assert_eq!(started.event_type, "loop_started");
+    assert_eq!(started.loop_run_id.as_ref(), Some(&root));
+    assert_eq!(started.task_run_id.as_ref(), Some(&root));
+    assert_eq!(started.attempt_id.as_ref(), Some(&child));
+    let rebuilt = StateStore::rebuild(&after).unwrap();
+    assert_eq!(rebuilt.task_run(&root), Some(run));
+}
+
+#[test]
 fn p13_parent_cannot_downgrade_to_an_unclaimed_retry_with_partial_evidence() {
     let hex = "a".repeat(64);
     let root = format!("p13-{hex}");

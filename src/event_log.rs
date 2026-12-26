@@ -62,13 +62,23 @@ fn repair_conflict<'a>(
         return None;
     }
     let claims = roots.map(|root| root.map(|id| format!("{id}:repair-claim:1")));
+    // Legacy provider histories can omit loop_run_id. Only a fixed
+    // reproduction start reserves the entire task before its claim exists.
     Some(move |event: &EventEnvelope| {
         claims.iter().flatten().any(|id| id == &event.event_id)
             || (event.loop_run_id.is_none()
-                && event.task_run_id.as_deref().is_some_and(|id| {
-                    Some(id) == task_root
-                        || (Some(id) == attempt_root && event.attempt_id.as_deref() == attempt)
-                }))
+                && task_root.is_some()
+                && event.task_run_id.as_deref() == task_root
+                && event.event_type == "task_run_started"
+                && event.payload["workspace_ref"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("sha256:"))
+                && event.payload["budget"]
+                    == serde_json::json!(crate::domain::LoopBudget::new(4, 3, 1, 2, 0, 2, 2, 2)))
+            || (event.loop_run_id.is_none()
+                && attempt_root.is_some()
+                && event.task_run_id.as_deref() == attempt_root
+                && event.attempt_id.as_deref() == attempt)
             || (event.event_type == "attempt_started"
                 && event.payload.get("repair_claim").is_some()
                 && (event.task_run_id.as_deref() == Some(task)
