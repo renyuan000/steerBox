@@ -345,14 +345,32 @@ Linux 可信宿主库入口 `empty_sum::start_repair_dispatch` 还要求单独�
 请勿用它做预检。中断或结果不明时，使用 `steerbox recovery report` 核对
 `dispatch_pending`，不能根据历史审批再次发送。
 
-要向中转请求一次修复提案，Linux 可信宿主可直接调用
-[`empty_sum::request_repair_proposal`](src/loop_controller/empty_sum/testing/inspection/parent/preflight/invocation.rs)。
-它和本地启动共用唯一调用额度，**只能选一个入口**。宿主传入相同的原版任务、复验键、
-构建摘要、独立费用确认、凭据解析器和自有的 0700 私有目录。目录必须与工作区及运行数据分离。
-调用可能产生费用，返回 `None` 也可能已经发送。请先查看恢复报告和 `model-call coverage`，不要重试。
+### 单次修复请求（Linux，可能收费）
+
+披露许可仍有效且可信操作员已单独批准本次费用后，按以下固定顺序提供参数。
+沿用原版复现任务、工作区、验证键和构建摘要，选择自有的 0700 私有目录，与工作区及运行数据分离。
+
+```text
+steerbox dev request-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> --proposal-dir <absolute-private-directory> --credential-source env --authorize-fee-once <review-sha256> --model-call-id <exact-call-id> --confirmed-tariff-json <CallReservation-json> --local-limit-nusd <positive-integer> --accept-unverified-input once --accept-actual-invoice once
+```
+
+- `--authorize-fee-once` 填入本次人工核对的完整 `review_sha256`。`--model-call-id` 填入
+  `call-p13-<构建意图摘要的64位小写十六进制值>-repair-step-1`，去掉摘要的 `sha256:` 前缀。
+- 独立确认当前中转、模型、价格版本、各项费率和限额，将与预留一致的完整 `CallReservation`
+  JSON 对象作为 `--confirmed-tariff-json` 的单个内联参数传入。禁止直接从报价文件、预留记录
+  或预检输出自动填充费用决定。命令行标志只表达可信本地调用者的声明，不提供人类身份认证。
+- `--local-limit-nusd` 是本次批准的本地上限，单位为纳美元，须为不低于预留额的正整数。
+  必须分别用 `--accept-unverified-input once` 接受输入 token 上限尚未验证的风险，
+  用 `--accept-actual-invoice once` 接受实际账单可能超过本地上限的风险。
+
+该命令调用 [`empty_sum::request_repair_proposal`](src/loop_controller/empty_sum/testing/inspection/parent/preflight/invocation.rs)，
+与本地启动共用唯一调用额度，**只能选一个入口**。请求最多发送一次，不自动重试。
+命令失败、中断或库返回 `None` 时，仍可能已经发送并产生费用。**不要重试**，先用
+`steerbox recovery report` 和 `steerbox model-call coverage` 核对事件与模型账本。
 
 返回值中的 `local_charge_nusd` 是本地估算，`actual_cost` 仍为 `unknown`。
 只有 `proposal_sha256` 非空时才有已确认的私有 `proposal.json`，内容是待审核的模型决策。
+CLI 仅在交付私有提案时以 0 退出。有结算报告但未交付提案时仍会输出报告，以非零状态退出。
 此入口不改工作区、不运行构建或测试。现有 CLI 的披露决定不会触发这次调用。
 重启后，恢复报告仅在事件与模型账本相符时显示 `locally_settled` 和本地估算。
 缺少可靠用量时保留至少整笔预留，`usage_uncertain` 为真。超额时保留完整估算，

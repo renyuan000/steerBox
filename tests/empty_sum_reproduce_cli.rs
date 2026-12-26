@@ -403,6 +403,211 @@ fn reproduce_flag_must_be_leading_and_exclusive_at_every_stage() {
 }
 
 #[cfg(target_os = "linux")]
+mod repair_request {
+    use super::*;
+    use serde_json::json;
+
+    const INVALID: &str = "invalid fixed repair request arguments";
+    const UNCONFIRMED: &str =
+        "fixed repair request unconfirmed, inspect journals before any further action";
+
+    struct Request {
+        dir: tempfile::TempDir,
+        args: Vec<String>,
+    }
+
+    impl Request {
+        fn new() -> Self {
+            // Never initialize a project, model profile, approval or proposal directory.
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let build = format!("{:x}", Sha256::digest(b"private-build"));
+            let review = format!("sha256:{:x}", Sha256::digest(b"private-review"));
+            let tariff = json!({
+                "identity": {
+                    "provider_id":"private-relay", "model_id":"private-model",
+                    "endpoint_id":"foreground:private-model"
+                },
+                "price_revision":"private-tariff-v1",
+                "max_input_tokens":400, "max_output_tokens":100,
+                "input_nusd_per_token":2, "output_nusd_per_token":4,
+                "cache_read_nusd_per_token":1, "cache_write_nusd_per_token":3,
+                "max_cost_nusd":2000
+            });
+            let path = |name: &str| root.join(name).to_str().unwrap().to_owned();
+            let args = vec![
+                path("missing-project/config.json"),
+                TASK.into(),
+                path("private-workspace"),
+                VERIFY.into(),
+                format!("sha256:{build}"),
+                "--proposal-dir".into(),
+                path("private-proposal"),
+                "--credential-source".into(),
+                "env".into(),
+                "--authorize-fee-once".into(),
+                review,
+                "--model-call-id".into(),
+                format!("call-p13-{build}-repair-step-1"),
+                "--confirmed-tariff-json".into(),
+                tariff.to_string(),
+                "--local-limit-nusd".into(),
+                "1600".into(), // 400 * max(2, 1, 3) + 100 * 4, below the tariff ceiling.
+                "--accept-unverified-input".into(),
+                "once".into(),
+                "--accept-actual-invoice".into(),
+                "once".into(),
+            ];
+            Self { dir, args }
+        }
+
+        #[track_caller]
+        fn refused(&self, args: &[String], expected: &str) {
+            let root = self.dir.path();
+            assert!(snapshot(root).is_empty());
+            let output = cli(root)
+                .args(["dev", "request-empty-sum-repair"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.stderr, format!("steerbox: {expected}\n").as_bytes());
+            assert!(snapshot(root).is_empty());
+        }
+
+        #[track_caller]
+        fn invalid_value(&self, index: usize, value: &str) {
+            let mut args = self.args.clone();
+            args[index] = value.into();
+            self.refused(&args, INVALID);
+        }
+    }
+
+    #[test]
+    fn valid_repair_request_with_missing_config_is_unconfirmed_without_echo_or_writes() {
+        let request = Request::new();
+        request.refused(&request.args, UNCONFIRMED);
+        let mut above = request.args.clone();
+        above[16] = "1601".into();
+        request.refused(&above, UNCONFIRMED);
+    }
+
+    #[test]
+    fn repair_request_requires_ordered_options_absolute_paths_and_both_consents() {
+        let request = Request::new();
+        let args = &request.args;
+        request.refused(&args[..args.len() - 1], INVALID);
+        let mut extra = args.clone();
+        extra.push("private-extra".into());
+        request.refused(&extra, INVALID);
+        for index in (5..args.len()).step_by(2) {
+            request.invalid_value(index, "--private-unknown");
+            let mut missing = args.clone();
+            missing.drain(index..index + 2);
+            request.refused(&missing, INVALID);
+        }
+        let mut reordered = args.clone();
+        reordered[5..9].rotate_left(2);
+        request.refused(&reordered, INVALID);
+        request.invalid_value(19, "--accept-unverified-input");
+        for index in [0, 1, 2, 3, 6] {
+            for bad in ["", " \t ", "--private-option"] {
+                request.invalid_value(index, bad);
+            }
+        }
+        for index in [2, 6] {
+            request.invalid_value(index, "private-relative-path");
+        }
+        request.invalid_value(8, "private-resolver");
+        request.invalid_value(10, "once");
+        for index in [18, 20] {
+            for bad in ["", "true", "task", "session", "ONCE"] {
+                request.invalid_value(index, bad);
+            }
+        }
+    }
+
+    #[test]
+    fn repair_request_binds_lowercase_digests_and_exact_call_to_build_root() {
+        let request = Request::new();
+        for hex in [
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            request.invalid_value(10, &format!("sha256:{hex}"));
+            // Keep the call consistent so a root mismatch cannot mask a malformed build.
+            let mut bad = request.args.clone();
+            bad[4] = format!("sha256:{hex}");
+            bad[12] = format!("call-p13-{hex}-repair-step-1");
+            request.refused(&bad, INVALID);
+        }
+        for index in [4, 10] {
+            request.invalid_value(index, request.args[index].strip_prefix("sha256:").unwrap());
+        }
+        let other = request.args[10].strip_prefix("sha256:").unwrap();
+        request.invalid_value(12, &format!("call-p13-{other}-repair-step-1"));
+        let build = request.args[4].strip_prefix("sha256:").unwrap();
+        request.invalid_value(12, &format!("call-p13-{build}-repair-step-2"));
+        request.invalid_value(12, &format!("p13-{build}"));
+    }
+
+    #[test]
+    fn repair_request_requires_sufficient_integer_limit_and_strict_inline_tariff() {
+        let request = Request::new();
+        for bad in [
+            "0",
+            "1599",
+            "-1600",
+            "1600.0",
+            "1.6e3",
+            "18446744073709551616",
+        ] {
+            request.invalid_value(16, bad);
+        }
+        let raw = &request.args[14];
+        let tariff: Value = serde_json::from_str(raw).unwrap();
+        let oversized = format!("{raw}{}", " ".repeat(4296 - raw.len()));
+        request.invalid_value(14, &oversized);
+        let id = &tariff["identity"];
+        let mut positional = tariff.clone();
+        positional["identity"] = json!([id["provider_id"], id["endpoint_id"], id["model_id"]]);
+        request.invalid_value(14, &positional.to_string());
+        for bad in ["private-tariff.json", "{", "null", "[]", "{}"] {
+            request.invalid_value(14, bad);
+        }
+        request.invalid_value(14, &format!("{raw} {{}}"));
+        let fields = raw.strip_prefix('{').unwrap();
+        request.invalid_value(14, &format!(r#"{{"max_input_tokens":400,{fields}"#));
+        let mut missing = tariff.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_write_nusd_per_token");
+        request.invalid_value(14, &missing.to_string());
+        for (field, value) in [
+            ("extra", json!("private-tariff-marker")),
+            ("input_nusd_per_token", json!(-1)),
+            ("output_nusd_per_token", json!("4")),
+            ("cache_read_nusd_per_token", json!(1.5)),
+            ("cache_write_nusd_per_token", json!(4)),
+            ("max_output_tokens", json!(0)),
+            ("max_cost_nusd", json!(1599)),
+            ("input_nusd_per_token", json!(u64::MAX)),
+        ] {
+            let mut bad = tariff.clone();
+            bad[field] = value;
+            request.invalid_value(14, &bad.to_string());
+        }
+        let mut nested = tariff;
+        nested["identity"]["extra"] = json!("private-identity-marker");
+        request.invalid_value(14, &nested.to_string());
+    }
+}
+
+#[cfg(target_os = "linux")]
 mod reproduction_history {
     use super::*;
     use steerbox::{

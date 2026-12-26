@@ -113,7 +113,7 @@ The amount holds the most expensive input bucket plus maximum output. Reject ove
 insufficient headroom or missing rates. One reservation occupies the sole call slot; it
 is not a sent call, usage report or actual invoice. An interrupted append is uncertain;
 never resend or replace on recovery. Replay must retain the hold and reject downstream
-lifecycle transitions except the single bound dispatch charge specified below.
+lifecycle transitions outside the bound dispatch, invocation and settlement below.
 Neither a reservation nor a successful replay grants model, publication, build or test
 authority. Cross-store execution checks remain mandatory before any future send.
 
@@ -203,8 +203,8 @@ review digest. Ordinary runs retain their original closed payload.
 This charges one step and one model call before transport. Cold start reports
 `dispatch_pending` and requires review, retaining the reservation. An event
 alone proves neither approval consumption, delivery, billing nor settlement.
-Never infer permission to resend. Reject further lifecycle records pending a
-separate settlement contract. A writer must recheck the actual profile, request,
+Never infer permission to resend. Allow only the dedicated invocation and
+settlement records below. A writer must recheck the actual profile, request,
 disclosure and fee authority before recording this event.
 
 ### Dedicated source disclosure decision v1
@@ -251,6 +251,30 @@ still reads approved, a visible charge prevents a second start. The two
 writes are not an atomic transaction. An interrupted start requires review.
 The initial library entry handles only this local transition. It offers no
 CLI dispatch, transport, reusable permit or proof of delivery.
+
+### Operator fee confirmation
+
+Linux `dev request-empty-sum-repair` is a separate trusted-host entry to the
+single invocation below. It takes the five original selectors, then requires
+these options exactly once in order. The CLI conveys the caller's declaration.
+It cannot authenticate the operator or verify the relay's actual prices.
+
+1. `--proposal-dir` selects a private absolute directory. `--credential-source env`
+   restricts configured references to the environment resolver.
+2. `--authorize-fee-once` requires the reviewed digest. `--model-call-id`
+   requires the exact reserved call ID for the build.
+3. `--confirmed-tariff-json` requires the independently verified complete
+   CallReservation object inline, at most 4096 bytes. `--local-limit-nusd`
+   requires a positive decimal integer covering the reservation.
+4. `--accept-unverified-input once` and `--accept-actual-invoice once` are
+   distinct mandatory declarations. The second accepts the possibility of
+   a bill above the local ceiling. Neither persists a reusable fee grant.
+
+Never populate these choices automatically from the quote or the ledger.
+Recheck the live grant and the fee decision before resolving any configured
+reference. Resolve it once before charging and use that same value on send.
+Do not log the arguments, the reference or the credential. An unconfirmed
+result requires investigation even when the CLI exits unsuccessfully.
 
 ### Single repair model invocation v1
 
@@ -339,6 +363,31 @@ single replacement against the original source in memory and recheck the
 file and directory identities. Return metadata only. This compares current
 bytes, without certifying how they arrived. Recheck provenance independently
 at any later publication boundary. Never reuse inspection as permission.
+
+### Dedicated repair publication decision v1
+
+For the fixed second Attempt only, recheck the entire settled proposal on
+each request and decision. Require both the original review digest and an
+independently reviewed publication digest. The latter is the SHA-256 of
+the compact JSON array in this order, with the usual `sha256:` prefix:
+
+```text
+["empty-sum-v1:publication:1", project_id, root, attempt_id, workspace_ref,
+ claim_intent_sha256, model_call_id, settlement_sequence, review_sha256,
+ proposal_sha256, source_path, before_sha256, after_sha256]
+```
+
+Use one dedicated fixed approval in the existing approval ledger. Both
+session and approval task scope are `publish-<root>`. The request ID is
+`publish-<root>:source:approval`, tool `publish_empty_sum_repair_v1` and
+capability `empty-sum-repair-publication-v1:<publication_sha256>`.
+Require a creation time at or after settlement and a 15-minute lifetime.
+Reject competing IDs, scope or capability collisions, and any change in
+intent. Only approve-once or reject is valid. Repeating the same live
+decision cannot extend its deadline. Generic approval operations must
+reject this tool. Neither requesting nor deciding consumes the approval,
+writes source, calls a model, authorizes builds or runs tests. A future
+scoped publisher must independently revalidate and consume this exact grant.
 
 ### Read-only reservation inspection v1
 

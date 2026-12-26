@@ -746,6 +746,9 @@ Phase 1 的 run summary 必须能从 task、attempt、event、verification、che
 已领取子尝试的修复请求按[预检合同](P13_FAILURE_FEEDBACK_CONTRACT.md#offline-repair-request-preflight-v1)
 核对配置、诊断、输入与费用预留。`review_sha256` 覆盖移除该字段后的紧凑 JSON 报告，
 键按字典序排列。`input_hash` 覆盖实际协议请求体。两者都不构成源码披露或收费调用授权。
+Linux 可信操作员通过[单次费用确认](P13_FAILURE_FEEDBACK_CONTRACT.md#operator-fee-confirmation)
+显式传入当前价目、调用 ID、限额和两项风险决定。凭据引用解析失败时不消费调用次数。
+实际账单可能超出本地限额，未确认的结果须先对账，不自动重发或发布。
 
 该实现依赖可信本地存储、工具链及独占运行目录，不防御同 UID 有权限者联合重写回执与程序。
 资源限额为进程级限制，不构成进程树总配额。五项固定探针只验证有限用例，

@@ -125,6 +125,8 @@ pub(in super::super::super) fn check_invocation(
         "pause_in_flight",
         "expired",
         "bad_journal",
+        "credential_missing",
+        "fee_mismatch",
         "model_started",
         "model_completed",
         "model_failed",
@@ -210,6 +212,7 @@ pub(in super::super::super) fn check_invocation(
             .unwrap();
         }
         let store = ModelCallStore::open(config.model_calls_path()).unwrap();
+        let preparations = AtomicUsize::new(0);
         let launch = || {
             source_patch::with_original_inputs(
                 &config,
@@ -225,7 +228,11 @@ pub(in super::super::super) fn check_invocation(
                                 review_sha256: hash.into(),
                                 model_call_id: hold.claim.model_call_id.clone(),
                                 tariff: hold.claim.reservation.clone(),
-                                local_limit_nusd: hold.claim.reserved_nusd,
+                                local_limit_nusd: if case == "fee_mismatch" {
+                                    0
+                                } else {
+                                    hold.claim.reserved_nusd
+                                },
                                 accept_unverified_input: true,
                             };
                             let wire = profile.freeze_repair(
@@ -241,14 +248,17 @@ pub(in super::super::super) fn check_invocation(
                                 runtime.path(),
                             )
                             .ok()?;
-                            begin(
+                            begin_with_wire(
                                 build,
                                 &ledger,
                                 review(),
                                 fee,
                                 workspace.path(),
                                 output,
-                                wire,
+                                |_, _, _| {
+                                    preparations.fetch_add(1, Ordering::SeqCst);
+                                    (case != "credential_missing").then_some(wire)
+                                },
                             )
                         })
                         .unwrap()
@@ -258,10 +268,15 @@ pub(in super::super::super) fn check_invocation(
         if case == "bad_journal" {
             fs::write(config.model_calls_path(), b"\n").unwrap();
         }
-        if collision || case == "bad_journal" {
+        if collision || matches!(case, "bad_journal" | "credential_missing" | "fee_mismatch") {
             let before = fs::read(config.events_path()).unwrap();
             let grants = fs::read(config.approvals_path()).unwrap();
             assert!(launch().is_none());
+            assert_eq!(
+                preparations.load(Ordering::SeqCst),
+                usize::from(case == "credential_missing"),
+                "{case}"
+            );
             assert_eq!(relay.calls.load(Ordering::SeqCst), 0);
             assert_eq!(fs::read(config.events_path()).unwrap(), before);
             assert_eq!(fs::read(config.approvals_path()).unwrap(), grants);

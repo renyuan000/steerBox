@@ -538,6 +538,7 @@ Project、Loop、TaskRun、Attempt、模型调用、完成事件、授权引用�
     本地领取唯一子尝试时核对两个模型账本并预留纳美元上限。[新版 CLI 联合用例](PHASE_1_VALIDATION_PLAN.md#p13-报价与确认预留)已通过。
     [请求预检](PHASE_1_VALIDATION_PLAN.md#p13-单次修复请求离线预检)已绑定诊断、原文及实际编码摘要。
     允许单独申请或决定源码披露。可信宿主在另行取得单次费用确认后可记录本地调用扣账并消费许可。
+    Linux [单次请求命令](P13_FAILURE_FEEDBACK_CONTRACT.md#operator-fee-confirmation)要求显式声明本次费用决定，
     输入 token 上限尚未证明，宿主必须取得明确的人工例外决定，不允许根据报价自动发送。
     重建拒绝普通 Retry 降级和父证据截短。领取后仅能重放一次绑定的调用扣账，
     [冷启动](PHASE_1_VALIDATION_PLAN.md#p13-调用扣账重放)要求复核，不推断实际费用。

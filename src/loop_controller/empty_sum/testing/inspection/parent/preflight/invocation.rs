@@ -8,6 +8,7 @@ use crate::provider_adapter::{ProviderErrorClass, ProviderTransport, ProviderUsa
 use crate::recovery_input::proposal::ProposalDestination;
 use crate::runtime_config::FrozenRepair;
 
+mod credential;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -30,6 +31,8 @@ pub fn request_repair_proposal(
     input: RepairProposalRequest<'_>,
     resolver: &impl CredentialResolver,
 ) -> Option<Value> {
+    // The transports borrow this invocation's value, never the host resolver.
+    let frozen = std::cell::OnceCell::new();
     let pending = with_preview(
         input.config,
         input.task,
@@ -44,21 +47,29 @@ pub fn request_repair_proposal(
                 &reviewed.config.data_root,
             )
             .ok()?;
-            let wire = reviewed.config.freeze_repair(
-                &input.fee.tariff.identity.model_id,
-                reviewed.request.clone(),
-                input.fee.tariff.max_output_tokens.try_into().ok()?,
-                HttpProviderTransport::new(resolver).ok()?,
-                HttpAnthropicTransport::new(resolver).ok()?,
-            )?;
-            begin(
+            begin_with_wire(
                 build,
                 ledger,
                 reviewed,
                 input.fee,
                 input.workspace,
                 output,
-                wire,
+                |reviewed, fee, protocol| {
+                    let credential = credential::Frozen::capture(
+                        protocol,
+                        reviewed.request.auth_ref.as_deref(),
+                        resolver,
+                    )?;
+                    frozen.set(credential).ok()?;
+                    let shared = frozen.get()?;
+                    reviewed.config.freeze_repair(
+                        &fee.tariff.identity.model_id,
+                        reviewed.request.clone(),
+                        fee.tariff.max_output_tokens.try_into().ok()?,
+                        HttpProviderTransport::new(shared).ok()?,
+                        HttpAnthropicTransport::new(shared).ok()?,
+                    )
+                },
             )
         },
     )?;
@@ -77,22 +88,19 @@ struct Pending<P: ProviderTransport, A: AnthropicTransport> {
     start: EventEnvelope,
 }
 
-fn begin<P: ProviderTransport, A: AnthropicTransport>(
+fn begin_with_wire<P: ProviderTransport, A: AnthropicTransport>(
     build: &BuildIntent,
     ledger: &PinnedApprovalLedger<'_>,
     reviewed: Reviewed<'_>,
     fee: RepairFeeOnce,
     workspace: &Path,
     output: ProposalDestination,
-    wire: FrozenRepair<P, A>,
+    prepare: impl FnOnce(&Reviewed<'_>, &RepairFeeOnce, &str) -> Option<FrozenRepair<P, A>>,
 ) -> Option<Pending<P, A>> {
-    let Reviewed {
-        config,
-        report,
-        request,
-    } = reviewed;
+    let config = reviewed.config;
+    let report = &reviewed.report;
     let root = root_id(build)?;
-    let intent = disclosure::bound_request(build, ledger, &report, &fee.review_sha256)?;
+    let intent = disclosure::bound_request(build, ledger, report, &fee.review_sha256)?;
     // Reconstructing an intent creates fresh timestamps. Only the stored
     // operator grant determines the actual deadline for entering transport.
     let approval = crate::approval_contract::live_fixed_disclosure(ledger.records, &intent)
@@ -108,26 +116,37 @@ fn begin<P: ProviderTransport, A: AnthropicTransport>(
         "model_settled",
     ]
     .map(|suffix| format!("{root}:repair:{suffix}"));
-    if wire.input_hash() != report["input_hash"].as_str()?
-        || !ledger.can_append_original_events(4)
+    if !ledger.can_append_original_events(4)
         || ledger
             .events
             .iter()
             .any(|event| audit_ids.contains(&event.event_id))
-        || !control::clear(config, &root, &approval.request_id)
         || !journal::ready(config)
     {
         return None;
     }
     output.revalidate().ok()?;
-    let charge = dispatch::commit_start(build, ledger, &report, fee)?;
+    // Reject stale fees and invalid history before consulting the host resolver.
+    // commit_start replays again so the durable charge uses a fresh timestamp.
+    dispatch::charge(build, ledger.events, report, &fee)?;
+    let allowed =
+        || control::clear(config, &root, &approval.request_id) && Utc::now() < approval.expires_at;
+    if !allowed() {
+        return None;
+    }
+    let wire = prepare(&reviewed, &fee, &protocol)?;
+    output.revalidate().ok()?;
+    if wire.input_hash() != report["input_hash"].as_str()? || !allowed() {
+        return None;
+    }
+    let charge = dispatch::commit_start(build, ledger, report, fee)?;
     let state = StateStore::replay(ledger.events.iter().chain([&charge])).ok()?;
     let start = state.task_run(&root)?.repair_call_event(
         &build.project_id,
         "model_call_started",
         charge.sequence_no?.checked_add(1)?,
     )?;
-    if Utc::now() >= approval.expires_at || !control::clear(config, &root, &approval.request_id) {
+    if !allowed() {
         return None;
     }
     ledger.append_after_charge(&charge, &start)?;
@@ -135,7 +154,7 @@ fn begin<P: ProviderTransport, A: AnthropicTransport>(
         config: config.clone(),
         workspace_ref,
         wire,
-        wire_model: request.model,
+        wire_model: reviewed.request.model,
         protocol,
         output,
         approval,

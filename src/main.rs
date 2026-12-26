@@ -45,6 +45,8 @@ mod provider_markdown_cli;
 mod provider_readonly_cli;
 mod recovery_inspect_cli;
 mod recovery_report_cli;
+#[cfg(target_os = "linux")]
+mod repair_request_cli;
 
 fn main() {
     if let Err(error) = run(env::args().skip(1)) {
@@ -1037,6 +1039,17 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             )
             .ok_or("fixed disclosure approval unconfirmed, inspect approval history")?;
             println!("{result}");
+        }
+        #[cfg(target_os = "linux")]
+        (Some("dev"), Some("request-empty-sum-repair")) => {
+            let values: Vec<_> = args.collect();
+            let report = repair_request_cli::request(&values)?;
+            println!("{report}");
+            if !repair_request_cli::delivered(&report) {
+                return Err(
+                    "no private proposal delivered, inspect settlement and do not retry".into(),
+                );
+            }
         }
         #[cfg(target_os = "linux")]
         (Some("dev"), Some("inspect-empty-sum-repair")) => {
@@ -2052,6 +2065,7 @@ fn print_usage() {
         eprintln!("  steerbox dev inspect-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> <review-sha256> <absolute-private-directory> (read-only)");
         eprintln!("  steerbox dev request-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256>");
         eprintln!("  steerbox dev decide-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256> <approve-once|reject>");
+        eprintln!("  steerbox dev request-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> --proposal-dir <absolute-private-directory> --credential-source env --authorize-fee-once <review-sha256> --model-call-id <exact-call-id> --confirmed-tariff-json <CallReservation-json> --local-limit-nusd <positive-integer> --accept-unverified-input once --accept-actual-invoice once (one potentially billable request, never retry)");
         eprintln!("  steerbox dev preflight-empty-sum-test {empty_sum_args} <verification-key> <build_intent_sha256>");
         eprintln!("  steerbox dev request-empty-sum-test {empty_sum_args} <verification-key> <test_intent_sha256>");
         eprintln!("  steerbox dev decide-empty-sum-test {empty_sum_args} <verification-key> <test_intent_sha256> <approve-once|reject>");
