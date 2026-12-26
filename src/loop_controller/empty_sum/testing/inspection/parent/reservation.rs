@@ -22,6 +22,7 @@ pub fn reserve_repair(
         return None;
     }
     let root = root_id(&build)?;
+    let repair_loop = format!("{root}-repair");
     source_patch::with_original_inputs(
         &config,
         workspace,
@@ -38,6 +39,12 @@ pub fn reserve_repair(
             )
         },
         |ledger, inputs| {
+            crate::provider_runner::check_repair_reservations(
+                &config.events_path(),
+                &repair_loop,
+                &root,
+            )
+            .ok()?;
             let verified = inspect_run(&build, &ledger, key, inputs.get(empty_sum::TARGET)?)?;
             let sequence = verified.failed_parent?["failure_sequence"].as_u64()?;
             let (event, claim) = prepare(
@@ -51,15 +58,16 @@ pub fn reserve_repair(
             if ledger
                 .records
                 .values()
-                .any(|r| r.request.task_run_id == root)
-                || ModelCallStore::open(config.model_calls_path())
-                    .ok()?
-                    .contains_run_identity(&root, &claim.model_call_id)
-                    .ok()?
+                .any(|r| r.request.task_run_id == root || r.request.session_id == repair_loop)
             {
                 return None;
             }
-            ledger.append_original_events(&build.project_id, &[event])?;
+            ModelCallStore::open(config.model_calls_path())
+                .ok()?
+                .with_unused_run_identity(&root, &claim.model_call_id, || {
+                    ledger.append_original_events(&build.project_id, &[event])
+                })
+                .ok()??;
             Some(claim)
         },
     )
@@ -81,8 +89,16 @@ pub(super) fn prepare(
         return None;
     }
     let claim = RepairClaim::derive(run, &build.project_id, sequence, key, reservation)?;
+    let repair_loop = format!("{root}-repair");
     if events.iter().any(|e| {
         e.attempt_id.as_ref() == Some(&child)
+            || e.loop_run_id.as_ref() == Some(&repair_loop)
+            || (e.aggregate_type == "loop_run" && e.aggregate_id == repair_loop)
+            || (e.event_type == "model_call_started"
+                && e.loop_run_id
+                    .as_deref()
+                    .zip(e.payload["step_id"].as_str())
+                    .is_some_and(|(id, step)| format!("call-{id}-{step}") == claim.model_call_id))
             || e.payload["model_call_id"].as_str() == Some(&claim.model_call_id)
             || e.payload["repair_claim"]["model_call_id"].as_str() == Some(&claim.model_call_id)
     }) {

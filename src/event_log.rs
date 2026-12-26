@@ -380,6 +380,8 @@ impl EventLog {
         let Some(file) = self.open_history()? else {
             return Ok(false);
         };
+        // P13 holds the first call before either model ledger can contain it.
+        let first_call = format!("call-{loop_run_id}-step-1");
         let mut found = false;
         for (index, line) in BufReader::new(file).lines().enumerate() {
             let line = line.map_err(|error| event_io_error("history read", error))?;
@@ -392,6 +394,9 @@ impl EventLog {
                     source,
                 })?;
             found |= event.loop_run_id.as_deref() == Some(loop_run_id)
+                || (event.event_type == "attempt_started"
+                    && event.payload["repair_claim"]["model_call_id"].as_str()
+                        == Some(first_call.as_str()))
                 || event.task_run_id.as_deref() == Some(task_run_id)
                 // Legacy loop starts can carry only a payload task binding.
                 || (event.event_type == "loop_started"
@@ -399,6 +404,46 @@ impl EventLog {
                 || (event.aggregate_type == "loop_run" && event.aggregate_id == loop_run_id)
                 || (event.aggregate_type == "task_run" && event.aggregate_id == task_run_id);
         }
+        Ok(found)
+    }
+
+    pub(crate) fn guard_repair_identity(
+        &mut self,
+        task_run_id: &str,
+        model_call_id: &str,
+    ) -> Result<bool, EventLogError> {
+        use crate::domain::repair_claim::RepairClaim;
+        let call_root = model_call_id
+            .strip_prefix("call-")
+            .and_then(|id| id.strip_suffix("-repair-step-1"))
+            .filter(|id| RepairClaim::is_root(id));
+        let task_root = RepairClaim::is_root(task_run_id).then_some(task_run_id);
+        if call_root.is_none() && task_root.is_none() {
+            return Ok(false);
+        }
+        // Refresh stale handles under the same writer as reserve_repair. The log
+        // retains the guard through startup and any subsequent model dispatch.
+        let _writer = self.try_run_writer()?;
+        if call_root
+            .into_iter()
+            .chain(task_root)
+            .any(|root| self.owners.contains_key(&format!("{root}:repair-claim:1")))
+        {
+            return Ok(true);
+        }
+        // A malformed claim can still name this call under a different event ID.
+        let file = self
+            .open_history()?
+            .ok_or(io::ErrorKind::NotFound)
+            .map_err(io::Error::from)?;
+        let mut found = false;
+        Self::scan_records(file, |event| {
+            found |= event.event_type == "attempt_started"
+                && event.payload.get("repair_claim").is_some()
+                && (event.task_run_id.as_deref() == Some(task_run_id)
+                    || event.payload["repair_claim"]["model_call_id"].as_str()
+                        == Some(model_call_id));
+        })?;
         Ok(found)
     }
 

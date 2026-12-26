@@ -113,6 +113,41 @@ pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
     }
 }
 
+fn requires_repair_claim(history: &[&EventEnvelope], run: &TaskRun) -> bool {
+    // The pending child may add a loop binding. Classify only its parent.
+    let [origin, prior @ .., _child] = history else {
+        return false;
+    };
+    let Some(parent) = run.attempts.first() else {
+        return false;
+    };
+    if parent.attempt_id != format!("{}:attempt:1", run.task_run_id) {
+        return false;
+    }
+    if parent
+        .evidence_refs
+        .iter()
+        .any(|r| r.starts_with("p13:v1:"))
+    {
+        return true;
+    }
+    // A truncated reproduction may have lost the evidence row entirely.
+    origin.loop_run_id.is_none()
+        && prior.iter().all(|e| e.loop_run_id.is_none())
+        && parent.verification_status == "functional_test_failed"
+        && parent.route_decision_id.is_none()
+        && parent.resolved_prompt_pack_id.is_none()
+        && run.reported_token_budget().is_some()
+        && run
+            .workspace_ref
+            .as_deref()
+            .is_some_and(|s| s.starts_with("sha256:"))
+        && origin.payload["budget"] == serde_json::json!(LoopBudget::new(4, 3, 1, 2, 0, 2, 2, 2))
+        && prior
+            .iter()
+            .any(|e| e.event_type == "task_run_verification_failure_consumed")
+}
+
 impl<'a> Replay<'a> {
     pub(super) fn check_loops(
         &self,
@@ -253,9 +288,10 @@ impl<'a> Replay<'a> {
             let start = AttemptStarted::deserialize(&event.payload)
                 .map_err(|_| invalid_field(event, "attempt", "invalid attempt start"))?;
             if start.repair_claim.is_none()
-                && self.repair_history.contains_key(id)
-                && !run.attempts.is_empty()
-                && run.attempts[0].attempt_id == format!("{id}:attempt:1")
+                && self
+                    .repair_history
+                    .get(id)
+                    .is_some_and(|history| requires_repair_claim(history, run))
             {
                 return Err(invalid("missing repair reservation"));
             }

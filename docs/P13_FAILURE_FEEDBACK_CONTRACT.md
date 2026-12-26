@@ -95,7 +95,16 @@ non-null `repair_claim` object (schema `empty-sum-v1:repair-claim:1`). The claim
 parent failure sequence, ordered evidence, verification key, fixed call ID, price revision,
 provider/endpoint/model, input/output ceilings, four integer nano-USD/token rates, local
 monetary ceiling and reserved amount to the intent digest. No prior publication, prior
-call or sibling may claim the same slot. Generic attempt starts remain unchanged.
+call or sibling may claim the same slot. The first call of loop `<root>-repair` has
+the same ID. Reject that loop identity in both directions, even for a different task.
+A held TaskRun cannot start an ordinary controller. Generic attempt starts with similar
+identifiers and no fixed failure evidence keep their normal retry semantics.
+Check the composed call ID before model budget consumption, including nonstandard
+step names. Hold the event writer and approval lock, then both model append locks
+(success before failure) through the claim append. Both model journals must be
+valid and sealed, with no matching task or call. This serializes cooperating writers
+during the check and append; it is not a transaction across files or a guarantee
+against a later independent ledger write. Reconcile again before any dispatch.
 
 The amount holds the most expensive input bucket plus maximum output. Reject overflow,
 insufficient headroom or missing rates. One reservation occupies the sole call slot; it

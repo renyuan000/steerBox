@@ -336,6 +336,46 @@ mod tests {
         };
         let (event, claim) = prepare(history, 500, &quote).unwrap();
         assert_eq!(claim.reserved_nusd, 1600);
+        let reserved_loop = format!("{}-repair", root_id(build).unwrap());
+        let mut other = EventEnvelope::new(
+            "loop_run",
+            "unrelated",
+            "probe",
+            &reserved_loop,
+            "corr",
+            json!({}),
+        )
+        .unwrap();
+        other.sequence_no = Some(6);
+        let mut busy = history.to_vec();
+        busy.push(other);
+        assert!(
+            prepare(&busy, 500, &quote).is_none(),
+            "existing loop must win"
+        );
+        busy[5].aggregate_id = "unrelated".into();
+        busy[5].loop_run_id = Some(reserved_loop.clone());
+        assert!(prepare(&busy, 500, &quote).is_none());
+        busy[5].loop_run_id = None;
+        assert!(prepare(&busy, 500, &quote).is_some());
+        busy[5].event_type = "model_call_started".into();
+        busy[5].loop_run_id = Some(root_id(build).unwrap());
+        busy[5].payload = json!({"step_id":"repair-step-1"});
+        assert!(prepare(&busy, 500, &quote).is_none());
+        busy[5].payload = json!({"step_id":"repair-step-2"});
+        assert!(prepare(&busy, 500, &quote).is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
+        let stale = EventLog::open(log.path()).unwrap();
+        for row in history.iter().chain([&event]) {
+            log.append(row.clone()).unwrap();
+        }
+        assert!(log
+            .contains_run_identity(&reserved_loop, "other-task")
+            .unwrap());
+        assert!(!log
+            .contains_run_identity("unrelated", "other-task")
+            .unwrap());
         assert!(prepare(history, 501, &quote).is_none());
         let mut over = quote.clone();
         over.max_cost_nusd -= 1;
@@ -352,6 +392,51 @@ mod tests {
         assert_eq!(run.budget.attempts_used, 2);
         assert_eq!(run.budget.model_calls_used, 0);
         assert_eq!(run.attempts[1].parent_attempt_id, history[4].attempt_id);
+        let goal = crate::domain::GoalContract::new(
+            "goal",
+            "project",
+            "inspect",
+            vec![".".into()],
+            vec![],
+            vec!["done".into()],
+        );
+        let path = log.path().to_owned();
+        let before = fs::read(&path).unwrap();
+        let result = crate::loop_controller::ReadOnlyLoopController::start(
+            stale,
+            goal.clone(),
+            &reserved_loop,
+            "other-task",
+            initial_budget(),
+        );
+        assert!(matches!(
+            result,
+            Err(crate::loop_controller::LoopControllerError::RunIdentityConflict)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let fresh = crate::loop_controller::ReadOnlyLoopController::start(
+            EventLog::open(&path).unwrap(),
+            goal.clone(),
+            "ordinary",
+            &root,
+            initial_budget(),
+        );
+        assert!(matches!(
+            fresh,
+            Err(crate::loop_controller::LoopControllerError::RunIdentityConflict)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let result = crate::loop_controller::ReadOnlyLoopController::start_with_task_run(
+            log,
+            goal,
+            "ordinary",
+            run.clone(),
+        );
+        assert!(matches!(
+            result,
+            Err(crate::loop_controller::LoopControllerError::RunIdentityConflict)
+        ));
+        assert_eq!(fs::read(path).unwrap(), before);
         assert!(prepare(&rows, 500, &quote).is_none());
         let changes: &[fn(&mut [EventEnvelope])] = &[
             |r| r[4].sequence_no = None,

@@ -183,6 +183,28 @@ impl ModelCallStore {
         self.contains_run_or_calls(task_run_id, &[model_call_id])
     }
 
+    /// Hold both append locks through the caller's claim, always success first.
+    /// The action must not re-enter either ledger. No identity is stored here.
+    pub(crate) fn with_unused_run_identity<T>(
+        &self,
+        task_run_id: &str,
+        model_call_id: &str,
+        action: impl FnOnce() -> Option<T>,
+    ) -> Result<Option<T>, ModelCallStoreError> {
+        let (success, _success_lock) = self.acquire_lock(false)?;
+        let (failure, _failure_lock) = self.acquire_failure_lock(&success)?;
+        let ids = [model_call_id];
+        let (used_success, success_tail) = scan_identity(&success, false, task_run_id, &ids)?;
+        let (used_failure, failure_tail) = scan_identity(&failure, true, task_run_id, &ids)?;
+        if let Some(line) = success_tail.or(failure_tail) {
+            return Err(ModelCallStoreError::UnterminatedRecord { line });
+        }
+        if used_success || used_failure {
+            return Ok(None);
+        }
+        Ok(action())
+    }
+
     pub(crate) fn contains_run_or_calls(
         &self,
         task_run_id: &str,
@@ -193,19 +215,8 @@ impl ModelCallStore {
         let mut unsealed = None;
         for failure in [false, true] {
             let (parent, _lock) = self.acquire_lock(failure)?;
-            let file = parent.open_read()?;
-            let tail = scan_history(file.as_ref(), |line, text| {
-                let (record_task, record_call) = if failure {
-                    let record = parse_failure(line, text)?;
-                    (record.task_run_id, record.model_call_id)
-                } else {
-                    let record = parse_success(line, text)?;
-                    (record.task_run_id, record.model_call_id)
-                };
-                found |=
-                    record_task == task_run_id || model_call_ids.contains(&record_call.as_str());
-                Ok(())
-            })?;
+            let (used, tail) = scan_identity(&parent, failure, task_run_id, model_call_ids)?;
+            found |= used;
             unsealed = unsealed.or(tail);
         }
         // Existing identities still reject reuse. Never admit a new send if
@@ -270,26 +281,58 @@ impl ModelCallStore {
     fn acquire_lock(&self, failure: bool) -> Result<(AuditParent, AuditLock), ModelCallStoreError> {
         // Missing parents remain errors after construction. Each operation
         // pins once, then opens both the real lock and its data as siblings.
-        let mut parent = AuditParent::open(&self.path, false)?
+        let parent = AuditParent::open(&self.path, false)?
             .ok_or_else(|| model_io_error("parent open", io::ErrorKind::NotFound.into()))?;
         if failure {
-            parent = parent.sibling(self.failure_path.file_name().ok_or_else(|| {
-                model_io_error("path validation", io::ErrorKind::InvalidInput.into())
-            })?)?;
+            return self.acquire_failure_lock(&parent);
         }
-        let paths = self.storage_paths();
-        let lock_parent = parent.sibling(
-            paths[if failure { 3 } else { 2 }]
-                .file_name()
-                .ok_or_else(|| {
-                    model_io_error("path validation", io::ErrorKind::InvalidInput.into())
-                })?,
-        )?;
-        let lock = lock_parent.open_lock()?;
-        lock.lock()
-            .map_err(|error| model_io_error("lock acquire", error))?;
-        Ok((parent, AuditLock::from_locked(lock)))
+        lock_ledger(parent, &self.storage_paths()[2])
     }
+
+    fn acquire_failure_lock(
+        &self,
+        parent: &AuditParent,
+    ) -> Result<(AuditParent, AuditLock), ModelCallStoreError> {
+        let failure = parent.sibling(self.failure_path.file_name().ok_or_else(|| {
+            model_io_error("path validation", io::ErrorKind::InvalidInput.into())
+        })?)?;
+        lock_ledger(failure, &self.storage_paths()[3])
+    }
+}
+
+fn lock_ledger(
+    parent: AuditParent,
+    lock_path: &Path,
+) -> Result<(AuditParent, AuditLock), ModelCallStoreError> {
+    let name = lock_path
+        .file_name()
+        .ok_or_else(|| model_io_error("path validation", io::ErrorKind::InvalidInput.into()))?;
+    let lock = parent.sibling(name)?.open_lock()?;
+    lock.lock()
+        .map_err(|error| model_io_error("lock acquire", error))?;
+    Ok((parent, AuditLock::from_locked(lock)))
+}
+
+fn scan_identity(
+    parent: &AuditParent,
+    failure: bool,
+    task_run_id: &str,
+    model_call_ids: &[&str],
+) -> Result<(bool, Option<usize>), ModelCallStoreError> {
+    let file = parent.open_read()?;
+    let mut found = false;
+    let tail = scan_history(file.as_ref(), |line, text| {
+        let (record_task, record_call) = if failure {
+            let record = parse_failure(line, text)?;
+            (record.task_run_id, record.model_call_id)
+        } else {
+            let record = parse_success(line, text)?;
+            (record.task_run_id, record.model_call_id)
+        };
+        found |= record_task == task_run_id || model_call_ids.contains(&record_call.as_str());
+        Ok(())
+    })?;
+    Ok((found, tail))
 }
 
 // Keep the delimiter until after validation. A complete JSON value at EOF

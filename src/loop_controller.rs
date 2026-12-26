@@ -566,7 +566,15 @@ impl ReadOnlyLoopController {
         loop_run_id: impl Into<String>,
         mut task_run: TaskRun,
     ) -> Result<Self, LoopControllerError> {
+        if task_run.repair_claim().is_some() {
+            return Err(LoopControllerError::RunIdentityConflict);
+        }
         let loop_run_id = loop_run_id.into();
+        if event_log
+            .guard_repair_identity(&task_run.task_run_id, &format!("call-{loop_run_id}-step-1"))?
+        {
+            return Err(LoopControllerError::RunIdentityConflict);
+        }
         let loop_run = LoopRun::new(
             loop_run_id.clone(),
             goal.goal_id.clone(),
@@ -3181,6 +3189,12 @@ impl ReadOnlyLoopController {
         }
         let step_id = step_id.into();
         let model_call_id = format!("call-{}-{step_id}", self.loop_run.loop_run_id);
+        if self
+            .event_log
+            .guard_repair_identity(&self.task_run.task_run_id, &model_call_id)?
+        {
+            return Err(LoopControllerError::RunIdentityConflict);
+        }
         let failures = self.budget.consecutive_verification_failures;
         let draft = matches!(
             action_runtime,
@@ -4092,6 +4106,14 @@ impl ReadOnlyLoopController {
         if self.task_run.reported_token_budget.is_some() {
             return Err(ReportedTokenBudgetError::ResolvedCallRequired.into());
         }
+        let step_id = step_id.into();
+        let model_call_id = format!("call-{}-{step_id}", self.loop_run.loop_run_id);
+        if self
+            .event_log
+            .guard_repair_identity(&self.task_run.task_run_id, &model_call_id)?
+        {
+            return Err(LoopControllerError::RunIdentityConflict);
+        }
         if let Err(kind) = self.budget.consume_step() {
             self.append_model_event(
                 "loop_budget_exhausted",
@@ -4110,7 +4132,6 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::BudgetExhausted(kind));
         }
         self.sync_task_run_budget();
-        let step_id = step_id.into();
         let observation = observation.into();
         let model_id = model_id.into();
         if check_no_progress

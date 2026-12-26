@@ -906,6 +906,87 @@ fn cancellation_requires_cancelled_attempt_and_copies_its_summary() {
     assert_eq!(run.evidence_refs, ["first"]);
 }
 
+fn bind_retry(rows: &mut [EventEnvelope], root: &str, child: &str) {
+    let parent = format!("{root}:attempt:1");
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.sequence_no = Some(index as u64 + 1);
+        row.event_id = format!("event-{index}");
+        row.aggregate_id = root.into();
+        row.task_run_id = Some(root.into());
+        row.attempt_id = (index != 0).then(|| parent.clone());
+    }
+    let retry = rows.last_mut().unwrap();
+    retry.attempt_id = Some(child.into());
+    retry.payload["parent_attempt_id"] = json!(parent);
+}
+
+#[test]
+fn ordinary_provider_retry_can_share_a_p13_shaped_task_and_loop_id() {
+    let root = format!("p13-{}", "a".repeat(64));
+    let child = format!("{root}:attempt:recovery:1");
+    let mut rows = model_history();
+    rows.extend_from_slice(&history()[3..5]);
+    rows[4].payload["verification_status"] = json!("provider_recovery");
+    bind_retry(&mut rows, &root, &child);
+    for row in &mut rows {
+        row.loop_run_id = Some(root.clone());
+    }
+    let state = StateStore::rebuild(&rows).unwrap();
+    let run = state.task_run(&root).unwrap();
+    assert_eq!(run.current_attempt_id.as_ref(), Some(&child));
+    assert_eq!(run.attempts[1].parent_attempt_id, rows[1].attempt_id);
+    assert_eq!(run.attempts[1].reason, AttemptReason::Retry);
+    assert_eq!(run.budget.model_calls_used, 1);
+    assert_eq!(run.reported_token_budget().unwrap().known_total_tokens(), 5);
+    assert!(run.repair_claim().is_none());
+    rows[4].payload["verification_status"] = json!("functional_test_failed");
+    let state = StateStore::rebuild(&rows).unwrap();
+    let ordinary = state.task_run(&root).unwrap();
+    assert_eq!(ordinary.current_attempt_id.as_ref(), Some(&child));
+    assert!(ordinary.repair_claim().is_none());
+}
+
+#[test]
+fn p13_parent_cannot_downgrade_to_an_unclaimed_retry_with_partial_evidence() {
+    let hex = "a".repeat(64);
+    let root = format!("p13-{hex}");
+    let refs = ["build", "test", "receipt", "diagnostic"]
+        .map(|role| format!("p13:v1:{role}:sha256:{hex}"));
+    for (count, verification) in [
+        (4, "functional_test_failed"),
+        (3, "failed"),
+        (0, "functional_test_failed"),
+    ] {
+        let mut rows = history();
+        rows.truncate(5);
+        rows[0].payload = json!({
+            "budget": LoopBudget::new(4, 3, 1, 2, 0, 2, 2, 2),
+            "workspace_ref": format!("sha256:{hex}"), "reported_token_limit": 500
+        });
+        rows[2].event_type = VERIFICATION_FAILURE.into();
+        rows[3].payload["verification_status"] = json!(verification);
+        rows[3].payload["evidence_refs"] = json!(&refs[..count]);
+        if count != 0 {
+            let evidence = json!({"evidence_refs": &refs[..count]});
+            rows.insert(3, event(4, "task_run_evidence", Some("a"), evidence));
+        }
+        bind_retry(&mut rows, &root, &format!("{root}:attempt:2"));
+        StateStore::rebuild(&rows[..rows.len() - 1]).unwrap();
+        for binding in [None, Some(root.clone())] {
+            rows.last_mut().unwrap().loop_run_id = binding;
+            assert!(
+                matches!(
+                    StateStore::rebuild(&rows),
+                    Err(steerbox::state_store::StateStoreError::InvalidField { reason, .. })
+                        if reason == "missing repair reservation"
+                ),
+                "refs={count}, status={verification}, child loop={:?}",
+                rows.last().unwrap().loop_run_id
+            );
+        }
+    }
+}
+
 #[test]
 fn explicit_loop_bindings_must_agree_even_when_legacy_events_omit_them() {
     let mut legacy = history();

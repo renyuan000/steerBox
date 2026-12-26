@@ -280,6 +280,108 @@ fn success_identity_match_does_not_hide_corrupt_failure_history() {
 }
 
 #[test]
+fn unused_identity_holds_both_append_locks_until_action_returns() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+    let paths = store.storage_paths();
+    for expected in [Some(17), None] {
+        let mut called = false;
+        let result = store
+            .with_unused_run_identity("run-2", "call-2", || {
+                called = true;
+                for path in &paths[2..] {
+                    let contender = File::open(path).unwrap();
+                    assert!(matches!(
+                        contender.try_lock(),
+                        Err(fs::TryLockError::WouldBlock)
+                    ));
+                }
+                expected
+            })
+            .unwrap();
+        assert!(called);
+        assert_eq!(result, expected);
+        for path in &paths[2..] {
+            File::open(path).unwrap().try_lock().unwrap();
+        }
+        assert!(!paths[0].exists() && !paths[1].exists());
+    }
+}
+
+#[test]
+fn unused_identity_rejects_either_id_in_either_ledger_without_writing() {
+    for failure in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+        append(&store, failure, &mut FaultIo::default()).unwrap();
+        let paths = store.storage_paths();
+        let path = &paths[usize::from(failure)];
+        let before = fs::read(path).unwrap();
+        for (run, call) in [("run-1", "call-2"), ("run-2", "call-1")] {
+            let result = store
+                .with_unused_run_identity::<()>(run, call, || panic!("identity in use"))
+                .unwrap();
+            assert_eq!(result, None);
+        }
+        assert_eq!(
+            store
+                .with_unused_run_identity("run-2", "call-2", || Some(17))
+                .unwrap(),
+            Some(17)
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(!paths[usize::from(!failure)].exists());
+    }
+}
+
+#[test]
+fn unused_identity_requires_sealed_valid_ledgers_even_on_a_match() {
+    for failure in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+        append_second(&store, !failure).unwrap();
+        let paths = store.storage_paths();
+        let path = &paths[usize::from(failure)];
+        let other = &paths[usize::from(!failure)];
+        let before = fs::read(other).unwrap();
+        let record = first_record_bytes(failure);
+        fs::write(path, &record).unwrap();
+        assert!(store.contains_run_identity("run-3", "call-2").unwrap());
+        for call in ["call-2", "call-3"] {
+            assert!(matches!(
+                store.with_unused_run_identity::<()>("run-3", call, || panic!("unsealed")),
+                Err(ModelCallStoreError::UnterminatedRecord { line: 1 })
+            ));
+        }
+        assert_eq!(fs::read(path).unwrap(), record);
+        fs::write(path, b"not-json\n").unwrap();
+        assert!(matches!(
+            store.with_unused_run_identity::<()>("run-3", "call-2", || panic!("corrupt")),
+            Err(ModelCallStoreError::InvalidJson { line: 1, .. })
+        ));
+        assert_eq!(fs::read(path).unwrap(), b"not-json\n");
+        assert_eq!(fs::read(other).unwrap(), before);
+        for lock in &paths[2..] {
+            File::open(lock).unwrap().try_lock().unwrap();
+        }
+    }
+}
+
+#[test]
+fn unused_identity_releases_success_lock_if_failure_lock_cannot_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+    let paths = store.storage_paths();
+    fs::create_dir(&paths[3]).unwrap();
+    assert!(matches!(
+        store.with_unused_run_identity::<()>("run-1", "call-1", || panic!("unlocked")),
+        Err(ModelCallStoreError::Io(_))
+    ));
+    File::open(&paths[2]).unwrap().try_lock().unwrap();
+    assert!(!paths[0].exists() && !paths[1].exists());
+}
+
+#[test]
 fn invalid_inputs_fail_before_lock_or_any_io_seam() {
     let directory = tempfile::tempdir().unwrap();
     let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();

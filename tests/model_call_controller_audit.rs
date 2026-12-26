@@ -4021,6 +4021,80 @@ fn repeat_controller(directory: &TestDirectory) -> ReadOnlyLoopController {
 }
 
 #[test]
+fn repair_claim_blocks_reserved_loop_and_aliased_model_step_before_send() {
+    let directory = TestDirectory::new();
+    let root = format!("p13-{}", "a".repeat(64));
+    let mut claim = steerbox::domain::EventEnvelope::new(
+        "task_run",
+        format!("{root}:repair-claim:1"),
+        "attempt_started",
+        &root,
+        &root,
+        json!({"repair_claim":{"model_call_id":format!("call-{root}-repair-step-1")}}),
+    )
+    .unwrap();
+    claim.project_id = Some("project-model-audit".into());
+    claim.task_run_id = Some(root.clone());
+    claim.attempt_id = Some(format!("{root}:attempt:2"));
+    EventLog::open(directory.events())
+        .unwrap()
+        .append(claim)
+        .unwrap();
+
+    let (pack, route) = resolved_fixture();
+    let transport = FakeTransport::valid();
+    let sends = transport.sends.clone();
+    let adapter = ProviderModelAdapter::new(
+        OpenAiCompatibleAdapter::new("fixture-provider", BASE_URL, transport),
+        None,
+    );
+    let store = ModelCallStore::open(directory.model_calls()).unwrap();
+    let [success, failure, _, _] = store.storage_paths();
+    let assert_unchanged = |before: &[u8]| {
+        assert!(sends.lock().unwrap().is_empty());
+        assert_eq!(fs::read(directory.events()).unwrap(), before);
+        assert!(!success.try_exists().unwrap());
+        assert!(!failure.try_exists().unwrap());
+    };
+    let start = |loop_id: &str| {
+        ReadOnlyLoopController::start(
+            EventLog::open(directory.events()).unwrap(),
+            GoalContract::new(
+                "goal-model-audit",
+                "project-model-audit",
+                pack.objective(),
+                vec![".".into()],
+                Vec::new(),
+                vec!["model_result_recorded".into()],
+            ),
+            loop_id,
+            &route.task_id,
+            LoopBudget::new(2, 0, 1, 1, 0, 1, 1, 1),
+        )
+    };
+    let before = fs::read(directory.events()).unwrap();
+    assert!(matches!(
+        start(&format!("{root}-repair")),
+        Err(LoopControllerError::RunIdentityConflict)
+    ));
+    assert_unchanged(&before);
+
+    // Only the combined loop and step IDs collide with the reserved call here.
+    let mut controller = start(&root).unwrap().with_model_call_store(store);
+    let before = fs::read(directory.events()).unwrap();
+    let budget = controller.budget().clone();
+    let step = "repair-step-1";
+    let mut request = token_budget_request(&pack, step);
+    request.loop_run_id = root;
+    assert!(matches!(
+        controller.run_resolved_model_step(&adapter, request, &pack, &route, step),
+        Err(LoopControllerError::RunIdentityConflict)
+    ));
+    assert_eq!(controller.budget(), &budget);
+    assert_unchanged(&before);
+}
+
+#[test]
 fn successful_model_step_persists_complete_audit_identity_and_actual_output_reference() {
     let directory = TestDirectory::new();
     let (pack, route) = resolved_fixture();
