@@ -230,8 +230,8 @@ ApprovalStore A1（基线 `ee87518`）限定 I/O 增量已实现，验证范围�
   写后单次跨运行修正已记录独立子任务和继承用量，查询核验父失败、领取、子交付与两笔用量。
   其他工具和写入、其他切换路径、修订和受控续跑仍未统一覆盖。
 
-- [ ] 初始化 `events.sqlite`（与当前 `EventLog` JSONL 事实源的正式合同尚未对齐；实现范围和 Contracts 使用可重建 JSONL，TODO 仍要求 SQLite。先裁定该文件是否为硬验收要求，再决定迁移；当前未实现 `events.sqlite`）
-- [ ] 初始化 `state.sqlite`（与当前 JSON `StateStore` 可重建投影的正式合同尚未对齐；TODO 仍要求 SQLite。先裁定是否为硬验收要求；当前未实现 `state.sqlite`）
+- [ ] 事件存储验收：采用 JSONL EventLog 作为事实源，验证事件身份、追加顺序、重复处理、完整记录及同步确认；损坏或未确认写入保留原证据并要求复核。用户已允许 JSONL，不要求 `events.sqlite`；跨账本对账和故障恢复仍须验收。
+- [ ] 状态存储验收：采用可由 EventLog 重建的 JSON StateStore 投影，验证状态重放、重开一致性及中断后可见状态；状态不是第二事实源。用户已允许 JSON，不要求 `state.sqlite`；统一状态更新及受控续跑仍须验收。
 - [x] 实现 append-only event write（JSONL 第一切片）
 - [ ] 实现 current state update（多个 CLI 在执行后重建并持久化 JSON 投影，包括 `src/main.rs`、`src/provider_cli.rs::finish_with_projection`、`src/provider_markdown_cli.rs`、`src/loop_controller/source_patch.rs::publish_once`；源码发布成功但投影失败时保留发布回执，停止与投影同时失败时保留停止原因，均有定向回归。尚无统一的事件后投影/持久化接线和完整崩溃期间可见状态验收，故保留未完成）
   2026-12-17：provider 观察命令在首次请求前尽力发布 Loop Running 投影，不提前声明 Step 已开始。
