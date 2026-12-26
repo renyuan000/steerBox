@@ -175,13 +175,14 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>>
     if args.share_with_provider.is_some() {
         return Err("source inspection is available only in preflight-readonly".into());
     }
-    execute_prepared(args, |prepared, credentials, events, calls| {
-        prepared.run_with_resolver(
-            credentials,
-            events,
-            calls,
-            crate::provider_cli::ProviderProgress::new(StreamReporter::stdout(), std::io::stderr()),
-        )
+    execute_prepared(args, |prepared, credentials, events, calls, paths| {
+        let progress = crate::provider_cli::ProviderProgress::observation_checked(
+            StreamReporter::stdout(),
+            std::io::stderr(),
+            &events,
+            move || paths.revalidate(),
+        );
+        prepared.run_with_resolver(credentials, events, calls, progress)
     })
 }
 
@@ -192,22 +193,23 @@ fn execute_prepared(
         CliCredentialResolver,
         EventLog,
         ModelCallStore,
+        std::rc::Rc<steerbox::provider_runner::ReadOnlyRuntimePathCheck>,
     ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError>,
 ) -> Result<String, Box<dyn Error>> {
     let config = RuntimeConfig::load(&args.config_path)?;
     let credentials = args.credentials.clone();
     let identity = refusal::Identity::new(&args.request, args.run.max_iterations);
     let prepared = args.prepare(&config)?;
-    let paths = prepared.validate_runtime_paths(
+    let paths = std::rc::Rc::new(prepared.validate_runtime_paths(
         &config.events_path(),
         &config.model_calls_path(),
         Some(&config.state_path()),
-    )?;
+    )?);
     let mut events = EventLog::open(config.events_path())?;
     let _writer = events.try_run_writer()?;
     let calls = ModelCallStore::open(config.model_calls_path())?;
     let prior = events.read_all().ok().map(|history| history.len());
-    let result = execute(prepared, credentials, events, calls);
+    let result = execute(prepared, credentials, events, calls, paths.clone());
     let outcome =
         crate::provider_cli::finish_with_projection(&config, result, || paths.revalidate())
             .map_err(|error| identity.annotate(error, &config, prior))?;
@@ -244,7 +246,9 @@ mod tests {
             ModelCallStore,
         ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError>,
     ) -> Result<String, Box<dyn Error>> {
-        execute_prepared(parse(args)?, execute)
+        execute_prepared(parse(args)?, |prepared, credentials, events, calls, _| {
+            execute(prepared, credentials, events, calls)
+        })
     }
 
     struct Fixture {
@@ -703,6 +707,113 @@ mod tests {
             parsed.credentials,
             CliCredentialResolver::Environment
         ));
+    }
+
+    #[test]
+    fn readonly_running_projection_rechecks_paths_and_preserves_model_failure() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct InspectTransport {
+            state: PathBuf,
+            workspace: PathBuf,
+            drifted: bool,
+            calls: Rc<Cell<usize>>,
+        }
+        impl ProviderTransport for InspectTransport {
+            fn send(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                body: &str,
+                _: Duration,
+                _: bool,
+            ) -> Result<TransportResponse, TransportError> {
+                self.calls.set(self.calls.get() + 1);
+                if self.drifted {
+                    assert!(fs::symlink_metadata(&self.state)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink());
+                    assert_eq!(
+                        fs::read(self.workspace.join("README.md")).unwrap(),
+                        b"# Fixture\n"
+                    );
+                    Err(TransportError::Timeout)
+                } else {
+                    let state = StateStore::load(&self.state).unwrap();
+                    assert_eq!(state.loop_run("loop").unwrap().status, LoopStatus::Running);
+                    assert_eq!(
+                        state.task_run("task").unwrap().status,
+                        TaskRunStatus::Running
+                    );
+                    Ok(SyntheticTransport::new("complete_loop").response(false, body))
+                }
+            }
+        }
+
+        for drift_stage in 0..=2 {
+            let fixture = Fixture::new("fixture");
+            let calls = Rc::new(Cell::new(0));
+            let result = execute_prepared(
+                parse(fixture.args()).unwrap(),
+                |prepared, _, events, store, paths| {
+                    if drift_stage == 1 {
+                        std::os::unix::fs::symlink(
+                            fixture.workspace.join("README.md"),
+                            fixture.config.state_path(),
+                        )
+                        .unwrap();
+                    }
+                    let checks = Cell::new(0);
+                    let target = fixture.workspace.join("README.md");
+                    let state = fixture.config.state_path();
+                    let progress = crate::provider_cli::ProviderProgress::observation_checked(
+                        StreamReporter::new(Vec::new()),
+                        Vec::new(),
+                        &events,
+                        move || {
+                            checks.set(checks.get() + 1);
+                            if drift_stage == 2 && checks.get() == 2 {
+                                std::os::unix::fs::symlink(&target, &state).unwrap();
+                            }
+                            paths.revalidate()
+                        },
+                    );
+                    prepared.run_with_transport(
+                        InspectTransport {
+                            state: fixture.config.state_path(),
+                            workspace: fixture.workspace.clone(),
+                            drifted: drift_stage != 0,
+                            calls: calls.clone(),
+                        },
+                        events,
+                        store,
+                        progress,
+                    )
+                },
+            );
+            assert_eq!(calls.get(), 1);
+            if drift_stage != 0 {
+                let error = result.unwrap_err();
+                let both = error
+                    .downcast_ref::<ExecutionAndProjectionFailed>()
+                    .unwrap();
+                assert_eq!(both.projection().0, "history path recheck");
+                assert!(error.to_string().contains("Timeout"));
+                assert_eq!(
+                    fs::read(fixture.workspace.join("README.md")).unwrap(),
+                    b"# Fixture\n"
+                );
+            } else {
+                assert!(result.unwrap().contains("loop_status=Completed"));
+                let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                assert_eq!(
+                    StateStore::load(fixture.config.state_path()).unwrap(),
+                    StateStore::rebuild(&events).unwrap()
+                );
+            }
+        }
     }
 
     #[test]

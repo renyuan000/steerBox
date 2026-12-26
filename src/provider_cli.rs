@@ -21,6 +21,7 @@ pub(crate) struct ProviderProgress<S, W> {
     warnings: W,
     notified: bool,
     observation_history: Option<std::path::PathBuf>,
+    observation_revalidate: Option<Box<dyn Fn() -> Result<(), ProviderRunError>>>,
 }
 
 impl<S, W> ProviderProgress<S, W> {
@@ -30,6 +31,7 @@ impl<S, W> ProviderProgress<S, W> {
             warnings,
             notified: false,
             observation_history: None,
+            observation_revalidate: None,
         }
     }
 
@@ -40,12 +42,28 @@ impl<S, W> ProviderProgress<S, W> {
         }
     }
 
+    pub(super) fn observation_checked(
+        inner: S,
+        warnings: W,
+        events: &EventLog,
+        revalidate: impl Fn() -> Result<(), ProviderRunError> + 'static,
+    ) -> Self {
+        Self {
+            observation_revalidate: Some(Box::new(revalidate)),
+            ..Self::observation(inner, warnings, events)
+        }
+    }
+
     fn project_start_once(&mut self, event: &ProgressEvent) {
         if event.subject == ProgressSubject::Loop && event.status == ProgressStatus::Started {
             if let Some(path) = self.observation_history.take() {
                 // loop_started is durable; command checks and step accounting still follow.
                 // Only the closing projection determines CLI errors.
-                let _ = project_running_loop(&path, &event.subject_id);
+                let check = || match &self.observation_revalidate {
+                    Some(revalidate) => revalidate().map_err(|e| Box::new(e) as Box<dyn Error>),
+                    None => Ok(()),
+                };
+                let _ = project_running_loop(&path, &event.subject_id, check);
             }
         }
     }
@@ -81,11 +99,17 @@ impl<S: ProgressSink, W: std::io::Write> ProgressSink for ProviderProgress<S, W>
 const INVALID: &str = "invalid provider options; use [--credential-source env] [--recover-once --total-timeout-ms <1..120000> | --fallback-model <id> [--fallback-model <id>] [--total-timeout-ms <1..120000>]]; no inline credentials";
 const MAX_TIMEOUT_MS: u64 = 120_000;
 
-fn project_running_loop(path: &std::path::Path, loop_id: &str) -> Result<(), Box<dyn Error>> {
+fn project_running_loop(
+    path: &std::path::Path,
+    loop_id: &str,
+    revalidate: impl Fn() -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    revalidate()?;
     let history = EventLog::read_existing(path)?;
     let state = StateStore::rebuild(&history)?;
     if state.loop_run(loop_id).map(|run| run.status) == Some(steerbox::domain::LoopStatus::Running)
     {
+        revalidate()?;
         state.persist(path.with_file_name("state.json"))?;
     }
     Ok(())
