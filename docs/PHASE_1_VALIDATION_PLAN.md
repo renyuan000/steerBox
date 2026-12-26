@@ -1,5 +1,16 @@
 # Phase 1 Validation Plan
 
+## Markdown 路径漂移与在途投影
+
+`e9104c3` 将 CLI 的运行路径和工作区分离检查传到受控 Markdown 写入边界；
+本次运行已观察到路径漂移后，即使路径恢复也不执行写入。2026-12-26
+离线执行 `cargo test --locked --offline -j 2 --bin steerbox markdown_path_drift -- --test-threads=1`
+和 `cargo test --locked --offline -j 2 --test provider_markdown_runner -- --test-threads=1 --quiet`，
+分别 4 项和 54 项通过；全目标严格 Clippy、格式与 diff 检查通过。合成测试覆盖
+持续漂移、检查时漂移、漂移后恢复及反馈路径不重复发送，并核对模型账本。
+路径检查与 OS 文件操作不是原子事务；该结果不证明完整崩溃恢复、全部多模型
+路径或真实供应商验收。
+
 ## 审批审阅在途状态投影
 
 `77cb29d` 将审批模型审阅接入既有的尽力启动投影；审阅进行时可看到
