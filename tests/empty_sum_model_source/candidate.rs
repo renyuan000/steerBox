@@ -279,20 +279,50 @@ fn run_candidate(source: &str, verdict: &str, exit: i32) {
     assert_eq!(artifact_metadata(&candidate.dir), metadata);
     assert!(!candidate.dir.join("test").exists());
     assert_eq!(consumed(fixture, "test"), 0);
+    let test_dir = candidate.dir.join("test");
     let output = fixture
         .verification_command("test-empty-sum", VERIFY, test_hash)
         .output()
-        .unwrap();
-    let test_dir = candidate.dir.join("test");
-    assert_eq!(
-        output.status.code(),
-        Some(exit),
-        "{}",
-        test_diagnostics(&test_dir)
-    );
+        .unwrap_or_else(|_| panic!("test launch failed: {}", test_diagnostics(&test_dir)));
+    let stderr_class = match output.stderr.as_slice() {
+        b"" => "empty",
+        b"steerbox: fixed functional verification failed\n" => "functional_failed",
+        b"steerbox: fixed test unavailable; inspect approval and test records before retry\n" => {
+            "verification_unavailable"
+        }
+        _ => "unknown",
+    };
+    let test_id = format!("verify-{VERIFY}:test:approval");
+    let test_consumed = ApprovalStore::inspect(&ledger).ok().and_then(|records| {
+        records
+            .iter()
+            .find(|record| record.request.request_id == test_id)
+            .map(|record| record.status == ApprovalStatus::Consumed)
+    });
+    let diagnostics = || {
+        let mut report = test_diagnostics(&test_dir);
+        report["exit_code"] = json!(output.status.code());
+        report["stderr_class"] = json!(stderr_class);
+        report["stdout_bytes"] = json!(output.stdout.len());
+        report["stderr_bytes"] = json!(output.stderr.len());
+        report["test_consumed"] = json!(test_consumed);
+        report
+    };
+    assert_eq!(output.status.code(), Some(exit), "{}", diagnostics());
+    let expected_stderr = if verdict == "passed" {
+        "empty"
+    } else {
+        "functional_failed"
+    };
+    assert_eq!(stderr_class, expected_stderr, "{}", diagnostics());
+    assert_eq!(test_consumed, Some(true), "{}", diagnostics());
     let tested: Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|_| panic!("invalid test result: {}", test_diagnostics(&test_dir)));
-    assert_eq!(tested, read_receipt(&test_dir, "tested.json"));
+        .unwrap_or_else(|_| panic!("invalid test result: {}", diagnostics()));
+    assert!(
+        tested == read_receipt(&test_dir, "tested.json"),
+        "test receipt mismatch: {}",
+        diagnostics()
+    );
     assert_receipt_stages(&test_dir, &tested);
     assert_eq!(tested["schema"], "empty-sum-v1:test-run:1");
     assert_eq!(tested["status"], "tested");
