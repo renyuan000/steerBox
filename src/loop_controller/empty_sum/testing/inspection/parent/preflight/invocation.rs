@@ -115,6 +115,7 @@ fn begin<P: ProviderTransport, A: AnthropicTransport>(
             .iter()
             .any(|event| audit_ids.contains(&event.event_id))
         || !control::clear(config, &root, &approval.request_id)
+        || !journal::ready(config)
     {
         return None;
     }

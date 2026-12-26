@@ -124,6 +124,7 @@ pub(in super::super::super) fn check_invocation(
         "pause",
         "pause_in_flight",
         "expired",
+        "bad_journal",
         "model_started",
         "model_completed",
         "model_failed",
@@ -254,7 +255,10 @@ pub(in super::super::super) fn check_invocation(
                 },
             )
         };
-        if collision {
+        if case == "bad_journal" {
+            fs::write(config.model_calls_path(), b"\n").unwrap();
+        }
+        if collision || case == "bad_journal" {
             let before = fs::read(config.events_path()).unwrap();
             let grants = fs::read(config.approvals_path()).unwrap();
             assert!(launch().is_none());

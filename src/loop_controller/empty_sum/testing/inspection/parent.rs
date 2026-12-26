@@ -412,6 +412,14 @@ mod tests {
             use crate::endpoint_mode::EndpointMode;
             let mut query = config.clone();
             query.model_profiles[0].endpoint_protocol = protocol.into();
+            let mut anonymous = query.clone();
+            anonymous.model_profiles[0].auth_ref = None;
+            assert_eq!(
+                preview(&anonymous).is_some(),
+                protocol != "anthropic-messages",
+                "{protocol} without auth_ref"
+            );
+
             query.model_profiles[0].endpoint = "https://relay.example.test/run?region=cn".into();
             assert!(preview(&query).is_none());
             query.model_profiles[0].endpoint_mode = EndpointMode::FullUrl;

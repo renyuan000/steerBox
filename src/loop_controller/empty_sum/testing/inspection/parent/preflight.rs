@@ -3,7 +3,7 @@ use super::*;
 use crate::domain::repair_claim::{ORIGINAL, TARGET};
 use crate::model_call_store::ModelCallStore;
 use crate::provider_adapter::ProviderRequest;
-use crate::runtime_config::RuntimeConfig;
+use crate::runtime_config::{RuntimeConfig, ANTHROPIC_MESSAGES_PROTOCOL};
 
 mod control;
 mod disclosure;
@@ -106,6 +106,7 @@ fn reviewed_request<'a>(
         .find(|p| p.model_id == identity.model_id)?;
     let url = reqwest::Url::parse(&profile.endpoint).ok()?;
     if profile.provider != identity.provider_id
+        || (profile.endpoint_protocol == ANTHROPIC_MESSAGES_PROTOCOL && profile.auth_ref.is_none())
         || url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
