@@ -5,7 +5,7 @@ use super::*;
 mod parent;
 pub use parent::{
     begin_reproduction, disclosure_approval, inspect_repair_proposal, plan_repair,
-    preflight_repair, publication_approval, publish_repair, record_failure,
+    preflight_recheck, preflight_repair, publication_approval, publish_repair, record_failure,
     request_repair_proposal, reserve_repair, start_repair_dispatch, RepairFeeOnce,
     RepairProposalRequest, RepairReview,
 };

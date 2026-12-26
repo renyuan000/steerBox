@@ -134,6 +134,168 @@ pub(crate) struct VerifiedPublicationHistory {
     pub(crate) events: Vec<EventEnvelope>,
 }
 
+/// The caller rebuilt this task from the locked history and checks the original
+/// failure and settled proposal separately. The returned references grant no authority.
+#[cfg(target_os = "linux")]
+pub(crate) fn verified_repair_publication<'a>(
+    project: &str,
+    task: &TaskRun,
+    events: &'a [EventEnvelope],
+    approvals: &BTreeMap<String, ApprovalRecord>,
+) -> Option<(&'a EventEnvelope, u64)> {
+    use crate::recovery_input::reconcile;
+    use chrono::{DateTime, Utc};
+
+    let publication = task.repair_publication()?;
+    let root = &task.task_run_id;
+    let run = format!("{root}-repair");
+    let goal = format!("goal-{run}");
+    let attempt = task.current_attempt_id.as_deref()?;
+    let offset = usize::try_from(publication.sequence.checked_sub(1)?).ok()?;
+    let (prefix, rest) = events.split_at_checked(offset)?;
+    // The publisher holds the event lock across the entire step. Do not
+    // filter out interleaved events to manufacture a complete publication.
+    let (block, tail) = rest.split_at_checked(9)?;
+    let [begin, step, policy, auth, start, change, verified, done, end] = block else {
+        return None;
+    };
+    let binding = &begin.payload["repair_publication"];
+    if begin.event_type != "loop_started"
+        || begin.event_id != format!("{run}:started")
+        || begin.aggregate_type != "loop_run"
+        || begin.correlation_id != run
+        || begin.task_id.as_ref() != Some(&task.task_id)
+        || begin.attempt_id.as_deref() != Some(attempt)
+        || begin.step_id.is_some()
+        || begin.payload["status"] != "running"
+        || binding["schema"] != "empty-sum-v1:publication-start:1"
+        || binding["after_sha256"] != publication.after_sha256
+        || task.publication_digest(
+            project,
+            binding["settlement_sequence"].as_u64()?,
+            &publication.after_sha256,
+        )? != publication.publication_sha256
+        || step.event_type != "step_started"
+        || step.local_event_id() != "step-1:started"
+        || step.payload["step_no"] != 1
+        || step.payload["phase"] != "act"
+        || policy.event_type != "policy_decision"
+        || policy.payload["tool_id"] != "edit_source"
+        || policy.payload["risk_level"] != "high"
+        || auth.event_type != "source_patch_authorized"
+        || start.event_type != "source_patch_started"
+        || change.event_type != "file_change_recorded"
+        || change.payload["tool_id"] != "edit_source"
+        || change.payload["recipe_ref"] != "source-patch-workspace"
+        || verified.event_type != "source_bytes_verified"
+        || done.event_type != "step_completed"
+        || done.local_event_id() != "step-1:completed"
+        || end.event_type != "loop_completed"
+        || end.local_event_id() != format!("{run}:completed")
+        || end.payload["status"] != "completed"
+    {
+        return None;
+    }
+    let mut previous = None;
+    for (index, event) in block.iter().enumerate() {
+        let occurred = event.occurred_at.parse::<DateTime<Utc>>().ok()?;
+        let recorded = event.recorded_at.parse::<DateTime<Utc>>().ok()?;
+        if event.sequence_no? != publication.sequence.checked_add(index as u64)?
+            || event.schema_version != 1
+            || event.portfolio_id.is_some()
+            || event.causation_id.is_some()
+            || previous.is_some_and(|at| at > occurred)
+            || occurred > recorded
+            || !reconcile::run_identity_matches(event, &run, project, &goal, root)
+            // Only the projected P13 start carries the original task_id.
+            || (index != 0 && !publication_identity_matches(event, &run, &task.task_id, attempt))
+        {
+            return None;
+        }
+        previous = Some(recorded);
+    }
+    let read_at = verified.payload["verification_result"]["started_at"]
+        .as_str()?
+        .parse::<DateTime<Utc>>()
+        .ok()?;
+    let grant = approvals.get(auth.payload["approval_request_id"].as_str()?)?;
+    if previous? > Utc::now()
+        || change.recorded_at.parse::<DateTime<Utc>>().ok()? > read_at
+        || start.recorded_at.parse::<DateTime<Utc>>().ok()? >= grant.request.expires_at
+        || competing_publication(prefix, tail, task.workspace_ref.as_deref()?)
+    {
+        return None;
+    }
+    let call = &task.repair_claim()?.model_call_id;
+    if tail.iter().any(|event| {
+        let p = &event.payload;
+        reconcile::belongs_to_loop(event, &run)
+            || event.correlation_id == run
+            || event.correlation_id == *root
+            || (event.aggregate_type == "loop_run" && event.aggregate_id == run)
+            || (event.aggregate_type == "task_run" && event.aggregate_id == *root)
+            || event.task_run_id.as_ref() == Some(root)
+            || p["task_run_id"] == *root
+            || p["parent_task_run_id"] == *root
+            || p["parent_loop_run_id"] == run
+            || event.goal_id.as_ref() == Some(&goal)
+            || p["goal_id"] == goal
+            || task.attempts.iter().any(|a| {
+                event.attempt_id.as_ref() == Some(&a.attempt_id) || p["attempt_id"] == a.attempt_id
+            })
+            || p["model_call_id"] == *call
+            || p["repair_claim"]["model_call_id"] == *call
+            || p["approval_request_id"] == grant.request.request_id
+            || p["publication_sha256"] == publication.publication_sha256
+    }) {
+        return None;
+    }
+    let context = PublicationContext {
+        project_id: project,
+        recovery_goal: None,
+        run: &run,
+        task_id: &task.task_id,
+        task_run_id: root,
+        attempt: Some(attempt),
+        repair: Some((task, publication)),
+    };
+    let mut pending = false;
+    if !check_history(&context, events, None, Some(approvals), &mut pending) || pending {
+        return None;
+    }
+    Some((verified, end.sequence_no?))
+}
+
+#[cfg(target_os = "linux")]
+fn competing_publication(
+    prefix: &[EventEnvelope],
+    tail: &[EventEnvelope],
+    workspace: &str,
+) -> bool {
+    use crate::domain::repair_claim::TARGET;
+    prefix.iter().chain(tail).any(|event| {
+        match event.event_type.as_str() {
+            "source_patch_authorized" | "source_patch_started" | "source_bytes_verified" => {}
+            "file_change_recorded" if event.payload["tool_id"] == "edit_source" => {}
+            "file_change_recorded" => {
+                return event.payload["workspace_root_hash"] == workspace
+                    && event.payload["path"] == TARGET;
+            }
+            _ => return false,
+        }
+        let (Some(root), Some(path)) = (
+            event.payload["workspace_root_hash"].as_str(),
+            event.payload["path"].as_str(),
+        ) else {
+            return true;
+        };
+        crate::workspace_snapshot::validate_content_hash(root).is_err()
+            || root.bytes().any(|b| b.is_ascii_uppercase())
+            || path.is_empty()
+            || (root == workspace && path == TARGET)
+    })
+}
+
 fn publication_identity_matches(
     event: &EventEnvelope,
     run: &str,

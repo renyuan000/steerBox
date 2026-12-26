@@ -446,6 +446,28 @@ task, second attempt, digests and `tests_run:false`. No compilation, model
 call, task terminal or retry is implied. On any error inspect the journal
 and workspace before intervening. Failure can follow an actual write.
 
+### Published repair build review v1
+
+Linux `dev preflight-empty-sum-recheck` uses the same eight arguments as
+`publish-empty-sum-repair`. This read-only review cannot approve, consume,
+compile or test. It requires the original verification key and original
+build digest, both reviewed digests, and the private final proposal.
+Reject any other publication on the same workspace and path.
+
+Rebuild the parent failure and model settlement prefix under the event
+and approval locks. Replay the private replacement against the fixed
+original in memory. Require the same candidate in the proposal, publication
+history and current workspace. Check both fixed inputs, the nine ordered
+publication events, consumed grant and model receipt. Keep the original
+task and second attempt, with no later competing activity.
+
+The proposed `empty-sum-v1:repair-build:1` intent binds project, root,
+attempt, loop, workspace, original build and failure, model call and
+settlement, proposal and publication digests, approval ID, verification
+event ID and sequence, completion sequence, before/after digests, fixed
+inputs, artifact policy and current recipe. Its digest is a review
+reference. No ordinary publication key can authorize this build.
+
 ### Read-only reservation inspection v1
 
 After a hold, `inspect-empty-sum --reproduce` omits the top-level `failed_parent`.

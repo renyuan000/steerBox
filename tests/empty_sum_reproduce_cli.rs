@@ -624,6 +624,7 @@ mod reproduction_history {
     const REQUEST_PUBLICATION: &str = "request-empty-sum-publication";
     const DECIDE_PUBLICATION: &str = "decide-empty-sum-publication";
     const PUBLISH_REPAIR: &str = "publish-empty-sum-repair";
+    const PREFLIGHT_RECHECK: &str = "preflight-empty-sum-recheck";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -870,6 +871,10 @@ mod reproduction_history {
                 "<publication-sha256> <approve-once|reject>",
             ),
             (PUBLISH_REPAIR, "<publication-sha256>"),
+            (
+                PREFLIGHT_RECHECK,
+                "<publication-sha256> (read-only, no approval consumption or build authorization)",
+            ),
         ] {
             let expected = format!("steerbox dev {stage} {selectors} {suffix}");
             assert!(help.lines().any(|line| line.trim() == expected));
@@ -898,6 +903,7 @@ mod reproduction_history {
             (REQUEST_PUBLICATION, 8),
             (DECIDE_PUBLICATION, 9),
             (PUBLISH_REPAIR, 8),
+            (PREFLIGHT_RECHECK, 8),
         ] {
             repair_plan_refused(&f, stage, &values[..count - 1], invalid);
             repair_plan_refused(&f, stage, &values[..=count], invalid);
@@ -967,6 +973,13 @@ mod reproduction_history {
             &publication,
         ];
         let unavailable = "fixed publication approval unconfirmed, inspect approval history";
+        repair_plan_refused(
+            &f,
+            PREFLIGHT_RECHECK,
+            &args,
+            "fixed repair recheck evidence unavailable",
+        );
+        assert_eq!(snapshot(private.path()), before);
         repair_plan_refused(&f, REQUEST_PUBLICATION, &args, unavailable);
         for action in ["approve-once", "reject"] {
             let mut decision = args.to_vec();

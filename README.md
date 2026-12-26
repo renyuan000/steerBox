@@ -418,7 +418,19 @@ steerbox dev publish-empty-sum-repair "${args[@]}" "$review_sha256" "$proposal_d
 命令只允许更新 `src/totals.rs`。成功时返回 `bytes_verified:true`、`tests_run:false`、
 修复尝试 ID 和验证事件引用。收到错误、中断或状态投影异常时，先查看工作区与
 `recovery report`，并核对事件、审批和检查点。**不要重发**，即使未收到成功回执，文件也可能已改变。
-该尝试仍在运行，修后构建与测试尚未接入此发布流程。下节的普通发布键不适用于这次修复。
+该尝试仍在运行。请保留私有提案、原始复现回执及全部账本。
+
+### 只读核对修后构建输入
+
+发布成功后，沿用发布时的原始复现键、验证键、工作区、摘要和提案目录。
+
+```bash
+steerbox dev preflight-empty-sum-recheck "${args[@]}" "$review_sha256" "$proposal_dir" "$publication_sha256"
+```
+
+核对返回的 `build_intent`，特别是原任务、第二次尝试、修前失败事件、发布授权和
+候选文件摘要。此时的 `build_intent_sha256` 只用于复核，尚未授权编译或测试。
+若证据不一致，请查明变更来源。下节的普通发布键不适用于这次修复。
 
 ### 固定样例构建审批
 

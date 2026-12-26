@@ -57,25 +57,12 @@ pub(super) fn with_review(
         key,
         expected_build,
         |config, build, ledger, verified, source| {
-            let diagnostic = verified.test_diagnostic?;
-            let id = format!("{}:repair-claim:1", root_id(build)?);
-            let index = ledger.events.iter().position(|e| e.event_id == id)?;
-            // The reservation verifier deliberately rejects subsequent use.
-            // Verify its prefix first, then require the entire dedicated suffix.
-            let (hold, _) = reservation::verified_reservation(
-                build,
-                &ledger.events[..=index],
-                key,
-                &diagnostic,
-                first_request(build, ledger.records.values().map(|r| &r.request))?,
-                verified.completed_at?,
-            )?;
-            let reviewed = reviewed_request(config, &hold, source, &diagnostic)?;
+            let report = original_report(config, build, ledger, key, verified, source)?;
             let evidence = compare(
                 build,
                 ledger,
                 config,
-                &reviewed.report,
+                &report,
                 expected_review,
                 workspace,
                 directory,
@@ -90,6 +77,30 @@ pub(super) fn with_review(
     )
 }
 
+pub(super) fn original_report(
+    config: &RuntimeConfig,
+    build: &BuildIntent,
+    ledger: &PinnedApprovalLedger<'_>,
+    key: &str,
+    verified: Inspection,
+    source: &str,
+) -> Option<Value> {
+    let diagnostic = verified.test_diagnostic?;
+    let id = format!("{}:repair-claim:1", root_id(build)?);
+    let index = ledger.events.iter().position(|e| e.event_id == id)?;
+    // Reservation deliberately rejects subsequent use. Verify its prefix
+    // first, then verify the dedicated model suffix separately.
+    let (hold, _) = reservation::verified_reservation(
+        build,
+        &ledger.events[..=index],
+        key,
+        &diagnostic,
+        first_request(build, ledger.records.values().map(|r| &r.request))?,
+        verified.completed_at?,
+    )?;
+    preview(config, &hold, source, &diagnostic)
+}
+
 pub(super) fn compare(
     build: &BuildIntent,
     ledger: &PinnedApprovalLedger<'_>,
@@ -102,11 +113,53 @@ pub(super) fn compare(
     let root = root_id(build)?;
     let state = StateStore::rebuild(ledger.events).ok()?;
     let run = state.task_run(&root)?;
+    if run.repair_publication().is_some() {
+        return None;
+    }
+    let (start, debit) = settlement(config, build, ledger, run, report, expected_review)?;
     let claim = run.repair_claim()?;
     let charge = run.repair_dispatch()?;
     let settled = run.repair_settlement()?;
     let artifact = settled.output_artifact_ref.as_deref()?;
-    if settled.usage_uncertain || settled.overrun || charge.review_sha256 != expected_review {
+    let versions = std::collections::BTreeMap::from([(TARGET.to_owned(), ORIGINAL.to_owned())]);
+    review_final_proposal(directory, workspace, &config.data_root, artifact, |bytes| {
+        let (_, patch) = prepare_scoped(workspace, &versions, bytes).ok()?;
+        let workspace_ref = source_patch::identity(config, workspace).ok()?;
+        if run.workspace_ref.as_deref()? != workspace_ref {
+            return None;
+        }
+        let publication = run.publication_digest(&build.project_id, debit, &patch.after_sha256)?;
+        Some(json!({
+            "schema":"empty-sum-v1:repair-review:1", "status":"matched",
+            "publication_sha256":publication,
+            "review_sha256":expected_review, "proposal_sha256":artifact,
+            "source_path":TARGET, "before_sha256":ORIGINAL, "after_sha256":patch.after_sha256,
+            "failure_sequence":claim.failure_sequence, "dispatch_sequence":charge.sequence,
+            "start_sequence":start, "terminal_sequence":settled.terminal_sequence,
+            "settlement_sequence":debit, "local_charge_nusd":settled.local_charge_nusd,
+            "actual_cost":"unknown","review_required":true, "publication_authorized":false,
+            "source_published":false,"tests_run":false,
+        }))
+    })
+}
+
+pub(super) fn settlement(
+    config: &RuntimeConfig,
+    build: &BuildIntent,
+    ledger: &PinnedApprovalLedger<'_>,
+    run: &crate::domain::TaskRun,
+    report: &Value,
+    expected_review: &str,
+) -> Option<(u64, u64)> {
+    let root = root_id(build)?;
+    let claim = run.repair_claim()?;
+    let charge = run.repair_dispatch()?;
+    let settled = run.repair_settlement()?;
+    if run.task_run_id != root
+        || settled.usage_uncertain
+        || settled.overrun
+        || charge.review_sha256 != expected_review
+    {
         return None;
     }
     let request = disclosure::bound_request(build, ledger, report, expected_review)?;
@@ -116,7 +169,11 @@ pub(super) fn compare(
     let parent = &run.attempts.first()?.attempt_id;
     let repair_loop = format!("{root}-repair");
     let from = usize::try_from(report["claim_sequence"].as_u64()?).ok()?;
-    let mut related = ledger.events.get(from..)?.iter().filter(|e| {
+    let until = match run.repair_publication() {
+        Some(p) => usize::try_from(p.sequence.checked_sub(1)?).ok()?,
+        None => ledger.events.len(),
+    };
+    let mut related = ledger.events.get(from..until)?.iter().filter(|e| {
         belongs(e, &root, parent)
             || reservation::conflicts(e, child, &repair_loop, &claim.model_call_id)
     });
@@ -138,26 +195,6 @@ pub(super) fn compare(
     {
         return None;
     }
-    let versions = std::collections::BTreeMap::from([(TARGET.to_owned(), ORIGINAL.to_owned())]);
-    review_final_proposal(directory, workspace, &config.data_root, artifact, |bytes| {
-        let (_, patch) = prepare_scoped(workspace, &versions, bytes).ok()?;
-        journal::confirm(config, run, start, end)?;
-        let workspace_ref = source_patch::identity(config, workspace).ok()?;
-        if run.workspace_ref.as_deref()? != workspace_ref {
-            return None;
-        }
-        let publication =
-            run.publication_digest(&build.project_id, debit.sequence_no?, &patch.after_sha256)?;
-        Some(json!({
-            "schema":"empty-sum-v1:repair-review:1", "status":"matched",
-            "publication_sha256":publication,
-            "review_sha256":expected_review, "proposal_sha256":artifact,
-            "source_path":TARGET, "before_sha256":ORIGINAL, "after_sha256":patch.after_sha256,
-            "failure_sequence":claim.failure_sequence, "dispatch_sequence":charge.sequence,
-            "start_sequence":start.sequence_no, "terminal_sequence":settled.terminal_sequence,
-            "settlement_sequence":debit.sequence_no, "local_charge_nusd":settled.local_charge_nusd,
-            "actual_cost":"unknown","review_required":true, "publication_authorized":false,
-            "source_published":false,"tests_run":false,
-        }))
-    })
+    journal::confirm(config, run, start, end)?;
+    Some((start.sequence_no?, debit.sequence_no?))
 }

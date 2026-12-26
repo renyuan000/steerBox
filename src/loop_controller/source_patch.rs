@@ -444,6 +444,14 @@ pub(super) fn original_history(
     root: &str,
     target: &str,
 ) -> Option<(std::fs::File, std::fs::Metadata, Vec<EventEnvelope>)> {
+    let history = locked_events(config)?;
+    require_unpublished(&history.2, root, target)?;
+    Some(history)
+}
+
+fn locked_events(
+    config: &RuntimeConfig,
+) -> Option<(std::fs::File, std::fs::Metadata, Vec<EventEnvelope>)> {
     let mut file = crate::audit_store::AuditParent::open(&config.events_path(), false)
         .ok()??
         .open_read()
@@ -451,7 +459,11 @@ pub(super) fn original_history(
     file.try_lock().ok()?;
     let metadata = file.metadata().ok()?;
     let events = crate::recovery_input::read_memory_events(&mut file).ok()?;
-    for event in &events {
+    Some((file, metadata, events))
+}
+
+fn require_unpublished(events: &[EventEnvelope], root: &str, target: &str) -> Option<()> {
+    for event in events {
         match event.event_type.as_str() {
             "source_patch_authorized" | "source_patch_started" | "source_bytes_verified" => {}
             "file_change_recorded" if event.payload["tool_id"] == TOOL => {}
@@ -470,7 +482,7 @@ pub(super) fn original_history(
             return None;
         }
     }
-    Some((file, metadata, events))
+    Some(())
 }
 
 /// A reproduction has no publication yet. Only a new operator request may
@@ -484,12 +496,52 @@ pub(super) fn with_original_inputs<T, I>(
     check_inputs: impl FnOnce() -> Option<I>,
     finish: impl FnOnce(PinnedApprovalLedger<'_>, I) -> Option<T>,
 ) -> Option<T> {
+    with_pinned_inputs(
+        config,
+        workspace,
+        root,
+        request,
+        |events| {
+            require_unpublished(events, root, target)?;
+            check_inputs()
+        },
+        finish,
+    )
+}
+
+/// Hold the existing journals without granting any rights to the candidate.
+/// The caller must verify the entire publication and the current files.
+#[cfg(target_os = "linux")]
+pub(super) fn with_existing_inputs<T>(
+    config: &RuntimeConfig,
+    workspace: &Path,
+    root: &str,
+    inspect: impl FnOnce(&PinnedApprovalLedger<'_>) -> Option<T>,
+) -> Option<T> {
+    with_pinned_inputs(
+        config,
+        workspace,
+        root,
+        false,
+        |_| Some(()),
+        |ledger, ()| inspect(&ledger),
+    )
+}
+
+fn with_pinned_inputs<T, I>(
+    config: &RuntimeConfig,
+    workspace: &Path,
+    root: &str,
+    request: bool,
+    check_inputs: impl FnOnce(&[EventEnvelope]) -> Option<I>,
+    finish: impl FnOnce(PinnedApprovalLedger<'_>, I) -> Option<T>,
+) -> Option<T> {
     use crate::audit_store::AuditParent;
     use crate::recovery_input::read_pinned_approvals;
     let path = config.events_path();
     let open = |p: &Path| AuditParent::open(p, false).ok()??.open_read().ok()?;
-    let (_lock, event_metadata, events) = original_history(config, root, target)?;
-    let inputs = check_inputs()?;
+    let (_lock, event_metadata, events) = locked_events(config)?;
+    let inputs = check_inputs(&events)?;
     let approvals = config.approvals_path();
     let parent = AuditParent::open(&approvals, false).ok()??;
     let mut lock_path = approvals.as_os_str().to_owned();

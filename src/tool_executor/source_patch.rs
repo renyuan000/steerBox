@@ -209,6 +209,31 @@ pub(crate) fn prepare_scoped(
     ))
 }
 
+/// Replay a reviewed decision against caller-supplied original bytes, without
+/// consulting the workspace where the candidate may already be published.
+#[cfg(target_os = "linux")]
+pub(crate) fn replay_candidate_digest(
+    relative: &str,
+    original: &str,
+    decision: &[u8],
+) -> Option<String> {
+    let change = parse_change(decision).ok()?;
+    if change.path != relative
+        || !valid_target(Path::new("/workspace"), relative)
+        || !reviewable(relative)
+        || original.len() > MAX_OUTPUT_BYTES
+        || original.contains('\0')
+    {
+        return None;
+    }
+    let patch = Patch {
+        expected: change.expected,
+        replacement: change.replacement,
+    };
+    let prepared = prepare_change(original.to_owned(), &patch).ok()?;
+    Some(prepared.after_sha256)
+}
+
 // The controller rechecks the previously validated immutable map before publication.
 pub(crate) fn read_version_set(
     workspace: &Path,
@@ -402,6 +427,41 @@ fn splice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    const DECISION: &[u8] = br#"{
+        "decision":"complete_loop", "summary":"Replace one expression",
+        "action":{
+            "schema_version":1, "action_id":"fix", "tool_id":"propose_source_patch",
+            "parameters":{"path":"src/totals.rs","expected":"old","replacement":"new"},
+            "path_scope":{"root":"/workspace","allowed_paths":["src/totals.rs"]},
+            "verification":{"verifier_tool_id":"preview_source","parameters":{"path":"src/totals.rs"}}
+        }
+    }"#;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replay_candidate_digest_preserves_original_bytes_outside_the_replacement() {
+        let expected = Sha256::digest("// é\r\n    new\r\n".as_bytes());
+        assert_eq!(
+            replay_candidate_digest("src/totals.rs", "// é\r\n    old\r\n", DECISION),
+            Some(format!("sha256:{expected:x}"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replay_candidate_digest_requires_exact_target_decision_and_unique_match() {
+        let path = "src/totals.rs";
+        assert!(replay_candidate_digest("src/other.rs", "old", DECISION).is_none());
+        assert!(replay_candidate_digest(path, "new", DECISION).is_none());
+        assert!(replay_candidate_digest(path, "old old", DECISION).is_none());
+        let mut decision: serde_json::Value = serde_json::from_slice(DECISION).unwrap();
+        decision["action"]["verification"]["parameters"]["path"] =
+            serde_json::json!("src/other.rs");
+        let mismatched = serde_json::to_vec(&decision).unwrap();
+        assert!(replay_candidate_digest(path, "old", &mismatched).is_none());
+    }
 
     #[test]
     fn review_distinguishes_formatting_from_redaction() {

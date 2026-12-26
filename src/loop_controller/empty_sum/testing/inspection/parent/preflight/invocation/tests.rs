@@ -723,6 +723,76 @@ pub(in super::super::super) fn check_invocation(
                 assert_eq!(run.status, crate::domain::TaskRunStatus::Running);
                 assert_eq!(run.repair_publication().unwrap().sequence, 11);
                 assert!(publish(&publication).is_none());
+                let recheck = |expected: &str| {
+                    let config_path = config.config_path();
+                    let input = RepairReview {
+                        config: &config_path,
+                        task: &run.task_id,
+                        workspace: workspace.path(),
+                        key: &hold.claim.verification_key,
+                        expected_build: &build.sha256,
+                        expected_review: hash,
+                        directory: directory.path(),
+                    };
+                    source_patch::with_existing_inputs(
+                        &config,
+                        workspace.path(),
+                        &workspace_ref,
+                        |ledger| {
+                            super::super::recheck::candidate(
+                                &config, build, ledger, &report, &input, expected,
+                            )
+                        },
+                    )
+                };
+                let preflight = recheck(&publication).expect("same-attempt repair build review");
+                source_patch::with_existing_inputs(
+                    &config,
+                    workspace.path(),
+                    &workspace_ref,
+                    |ledger| {
+                        check_publication_history(&config.project_ref, run, ledger);
+                        Some(())
+                    },
+                )
+                .unwrap();
+                let intent = &preflight["build_intent"];
+                assert_eq!(
+                    preflight["build_intent_sha256"],
+                    digest(&serde_json::to_vec(intent).unwrap())
+                );
+                assert_ne!(preflight["build_intent_sha256"], build.sha256);
+                assert_eq!(intent["attempt_id"], written["attempt_id"]);
+                assert_eq!(intent["task_run_id"], root);
+                assert_eq!(
+                    intent["verification_event_id"],
+                    written["verification_event_id"]
+                );
+                assert_eq!(intent["completion_sequence"], 19);
+                assert_eq!(intent["proposal_sha256"], artifact);
+                assert_eq!(intent["publication_sha256"], publication);
+                assert_eq!(intent["after_sha256"], digest(&actual));
+                assert_eq!(intent["original_build_sha256"], build.sha256);
+                for field in [
+                    "build_run",
+                    "tests_run",
+                    "build_authorized",
+                    "tests_authorized",
+                ] {
+                    assert_eq!(preflight[field], false);
+                }
+                assert!(recheck(&artifact).is_none());
+                fs::write(config.approvals_path(), &decided).unwrap();
+                assert!(recheck(&publication).is_none());
+                fs::write(config.approvals_path(), &consumed).unwrap();
+                fs::write(workspace.path().join(TARGET), ORIGINAL_BYTES).unwrap();
+                assert!(recheck(&publication).is_none());
+                fs::write(workspace.path().join(TARGET), &actual).unwrap();
+                let proposal_bytes = fs::read(&file).unwrap();
+                fs::write(&file, b"{}").unwrap();
+                assert!(recheck(&publication).is_none());
+                fs::write(&file, proposal_bytes).unwrap();
+                assert_eq!(recheck(&publication).unwrap(), preflight);
                 assert_eq!(fs::read(workspace.path().join(TARGET)).unwrap(), actual);
                 assert_eq!(approvals(), consumed);
                 assert_eq!(fs::read(config.model_calls_path()).unwrap(), good_journal);
@@ -738,6 +808,48 @@ pub(in super::super::super) fn check_invocation(
             _ => {}
         }
     }
+}
+
+fn check_publication_history(
+    project: &str,
+    run: &crate::domain::TaskRun,
+    ledger: &PinnedApprovalLedger<'_>,
+) {
+    let valid = |events: &[EventEnvelope]| {
+        crate::recovery_input::verified_repair_publication(project, run, events, ledger.records)
+            .is_some()
+    };
+    let events = ledger.events;
+    assert!(valid(events));
+    for end in 10..19 {
+        assert!(!valid(&events[..end]), "truncation at {end}");
+    }
+    for index in 10..19 {
+        let mut changed = events.to_vec();
+        changed[index].task_run_id = Some("another".into());
+        assert!(!valid(&changed), "owner at {index}");
+    }
+    let mut changed = events.to_vec();
+    changed[12].payload["decision"] = json!("allow");
+    assert!(!valid(&changed));
+    let mut changed = events.to_vec();
+    changed[13].payload["publication_sha256"] = json!(ORIGINAL);
+    assert!(!valid(&changed));
+    let mut changed = events.to_vec();
+    changed[16].occurred_at = events[5].occurred_at.clone();
+    assert!(!valid(&changed));
+    let mut later =
+        EventEnvelope::new("loop_run", "later", "probe", "other", "other", json!({})).unwrap();
+    later.sequence_no = Some(20);
+    let mut extended = events.to_vec();
+    extended.push(later);
+    assert!(valid(&extended));
+    extended[19].task_run_id = Some(run.task_run_id.clone());
+    assert!(!valid(&extended));
+    extended[19].task_run_id = None;
+    extended[19].event_type = "source_patch_started".into();
+    extended[19].payload = json!({"workspace_root_hash":run.workspace_ref, "path":TARGET});
+    assert!(!valid(&extended));
 }
 
 fn check_cache_debit(

@@ -20,7 +20,9 @@ use steerbox::http_transport::{
     CredentialError, CredentialResolver, EnvironmentCredentialResolver, ResolvedCredential,
 };
 #[cfg(target_os = "linux")]
-use steerbox::loop_controller::empty_sum::{publication_approval, publish_repair, RepairReview};
+use steerbox::loop_controller::empty_sum::{
+    preflight_recheck, publication_approval, publish_repair, RepairReview,
+};
 use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
 use steerbox::model_adapter::{LocalFixtureModelAdapter, ModelDecision};
 use steerbox::model_call_store::ModelCallStore;
@@ -148,6 +150,14 @@ fn empty_sum_review_args(values: &[String]) -> Option<RepairReview<'_>> {
         expected_review: review,
         directory: directory.as_ref(),
     })
+}
+
+#[cfg(target_os = "linux")]
+fn empty_sum_publication_args(values: &[String]) -> Option<(RepairReview<'_>, &str)> {
+    let (publication, selectors) = values.split_last()?;
+    let input = empty_sum_review_args(selectors)?;
+    repair_request_cli::sha256_hex(publication)?;
+    Some((input, publication))
 }
 
 fn proposal_source_selector<I: Iterator<Item = String>>(
@@ -1123,13 +1133,20 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         }
         #[cfg(target_os = "linux")]
         (Some("dev"), Some("publish-empty-sum-repair")) => {
-            const INVALID: &str = "invalid fixed publication arguments";
             let values: Vec<_> = args.collect();
-            let (publication, selectors) = values.split_last().ok_or(INVALID)?;
-            let input = empty_sum_review_args(selectors).ok_or(INVALID)?;
-            repair_request_cli::sha256_hex(publication).ok_or(INVALID)?;
+            let (input, publication) =
+                empty_sum_publication_args(&values).ok_or("invalid fixed publication arguments")?;
             let result = publish_repair(input, publication)
                 .ok_or("fixed repair publication unconfirmed, inspect journals and do not retry")?;
+            println!("{result}");
+        }
+        #[cfg(target_os = "linux")]
+        (Some("dev"), Some("preflight-empty-sum-recheck")) => {
+            let values: Vec<_> = args.collect();
+            let (input, publication) =
+                empty_sum_publication_args(&values).ok_or("invalid fixed publication arguments")?;
+            let result = preflight_recheck(input, publication)
+                .ok_or("fixed repair recheck evidence unavailable")?;
             println!("{result}");
         }
         #[cfg(target_os = "linux")]
@@ -2120,6 +2137,7 @@ fn print_usage() {
         );
         eprintln!("  steerbox dev decide-empty-sum-publication {review_args} <publication-sha256> <approve-once|reject>");
         eprintln!("  steerbox dev publish-empty-sum-repair {review_args} <publication-sha256>");
+        eprintln!("  steerbox dev preflight-empty-sum-recheck {review_args} <publication-sha256> (read-only, no approval consumption or build authorization)");
         eprintln!("  steerbox dev request-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256>");
         eprintln!("  steerbox dev decide-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256> <approve-once|reject>");
         eprintln!("  steerbox dev request-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> --proposal-dir <absolute-private-directory> --credential-source env --authorize-fee-once <review-sha256> --model-call-id <exact-call-id> --confirmed-tariff-json <CallReservation-json> --local-limit-nusd <positive-integer> --accept-unverified-input once --accept-actual-invoice once (one potentially billable request, never retry)");
