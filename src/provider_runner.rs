@@ -456,11 +456,15 @@ impl ForegroundProviderRun {
                  readonly::tool_summary(),
                  "caller_authorized_workspace_metadata_and_markdown_links", "low",
                  "explicit caller-selected bounded read-only model profile")
-        } else if let Some((_, input)) = markdown {
+        } else if let Some((run, input)) = markdown {
             let append = matches!(input, MarkdownInput::Append);
+            let path = run
+                .allowed_paths
+                .first()
+                .ok_or(ProviderRunError::InvalidRequest)?;
             let parameters = if append {
                 serde_json::json!({
-                    "path":"the only relative path from context_package.allowed_paths",
+                    "path":path,
                     "append":"non-blank new Markdown only, at most 16384 UTF-8 bytes"
                 })
             } else {
@@ -470,6 +474,19 @@ impl ForegroundProviderRun {
                     "replacement":"entire updated file"
                 })
             };
+            let path_scope = if append {
+                serde_json::json!({"root":run.workspace,"allowed_paths":[path]})
+            } else {
+                serde_json::json!({
+                    "root":"copy context_package.workspace exactly",
+                    "allowed_paths":["same relative path as parameters.path"]
+                })
+            };
+            let verification_path = if append {
+                serde_json::json!(path)
+            } else {
+                serde_json::json!("same relative path as parameters.path")
+            };
             let mut tools = serde_json::json!({
                 "allowed":["edit_markdown","markdown_link_check"],
                 "decision_for_action":"complete_loop",
@@ -478,22 +495,24 @@ impl ForegroundProviderRun {
                     "action_id":"unique identifier",
                     "tool_id":"edit_markdown",
                     "parameters":parameters,
-                    "path_scope":{
-                        "root":"copy context_package.workspace exactly",
-                        "allowed_paths":["same relative path as parameters.path"]
-                    },
+                    "path_scope":path_scope,
                     "verification":{
                         "verifier_tool_id":"markdown_link_check",
-                        "parameters":{"path":"same relative path as parameters.path"}
+                        "parameters":{"path":verification_path}
                     }
                 }
             });
             if !append {
                 tools["missing_original"] = "If the exact original is unknown, omit action and request_human. Never guess file contents.".into();
             }
+            let prompt_provider_text = if append {
+                "Return one raw JSON object with top-level decision and summary; include one action only when returning complete_loop with the requested bounded append. If unsafe or no safe append is possible, omit action and return request_human. Do not return only the action object and do not use Markdown fences. Use the pinned decision-output contract and bounded Markdown action schema. The action must include schema_version, action_id, tool_id, parameters, path_scope and verification; for append, copy the actual workspace and authorized path from tool_summary.action_schema, and parameters must contain exactly path and append where append is the requested new Markdown."
+            } else {
+                "Return one raw JSON object with top-level decision and summary; include one action only when returning complete_loop with a safe bounded edit from the exact authorized original. If the exact original is unknown or no safe edit is possible, omit action and return request_human. Do not return only the action object and do not use Markdown fences. Use the pinned decision-output contract and bounded Markdown action schema. The action must include schema_version, action_id, tool_id, parameters, path_scope and verification; for edit, use the actual workspace and one authorized path from context_package, and parameters must contain exactly path, expected and replacement."
+            };
             (MARKDOWN_ROLE, MARKDOWN_TASK, if append { "bounded-markdown-append" } else { MARKDOWN_PROMPT },
                  "Prepare only a bounded Markdown edit and its required markdown_link_check verification.",
-                 "Use the pinned decision-output contract and bounded Markdown action schema.",
+                 prompt_provider_text,
                  "The only writable capability is the explicitly scoped edit_markdown recipe; never request shell commands or credentials.",
                  if append {
                      "Append only new Markdown. The host preserves the private original and inserts a line break if necessary. Never guess the original."

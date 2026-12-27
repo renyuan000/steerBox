@@ -650,6 +650,11 @@ mod markdown_source {
         ) -> Result<TransportResponse, TransportError> {
             self.sends.set(self.sends.get() + 1);
             let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+            if self.sends.get() == 1 {
+                let system = wire["messages"][0]["content"].as_str().unwrap();
+                assert!(system.contains("include one action only when returning complete_loop"));
+                assert!(system.contains("omit action and return request_human"));
+            }
             let user = &wire["messages"][2];
             assert_eq!(user["role"], "user");
             let prompt: serde_json::Value =
@@ -1942,6 +1947,21 @@ mod markdown_append {
         ) -> Result<TransportResponse, TransportError> {
             self.sends.set(self.sends.get() + 1);
             assert!(!body.contains("private-731") && !body.contains("tail-492"));
+            let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+            let system = wire["messages"][0]["content"].as_str().unwrap();
+            assert!(system.contains("include one action only when returning complete_loop"));
+            assert!(system.contains("omit action and return request_human"));
+            let developer: serde_json::Value =
+                serde_json::from_str(wire["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let schema = &developer["tool_summary"]["action_schema"];
+            let root = self.target.parent().unwrap();
+            assert_eq!(schema["path_scope"]["root"], json!(root));
+            assert_eq!(schema["path_scope"]["allowed_paths"], json!(["README.md"]));
+            assert_eq!(schema["parameters"]["path"], json!("README.md"));
+            assert_eq!(
+                schema["verification"]["parameters"]["path"],
+                json!("README.md")
+            );
             if self.drift {
                 fs::write(self.target, CHANGED).unwrap();
             }
