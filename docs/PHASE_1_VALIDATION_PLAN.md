@@ -1,5 +1,28 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 源码验证反馈输入
+
+源码 apply/verify 输出现在带闭合 `model_feedback` 元数据对象。新增库类型校验与
+metadata-only observation，以及 `loop preflight-source-proposal` /
+`provider-source-proposal --after-verification <apply-or-verify-result.json>`。预检会读取该 JSON，
+要求反馈路径在本次源码清单中且 `after_sha256` 等于当前源码摘要，然后替换 observation 并
+计入 `authorization_sha256`；不解析凭据、不写历史、不联网、不批准写入、不运行测试。
+
+命令与结果：
+
+```bash
+cargo test --lib source_patch::source_feedback_tests          # 2 passed
+cargo test --test source_patch_apply_cli                     # 78 passed
+cargo test --test source_proposal_preflight_cli              # 10 passed
+cargo test --bin steerbox provider_readonly_cli              # 17 passed
+```
+
+反馈单元测试覆盖正常 observation、闭合键集、无源码正文、未知字段、空/越界/控制字符路径、
+非法或相等摘要、错误状态、`tests_run=true`、验证序号为零、所有必填字段缺失、非 `updated`
+`state_projection` 拒绝。预检测试验证反馈改变来源授权摘要、陈旧 after 摘要、非授权路径、坏 JSON、
+超限文件和缺失文件被拒绝，旧授权不能用于带反馈的执行且状态不变。完整同 TaskRun/Attempt 的模型源码反馈闭环、后续自动
+测试与真实模型源码任务仍未实现或验收；本记录不代表 P1-P4 联合验收完成。
+
 ## 2026-12-28 恢复检查重复事件身份拒绝
 
 `recovery_inspector` 的有界事件扫描新增 `invalid_event_id` 拒绝：空或重复的

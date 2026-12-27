@@ -1,5 +1,22 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 源码验证反馈输入 v1
+
+源码发布的 apply/verify 回执新增闭合 `model_feedback` 元数据对象：只含源码相对路径、前后摘要、
+验证事件/序号、loop/task/attempt 标识和 `bytes_verified=true`、`tests_run=false`，不包含源码正文。
+新增公共校验类型与 metadata-only observation 构造；验收拒绝未知字段、源码正文、错误状态、
+测试已运行、空/越界路径、非法摘要及不一致摘要。`loop preflight-source-proposal` /
+`provider-source-proposal` 新增 `--after-verification <apply-or-verify-result.json>`：读取该元数据，
+要求路径在本次 `--source` 清单中且 after 摘要等于当前源码摘要，然后用反馈 observation 替换位置参数
+observation 并纳入来源预授权摘要。标识只做格式校验，入口不查事件历史；带非 `updated` `state_projection`
+的回执被拒绝。该命令仍不检查历史或网络，仍须新的费用授权；它不自动批准、写入、构建或测试，也不继承原运行
+标识。完整同 TaskRun/Attempt 模型反馈闭环仍开放。
+
+定向回归：`source_patch` 新增 2 项反馈单元测试通过；`source_patch_apply_cli` 78 项通过（含 apply/verify
+回执反馈一致）；`source_proposal_preflight_cli` 10 项通过（含反馈改变授权摘要、陈旧 after 摘要拒绝）；
+`provider_readonly_cli` 17 项通过。该切片把验证结果送回下一次有界源码提案的输入，不构成完整 P1-P4
+源码开发闭环或 live 模型验收。
+
 ## 2026-12-28 恢复检查拒绝重复或空事件身份
 
 `recovery inspect` 与 `recovery rebuild-state` 共用的有界事件扫描现在在投影前检查每个事件的非空、唯一 `event_id`：空身份或重复身份在首个坏记录处停止，报告 `invalid_event_id`，不继续比较或重建 State，也不改写事件历史。此前该检查已存在于 `recovery_input` 的严格读取路径，但恢复检查/重建路径只校验封口、UTF-8、schema 与连续序号，存在重复身份可进入投影的缺口。新增 `recovery_inspect_cli` 与 `recovery_rebuild_cli` 回归验证错误定位、前缀保护、失败的 rebuild 保留事件与 State 字节。

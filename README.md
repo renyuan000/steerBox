@@ -208,6 +208,26 @@ steerbox dev apply-source-set "$config" fix-002 "$workspace" --approve-once "$ap
 出现 `check workspace`、审计不完整、进程中断或未收到结果时，文件可能已经改变。
 先人工核对实际文件、审批及运行历史，不能更换运行键盲目重试。没有自动回滚或断点续写。
 
+### 从源码验证结果继续提案
+
+`apply-source`、`apply-source-set` 与 `verify-source` 的结果包含闭合的 `model_feedback` 元数据对象：
+相对路径、前后摘要、`bytes_verified=true`、`tests_run=false`、验证事件/序号及 loop/task/attempt 标识，
+不含源码正文。下一次源码提案使用新的 loop/task 标识和当前源码摘要，在同一 scope 上追加：
+
+```bash
+steerbox loop provider-source-proposal "${scope[@]}" \
+    --after-verification "$apply_result" --authorize-proposal "$approval"
+```
+
+`--after-verification <apply-or-verify-result.json>` 只读取该 JSON 的 `model_feedback` 对象，校验 schema、
+状态、摘要和标识的格式，并用 metadata-only observation 替换位置参数中的 `observation`。标识只做格式校验，
+预检不读取事件历史，不证明标识真实或与验证事件对应；若回执带 `state_projection` 且不是 `updated`，该回执
+不能用作反馈。被写入的源码路径必须在本次 `--source` 清单中，且 `after_sha256` 必须等于本次传入的当前源码摘要；
+反馈内容进入来源预检的授权摘要，凭证、网络和费用授权仍须单独确认。该参数不自动批准、写入、构建或测试，
+也不继承原运行标识；
+真正的模型提出、人工审查和写入仍由现有独立步骤完成（见[源码提案合同](docs/PHASE_1_CONTRACTS.md)）。
+当前这是把验证结果返回下一次有界提案的输入通道，不是同一 TaskRun/Attempt 的自动闭环，完整反馈闭环仍待接线。
+
 ### 只读复验已发布的源码
 
 发布成功后，沿用原项目配置、运行键和同一个绝对工作区。复验不需要补丁、决策或再次批准。
