@@ -684,6 +684,35 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 }))?
             );
         }
+        #[cfg(unix)]
+        (Some("command"), Some("listen")) => {
+            use std::io::Write as _;
+            use std::time::Duration;
+            use steerbox::user_command_inbox::{
+                CommandPollResult, CommandPoller, UnixCommandReader,
+            };
+
+            let path = args.next().ok_or("missing config path")?;
+            if args.next().is_some() {
+                return Err("unexpected command listen argument".into());
+            }
+            let config = RuntimeConfig::load(path)?;
+            let inbox = UserCommandInbox::open(config.commands_path());
+            let mut poller = CommandPoller::new(UnixCommandReader::stdin()?);
+            loop {
+                match poller.poll()? {
+                    CommandPollResult::Command(command) => {
+                        let entry = inbox.submit(command)?;
+                        let line = serde_json::to_string(&command_metadata(&entry))?;
+                        let mut output = std::io::stdout().lock();
+                        writeln!(output, "{line}")?;
+                        output.flush()?;
+                    }
+                    CommandPollResult::NoInput => std::thread::sleep(Duration::from_millis(10)),
+                    CommandPollResult::Eof => break,
+                }
+            }
+        }
         (Some("command"), Some("submit")) => {
             let path = args.next().ok_or("missing config path")?;
             let command_json = args.next().ok_or("missing command JSON")?;
@@ -2217,6 +2246,9 @@ fn print_usage() {
     eprintln!("  steerbox command takeover <config.json> <loop_run_id> <command_id> <actor_ref>");
     eprintln!("  steerbox command reject-action <config.json> <loop_run_id> <approval_request_id> <command_id> <actor_ref>");
     eprintln!("  steerbox command show <config.json> <command_id>");
+    eprintln!(
+        "  steerbox command listen <config.json> (read UserCommand JSONL from stdin until EOF)"
+    );
     eprintln!("  steerbox board list <config.json>");
     eprintln!("  steerbox loop readonly <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <objective> <observation>");
     eprintln!("  steerbox loop fixture <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> [continue_observation|complete_loop|request_human] <observation> [summary]");

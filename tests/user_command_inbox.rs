@@ -115,6 +115,26 @@ fn unix_command_reader_does_not_wait_for_pipe_input_and_detects_eof() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_command_reader_restores_shared_nonblocking_flag_on_drop() {
+    use std::os::fd::AsRawFd;
+
+    let (writer, reader_side) = UnixStream::pair().expect("pipe pair creates");
+    let fd = reader_side.as_raw_fd();
+    let initial = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(initial >= 0);
+    assert_eq!(initial & libc::O_NONBLOCK, 0);
+    {
+        let _reader = UnixCommandReader::from_fd(fd).expect("fd duplicates");
+        let active = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(active & libc::O_NONBLOCK, 0);
+    }
+    let restored = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert_eq!(restored & libc::O_NONBLOCK, 0);
+    drop(writer);
+}
+
 #[test]
 fn submit_is_idempotent_and_status_updates_append_latest_record() {
     let path = std::env::temp_dir().join(format!(

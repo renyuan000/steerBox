@@ -213,13 +213,19 @@ impl<R: Read> NonBlockingCommandReader for ReadCommandReader<R> {
 
 /// Unix file-descriptor adapter for stdin, pipes, and other byte streams.
 ///
-/// The duplicated descriptor is configured with `O_NONBLOCK` and owns its
-/// duplicate independently of the caller's Rust handle. Windows has no
-/// implementation here yet; use [`ReadCommandReader`] with a platform-owned
-/// non-blocking `Read` implementation there.
+/// The descriptor is read with `O_NONBLOCK`. On Linux, `stdin()` opens a new
+/// file description so the caller's terminal flags are untouched. The general
+/// `from_fd` adapter duplicates the fd, and restores the shared file status
+/// flags when it is dropped. Multiple adapters over the same open file
+/// description are unsupported: all duplicated fds observe `O_NONBLOCK` while
+/// any adapter is alive, and each drop restores only its own flag snapshot.
+/// Windows has no implementation here yet; use
+/// [`ReadCommandReader`] with a platform-owned non-blocking `Read`
+/// implementation there.
 #[cfg(unix)]
 pub struct UnixCommandReader {
     file: std::fs::File,
+    restore_flags: Option<i32>,
 }
 
 #[cfg(unix)]
@@ -240,13 +246,45 @@ impl UnixCommandReader {
         if unsafe { libc::fcntl(duplicated_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err(io_error(std::io::Error::last_os_error()));
         }
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            restore_flags: Some(flags),
+        })
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn stdin() -> Result<Self, UserCommandInboxError> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open("/proc/self/fd/0")
+            .map_err(io_error)?;
+        Ok(Self {
+            file,
+            restore_flags: None,
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
     pub fn stdin() -> Result<Self, UserCommandInboxError> {
         use std::os::fd::AsRawFd;
 
         Self::from_fd(std::io::stdin().as_raw_fd())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixCommandReader {
+    fn drop(&mut self) {
+        if let Some(flags) = self.restore_flags {
+            use std::os::fd::AsRawFd;
+            // dup shares the open file description, and therefore its status flags.
+            unsafe {
+                libc::fcntl(self.file.as_raw_fd(), libc::F_SETFL, flags);
+            }
+        }
     }
 }
 
