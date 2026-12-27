@@ -21,9 +21,9 @@ use steerbox::http_transport::{
 };
 #[cfg(target_os = "linux")]
 use steerbox::loop_controller::empty_sum::{
-    build_recheck, inspect_recheck, preflight_recheck, preflight_recheck_test,
-    publication_approval, publish_repair, recheck_build_approval, recheck_test_approval,
-    test_recheck, RepairReview,
+    build_recheck, close_repair_verification, inspect_recheck, preflight_recheck,
+    preflight_recheck_test, publication_approval, publish_repair, recheck_build_approval,
+    recheck_test_approval, test_recheck, RepairReview,
 };
 use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
 use steerbox::model_adapter::{LocalFixtureModelAdapter, ModelDecision};
@@ -1276,6 +1276,19 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             println!("{result}");
         }
         #[cfg(target_os = "linux")]
+        (Some("dev"), Some("close-empty-sum-recheck")) => {
+            const UNAVAILABLE: &str =
+                "fixed recheck closure unavailable; inspect persisted history before retrying";
+            let values: Vec<_> = args.collect();
+            let (test_hash, selectors) = values.split_last().ok_or(UNAVAILABLE)?;
+            let (input, publication, key, build_hash) =
+                empty_sum_recheck_build_args(selectors).ok_or(UNAVAILABLE)?;
+            repair_request_cli::sha256_hex(test_hash).ok_or(UNAVAILABLE)?;
+            let result = close_repair_verification(input, publication, key, build_hash, test_hash)
+                .ok_or(UNAVAILABLE)?;
+            println!("{result}");
+        }
+        #[cfg(target_os = "linux")]
         (Some("dev"), Some("inspect-empty-sum-pair")) => {
             const INVALID: &str = "fixed repair pair evidence unavailable";
             let [config, publication, workspace, baseline_key, candidate_key, candidate_digest] =
@@ -2271,6 +2284,9 @@ fn print_usage() {
         eprintln!("  steerbox dev decide-empty-sum-recheck-test {recheck_test_args} <approve-once|reject>");
         eprintln!("  steerbox dev test-empty-sum-recheck {recheck_test_args}");
         eprintln!("  steerbox dev inspect-empty-sum-recheck {recheck_test_args} (read-only)");
+        eprintln!(
+            "  steerbox dev close-empty-sum-recheck {recheck_test_args} (writes terminal evidence)"
+        );
         eprintln!("  steerbox dev request-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256>");
         eprintln!("  steerbox dev decide-empty-sum-disclosure <config.json> <task> <absolute-workspace> <verification-key> <build-sha256> <review-sha256> <approve-once|reject>");
         eprintln!("  steerbox dev request-empty-sum-repair <config.json> <reproduction-key> <absolute-workspace> <verification-key> <build-intent-sha256> --proposal-dir <absolute-private-directory> --credential-source env --authorize-fee-once <review-sha256> --model-call-id <exact-call-id> --confirmed-tariff-json <CallReservation-json> --local-limit-nusd <positive-integer> --accept-unverified-input once --accept-actual-invoice once (one potentially billable request, never retry)");

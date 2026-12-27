@@ -633,7 +633,10 @@ mod reproduction_history {
     const DECIDE_RECHECK_TEST: &str = "decide-empty-sum-recheck-test";
     const TEST_RECHECK: &str = "test-empty-sum-recheck";
     const INSPECT_RECHECK: &str = "inspect-empty-sum-recheck";
+    const CLOSE_RECHECK: &str = "close-empty-sum-recheck";
     const RECHECK_UNAVAILABLE: &str = "fixed recheck verification unavailable";
+    const RECHECK_CLOSURE_UNAVAILABLE: &str =
+        "fixed recheck closure unavailable; inspect persisted history before retrying";
     const REQUEST_DISCLOSURE: &str = "request-empty-sum-disclosure";
     const DECIDE_DISCLOSURE: &str = "decide-empty-sum-disclosure";
     const LIMIT: u64 = 7319;
@@ -916,6 +919,10 @@ mod reproduction_history {
                 INSPECT_RECHECK,
                 "<publication-sha256> <new-verification-key> <recheck-build-sha256> <recheck-test-sha256> (read-only)",
             ),
+            (
+                CLOSE_RECHECK,
+                "<publication-sha256> <new-verification-key> <recheck-build-sha256> <recheck-test-sha256> (writes terminal evidence)",
+            ),
         ] {
             let expected = format!("steerbox dev {stage} {selectors} {suffix}");
             assert!(help.lines().any(|line| line.trim() == expected));
@@ -1013,17 +1020,23 @@ mod reproduction_history {
             (DECIDE_RECHECK_TEST, 12),
             (TEST_RECHECK, 11),
             (INSPECT_RECHECK, 11),
+            (CLOSE_RECHECK, 11),
         ] {
             let mut values = values.to_vec();
             let has_test_hash = matches!(
                 stage,
-                REQUEST_RECHECK_TEST | DECIDE_RECHECK_TEST | TEST_RECHECK | INSPECT_RECHECK
+                REQUEST_RECHECK_TEST
+                    | DECIDE_RECHECK_TEST
+                    | TEST_RECHECK
+                    | INSPECT_RECHECK
+                    | CLOSE_RECHECK
             );
             if has_test_hash {
                 values.insert(10, ORIGINAL);
             }
             let invalid = match stage {
                 INSPECT_RECHECK => RECHECK_UNAVAILABLE,
+                CLOSE_RECHECK => RECHECK_CLOSURE_UNAVAILABLE,
                 _ if has_test_hash => "invalid fixed recheck test arguments",
                 _ => "invalid fixed recheck build arguments",
             };
@@ -1146,6 +1159,8 @@ mod reproduction_history {
         );
         assert_eq!(snapshot(private.path()), before);
         repair_plan_refused(&f, INSPECT_RECHECK, &request, RECHECK_UNAVAILABLE);
+        assert_eq!(snapshot(private.path()), before);
+        repair_plan_refused(&f, CLOSE_RECHECK, &request, RECHECK_CLOSURE_UNAVAILABLE);
         assert_eq!(snapshot(private.path()), before);
         let unconfirmed_test = "fixed recheck test approval unconfirmed, inspect approval history";
         repair_plan_refused(&f, REQUEST_RECHECK_TEST, &request, unconfirmed_test);

@@ -5,7 +5,12 @@ use thiserror::Error;
 
 use super::repair_claim::{RepairClaim, ORIGINAL};
 
-const SCHEMA: &str = "empty-sum-v1:repair-terminal-evidence:1";
+pub(crate) const SCHEMA: &str = "empty-sum-v1:repair-terminal-evidence:1";
+pub(crate) const VERIFIED_STATUS: &str = "empty-sum-v1:repair-verified:1";
+
+pub(crate) fn evidence_ref(root: &str, sequence: u64) -> String {
+    format!("p13:v1:repair-terminal-evidence:{root}:{sequence}")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +51,13 @@ pub struct RepairTerminalEvidence {
     pub oracle_sha256: String,
     pub before: RepairTerminalRun,
     pub after: RepairTerminalRun,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepairVerified {
+    pub sequence: u64,
+    pub evidence: RepairTerminalEvidence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

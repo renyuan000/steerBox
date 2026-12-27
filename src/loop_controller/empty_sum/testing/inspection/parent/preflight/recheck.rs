@@ -8,7 +8,7 @@ use crate::workspace_read::read_verified_published_files;
 use empty_sum::runner::{run_staged, stage_build, RepairGuard};
 
 mod verification;
-pub use verification::inspect_recheck;
+pub use verification::{close_repair_verification, inspect_recheck};
 
 enum Selection<'a> {
     Prepare(Option<(&'a str, &'a str)>),

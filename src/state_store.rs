@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 mod task_run;
-pub(crate) use task_run::is_lifecycle_event;
+pub(crate) use task_run::{is_lifecycle_event, reported_tokens_settled};
 
 static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(1);
 

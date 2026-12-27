@@ -1,5 +1,6 @@
 use super::{check_identity, invalid_field, StateStoreError};
 use crate::domain::repair_claim::{RepairClaim, RepairSettlement};
+use crate::domain::repair_terminal::{self, RepairTerminalEvidence, RepairVerified};
 use crate::domain::{
     AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, RepairDispatch, TaskRun, TaskRunStatus,
 };
@@ -172,6 +173,7 @@ pub(super) struct Replay<'a> {
     repair_history: BTreeMap<&'a str, Vec<&'a EventEnvelope>>,
     claimed_runs: BTreeMap<&'a str, &'a EventEnvelope>,
     repair_calls: BTreeMap<&'a str, &'a EventEnvelope>,
+    repair_settlements: BTreeMap<&'a str, &'a EventEnvelope>,
     // Publication holds the journal lock for nine consecutive events. An
     // interrupted prefix is replayable but cannot support a build start.
     publication_progress: Vec<&'a EventEnvelope>,
@@ -202,6 +204,7 @@ pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
         | "task_run_model_settled"
         | "task_run_repair_build_started"
         | "task_run_repair_test_started"
+        | "task_run_repair_verified"
         | "task_run_audit_blocked"
         | "task_run_evidence"
         | "task_run_cancelled"
@@ -426,6 +429,126 @@ impl<'a> Replay<'a> {
         Some(())
     }
 
+    fn repair_verified_event(
+        &self,
+        run: &TaskRun,
+        event: &'a EventEnvelope,
+        project: &str,
+    ) -> Option<RepairVerified> {
+        let root = run.task_run_id.as_str();
+        let child = format!("{root}:attempt:2");
+        let sequence = event.sequence_no?;
+        let occurred = utc(&event.occurred_at)?;
+        let recorded = utc(&event.recorded_at)?;
+        let evidence = RepairTerminalEvidence::deserialize(&event.payload).ok()?;
+        evidence.validate_local(sequence).ok()?;
+        if event.event_id != format!("{root}:repair:verified")
+            || event.correlation_id != root
+            || event.attempt_id.as_deref() != Some(child.as_str())
+            || event.loop_run_id.is_some()
+            || event.step_id.is_some()
+            || run.status != TaskRunStatus::Running
+            || run.finished_at.is_some()
+            || run.repair_verified.is_some()
+            || run.attempts.len() != 2
+            || run.current_attempt_id.as_deref() != Some(child.as_str())
+            || run.attempts.last()?.status != AttemptStatus::Running
+            || occurred > recorded
+        {
+            return None;
+        }
+        let predecessor = self.verification_predecessors.get(root)?;
+        let test = run.repair_test()?;
+        if predecessor.event_type != "task_run_repair_test_started"
+            || predecessor.sequence_no? != test.sequence
+            || utc(&predecessor.recorded_at)? > occurred
+        {
+            return None;
+        }
+        let claim = run.repair_claim()?;
+        let dispatch = run.repair_dispatch()?;
+        let settlement = run.repair_settlement()?;
+        let publication = run.repair_publication()?;
+        let build = run.repair_build()?;
+        if claim.model_call_id != evidence.model_call_id
+            || claim.failure_sequence != evidence.failure_sequence
+            || evidence.claim_sequence
+                != self.claimed_runs.get(root).and_then(|event| {
+                    (event.event_id == format!("{root}:repair-claim:1")
+                        && event.attempt_id.as_deref() == Some(child.as_str()))
+                    .then_some(event.sequence_no?)
+                })?
+            || evidence.dispatch_sequence != dispatch.sequence
+            || evidence.model_terminal_sequence != settlement.terminal_sequence
+            || evidence.settlement_sequence
+                != self
+                    .repair_settlements
+                    .get(root)
+                    .filter(|event| {
+                        event.event_type == "task_run_model_settled"
+                            && event.payload["model_call_id"].as_str()
+                                == Some(claim.model_call_id.as_str())
+                    })
+                    .and_then(|event| event.sequence_no)?
+            || settlement.claim_intent_sha256 != claim.intent_sha256
+            || settlement.dispatch_sequence != dispatch.sequence
+            || settlement.model_outcome != "model_call_completed"
+            || settlement.usage_uncertain
+            || settlement.overrun
+            || settlement.output_artifact_ref.is_none()
+            || self
+                .pending_calls
+                .get(root)
+                .is_some_and(|calls| !calls.is_empty())
+            || run
+                .reported_token_budget
+                .as_ref()
+                .is_none_or(|tokens| !reported_tokens_settled(tokens))
+        {
+            return None;
+        }
+        let terminal = self.repair_calls.get(root)?;
+        if terminal.sequence_no? != settlement.terminal_sequence
+            || terminal.event_type != settlement.model_outcome
+        {
+            return None;
+        }
+        if publication.sequence != evidence.publication_start_sequence
+            || publication.sequence.checked_add(8) != Some(evidence.publication_completion_sequence)
+            || publication.publication_sha256 != evidence.publication_sha256
+            || publication.after_sha256 != evidence.candidate_sha256
+            || evidence.publication_approval_id != format!("publish-{root}:source:approval")
+            || run.publication_digest(
+                project,
+                evidence.settlement_sequence,
+                &evidence.candidate_sha256,
+            )? != publication.publication_sha256
+            || run.workspace_ref.as_deref() != Some(evidence.workspace_ref.as_str())
+            || build.sequence != evidence.build_start_sequence
+            || test.sequence != evidence.test_start_sequence
+            || build.build_intent_sha256 != evidence.after.build_intent_sha256
+            || test.test_intent_sha256 != evidence.after.test_intent_sha256
+            || evidence.build_approval_id
+                != format!("verify-{}:build:approval", build.verification_key)
+            || evidence.test_approval_id
+                != format!("verify-{}:test:approval", build.verification_key)
+        {
+            return None;
+        }
+        let parent = run.attempts.first()?;
+        if parent.evidence_refs.len() != 4
+            || evidence.before.build_intent_sha256
+                != parent.evidence_refs[0].strip_prefix("p13:v1:build:")?
+            || evidence.before.test_intent_sha256
+                != parent.evidence_refs[1].strip_prefix("p13:v1:test:")?
+            || evidence.before.test_receipt_sha256
+                != parent.evidence_refs[2].strip_prefix("p13:v1:receipt:")?
+        {
+            return None;
+        }
+        Some(RepairVerified { sequence, evidence })
+    }
+
     pub(super) fn check_loops(
         &self,
         loops: &BTreeMap<String, super::LoopState>,
@@ -476,16 +599,18 @@ impl<'a> Replay<'a> {
     ) -> Result<(), StateStoreError> {
         let kind = event.event_type.as_str();
         self.observe_publication(runs, event);
-        // The journal currently contains verification starts, not the verified
-        // receipt and artifact facts needed to bind terminal evidence. Reserve
-        // both the event type and schema until that evidence can be replayed.
-        if kind == "task_run_repair_verified"
-            || event.payload["schema"] == "empty-sum-v1:repair-terminal-evidence:1"
+        let terminal_schema = event
+            .payload
+            .get("schema")
+            .and_then(serde_json::Value::as_str);
+        if (terminal_schema == Some(repair_terminal::SCHEMA) && kind != "task_run_repair_verified")
+            || (kind == "task_run_repair_verified"
+                && terminal_schema != Some(repair_terminal::SCHEMA))
         {
             return Err(invalid_field(
                 event,
                 "repair_verified",
-                "repair terminal evidence is not yet replayable",
+                "repair terminal evidence schema does not match the event",
             ));
         }
         if kind == "task_run_repair_build_started"
@@ -654,19 +779,38 @@ impl<'a> Replay<'a> {
         if run.status != TaskRunStatus::Running {
             return Err(invalid("run already closed"));
         }
-        if run.repair_claim.is_some() && kind != "task_run_model_settled" {
-            if kind != "task_run_model_step_consumed" || run.repair_dispatch.is_some() {
+        if run.repair_claim.is_some() {
+            let repair_terminal = matches!(kind, "attempt_finished" | "task_run_succeeded")
+                && run.repair_verified.is_some();
+            if kind == "task_run_model_step_consumed" && run.repair_dispatch.is_none() {
+                let held = self
+                    .claimed_runs
+                    .get(id)
+                    .ok_or_else(|| invalid("missing repair claim"))?;
+                run.repair_dispatch = Some(
+                    repair_dispatch(run, held, event)
+                        .ok_or_else(|| invalid("invalid repair dispatch"))?,
+                );
+                self.repair_calls.insert(id, event);
+            } else if kind != "task_run_model_settled"
+                && kind != "task_run_repair_verified"
+                && !repair_terminal
+            {
                 return Err(invalid("repair reservation requires reconciliation"));
             }
-            let held = self
-                .claimed_runs
-                .get(id)
-                .ok_or_else(|| invalid("missing repair claim"))?;
-            run.repair_dispatch = Some(
-                repair_dispatch(run, held, event)
-                    .ok_or_else(|| invalid("invalid repair dispatch"))?,
-            );
-            self.repair_calls.insert(id, event);
+        }
+        if kind == "task_run_repair_verified" {
+            let project = event
+                .project_id
+                .as_deref()
+                .ok_or_else(|| invalid("missing repair project"))?;
+            let projection = self
+                .repair_verified_event(run, event, project)
+                .ok_or_else(|| invalid("invalid repair terminal evidence"))?;
+            run.repair_verified = Some(projection);
+            run.object_version += 1;
+            self.verification_predecessors.insert(id, event);
+            return Ok(());
         }
         let attempt = required_id(event, "attempt_id", event.attempt_id.as_deref())?;
         let payload = event
@@ -735,6 +879,11 @@ impl<'a> Replay<'a> {
         if run.current_attempt_id.as_deref() != Some(attempt) {
             return Err(invalid("not the current attempt"));
         }
+        let repair = run.repair_claim.is_some();
+        let repair_sequence = run
+            .repair_verified
+            .as_ref()
+            .map(|projection| projection.sequence);
         let current = run
             .attempts
             .last_mut()
@@ -742,6 +891,48 @@ impl<'a> Replay<'a> {
         if kind == "attempt_finished" {
             let finish = AttemptFinished::deserialize(&event.payload)
                 .map_err(|_| invalid("invalid attempt result"))?;
+            if repair {
+                let projection_sequence =
+                    repair_sequence.ok_or_else(|| invalid("repair evidence missing"))?;
+                let child = format!("{id}:attempt:2");
+                let mut expected_refs = current.evidence_refs.clone();
+                expected_refs.push(repair_terminal::evidence_ref(id, projection_sequence));
+                let predecessor = self
+                    .verification_predecessors
+                    .get(id)
+                    .ok_or_else(|| invalid("repair evidence predecessor missing"))?;
+                let event_sequence = event
+                    .sequence_no
+                    .ok_or_else(|| invalid("unsequenced repair attempt finish"))?;
+                if event.event_id != format!("{id}:repair:attempt_finished")
+                    || event.correlation_id != id
+                    || event.loop_run_id.is_some()
+                    || event.step_id.is_some()
+                    || current.attempt_id != child
+                    || finish.status != AttemptStatus::Succeeded
+                    || finish.verification_status != repair_terminal::VERIFIED_STATUS
+                    || finish.evidence_refs != expected_refs
+                    || event_sequence <= projection_sequence
+                    || predecessor.event_id != format!("{id}:repair:verified")
+                    || predecessor.event_type != "task_run_repair_verified"
+                    || predecessor.sequence_no != Some(projection_sequence)
+                    || utc(&predecessor.recorded_at)
+                        .zip(utc(&event.recorded_at))
+                        .is_none_or(|(previous, recorded)| {
+                            occurred < previous || occurred > recorded
+                        })
+                    || run
+                        .reported_token_budget
+                        .as_ref()
+                        .is_none_or(|tokens| !reported_tokens_settled(tokens))
+                    || self
+                        .pending_calls
+                        .get(id)
+                        .is_some_and(|calls| !calls.is_empty())
+                {
+                    return Err(invalid("invalid repair attempt finish"));
+                }
+            }
             if !finish.evidence_refs.starts_with(&current.evidence_refs) {
                 return Err(invalid("attempt finish changed prior evidence"));
             }
@@ -775,7 +966,52 @@ impl<'a> Replay<'a> {
                 .last_mut()
                 .expect("current attempt")
                 .finished_at = Some(event.occurred_at.clone());
+            if repair {
+                self.verification_predecessors.insert(id, event);
+            }
             return Ok(());
+        }
+        if kind == "task_run_succeeded" && repair {
+            let projection_sequence =
+                repair_sequence.ok_or_else(|| invalid("repair evidence missing"))?;
+            let child = format!("{id}:attempt:2");
+            let expected_ref = repair_terminal::evidence_ref(id, projection_sequence);
+            let predecessor = self
+                .verification_predecessors
+                .get(id)
+                .ok_or_else(|| invalid("repair attempt finish predecessor missing"))?;
+            let predecessor_sequence = predecessor
+                .sequence_no
+                .ok_or_else(|| invalid("unsequenced repair predecessor"))?;
+            let event_sequence = event
+                .sequence_no
+                .ok_or_else(|| invalid("unsequenced repair success"))?;
+            if event.event_id != format!("{id}:repair:task_run_succeeded")
+                || event.correlation_id != id
+                || event.loop_run_id.is_some()
+                || event.step_id.is_some()
+                || current.status != AttemptStatus::Succeeded
+                || current.attempt_id != child
+                || current.verification_status != repair_terminal::VERIFIED_STATUS
+                || current.evidence_refs.last().map(String::as_str) != Some(expected_ref.as_str())
+                || predecessor.event_type != "attempt_finished"
+                || predecessor.event_id != format!("{id}:repair:attempt_finished")
+                || predecessor.attempt_id.as_deref() != Some(child.as_str())
+                || predecessor_sequence >= event_sequence
+                || utc(&predecessor.recorded_at)
+                    .zip(utc(&event.recorded_at))
+                    .is_none_or(|(previous, recorded)| occurred < previous || occurred > recorded)
+                || run
+                    .reported_token_budget
+                    .as_ref()
+                    .is_none_or(|tokens| !reported_tokens_settled(tokens))
+                || self
+                    .pending_calls
+                    .get(id)
+                    .is_some_and(|calls| !calls.is_empty())
+            {
+                return Err(invalid("invalid repair task success"));
+            }
         }
         match (kind, current.status) {
             ("task_run_model_step_consumed", AttemptStatus::Running) => {
@@ -854,6 +1090,9 @@ impl<'a> Replay<'a> {
                     Err(_) => return Err(invalid("invalid model settlement")),
                 }
                 calls.remove(usage.model_call_id);
+                if run.repair_claim.is_some() {
+                    self.repair_settlements.insert(id, event);
+                }
             }
             ("task_run_evidence", AttemptStatus::Running) => {
                 let RunEvidence { evidence_refs } = RunEvidence::deserialize(&event.payload)
@@ -935,6 +1174,10 @@ impl<'a> Replay<'a> {
         run.object_version += 1;
         Ok(())
     }
+}
+
+pub(crate) fn reported_tokens_settled(tokens: &ReportedTokenBudget) -> bool {
+    tokens.blocked().is_none() && tokens.known_total_tokens() <= tokens.limit()
 }
 
 fn utc(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
@@ -1027,4 +1270,23 @@ fn required_id<'a>(
     value
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| invalid_field(event, field, "missing envelope identity"))
+}
+
+#[cfg(test)]
+mod closure_tests {
+    use super::*;
+
+    #[test]
+    fn closure_token_budget_allows_exact_limit_and_rejects_overrun() {
+        for (limit, expected) in [(10, true), (9, false)] {
+            let mut tokens = ReportedTokenBudget::new(limit);
+            tokens.check_send("call-1").unwrap();
+            tokens.settle("call-1", Some(4), Some(6)).unwrap();
+            assert_eq!(reported_tokens_settled(&tokens), expected);
+        }
+        let mut unknown = ReportedTokenBudget::new(10);
+        unknown.check_send("call-1").unwrap();
+        assert!(unknown.settle("call-1", Some(4), None).is_err());
+        assert!(!reported_tokens_settled(&unknown));
+    }
 }

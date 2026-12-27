@@ -24,13 +24,13 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 #[cfg(target_os = "linux")]
 pub use testing::{
-    baseline_inspect, baseline_test_stage, begin_reproduction, build_recheck, disclosure_approval,
-    inspect, inspect_pair, inspect_recheck, inspect_repair_proposal, plan_repair,
-    preflight_recheck, preflight_recheck_test, preflight_repair, publication_approval,
-    publish_repair, recheck_build_approval, recheck_test_approval, record_failure,
-    reproduce_inspect, reproduce_test_stage, request_repair_proposal, reserve_repair,
-    start_repair_dispatch, test_recheck, test_stage, RepairFeeOnce, RepairProposalRequest,
-    RepairReview, TestAction,
+    baseline_inspect, baseline_test_stage, begin_reproduction, build_recheck,
+    close_repair_verification, disclosure_approval, inspect, inspect_pair, inspect_recheck,
+    inspect_repair_proposal, plan_repair, preflight_recheck, preflight_recheck_test,
+    preflight_repair, publication_approval, publish_repair, recheck_build_approval,
+    recheck_test_approval, record_failure, reproduce_inspect, reproduce_test_stage,
+    request_repair_proposal, reserve_repair, start_repair_dispatch, test_recheck, test_stage,
+    RepairFeeOnce, RepairProposalRequest, RepairReview, TestAction,
 };
 
 const ORIGINAL_BYTES: &[u8] = include_bytes!("../../docs/fixtures/empty-sum-v1/src/totals.rs");

@@ -48,6 +48,26 @@ fn clear_for(
     let Some(commands) = snapshot(&config.commands_path()) else {
         return false;
     };
+    clear_commands(
+        config,
+        root,
+        disclosure_id,
+        publication_id,
+        verification_key,
+        test_id,
+        &commands,
+    )
+}
+
+fn clear_commands(
+    config: &RuntimeConfig,
+    root: &str,
+    disclosure_id: &str,
+    publication_id: Option<&str>,
+    verification_key: Option<&str>,
+    test_id: Option<&str>,
+    commands: &HashMap<String, UserCommandEntry>,
+) -> bool {
     let repair_loop = format!("{root}-repair");
     let verification = verification_key.map(|key| format!("verify-{key}"));
     let build_id = verification
@@ -88,20 +108,8 @@ fn clear_for(
     })
 }
 
-fn snapshot(path: &Path) -> Option<HashMap<String, UserCommandEntry>> {
+fn replay_commands(rows: Vec<UserCommandEntry>) -> Option<HashMap<String, UserCommandEntry>> {
     let mut latest = HashMap::<String, UserCommandEntry>::new();
-    let parent = AuditParent::open(path, false).ok()??;
-    let Some(mut file) = parent.open_read().ok()? else {
-        return Some(latest);
-    };
-    // The inbox locks the history itself. Never re-enter it or wait on a
-    // writer while the caller may hold event, approval and model locks.
-    file.try_lock().ok()?;
-    let pinned = file.metadata().ok()?;
-    if pinned.len() >= 4 * 1024 * 1024 {
-        return None;
-    }
-    let rows = crate::recovery_input::read_memory_records::<UserCommandEntry>(&mut file).ok()?;
     // Match recovery's command replay before filtering by target. A changed
     // target on a later receipt must not erase an earlier veto.
     for row in rows {
@@ -123,6 +131,59 @@ fn snapshot(path: &Path) -> Option<HashMap<String, UserCommandEntry>> {
         }
         latest.insert(id.clone(), row);
     }
+    Some(latest)
+}
+
+/// Hold the inbox history lock through `action` so a conforming command writer
+/// cannot record a veto between the final snapshot and the event append.
+pub(super) fn with_recheck_test_clear<T>(
+    config: &RuntimeConfig,
+    root: &str,
+    key: &str,
+    action: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let path = config.commands_path();
+    let parent = AuditParent::open(&path, false).ok()??;
+    let Some(mut file) = parent.open_read().ok()? else {
+        return action();
+    };
+    file.try_lock().ok()?;
+    let pinned = file.metadata().ok()?;
+    if pinned.len() >= 4 * 1024 * 1024 {
+        return None;
+    }
+    let rows = crate::recovery_input::read_memory_records::<UserCommandEntry>(&mut file).ok()?;
+    let commands = replay_commands(rows)?;
+    let test_id = format!("verify-{key}:test:approval");
+    let publication_id = format!("publish-{root}:source:approval");
+    if !clear_commands(
+        config,
+        root,
+        &format!("disclose-{root}:model:approval"),
+        Some(&publication_id),
+        Some(key),
+        Some(&test_id),
+        &commands,
+    ) {
+        return None;
+    }
+    action()
+}
+
+fn snapshot(path: &Path) -> Option<HashMap<String, UserCommandEntry>> {
+    let parent = AuditParent::open(path, false).ok()??;
+    let Some(mut file) = parent.open_read().ok()? else {
+        return Some(HashMap::new());
+    };
+    // The inbox locks the history itself. Never re-enter it or wait on a
+    // writer while the caller may hold event, approval and model locks.
+    file.try_lock().ok()?;
+    let pinned = file.metadata().ok()?;
+    if pinned.len() >= 4 * 1024 * 1024 {
+        return None;
+    }
+    let rows = crate::recovery_input::read_memory_records::<UserCommandEntry>(&mut file).ok()?;
+    let latest = replay_commands(rows)?;
     let current = AuditParent::open(path, false).ok()??.open_read().ok()??;
     (!crate::recovery_inspector::metadata_changed(&pinned, &current.metadata().ok()?))
         .then_some(latest)

@@ -910,4 +910,248 @@ fn offline_repair_through_recheck_test_once() {
     assert_eq!(digest(&fs::read(source).unwrap()), CANDIDATE);
     assert!(fs::read(f.work.path().join("src/lib.rs")).unwrap() == LIB);
     assert!(fs::read(f.work.path().join("checks.rs")).unwrap() == CHECKS_BYTES);
+
+    let pre_events = EventLog::read_existing(f.config.events_path()).unwrap();
+    assert_eq!(pre_events.len(), 21);
+    let pre_state = StateStore::rebuild(&pre_events).unwrap();
+    let pre_run = pre_state.task_run(&root).unwrap();
+    let pre_model_digest = digest(&fs::read(f.config.model_calls_path()).unwrap());
+    let pre_approval_digest = digest(&fs::read(f.config.approvals_path()).unwrap());
+    let pre_proposal = snapshot_tree(f.proposal.path());
+
+    // A pending human veto must win over the closure attempt.
+    let commands_before = fs::read(f.config.commands_path()).ok();
+    let command = UserCommand::new(
+        "close-veto",
+        "operator",
+        &f.config.project_ref,
+        "goal",
+        &root,
+        &root,
+        CommandKind::Pause,
+        "close-veto",
+        json!({}),
+    )
+    .unwrap();
+    UserCommandInbox::open(f.config.commands_path())
+        .submit(command)
+        .unwrap();
+    let vetoed_close = cli(&f.bin, f.work.path())
+        .args(["dev", "close-empty-sum-recheck"])
+        .arg(f.config.config_path())
+        .arg(TASK)
+        .arg(f.work.path())
+        .args(&approved_args)
+        .output()
+        .unwrap();
+    assert_eq!(vetoed_close.status.code(), Some(1));
+    assert!(vetoed_close.stdout.is_empty());
+    assert_eq!(
+        EventLog::read_existing(f.config.events_path())
+            .unwrap()
+            .len(),
+        21
+    );
+    assert!(commands_before.is_none());
+    match commands_before {
+        Some(bytes) => fs::write(f.config.commands_path(), bytes).unwrap(),
+        None => fs::remove_file(f.config.commands_path()).unwrap(),
+    }
+
+    // A held approval lock must fail closed before any terminal append.
+    let mut approval_lock_name = f
+        .config
+        .approvals_path()
+        .file_name()
+        .unwrap()
+        .to_os_string();
+    approval_lock_name.push(".lock");
+    let approval_lock_path = f
+        .config
+        .approvals_path()
+        .parent()
+        .unwrap()
+        .join(approval_lock_name);
+    let approval_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&approval_lock_path)
+        .unwrap();
+    approval_lock.try_lock().unwrap();
+    let approval_locked_close = cli(&f.bin, f.work.path())
+        .args(["dev", "close-empty-sum-recheck"])
+        .arg(f.config.config_path())
+        .arg(TASK)
+        .arg(f.work.path())
+        .args(&approved_args)
+        .output()
+        .unwrap();
+    assert_eq!(approval_locked_close.status.code(), Some(1));
+    assert!(approval_locked_close.stdout.is_empty());
+    assert_eq!(
+        EventLog::read_existing(f.config.events_path())
+            .unwrap()
+            .len(),
+        21
+    );
+    approval_lock.unlock().unwrap();
+
+    // A held command history lock must fail closed before any terminal append.
+    fs::write(f.config.commands_path(), b"").unwrap();
+    let command_lock = std::fs::File::open(f.config.commands_path()).unwrap();
+    command_lock.try_lock().unwrap();
+    let command_locked_close = cli(&f.bin, f.work.path())
+        .args(["dev", "close-empty-sum-recheck"])
+        .arg(f.config.config_path())
+        .arg(TASK)
+        .arg(f.work.path())
+        .args(&approved_args)
+        .output()
+        .unwrap();
+    assert_eq!(command_locked_close.status.code(), Some(1));
+    assert!(command_locked_close.stdout.is_empty());
+    assert_eq!(
+        EventLog::read_existing(f.config.events_path())
+            .unwrap()
+            .len(),
+        21
+    );
+    command_lock.unlock().unwrap();
+    fs::remove_file(f.config.commands_path()).unwrap();
+
+    // A held model-call append lock must fail closed before any terminal append.
+    let model_lock_path =
+        crate::model_call_store::ModelCallStore::storage_paths_for(f.config.model_calls_path())[2]
+            .clone();
+    let model_lock = std::fs::File::open(&model_lock_path).unwrap();
+    model_lock.try_lock().unwrap();
+    let locked_close = cli(&f.bin, f.work.path())
+        .args(["dev", "close-empty-sum-recheck"])
+        .arg(f.config.config_path())
+        .arg(TASK)
+        .arg(f.work.path())
+        .args(&approved_args)
+        .output()
+        .unwrap();
+    assert_eq!(locked_close.status.code(), Some(1));
+    assert!(locked_close.stdout.is_empty());
+    assert_eq!(
+        EventLog::read_existing(f.config.events_path())
+            .unwrap()
+            .len(),
+        21
+    );
+    model_lock.unlock().unwrap();
+
+    let closed = f.dev("close-empty-sum-recheck", false, &approved_args);
+    assert_eq!(closed["schema"], "empty-sum-v1:repair-closure:1");
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["task_run_id"], root);
+    assert_eq!(closed["attempt_id"], format!("{root}:attempt:2"));
+    assert_eq!(closed["repair_verified_sequence"], 22);
+    assert_eq!(closed["attempt_finished_sequence"], 23);
+    assert_eq!(closed["task_run_succeeded_sequence"], 24);
+    assert_eq!(closed["task_closed"], true);
+    assert_eq!(closed["actual_cost"], "unknown");
+    assert_eq!(
+        closed["local_settlement_nusd"],
+        pre_run.repair_settlement().unwrap().local_charge_nusd
+    );
+    assert_eq!(closed["state_projection"], "updated");
+    let events = EventLog::read_existing(f.config.events_path()).unwrap();
+    assert_eq!(events.len(), 24);
+    assert_eq!(events[21].event_type, "task_run_repair_verified");
+    assert_eq!(events[21].event_id, format!("{root}:repair:verified"));
+    assert_eq!(events[22].event_type, "attempt_finished");
+    assert_eq!(
+        events[22].event_id,
+        format!("{root}:repair:attempt_finished")
+    );
+    assert_eq!(events[23].event_type, "task_run_succeeded");
+    assert_eq!(
+        events[23].event_id,
+        format!("{root}:repair:task_run_succeeded")
+    );
+    assert_eq!(
+        events[22].payload["verification_status"],
+        "empty-sum-v1:repair-verified:1"
+    );
+    let state = StateStore::rebuild(&events).unwrap();
+    let run = state.task_run(&root).unwrap();
+    assert_eq!(run.status, crate::domain::TaskRunStatus::Succeeded);
+    assert_eq!(run.finished_at.is_some(), true);
+    assert_eq!(run.repair_verified().unwrap().sequence, 22);
+    assert_eq!(run.attempts.len(), 2);
+    assert_eq!(run.attempts[0].status, crate::domain::AttemptStatus::Failed);
+    assert_eq!(
+        run.attempts[1].status,
+        crate::domain::AttemptStatus::Succeeded
+    );
+    assert_eq!(run.budget, pre_run.budget);
+    assert_eq!(
+        run.reported_token_budget().unwrap().known_total_tokens(),
+        80
+    );
+    let evidence_only = StateStore::rebuild(&events[..22]).unwrap();
+    let evidence_run = evidence_only.task_run(&root).unwrap();
+    assert_eq!(evidence_run.status, crate::domain::TaskRunStatus::Running);
+    assert!(evidence_run.finished_at.is_none());
+    assert_eq!(evidence_run.repair_verified().unwrap().sequence, 22);
+    assert_eq!(
+        evidence_run.attempts[1].status,
+        crate::domain::AttemptStatus::Running
+    );
+    assert_eq!(evidence_run.budget, pre_run.budget);
+    let attempt_finished = StateStore::rebuild(&events[..23]).unwrap();
+    let attempt_run = attempt_finished.task_run(&root).unwrap();
+    assert_eq!(attempt_run.status, crate::domain::TaskRunStatus::Running);
+    assert!(attempt_run.finished_at.is_none());
+    assert_eq!(
+        attempt_run.attempts[1].status,
+        crate::domain::AttemptStatus::Succeeded
+    );
+    let mut wrong_correlation = events.clone();
+    wrong_correlation[21].correlation_id = "other".into();
+    assert!(StateStore::rebuild(&wrong_correlation).is_err());
+    let mut wrong_loop = events.clone();
+    wrong_loop[21].loop_run_id = Some("other".into());
+    assert!(StateStore::rebuild(&wrong_loop).is_err());
+    let mut missing_sequence = events.clone();
+    missing_sequence[22].sequence_no = None;
+    assert!(StateStore::rebuild(&missing_sequence).is_err());
+    let mut missing_finish_sequence = events.clone();
+    missing_finish_sequence[22].sequence_no = Some(22);
+    assert!(StateStore::rebuild(&missing_finish_sequence).is_err());
+    assert_eq!(StateStore::load(f.config.state_path()).unwrap(), state);
+    assert_eq!(
+        digest(&fs::read(f.config.model_calls_path()).unwrap()),
+        pre_model_digest
+    );
+    assert_eq!(
+        digest(&fs::read(f.config.approvals_path()).unwrap()),
+        pre_approval_digest
+    );
+    assert_eq!(snapshot_tree(f.proposal.path()), pre_proposal);
+
+    let refused_close = cli(&f.bin, f.work.path())
+        .args(["dev", "close-empty-sum-recheck"])
+        .arg(f.config.config_path())
+        .arg(TASK)
+        .arg(f.work.path())
+        .args(&approved_args)
+        .output()
+        .unwrap();
+    assert_eq!(refused_close.status.code(), Some(1));
+    assert!(refused_close.stdout.is_empty());
+    assert_eq!(
+        refused_close.stderr.as_slice(),
+        b"steerbox: fixed recheck closure unavailable; inspect persisted history before retrying\n"
+    );
+    assert_eq!(
+        EventLog::read_existing(f.config.events_path())
+            .unwrap()
+            .len(),
+        24
+    );
 }
