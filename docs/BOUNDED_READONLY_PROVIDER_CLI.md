@@ -130,21 +130,22 @@ metadata-only 命令摘要（不含 payload）。EOF 时正常退出，坏 JSON/
 每行必须以换行结束，EOF 时的残缺行会被拒绝。示例见 [CLI 测试](../tests/command_listen_cli.rs)。Linux 下该入口使用独立文件描述读取 stdin；无法通过 procfs 安全重开 stdin 时直接失败，
 不会退回修改调用方终端的共享 `O_NONBLOCK` 标志。`from_fd` 在 drop 时恢复原标志，调用方不应为
 同一打开文件描述并发创建多个 reader。
-`provider-markdown` 进程内 stdin 与常驻后台 Agent 仍未接线。
+常驻后台 Agent 仍未接线。
 
-### 前台观察进程内 stdin
+### 前台 provider 进程内 stdin
 
 `loop provider` 新增可选 `--stdin-commands once`：在同一个前台进程内启动 stdin 到 inbox 的
-桥。启动时先同步轮询一次，因此预排队命令会在首个模型发送前提交；调用期间到达的命令由桥
-线程读取并提交，由 controller 在调用后的安全边界应用；它不打断在途 HTTP 请求。非法 JSON
+桥。启动时先同步轮询一次，因此首轮 poll 返回的第一条预排队命令会在首个模型发送前提交；
+其余预排队命令由工作线程继续读取，可能与首个发送竞争。调用期间到达的命令由桥线程读取并
+提交，由 controller 在调用后的安全边界应用；它不打断在途 HTTP 请求。非法 JSON
 行被拒绝并继续；读取 I/O 失败、超长行或 EOF 残缺行会标记桥失败，若该 loop 已写入
 `loop_started` 则尝试提交 `Cancel`，否则不留下可能污染同身份重试的取消命令。桥因失败导致
 本次调用返回错误，但已经处于在途的模型调用仍可能完成；它不自行重试模型或重置预算。
 首轮 poll 之后、`loop_started` 写入之前的窄窗口内发生读取失败时不会提交取消；若 provider
 随后仍启动该 loop，已安排的调用可能完成，最终由 bridge failure 返回错误。
-`preflight-provider` 拒绝该执行选项。该选项只接入纯观察 `loop provider`；
-`provider-markdown` 仍需单独运行 `command listen` 或使用其它同一 inbox 的投递入口，
-常驻后台 worker 尚未实现。
+`preflight-provider` 拒绝该执行选项。`loop provider-markdown` 也支持同一
+`--stdin-commands once`，其 Markdown 授权、路径、checkpoint、验证与一次写入范围不变；
+启动/安全边界/失败语义复用同一桥。常驻后台 worker 尚未实现。
 
 ## 人工接管
 

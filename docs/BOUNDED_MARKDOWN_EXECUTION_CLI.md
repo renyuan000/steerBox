@@ -15,12 +15,19 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   [--authorize-snapshot once]
   [--repair-loop <parent_loop> --repair-task <parent_task> --authorize-repair once]
   [--authorize-feedback once | --authorize-draft-correction once [--draft-correction-model <id>]]
+  [--stdin-commands once]
   [--credential-source env]
 ```
 
 所有选项均为 flag/value 对；`--path` 可重复指定 1..256 个不同的现存普通 Markdown
 相对路径。拒绝未知选项、重复单值选项、重复路径及缺失值；不接受 `--approved`、
 `--max-iterations`、任意 shell 或内联凭据参数。完整解析参数应先于配置读取。
+
+`--stdin-commands once` 是执行期可选 stdin→inbox 桥，预检拒绝该选项。它复用
+`loop provider` 的启动首轮 poll、安全边界应用、失败时不污染同身份重试的语义；首轮 poll
+返回的第一条预排队命令可在 Markdown 模型调用前生效，其余预排队命令由工作线程继续读取，
+可能与首个发送竞争；调用期间到达的取消不能打断在途 HTTP。它不改变
+`--authorize-markdown`、路径、checkpoint、验证或一次写入范围，也不新增自动重试。
 
 `--authorize-markdown once` 为必需选项，只接受值 `once`。它表示可信调用者明确授权
 本次命令在所列 workspace/path scope 内执行至多一次模型提出的 Markdown 编辑及
