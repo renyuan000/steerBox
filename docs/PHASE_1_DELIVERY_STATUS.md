@@ -13,8 +13,9 @@ StateStore、不追加事件、不改变预算/审批/策略，也不授予恢�
 
 `provider_markdown_summary` 已改用该投影：不合规的计划历史返回 `InconsistentHistory`，
 不再仅取最后一条计划事件而把乱序、缺字段、篡改或终态后事件误报成 `plan_stage=completed`。
-该投影是内部只读诊断层，不是新的恢复合同；目标/计划修订的正式生产事件合同、StateStore
-重放、controller 恢复和跨进程 resume 仍未完成。
+`begin_plan_execution` 也收紧为只接受初始 goal/plan revision（revision 1、无 parent），与投影的
+起始版本要求一致，避免生产者生成投影必然拒绝的起始事件。该投影是只读诊断层，不是新的恢复
+合同；目标/计划修订的正式生产事件合同、StateStore 重放、controller 恢复和跨进程 resume 仍未完成。
 
 定向测试：`plan_revision_projection` 9 项通过（含真实 controller 计划/目标修订事件、
 完整生命周期、修订链、跨 fallback attempt 允许、错作用域/序号、非法转移、终态后事件及

@@ -9,6 +9,8 @@ project/goal/loop/task scope 做严格只读投影，校验作用域/loop aggreg
 不会使历史失效，attempt 不作为授权/归属依据。终态验证序号仅作为投影值，由摘要再核对已引用
 事件。没有计划事件返回 `Ok(None)`；其余矛盾返回明确错误。`provider_markdown_summary` 按此
 投影决定计划阶段，非法历史返回 `InconsistentHistory`，不再把最后一条计划事件直接当成功阶段。
+`ReadOnlyLoopController::begin_plan_execution` 同时拒绝非 revision 1、带 parent 或非初始
+goal revision 的新计划，生产者与投影的起始版本约束保持一致。
 
 ```bash
 cargo test --test plan_revision_projection   # 9 passed
