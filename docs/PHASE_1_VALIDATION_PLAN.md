@@ -15,7 +15,7 @@ cargo test --test recovery_inspect_audits_cli
 分别通过 22、18、8 项；`cargo fmt --check` 与
 `cargo clippy --lib --bins -- -D warnings` 通过。新增用例验证重复身份与空白
 身份都产生固定的 `invalid_event_id` 诊断、保留已封口前缀计数；`rebuild-state`
-在事件、State 前缀或身份被破坏时失败且不重写历史。该结果只覆盖事件身份门禁，
+在事件身份非法或 State 与事件历史不一致时失败且不重写历史。该结果只覆盖事件身份门禁，
 不关闭统一 current-state 更新、缺失/损坏历史下的跨账本恢复或完整 JSONL/JSON
 恢复验收。
 

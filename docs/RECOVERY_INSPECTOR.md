@@ -51,7 +51,7 @@ line1MiB（含LF）、event_records10000。调用方只能缩小非零上限，�
 不先无界 read_line/read_until 再判限。
 
 只解析 LF封口行；空白LF行推进物理位置及前缀，不计事件。完整封口行依次校验行上限、
-UTF-8、JSON/事件结构、schema1、sequence Some(1),Some(2)…。
+UTF-8、JSON/事件结构、schema1、非空且唯一的 event_id、sequence Some(1),Some(2)…。
 下一个非空记录才触发记录上限，恰好达到上限加末尾空白可完整。
 未封口尾部未见EOF先limit，已见EOF先unterminated；不跳过内部损坏。
 这是诊断的保守 coverage，不修改 EventLog 原有读写兼容合同。

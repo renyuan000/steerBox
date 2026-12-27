@@ -368,7 +368,10 @@ fn rejects_duplicate_or_empty_event_ids() {
             history.push(b'\n');
         }
         fs::write(path, history).unwrap();
-        project.rejected();
+        assert_eq!(
+            project.rejected(),
+            "steerbox: invalid or incomplete event history\n"
+        );
     }
 }
 
