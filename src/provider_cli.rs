@@ -359,25 +359,6 @@ impl Error for ExecutionAndProjectionFailed {
     }
 }
 
-fn start_stdin_bridge(
-    inbox: UserCommandInbox,
-    cancel: UserCommand,
-    events_path: std::path::PathBuf,
-) -> Result<crate::provider_stdin::StdinCommandBridge, String> {
-    #[cfg(unix)]
-    {
-        let reader = steerbox::user_command_inbox::UnixCommandReader::stdin()
-            .map_err(|_| "stdin command reader unavailable".to_string())?;
-        crate::provider_stdin::StdinCommandBridge::start(reader, inbox, cancel, events_path)
-            .map_err(str::to_string)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (inbox, cancel, events_path);
-        Err("stdin command bridge is not supported on this platform".into())
-    }
-}
-
 // Same private test seam as the bounded read-only CLI; production has no fixture bypass.
 fn run_with(
     args: impl Iterator<Item = String>,
@@ -388,7 +369,7 @@ fn run_with(
         ModelCallStore,
     ) -> Result<ProviderRunOutcome, ProviderRunError>,
 ) -> Result<String, Box<dyn Error>> {
-    run_with_bridge(args, execute, start_stdin_bridge)
+    run_with_bridge(args, execute, crate::provider_stdin::start_stdin_bridge)
 }
 
 fn run_with_bridge<F>(

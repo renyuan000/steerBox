@@ -13,6 +13,24 @@ use steerbox::user_command_inbox::{
     UserCommandInboxError,
 };
 
+pub(crate) fn start_stdin_bridge(
+    inbox: UserCommandInbox,
+    cancel: UserCommand,
+    events_path: impl Into<std::path::PathBuf>,
+) -> Result<StdinCommandBridge, String> {
+    #[cfg(unix)]
+    {
+        let reader = steerbox::user_command_inbox::UnixCommandReader::stdin()
+            .map_err(|_| "stdin command reader unavailable".to_string())?;
+        StdinCommandBridge::start(reader, inbox, cancel, events_path).map_err(str::to_string)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (inbox, cancel, events_path);
+        Err("stdin command bridge is not supported on this platform".into())
+    }
+}
+
 pub(crate) struct StdinCommandBridge {
     stop: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,

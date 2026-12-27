@@ -91,6 +91,100 @@ struct SyntheticTransport {
 }
 
 #[test]
+fn stdin_queued_cancel_is_applied_before_markdown_model_call() {
+    use std::io::Cursor;
+    use steerbox::user_command_inbox::{
+        CommandKind, CommandStatus, ReadCommandReader, UserCommand, UserCommandInbox,
+    };
+
+    struct PanicTransport;
+    impl ProviderTransport for PanicTransport {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: Duration,
+            _: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            panic!("model call must not be sent after a pre-queued stdin cancel")
+        }
+    }
+
+    let fixture = Fixture::new(false);
+    let cancel = UserCommand::new(
+        "markdown-stdin-cancel",
+        "operator",
+        "project",
+        "goal",
+        "task",
+        "loop",
+        CommandKind::Cancel,
+        "markdown-stdin-cancel",
+        json!({}),
+    )
+    .unwrap();
+    let line = format!("{}\n", serde_json::to_string(&cancel).unwrap());
+    let mut args = fixture.args();
+    args.extend(["--stdin-commands".into(), "once".into()]);
+    assert!(
+        parse(args.clone().into_iter(), true)
+            .unwrap()
+            .stdin_commands
+    );
+    assert!(parse(args.clone().into_iter(), false).is_err());
+    for suffix in [
+        vec!["--stdin-commands"],
+        vec!["--stdin-commands", "twice"],
+        vec!["--stdin-commands", "once", "--stdin-commands", "once"],
+    ] {
+        let mut bad = fixture.args();
+        bad.extend(suffix.into_iter().map(str::to_owned));
+        assert!(parse(bad.into_iter(), true).is_err());
+    }
+    let result = run_with_checked_bridge(
+        args.into_iter(),
+        |prepared, credentials, events, calls, _, _, _| {
+            assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
+            prepared.run_with_transport(
+                PanicTransport,
+                events,
+                calls,
+                MetadataProgress(StreamReporter::new(Vec::new())),
+            )
+        },
+        move |inbox, fallback, events_path| {
+            let reader = ReadCommandReader::new(Cursor::new(line.into_bytes()));
+            Ok(crate::provider_stdin::StdinCommandBridge::start(
+                reader,
+                inbox,
+                fallback,
+                events_path,
+            )
+            .unwrap())
+        },
+    );
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("cause=cancelled"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(fixture.contents("README.md"), "before\n");
+    let inbox = UserCommandInbox::open(fixture.config.commands_path());
+    assert_eq!(
+        inbox.latest("markdown-stdin-cancel").unwrap().status,
+        CommandStatus::Applied
+    );
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "model_call_started"));
+}
+
+#[test]
 fn running_projection_rechecks_markdown_scope_and_keeps_progress_private() {
     struct Capture(Rc<RefCell<Vec<ProgressEvent>>>);
     impl ProgressSink for Capture {

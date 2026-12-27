@@ -19,6 +19,7 @@ use steerbox::provider_runner::{
 use steerbox::runtime_config::RuntimeConfig;
 use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::{ProgressEvent, ProgressSink, StreamReporter};
+use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
 
 const INVALID: &str = "invalid preflight-markdown arguments";
 const CHECK_FAILED: &str = "preflight-markdown scope or runtime check failed";
@@ -127,6 +128,7 @@ struct Arguments {
     draft_correction_model: Option<String>,
     repair: Option<(String, String)>,
     snapshot_once: bool,
+    stdin_commands: bool,
 }
 
 fn parse(
@@ -161,6 +163,7 @@ fn parse(
     let mut repair_task = None;
     let mut repair_authorized = false;
     let mut snapshot_once = false;
+    let mut stdin_commands = false;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(invalid)?;
         match flag.as_str() {
@@ -212,6 +215,9 @@ fn parse(
             }
             "--authorize-snapshot" if executing && !snapshot_once && value == "once" => {
                 snapshot_once = true;
+            }
+            "--stdin-commands" if executing && !stdin_commands && value == "once" => {
+                stdin_commands = true;
             }
             "--credential-source" if executing && credentials.is_none() && value == "env" => {
                 credentials = Some(CliCredentialResolver::Environment);
@@ -267,6 +273,7 @@ fn parse(
         draft_correction_model,
         repair,
         snapshot_once,
+        stdin_commands,
     })
 }
 
@@ -385,8 +392,32 @@ fn run_with_checked(
         PathBuf,
     ) -> Result<ProviderRunOutcome, ProviderRunError>,
 ) -> Result<String, Box<dyn Error>> {
+    run_with_checked_bridge(args, execute, crate::provider_stdin::start_stdin_bridge)
+}
+
+fn run_with_checked_bridge<F>(
+    args: impl Iterator<Item = String>,
+    execute: impl FnOnce(
+        BoundedMarkdownProviderRun,
+        CliCredentialResolver,
+        EventLog,
+        ModelCallStore,
+        std::rc::Rc<MarkdownRuntimePathCheck>,
+        PathBuf,
+        PathBuf,
+    ) -> Result<ProviderRunOutcome, ProviderRunError>,
+    start_bridge: F,
+) -> Result<String, Box<dyn Error>>
+where
+    F: FnOnce(
+        UserCommandInbox,
+        UserCommand,
+        PathBuf,
+    ) -> Result<crate::provider_stdin::StdinCommandBridge, String>,
+{
     const SCOPE_FAILED: &str = "provider-markdown scope or runtime check failed";
     let args = parse(args, true)?;
+    let request = args.request.clone();
     let identity = refusal::Identity::new(&args);
     let config = RuntimeConfig::load(args.config_path)
         .map_err(|_| "invalid provider-markdown configuration")?;
@@ -457,6 +488,31 @@ fn run_with_checked(
         prepared
     };
     let prepared = prepared.with_write_path_check((*paths).clone());
+    let bridge = if args.stdin_commands {
+        let command_id = format!("stdin-reader-error-{}", request.loop_run_id);
+        let cancel = UserCommand::new(
+            &command_id,
+            "steerbox-stdin",
+            &request.project_id,
+            &request.goal_id,
+            &request.task_run_id,
+            &request.loop_run_id,
+            CommandKind::Cancel,
+            &command_id,
+            serde_json::json!({}),
+        )
+        .map_err(|_| SCOPE_FAILED)?;
+        Some(
+            start_bridge(
+                UserCommandInbox::open(config.commands_path()),
+                cancel,
+                events_path.clone(),
+            )
+            .map_err(|_| "stdin command bridge unavailable")?,
+        )
+    } else {
+        None
+    };
     let result = execute(
         prepared,
         args.credentials,
@@ -466,6 +522,7 @@ fn run_with_checked(
         args.workspace.clone(),
         events_path.clone(),
     );
+    let bridge_result = bridge.map(|bridge| bridge.finish()).transpose();
     // Project actual events even on execution failure. Never retry the mutation.
     let projection = (|| -> Result<bool, Box<dyn Error>> {
         revalidate(&paths, &args.workspace, &events_path)?;
@@ -484,6 +541,12 @@ fn run_with_checked(
         (Ok(_), Err(_)) => return Err(PROJECTION_FAILED.into()),
         (Ok(outcome), Ok(_)) => outcome,
     };
+    if bridge_result.is_err() {
+        return Err(
+            "stdin command bridge failed; audit or workspace may have changed; verify history and files"
+                .into(),
+        );
+    }
     Ok(format!(
         "decision={:?} loop_status={:?} scope=markdown",
         outcome.decision, outcome.loop_status
