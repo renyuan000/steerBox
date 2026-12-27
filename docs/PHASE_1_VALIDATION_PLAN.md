@@ -1,5 +1,26 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 严格只读 goal/plan revision 投影
+
+新增 `plan_revision_projection::project_plan_revision`：对完整事件历史与显式
+project/goal/loop/task scope 做严格只读投影，校验作用域/loop aggregate、schema、每个计划
+事件非空 attempt、严格递增序号、初始计划版本、目标/计划修订父子链、阶段转移和终态后事件；
+终态事件必须有 `from_stage`/`object_version`。计划属于 TaskRun，fallback 的改变 attempt
+不会使历史失效，attempt 不作为授权/归属依据。终态验证序号仅作为投影值，由摘要再核对已引用
+事件。没有计划事件返回 `Ok(None)`；其余矛盾返回明确错误。`provider_markdown_summary` 按此
+投影决定计划阶段，非法历史返回 `InconsistentHistory`，不再把最后一条计划事件直接当成功阶段。
+
+```bash
+cargo test --test plan_revision_projection   # 9 passed
+cargo test --test execution_query             # 48 passed
+```
+
+测试包含真实 controller 生成的计划与 `revise_plan_objective` 事件、完整阶段链、跨
+fallback attempt 的历史、错作用域/序号、非法转移、终态字段缺失/终态后事件及“无效计划历史
+不报告成功”。该模块不写事件或
+StateStore、不改变预算/审计/授权，也不构成 controller 恢复、跨进程 resume 或正式修订事件
+合同；这些 P5 验收仍未完成。
+
 ## 2026-12-28 当前提交离线安装复核
 
 对 `ba0751e` 的 Git archive 安装版本执行离线安装验收：
