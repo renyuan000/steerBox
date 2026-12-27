@@ -1,8 +1,14 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 受控 Markdown 追加真实闭环通过（Chat，限定范围）
+
+以提交 `3bc6723`（代码包含 `4824032` 的 Markdown 提示与 append 路径修复）的本地归档安装调试版到 `.steerbox/p14-live-20261228/install`，在新项目 `p14live-20261227-165614-fd2387a2` 上使用既有第三方中转 profile（`deepseek-v4.1-flash-1017`、`openai-compatible-chat`、`reported_token_limit=4096`）执行一次 `loop provider-markdown --authorize-markdown once --append-only once --credential-source env`。仅调用模型一次，未启用重试、fallback、反馈、修正或修复。`config check-credential` 与 `loop preflight-markdown` 通过；执行退出 0，输出 `decision=CompleteLoop loop_status=Completed scope=markdown`。模型调用成功（`finish_reason=stop`，输入 639、输出 264、reasoning 126、上报合计 903 Tokens，无失败记录）；`execution summary` 为 `success/completed/passed`、验证序号 15；`execution verify-markdown` 返回 `verified=true`、`artifact_status=matches_checkpoint`、`content_hash_matches=true`、`missing_local_links=0`；`model-call coverage` 为 1 次启动、1 次成功、0 缺口、0 失败。工作区仅 `README.md` 追加 `## Phase 1 Acceptance`，从 `sha256:e8da78ddb5e1a3d78a6f3c20bf199a03139c2d9df0a9e8310a01174abb915bc7` 变为 `sha256:528972151e643f63076751918c55ee3dd065445a8218650f39aad00dd8d8b079`，`git status` 为 `M README.md`。命令输出、事件、账本和摘要位于 `.steerbox/p14-live-20261228/evidence-markdown/`；输出与审计文件未检出认证值。实际金额仍未与第三方账单核对，调用为未定价。
+
+这证明当前基线的“安装→初始化→配置第三方中转→真实 LLM 受控 Markdown 写入→链接验证→审计复查”正向链路已打通，满足用户 P1-P4 目标中的首个低风险真实开发任务切片。按本文“首个受限可用版本”的完整包 1–4 门槛，Responses/Messages 真实服务、真实跨供应商 fallback、外部账单与按成功交付成本、真实在途取消/常驻控制，以及模型驱动的源码/Bash 开发闭环仍未完成，因此不把本次记录当作完整 P1-P4 或 Phase 1 通过。
+
 ## 2026-12-28 真实 Markdown 追加尝试（响应合同拒绝）
 
-充值后使用第二次授权调用：以 `13fef8d` 归档安装的二进制，在新项目 `p14live-20261227-162554-e3823ff1` 上用既有中转 profile 执行一次 `loop provider-markdown --append-only once`；未启用重试、fallback、反馈、修正或修复，`reported_token_limit=4096`。`config check-credential` 与预检通过；上游返回了可解析的成功响应（`finish_reason=stop`，输入 525、输出 529、reasoning 389、上报合计 1054），但严格 decision envelope 校验拒绝，事件错误为 `provider decision output rejected: invalid decision envelope`（`failure_stage=provider_response`、`failure_class=response_unmappable`）。无成功模型记录、无编辑、工作区哈希未变；`model-call coverage` 记录 1 次已启动调用与 1 次匹配失败，无未决缺口。两次授权模型调用均已使用，实际账单尚未查询。证据位于 `.steerbox/p14-live-20261227/evidence-markdown/`。随后提交 `4824032` 收紧了 Markdown 动作提示与 append 的实际路径 schema；相关离线回归通过，但该改动尚未做付费调用复验。P1-P4 联合验收仍未通过。
+充值后使用第二次授权调用：以 `13fef8d` 归档安装的二进制，在新项目 `p14live-20261227-162554-e3823ff1` 上用既有中转 profile 执行一次 `loop provider-markdown --append-only once`；未启用重试、fallback、反馈、修正或修复，`reported_token_limit=4096`。`config check-credential` 与预检通过；上游返回了可解析的成功响应（`finish_reason=stop`，输入 525、输出 529、reasoning 389、上报合计 1054），但严格 decision envelope 校验拒绝，事件错误为 `provider decision output rejected: invalid decision envelope`（`failure_stage=provider_response`、`failure_class=response_unmappable`）。无成功模型记录、无编辑、工作区哈希未变；`model-call coverage` 记录 1 次已启动调用与 1 次匹配失败，无未决缺口。两次授权模型调用均已使用，实际账单尚未查询。证据位于 `.steerbox/p14-live-20261227/evidence-markdown/`。随后提交 `4824032` 收紧了 Markdown 动作提示与 append 的实际路径 schema；相关离线回归通过；该修复随后在第三次获准调用中复验通过，见上方正向链路记录。完整 P1-P4 联合验收仍未关闭。
 
 ## 2026-12-27 P1-P4 离线安装复核与真实中转尝试未通过
 

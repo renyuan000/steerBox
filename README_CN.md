@@ -77,8 +77,8 @@
 - 第一阶段主语言和构建工具已确定为 `Rust` + `Cargo`
 - 当前已实现并验证领域契约、配置校验、append-only JSONL EventLog（含分页读取）、StateStore 重建/持久化、Trace/Checkpoint/SideEffect 记录、GoalAlignment/DriftGuard 最小报告和只读 BoardProjection fixture
 - 当前开发垂直切片可执行受审批的 Markdown 文件修改与链接验证，成功/失败均写入 run summary；验证失败会保留事件、状态和摘要并以非零退出
-- 当前已通过单一第三方 Chat 接口的真实纯观察及只读工具闭环，尚未完成自主开发的端到端验收。Chat、Responses、Anthropic Messages 三种协议已有离线覆盖；一个配置可包含多个后端，按显式协议接入，模型 ID 须唯一。Responses/Messages live、HTTP token streaming 和并行多 LLM 调度尚未验收或实现，见 [接入矩阵](./docs/PROVIDER_PROTOCOL_MATRIX.md) 及 [真实 Chat 证据](./docs/LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md)。`loop provider` 默认不解析凭据；显式 `--credential-source env` 才解析 `env:NAME`。测试辅助程序的文件凭据读取不代表 CLI 已交付非环境变量凭据存储。
-- 已有注入式 credential resolver、secret-free profile/auth_ref 配置绑定、规则路由及 opt-in 的 `ResolvedPromptPack` → LoopController → ModelCallStore。成功调用保留 binding/wire hash/usage/finish_reason，失败分支另存 `ModelCallFailureRecord`，不保存原始 provider error 或伪造未知字段；审计错误 fail-closed。routed fixture/model-adapter fallback 已有 child Attempt 与共享预算；只读动作 → PolicyGate → 工具 → 验证闭环及 fake/injected bounded Markdown 写入、链接验证、checkpoint/trace/side-effect 审计已有。workspace/allowed_paths、存储碰撞、软链接和硬链接别名检查是启动前门禁，不是 race-proof OS sandbox。真实写入验收、resolved-provider fallback、通用编辑/文件写入/Bash、后台控制与完整恢复仍未完成。
+- 当前已通过单一第三方 Chat 接口的真实纯观察、只读工具及一次受控 Markdown append 写入闭环；通用自主源码开发验收仍未完成。Chat、Responses、Anthropic Messages 三种协议已有离线覆盖；一个配置可包含多个后端，按显式协议接入，模型 ID 须唯一。Responses/Messages live、HTTP token streaming 和并行多 LLM 调度尚未验收或实现，见 [接入矩阵](./docs/PROVIDER_PROTOCOL_MATRIX.md) 及 [真实 Chat 证据](./docs/LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md)。`loop provider` 默认不解析凭据；显式 `--credential-source env` 才解析 `env:NAME`。测试辅助程序的文件凭据读取不代表 CLI 已交付非环境变量凭据存储。
+- 已有注入式 credential resolver、secret-free profile/auth_ref 配置绑定、规则路由及 opt-in 的 `ResolvedPromptPack` → LoopController → ModelCallStore。成功调用保留 binding/wire hash/usage/finish_reason，失败分支另存 `ModelCallFailureRecord`，不保存原始 provider error 或伪造未知字段；审计错误 fail-closed。routed fixture/model-adapter fallback 已有 child Attempt 与共享预算；只读动作 → PolicyGate → 工具 → 验证闭环及 fake/injected bounded Markdown 写入、链接验证、checkpoint/trace/side-effect 审计已有。workspace/allowed_paths、存储碰撞、软链接和硬链接别名检查是启动前门禁，不是 race-proof OS sandbox。受控 Markdown 追加已有 Chat 协议的真实写入证据；常用源码开发、resolved-provider fallback、通用编辑/文件写入/Bash、后台控制与完整恢复仍未完成。
 - resolved 错误契约为 `ResolvedCallFailure`：wire 成功后决策解析或 actionless/bounded Markdown 门禁失败，可保留精确请求 hash、已知逐字段 usage 与白名单 finish reason，不保存原始响应正文/identity。未知保持 `None`，没有额外调用；本失败证据切片自身不实现累计 token/成本预算或自动升档，见自适应路由设计中的失败调用证据契约。
 - 纯观察 foreground 的 `prepare_upgrade()` 升档库入口要求 profile 的 `effect.automatic_upgrade=true` 和可信宿主 evaluator；同一 TaskRun 最多调用两次、升相邻一档，共享次数和已报告 token 预算。旧 one-shot、CLI、Markdown 和 Anthropic 不接入自动升档，不代表 live provider 或完整 Phase 1 已验收。见 [升档入口契约](./docs/FOREGROUND_EFFECT_UPGRADE_CONTRACT.md)。
 - provider runner 启动前检查同一日志集合中的历史 loop/task 身份及成功、失败调用身份；串行重用会在发送前拒绝，坏历史固定安全失败。它不恢复 TaskRun/累计预算，不保证并发只执行一次，见 [历史身份门禁边界](./docs/PROVIDER_RUN_IDENTITY_GUARD_CONTRACT.md)。
@@ -101,8 +101,9 @@ runtime 须已存在，且与 workspace 不相等、不相互包含。它不解�
 
 独立的 `loop provider-markdown` 是已实现的受限执行入口：必须显式指定
 `--authorize-markdown once`、workspace 和现存 Markdown 路径，至多执行一次模型提出的
-编辑及同文件链接验证。它不是通用编码循环、Bash 或可恢复后台 worker；真实写入验收
-仍待完成。见 [Markdown 执行 CLI 合同](./docs/BOUNDED_MARKDOWN_EXECUTION_CLI.md)。
+编辑及同文件链接验证。它不是通用编码循环、Bash 或可恢复后台 worker；已有 Chat 协议
+append-only Markdown 的限定真实写入证据，更广泛的真实写入验收仍待完成。见
+[Markdown 执行 CLI 合同](./docs/BOUNDED_MARKDOWN_EXECUTION_CLI.md)。
 
 `tool search <关键词>` 在本地按已注册工具的 ID、名称和描述搜索。命中不授予权限，
 实际调用仍受当前 goal 与 PolicyGate 约束；不代表远程 MCP 发现或模型按需加载工具。
@@ -116,7 +117,7 @@ runtime 须已存在，且与 workspace 不相等、不相互包含。它不解�
 新增 `loop provider-readonly` 双协议多步只读入口，要求显式 workspace、Markdown
 路径和迭代上限；先检查全部审计／状态目标再打开文件，同任务共享预算并输出实际
 停止原因。用法见[受限只读 CLI](./docs/BOUNDED_READONLY_PROVIDER_CLI.md)。这不代表
-live provider、通用写入／Bash、后台控制或完整恢复已完成。
+live provider 全量、通用写入／Bash、后台控制或完整恢复已完成。
 
 ```bash
 cargo test

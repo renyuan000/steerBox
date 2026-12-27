@@ -80,7 +80,7 @@ steerbox loop provider-markdown "$config" docs-demo goal-notes \
 不执行工具、不重试，编辑任务以失败收尾；CLI 非零退出并报告 `cause=incomplete_decision`。
 这不是人工批准或自动续跑许可。附带动作的人工请求仍按非法响应拒绝。
 
-追加模式的合成 runner 和三协议回环测试不代表付费服务验收；本文既有验收数字不涵盖本次新增契约。
+追加模式的合成 runner 和三协议回环测试不代表付费服务验收；本文既有验收数字不涵盖本次新增契约。2026-12-28 在提交 `3bc6723` 的 Chat 协议 append-only 受控任务取得真实写入与链接验证证据，详见[验证计划](PHASE_1_VALIDATION_PLAN.md#2026-12-28-受控-markdown-追加真实闭环chat限定范围)；这不代表其它协议、通用源码任务或完整恢复验收。
 
 ## 单文件原文授权
 

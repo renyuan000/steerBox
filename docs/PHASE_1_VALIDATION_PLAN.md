@@ -1,5 +1,40 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 受控 Markdown 追加真实闭环（Chat，限定范围）
+
+从提交 `3bc6723` 的 `git archive HEAD` 归档，在 `.steerbox/p14-live-20261228/src` 中用
+`cargo install --locked --offline --debug --path . --root ... --bin steerbox` 安装调试版
+（二进制 SHA-256 `sha256:05a3705c47216a9f8ac7a4a8c2a277d563079b139316bb07f87f2e538d0ebd3e`）。
+新初始化项目 `p14live-20261227-165614-fd2387a2`，模板沿用
+`/temp/steerbox/llm-check-20261123/config.json` 的单个中转 profile
+（`deepseek-v4.1-flash-1017`，`openai-compatible-chat`），并设置 `reported_token_limit=4096`。
+`config check-credential` 返回 `{"credential":"ready","network_used":false}`，
+`loop preflight-markdown` 通过；随后只执行一次
+`loop provider-markdown ... --workspace <isolated-workspace> --path README.md --authorize-markdown once --append-only once --credential-source env`。
+未启用重试、fallback、反馈、修正、修复或外部网络探测。
+
+CLI 退出 0，stdout 末尾为 `decision=CompleteLoop loop_status=Completed scope=markdown`。
+`model-calls.jsonl` 记录一条成功调用：`model_call_id=call-live-md-loop-20261227-165614-fd2387a2-step-1`，
+`resolved_prompt_pack_id=prompt-pack:sha256:cd290e31ddd9bf0b92e420d62d8c4ca3ee7e5130a9573553b24562234d06a01d`，
+`finish_reason=stop`，input 639 / output 264 / reasoning 126 / reported total 903 Tokens，
+`verification_status=passed`，无 `model-calls.failures.jsonl` 行。`model-call coverage` 对
+`live-md-task-20261227-165614-fd2387a2` 报告 1 次已启动、1 次匹配成功、0 失败、0 未决缺口。
+`execution summary` 为 `status=success, loop_status=completed, verification_status=passed`，
+验证序号 15；`execution verify-markdown` 返回 `verified=true`、`history_status=success`、
+`artifact_status=matches_checkpoint`、`content_hash_matches=true`、`missing_local_links=0`。
+事件序列覆盖 task/attempt/loop/model/action/tool/verification/checkpoint/effect 全链路，
+第 23 号事件为 `task_run_succeeded`，第 22 号为 `attempt_finished(succeeded)`。
+工作区仅 `README.md` 追加一行，Git 状态为 `M README.md`，前后文件摘要分别为
+`sha256:e8da78ddb5e1a3d78a6f3c20bf199a03139c2d9df0a9e8310a01174abb915bc7` 和
+`sha256:528972151e643f63076751918c55ee3dd065445a8218650f39aad00dd8d8b079`。
+命令输出、事件、状态、模型账本、工具记录、trace/checkpoint/effect 与工作区 diff 位于
+`.steerbox/p14-live-20261228/evidence-markdown/`；已检查输出和审计文件不含认证值。实际费用
+尚未与外部账单对账，模型调用在本地用量报告中为 `unpriced_calls=1`。
+
+该次真实任务限 Chat 协议和受控 append-only Markdown 写入，不能代表 Responses/Messages
+真实服务、真实跨供应商 fallback、通用源码开发/Bash、真实在途取消或完整恢复已经验收；
+完整 P1-P4 与 Phase 1 仍未关闭。
+
 ## 2026-12-28 真实 Markdown 追加响应合同拒绝
 
 使用 `13fef8d` 归档安装的调试版二进制，在提交后新建项目
@@ -18,7 +53,7 @@
 
 后续提交 `4824032` 将 Markdown 顶层响应提示明确为条件化 action，并在 append 动作
 schema 中使用实际 workspace/授权路径；离线 `provider_markdown_runner`、三组 CLI/门禁
-回归、库测试、格式与严格 Clippy 通过。该修复尚未用新的付费调用验证，P1-P4 联合验收
+回归、库测试、格式与严格 Clippy 通过。该修复随后在第三次获准调用中验证通过（见上方正向链路记录），P1-P4 联合验收
 仍保持未完成。
 
 ## 2026-12-27 P1-P4 真实中转尝试（未通过）
