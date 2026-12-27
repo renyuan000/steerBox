@@ -6442,6 +6442,14 @@ impl ReadOnlyLoopController {
         if self.plan_execution.is_some() {
             return Err(LoopControllerError::PlanExecutionAlreadyStarted);
         }
+        // A fresh loop plan starts at the initial goal/plan revision. Later
+        // revisions are produced only by revise_plan_objective.
+        if plan_revision.revision != 1
+            || plan_revision.parent_revision.is_some()
+            || plan_revision.goal_revision != 1
+        {
+            return Err(PlanExecutionError::InvalidPlanRevision.into());
+        }
         let binding = PlanRevisionBinding::new(&self.goal, &self.goal_revision, &plan_revision)
             .map_err(|_| PlanExecutionError::InvalidPlanRevision)?;
         let execution = PlanExecutionState::new(plan_revision)?;

@@ -227,6 +227,15 @@ fn controller_exposes_explicit_plan_execution_stage_lifecycle() {
     )
     .expect("loop starts");
     let plan = PlanRevision::initial("plan-stage", "goal-plan-stage", 1);
+    let mut non_initial = plan.clone();
+    non_initial.revision = 2;
+    non_initial.parent_revision = Some(1);
+    assert!(controller.begin_plan_execution(non_initial).is_err());
+    let mut wrong_goal_revision = plan.clone();
+    wrong_goal_revision.goal_revision = 2;
+    assert!(controller
+        .begin_plan_execution(wrong_goal_revision)
+        .is_err());
     assert!(controller
         .begin_plan_execution(PlanRevision::initial("other-plan", "other-goal", 1))
         .is_err());

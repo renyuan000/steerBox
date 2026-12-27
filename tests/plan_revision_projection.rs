@@ -213,6 +213,19 @@ fn terminal_events_require_explicit_transition_fields_and_legal_stage() {
 
 #[test]
 fn malformed_plan_identity_and_sequence_are_rejected() {
+    let mut non_initial = start(2);
+    non_initial.payload["plan_revision"] = json!(2);
+    assert_eq!(
+        project_plan_revision(&[non_initial], &scope()).unwrap_err(),
+        PlanRevisionProjectionError::RevisionMismatch
+    );
+    let mut non_initial_goal = start(2);
+    non_initial_goal.payload["goal_revision"] = json!(2);
+    assert_eq!(
+        project_plan_revision(&[non_initial_goal], &scope()).unwrap_err(),
+        PlanRevisionProjectionError::RevisionMismatch
+    );
+
     let wrong_scope = {
         let mut event = start(2);
         event.project_id = Some("other-project".into());
