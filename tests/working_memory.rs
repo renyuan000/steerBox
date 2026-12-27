@@ -1,5 +1,5 @@
 use std::path::Path;
-use steerbox::domain::{GoalContract, LoopBudget, LoopStatus};
+use steerbox::domain::{GoalContract, LoopBudget, LoopStatus, PlanExecutionStage, PlanRevision};
 use steerbox::event_log::EventLog;
 use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
 use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
@@ -46,6 +46,7 @@ fn check_steps(controller: &mut ReadOnlyLoopController, path: &Path, run: &str, 
         assert_eq!(event.payload["summary"], BODY);
     }
     let memory = controller.working_memory().unwrap();
+    assert!(memory.plan().is_none());
     let steps = memory.recent_steps();
     assert_eq!(memory.truncated(), total > 32);
     assert_eq!(steps.len(), total.min(32));
@@ -59,6 +60,21 @@ fn check_steps(controller: &mut ReadOnlyLoopController, path: &Path, run: &str, 
     for marker in [PROJECT, GOAL, RUN, OTHER, STEP, BODY] {
         assert!(!debug.contains(marker));
     }
+}
+
+fn rewrite_event_file(path: &Path, mutate: impl FnOnce(&mut Vec<serde_json::Value>)) {
+    let data = std::fs::read_to_string(path).unwrap();
+    let mut rows: Vec<serde_json::Value> = data
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    mutate(&mut rows);
+    let mut bytes = Vec::new();
+    for row in rows {
+        serde_json::to_writer(&mut bytes, &row).unwrap();
+        bytes.push(b'\n');
+    }
+    std::fs::write(path, bytes).unwrap();
 }
 
 #[test]
@@ -230,4 +246,148 @@ fn only_the_latest_32_steps_survive_in_log_order() {
             check_steps(&mut controller, &path, RUN, i);
         }
     }
+}
+
+#[test]
+fn working_memory_includes_validated_plan_metadata_without_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let goal = GoalContract::new(
+        GOAL,
+        PROJECT,
+        "inspect repository",
+        vec![".".into()],
+        Vec::new(),
+        vec!["manual_review".into()],
+    );
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&path).unwrap(),
+        goal,
+        RUN,
+        format!("task-{RUN}"),
+        LoopBudget::new(40, 0, 0, 1, 1, 40, 40, 1),
+    )
+    .unwrap();
+    controller
+        .begin_plan_execution(PlanRevision::initial("private-plan", GOAL, 1))
+        .unwrap();
+    controller
+        .advance_plan_execution(PlanExecutionStage::Executing)
+        .unwrap();
+    let memory = controller.working_memory().unwrap();
+    let plan = memory.plan().unwrap();
+    assert_eq!(plan.plan_revision, 1);
+    assert_eq!(plan.goal_revision, 1);
+    assert_eq!(plan.stage, PlanExecutionStage::Executing);
+    assert_eq!(plan.object_version, 2);
+    assert_eq!(plan.terminal_sequence, None);
+    assert_eq!(plan.verification_sequence, None);
+    assert!(memory.recent_steps().is_empty());
+    let debug = format!("{memory:?}");
+    for marker in [PROJECT, GOAL, RUN, OTHER, STEP, BODY, "private-plan"] {
+        assert!(!debug.contains(marker));
+    }
+
+    let revised = controller
+        .revise_plan_objective(1, 2, "private revised objective")
+        .unwrap();
+    assert_eq!(revised.stage, PlanExecutionStage::Planning);
+    let memory = controller.working_memory().unwrap();
+    let plan = memory.plan().unwrap();
+    assert_eq!(plan.plan_revision, 2);
+    assert_eq!(plan.goal_revision, 2);
+    assert_eq!(plan.stage, PlanExecutionStage::Planning);
+    assert_eq!(plan.object_version, 3);
+    let debug = format!("{memory:?}");
+    assert!(!debug.contains("private revised objective"));
+    assert!(!debug.contains("private-plan"));
+}
+
+#[test]
+fn working_memory_plan_projection_fails_closed_and_allows_attempt_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let goal = GoalContract::new(
+        GOAL,
+        PROJECT,
+        "inspect repository",
+        vec![".".into()],
+        Vec::new(),
+        vec!["manual_review".into()],
+    );
+    let mut controller = ReadOnlyLoopController::start(
+        EventLog::open(&path).unwrap(),
+        goal,
+        RUN,
+        format!("task-{RUN}"),
+        LoopBudget::new(40, 0, 0, 1, 1, 40, 40, 1),
+    )
+    .unwrap();
+    controller
+        .begin_plan_execution(PlanRevision::initial("plan", GOAL, 1))
+        .unwrap();
+    controller
+        .advance_plan_execution(PlanExecutionStage::Executing)
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+
+    rewrite_event_file(&path, |rows| {
+        rows.iter_mut()
+            .find(|row| row["event_type"] == "plan_execution_started")
+            .unwrap()["payload"]["plan_revision"] = 9.into();
+    });
+    assert!(matches!(
+        controller.working_memory(),
+        Err(LoopControllerError::WorkingMemoryUnavailable)
+    ));
+    std::fs::write(&path, &original).unwrap();
+    assert_eq!(
+        controller.working_memory().unwrap().plan().unwrap().stage,
+        PlanExecutionStage::Executing
+    );
+
+    rewrite_event_file(&path, |rows| {
+        rows.iter_mut()
+            .find(|row| row["event_type"] == "plan_execution_stage_changed")
+            .unwrap()["attempt_id"] = "fallback-attempt".into();
+    });
+    assert_eq!(
+        controller.working_memory().unwrap().plan().unwrap().stage,
+        PlanExecutionStage::Executing
+    );
+    std::fs::write(&path, &original).unwrap();
+
+    let last_line = original[..original.len() - 1]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .unwrap()
+        + 1;
+    std::fs::write(&path, &original[..last_line]).unwrap();
+    assert!(matches!(
+        controller.working_memory(),
+        Err(LoopControllerError::WorkingMemoryUnavailable)
+    ));
+    std::fs::write(&path, &original).unwrap();
+
+    controller
+        .advance_plan_execution(PlanExecutionStage::Verifying)
+        .unwrap();
+    controller
+        .advance_plan_execution(PlanExecutionStage::Completed)
+        .unwrap();
+    let memory = controller.working_memory().unwrap();
+    let plan = memory.plan().unwrap();
+    assert_eq!(plan.stage, PlanExecutionStage::Completed);
+    assert!(plan.terminal_sequence.is_some());
+    assert_eq!(plan.verification_sequence, None);
+
+    rewrite_event_file(&path, |rows| {
+        let end = rows
+            .iter_mut()
+            .find(|row| row["event_type"] == "plan_execution_completed")
+            .unwrap();
+        end["payload"]["verification_sequence"] = 2.into();
+    });
+    let memory = controller.working_memory().unwrap();
+    assert_eq!(memory.plan().unwrap().verification_sequence, Some(2));
 }

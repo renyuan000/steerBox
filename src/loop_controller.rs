@@ -70,7 +70,7 @@ mod project_memory;
 pub mod source_patch;
 mod working_memory;
 pub use project_memory::ProjectMemoryHit;
-pub use working_memory::{WorkingMemory, WorkingStep};
+pub use working_memory::{WorkingMemory, WorkingPlan, WorkingStep};
 
 const MAX_MODEL_TOOL_CONTEXT_BYTES: usize = 64 * 1024;
 

@@ -1,6 +1,7 @@
 use super::{LoopControllerError, LoopStatus, ReadOnlyLoopController};
 use crate::audit_store::AuditParent;
-use crate::domain::{EventEnvelope, LoopStepStatus};
+use crate::domain::{EventEnvelope, LoopStepStatus, PlanExecutionStage};
+use crate::plan_revision_projection::{project_plan_revision, PlanRevisionScope};
 use crate::recovery_inspector::sealed_events;
 use crate::state_store::StateStore;
 
@@ -14,16 +15,34 @@ pub struct WorkingStep {
     pub failed_sequence: Option<u64>,
 }
 
+/// Current plan metadata without plan/goal IDs or body text. A projection
+/// failure makes the whole working-memory view unavailable instead of
+/// exposing a guessed stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingPlan {
+    pub plan_revision: u64,
+    pub goal_revision: u64,
+    pub stage: PlanExecutionStage,
+    pub object_version: u64,
+    pub terminal_sequence: Option<u64>,
+    pub verification_sequence: Option<u64>,
+}
+
 /// Ephemeral host view of this run, never a project memory candidate.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WorkingMemory {
     steps: Vec<WorkingStep>,
+    plan: Option<WorkingPlan>,
     truncated: bool,
 }
 
 impl WorkingMemory {
     pub fn recent_steps(&self) -> &[WorkingStep] {
         &self.steps
+    }
+
+    pub fn plan(&self) -> Option<&WorkingPlan> {
+        self.plan.as_ref()
     }
 
     pub fn truncated(&self) -> bool {
@@ -50,6 +69,29 @@ impl ReadOnlyLoopController {
             return None;
         }
         let run = self.loop_run.loop_run_id.as_str();
+        let plan = project_plan_revision(
+            &events,
+            &PlanRevisionScope {
+                project_id: &self.goal.project_id,
+                goal_id: &self.goal.goal_id,
+                loop_run_id: run,
+                task_run_id: &self.task_run.task_run_id,
+            },
+        )
+        .ok()?
+        .map(|plan| WorkingPlan {
+            plan_revision: plan.plan_revision,
+            goal_revision: plan.goal_revision,
+            stage: plan.stage,
+            object_version: plan.object_version,
+            terminal_sequence: plan
+                .terminal
+                .as_ref()
+                .map(|terminal| terminal.event_sequence),
+            verification_sequence: plan
+                .terminal
+                .and_then(|terminal| terminal.verification_sequence),
+        });
         events.retain(|e| {
             matches!(
                 e.event_type.as_str(),
@@ -105,6 +147,7 @@ impl ReadOnlyLoopController {
         steps.reverse();
         Some(WorkingMemory {
             steps,
+            plan,
             truncated: starts.next().is_some(),
         })
     }
