@@ -1,5 +1,23 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 成功工具事件 identity
+
+`tool_call_completed` 现在写入与 `tool_call_requested`/`tool_call_failed` 一致的 `step_id` 和
+`tool_call_id`，不含参数、stdout/stderr 或正文。旧日志缺少字段仍可读取；`recipe_candidate`
+在显式 `tool_call_id` 存在时按调用 identity 忽略后续独立成功，缺少字段时保持 event-ID/
+next-request 兼容判断。成功事件伪造成失败调用的 ID 仍被拒绝。
+
+```bash
+cargo test --test recipe_candidate   # 23 passed
+cargo test --test loop_controller    # 72 passed
+```
+
+新增/更新测试断言成功事件与请求派生 identity 一致、无中间后续请求时不同显式 ID 的独立成功/
+失败不误伤候选、非字符串显式 ID fail-closed、后续独立重试不误伤、伪造同一调用仍拒绝以及旧
+事件无字段歧义/兼容路径。该切片不建立 verified local recipe、recipe registry、版本/回滚或
+promotion；不改变 StateStore、wiki 或 promotion 语义，recovery 对新日志会执行已有的显式
+tool_call_id 一致性检查，旧日志缺字段仍兼容。
+
 ## 2026-12-28 恢复快照计划元数据
 
 `RecoveryState` 捕获可选 plan 元数据（schema_version、plan_id、plan_revision、goal_revision、
@@ -2512,7 +2530,7 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 | V9 GoalAlignmentCheck | 已验证受控 Markdown 写入口 | `tests/drift_guard.rs`、`tests/loop_controller.rs`；范围、目标绑定、介入判断与步骤审计 |
 | V10 DriftGuard | 已验证静态检测 | `tests/drift_guard.rs`，结构变更要求调用方提供完整明细，非自动 Git 采集 |
 | V11 Human Steering Mode | 已验证最小运行时切片 | 已覆盖 Inbox 幂等、pause/resume/cancel 安全边界、[人工接管](#人工接管复验)和状态重建；后台 worker 和完整控制面仍未实现 |
-| V12 Baseline Tool Recipes | 部分验证 | registry/recipe 边界已有；只读工具以 `tool_call_requested`、bounded workspace-edit 以 `model_action_started` 的 EventLog sequence 派生运行内 `tool_call_id`，同一请求生命周期复用同一 ID，mutation 与 verification identity 分离，同一 step 重复调用产生不同 ID；identity 字段非法或超长时在 policy/checkpoint/request 事件前 fail-closed；`tool_call_failed` 已记录该 ID、failure category 和最小 LessonCandidate；CLI 已通过 `tool-call page` 验证 metadata-only 分页、脱敏字段边界和 1024 limit 上限；Markdown link-check recipe 已注册并接入受控执行（`tests/tool_policy.rs`、`tests/tool_executor.rs`）；摘要绑定源码搜索新增单文件固定字符串执行路径及有界结果，provider 接入仅限独立源码提案入口并由 `tests/readonly_provider_loop.rs` 覆盖合成动作；不代表普通 provider allowlist、递归搜索或真实模型验收。shell 引用指南及示例回读见 V12，失败工具候选已覆盖只读生成，尚未验证晋升流程 |
+| V12 Baseline Tool Recipes | 部分验证 | registry/recipe 边界已有；只读工具以 `tool_call_requested`、bounded workspace-edit 以 `model_action_started` 的 EventLog sequence 派生运行内 `tool_call_id`，同一请求生命周期复用同一 ID，mutation 与 verification identity 分离，同一 step 重复调用产生不同 ID；identity 字段非法或超长时在 policy/checkpoint/request 事件前 fail-closed；`tool_call_failed` 已记录该 ID、failure category 和最小 LessonCandidate，成功 `tool_call_completed` 现也记录 step_id/tool_call_id，旧日志缺字段仍兼容；`recipe_candidate` 按显式调用 identity 区分后续独立成功；CLI 已通过 `tool-call page` 验证 metadata-only 分页、脱敏字段边界和 1024 limit 上限；Markdown link-check recipe 已注册并接入受控执行（`tests/tool_policy.rs`、`tests/tool_executor.rs`）；摘要绑定源码搜索新增单文件固定字符串执行路径及有界结果，provider 接入仅限独立源码提案入口并由 `tests/readonly_provider_loop.rs` 覆盖合成动作；不代表普通 provider allowlist、递归搜索或真实模型验收。shell 引用指南及示例回读见 V12，失败工具候选已覆盖只读生成，尚未验证晋升流程 |
 | V13 Model Routing | 已验证本地路由、冻结请求、non-stream adapter 与库审计接线切片 | `tests/model_registry.rs`、`tests/model_router.rs`、`tests/model_role_fixtures.rs`、`tests/loop_model_routing.rs`、`tests/model_call_controller_audit.rs`、`tests/model_call_store.rs`、`tests/model_contracts.rs`、`tests/resolved_prompt.rs`、provider/Anthropic 与 localhost HTTP transport 测试；覆盖 binding/approval fail-closed、wire body hash、成功 resolved 调用的 usage/finish_reason 与成功 store、resolved adapter-error 的独立 `ModelCallFailureRecord`/failure JSONL、未知 response facts 为 None、原始 provider error 不落 failure 日志及失败审计错误；routed fixture fallback 有新 Attempt/真实事件/总预算和失败终态。不覆盖所有失败入口、live provider、resolved-provider fallback 或跨进程恢复；fixture 数值不是实测能力/成本/性能，脱敏不是通用 DLP |
 | V13.1 Resolved failure evidence | 已验证安全投影切片 | 两协议 fake transport 验证决策失败的精确 wire hash、逐字段 usage（含完整/缺失/部分/零）与受控 finish reason；OpenAI actionless 和 Markdown 后置门禁保留证据、零工具/原文不变；transport/wire 失败无证据；恶意正文/identity/未知 finish reason 不入错误或持久日志；失败审计写入错误 fail-closed、旧幂等/冲突和 one-shot 限制不变。独立 focused 101项、全量62套/733项、严格 clippy、lib/bin build、fmt/diff 通过。不含 live provider、token/成本预算或自动升级 |
 | V18 StreamReporter | 已验证 CLI 生命周期与动作进度 | 见[进度布局验收](#cli-进度布局验收)；逐事件刷新，禁用、输出故障、显示脱敏及 Action 与 Tool 时序已覆盖；ContinueObservation/RequestHuman 不伪报 loop completed；不代表网络实时流式传输 |
