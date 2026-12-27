@@ -23,12 +23,18 @@
 
 2026-12-18 已实现的可见性子集：可信宿主在当前控制器调用
 `ReadOnlyLoopController::working_memory()`，不能传入任意项目、运行标识或日志路径。
-先检查待处理操作、策略审批与 Running 状态，再从持久化 EventLog 重建最近 32 步。
-只返回开始、完成或失败事件序号及截断标记，不返回摘要、正文或原始 ID。
-步骤完成不代表测试通过。查询不修改历史；处理待决人工命令仍可按原流程写审计。
+先检查待处理操作、策略审批与 Running 状态，再从持久化 EventLog 重建最近 32 步和当前计划元数据。
+步骤只返回开始、完成或失败事件序号及截断标记；计划元数据只返回 plan/goal revision、阶段、
+对象版本及终态/验证序号；不返回摘要、正文、plan/goal/loop ID 或项目候选。
+步骤完成或计划终态不代表测试通过或恢复授权。视图本身不追加事件或写 StateStore；
+`working_memory()` 先执行 `prepare_action()`，待处理人工命令仍可按原流程写审计。
 
-项目、目标、TaskRun、LoopRun、关联标识和已知 Attempt 必须吻合；同一步开始和终止
-必须属于同一 Attempt。日志沿用恢复检查上限（16 MiB、单行 1 MiB、10,000 条），
+步骤事件的 Project、Goal、Task（若存在）、TaskRun、Attempt、LoopRun、关联标识和 producer 必须吻合；
+同一步开始和终止必须属于同一 Attempt。计划元数据由严格只读 `plan_revision_projection`
+从完整历史投影，校验 TaskRun 级作用域、loop aggregate、schema、非空 Attempt 身份、序号、
+初始版本、修订父子链、阶段转移和终态字段；计划属于 TaskRun，fallback 的 Attempt 切换允许，
+不把 correlation_id/producer/task_id 或 Attempt 成员资格作为投影条件。任一投影失败使整个
+WorkingMemory 不可用，不返回猜测阶段。日志沿用恢复检查上限（16 MiB、单行 1 MiB、10,000 条），
 越限、未封口、断序、低于当前句柄确认水位、重复启动或身份冲突均不返回视图。
 每次显式查询重新读取日志，不自动在模型循环逐步执行。水位不能证明跨进程完整性。
 项目候选只能经独立的 scope 与 lifecycle 查询；两种结果不互转，不自动注入 prompt。
