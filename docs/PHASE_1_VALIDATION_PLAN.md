@@ -1,5 +1,23 @@
 # Phase 1 Validation Plan
 
+## 2026-12-27 P1-P4 真实中转尝试（未通过）
+
+以 `git archive HEAD` 导出提交 `13fef8d`，在 `.steerbox/p14-live-20261227/src` 中用
+`cargo install --locked --offline --debug --path . --root ... --bin steerbox` 安装当前提交的
+调试版，再以独立新项目 `p14live-20261227-154038-8a182f37`、模板中的单个中转 profile
+（`deepseek-v4.1-flash-1017`，`openai-compatible-chat`）和 `reported_token_limit=4096` 执行。
+`config check-credential` 输出 `{"credential":"ready","network_used":false}`，
+`loop preflight-provider` 通过。正式 `loop provider` 只发起一次请求；模型调用记录
+`model_call_failed`，`failure_stage=provider_invocation`、`failure_class=permission`
+（HTTP 403），无成功 `model-calls.jsonl` 记录；未启用 `--recover-once`、`--fallback-model`、
+反馈、修正或修复。随后未进入 Markdown 任务，工作区 `README.md` 摘要未变。命令输出、
+事件、失败账本及摘要位于 `.steerbox/p14-live-20261227/evidence/`；已检查输出和审计文件
+不含本次认证值，配置与凭据副本不在证据目录中。该次仅证明到达中转并得到权限拒绝，
+不证明凭据、余额或模型可用；P1-P4 联合验收仍未完成。
+
+对同一提交执行 `bash scripts/verify_local_install.sh --committed` 的离线安装验收另行通过，
+退出码 0，输出 `local_install=passed`；该结果不连接真实中转或收费模型。
+
 ## Markdown 路径漂移与在途投影
 
 `e9104c3` 将 CLI 的运行路径和工作区分离检查传到受控 Markdown 写入边界；

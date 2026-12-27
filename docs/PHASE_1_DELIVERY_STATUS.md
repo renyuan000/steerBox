@@ -1,5 +1,9 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-27 P1-P4 离线安装复核与真实中转尝试未通过
+
+对提交 `13fef8d` 执行 `bash scripts/verify_local_install.sh --committed`，退出码 0，最终输出 `local_install=passed`。该离线检查覆盖独立安装、初始化、模板与 profile 导入、预检、发送前取消、禁用凭据失败及三协议 loopback，不调用真实模型。随后用该提交归档安装的二进制在新项目 `p14live-20261227-154038-8a182f37` 中执行一次受权纯观察任务：`config check-credential` 与 `loop preflight-provider` 通过，正式 `loop provider` 仅发起 1 次请求，记录 `model_call_failed`（`failure_stage=provider_invocation`、`failure_class=permission`，HTTP 403），无成功模型记录、重试、切换或工作区修改。未进入 Markdown 编辑任务，第二次授权调用未使用。证据位于 `.steerbox/p14-live-20261227/evidence/`（含 `commands.json`、`summary.json`、失败账本和事件）。本次仍不关闭 P1-P4 联合验收；需要新的可用中转凭据或权限后再完成真实开发任务。
+
 ## 2026-12-27 EventLog 公共追加遵守重建写锁
 
 `EventLog::append` 在没有内部 writer 时先取得事件历史写锁、核对文件身份并刷新序号；状态重建持锁期间，并发追加返回 `WriterBusy`，不会再出现状态先发布、追加随后绕过锁的序列。`source_patch` 的门锁会把已持有的 `RunWriter` 传给后续发布和控制器；显式门锁、memory 验证/激活、wiki 查询与 promotion 路径复用各自的锁令牌，不扩大锁的作用域。新增合成屏障回归验证重建发布时状态与当时可见历史一致，锁释放后追加和重建恢复正常。相关锁兼容定向回归通过；JSONL/JSON 全量恢复验收和 P13 终态接线仍未完成。
