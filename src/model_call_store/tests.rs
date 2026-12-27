@@ -556,10 +556,15 @@ fn existing_outcome_rejects_missing_corruption_and_identity_conflicts() {
         .is_err());
     assert!(paths.iter().all(|path| !path.exists()));
     store.append(&success_record()).unwrap();
+    // The opposite history may be absent on a successful repair call; only
+    // both append locks must already exist. An absent history is empty.
     fs::write(&paths[3], b"").unwrap();
     assert!(store
-        .with_existing_outcome::<()>("run-1", "call-1", |_| panic!("missing history"))
-        .is_err());
+        .with_existing_outcome::<()>("run-1", "call-1", |outcome| {
+            assert!(matches!(outcome, ExistingModelOutcome::Success(_)));
+            Ok(())
+        })
+        .is_ok());
     fs::write(&paths[1], b"").unwrap();
     for (run, call) in [
         ("run-1", "other"),

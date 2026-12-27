@@ -81,24 +81,30 @@ impl ModelCallStore {
         };
         let (success_lock_parent, success_lock) = lock(&paths[2])?;
         let (failure_lock_parent, failure_lock) = lock(&paths[3])?;
-        let mut successes_file = success
-            .open_read()?
-            .ok_or(ModelCallStoreError::SnapshotUnavailable)?;
-        let mut failures_file = failure
-            .open_read()?
-            .ok_or(ModelCallStoreError::SnapshotUnavailable)?;
+        let mut successes_file = success.open_read()?;
+        let mut failures_file = failure.open_read()?;
         let pinned = [
             success_lock.file().metadata()?,
             failure_lock.file().metadata()?,
-            successes_file.metadata()?,
-            failures_file.metadata()?,
         ];
-        let successes: Vec<ModelCallRecord> =
-            crate::recovery_input::read_memory_records(&mut successes_file)
-                .map_err(|_| ModelCallStoreError::SnapshotUnavailable)?;
-        let failures: Vec<ModelCallFailureRecord> =
-            crate::recovery_input::read_memory_records(&mut failures_file)
-                .map_err(|_| ModelCallStoreError::SnapshotUnavailable)?;
+        let success_history = successes_file
+            .as_ref()
+            .map(|file| file.metadata())
+            .transpose()?;
+        let failure_history = failures_file
+            .as_ref()
+            .map(|file| file.metadata())
+            .transpose()?;
+        let successes: Vec<ModelCallRecord> = match successes_file.as_mut() {
+            Some(file) => crate::recovery_input::read_memory_records(file)
+                .map_err(|_| ModelCallStoreError::SnapshotUnavailable)?,
+            None => Vec::new(),
+        };
+        let failures: Vec<ModelCallFailureRecord> = match failures_file.as_mut() {
+            Some(file) => crate::recovery_input::read_memory_records(file)
+                .map_err(|_| ModelCallStoreError::SnapshotUnavailable)?,
+            None => Vec::new(),
+        };
         let mut outcome = None;
         for row in &successes {
             row.validate()?;
@@ -125,18 +131,25 @@ impl ModelCallStore {
             }
         }
         let outcome = outcome.ok_or(ModelCallStoreError::SnapshotUnavailable)?;
-        let parents = [
-            &success_lock_parent,
-            &failure_lock_parent,
-            &success,
-            &failure,
-        ];
-        for (parent, before) in parents.into_iter().zip(&pinned) {
+        let lock_parents = [&success_lock_parent, &failure_lock_parent];
+        for (parent, before) in lock_parents.into_iter().zip(&pinned) {
             let current = parent
                 .open_read()?
                 .ok_or(ModelCallStoreError::SnapshotUnavailable)?;
             if crate::recovery_inspector::metadata_changed(before, &current.metadata()?) {
                 return Err(ModelCallStoreError::SnapshotUnavailable);
+            }
+        }
+        for (parent, before) in [(&success, success_history), (&failure, failure_history)] {
+            let current = parent.open_read()?;
+            match (before, current) {
+                (None, None) => {}
+                (Some(before), Some(current))
+                    if !crate::recovery_inspector::metadata_changed(
+                        &before,
+                        &current.metadata()?,
+                    ) => {}
+                _ => return Err(ModelCallStoreError::SnapshotUnavailable),
             }
         }
         callback(outcome)
