@@ -54,7 +54,7 @@ use crate::user_command_inbox::{
     CommandStatus, NonBlockingCommandReader, RuntimeTick, RuntimeTickError, UserCommand,
     UserCommandInbox, UserCommandInboxError,
 };
-use crate::wiki::{query_project_wiki, WikiError, WikiHit, WikiReadHost};
+use crate::wiki::{query_project_wiki_with_scope, WikiError, WikiHit, WikiReadHost};
 use crate::workspace_read::{
     read_regular_bounded, workspace_content_hash, MAX_WORKSPACE_VERIFICATION_BYTES,
 };
@@ -1023,7 +1023,11 @@ impl ReadOnlyLoopController {
         retrieval_id: impl Into<String>,
     ) -> Result<Option<WikiHit<'a>>, LoopControllerError> {
         self.prepare_action()?;
-        if !crate::wiki::valid_topic_key(topic_key) {
+        if !crate::wiki::valid_wiki_id(topic_key)
+            || !crate::wiki::valid_wiki_id(&self.goal.project_id)
+            || !crate::wiki::valid_wiki_id(&self.goal.goal_id)
+            || !crate::wiki::valid_wiki_id(&self.task_run.task_id)
+        {
             return Err(LoopControllerError::ProjectWikiInvalid);
         }
         let retrieval_id = retrieval_id.into();
@@ -1032,7 +1036,8 @@ impl ReadOnlyLoopController {
         }
         let scope = host
             .authorized_scope(topic_key)
-            .ok_or(LoopControllerError::ProjectWikiScopeMismatch)?;
+            .ok_or(LoopControllerError::ProjectWikiScopeMismatch)?
+            .clone();
         if (scope.task_id.is_some() && scope.goal_id.is_none())
             || scope.project_id != self.goal.project_id
             || scope
@@ -1076,7 +1081,7 @@ impl ReadOnlyLoopController {
             });
         }
 
-        match query_project_wiki(host, &mut self.event_log, topic_key) {
+        match query_project_wiki_with_scope(host, &mut self.event_log, topic_key, &scope) {
             Ok(hit) => Ok(hit),
             Err(WikiError::Invalid) => Err(LoopControllerError::ProjectWikiInvalid),
             Err(WikiError::AuditWriteUncertain) => {

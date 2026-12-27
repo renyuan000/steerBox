@@ -134,7 +134,7 @@ opaque_debug!(
     EvidenceSource
 );
 
-pub(crate) fn valid_topic_key(value: &str) -> bool {
+pub(crate) fn valid_wiki_id(value: &str) -> bool {
     id(value).is_ok()
 }
 

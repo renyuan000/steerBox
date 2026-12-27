@@ -395,10 +395,12 @@ mod query {
         source_project: &'static str,
         revoked: bool,
         publication_reads: std::cell::Cell<usize>,
+        scope_reads: std::cell::Cell<usize>,
     }
 
     impl WikiReadHost for Host {
         fn authorized_scope(&self, _: &str) -> Option<&MemoryQuery> {
+            self.scope_reads.set(self.scope_reads.get() + 1);
             self.scope.as_ref()
         }
 
@@ -443,6 +445,7 @@ mod query {
             source_project: "project-a",
             revoked: false,
             publication_reads: std::cell::Cell::new(0),
+            scope_reads: std::cell::Cell::new(0),
         };
         (dir, log, host)
     }
@@ -663,6 +666,7 @@ mod query {
         assert_eq!(wiki.len(), 1);
         assert!(policy.sequence_no.unwrap() < wiki[0].sequence_no.unwrap());
         assert_eq!(host.publication_reads.get(), 1);
+        assert_eq!(host.scope_reads.get(), 1);
     }
 
     #[test]
@@ -740,6 +744,7 @@ mod query {
             ));
         }
         assert_eq!(host.publication_reads.get(), 0);
+        assert_eq!(host.scope_reads.get(), 0);
         let events = EventLog::read_existing(&path).unwrap();
         assert!(!events
             .iter()

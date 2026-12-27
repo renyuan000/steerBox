@@ -52,6 +52,18 @@ pub fn query_project_wiki<'a>(
 ) -> Result<Option<WikiHit<'a>>, WikiError> {
     id(topic_key)?;
     let scope = host.authorized_scope(topic_key).ok_or(Invalid)?;
+    query_project_wiki_with_scope(host, log, topic_key, scope)
+}
+
+/// Trusted-host controller bridge: reuse the already validated scope instead of
+/// asking a mutable host for a second authorization decision.
+pub(crate) fn query_project_wiki_with_scope<'a>(
+    host: &'a impl WikiReadHost,
+    log: &mut EventLog,
+    topic_key: &str,
+    scope: &MemoryQuery,
+) -> Result<Option<WikiHit<'a>>, WikiError> {
+    id(topic_key)?;
     id(&scope.project_id)?;
     if scope.task_id.is_some() && scope.goal_id.is_none() {
         return Err(Invalid);
