@@ -8,6 +8,7 @@ use crate::domain::{
 };
 use crate::model_call_store::ModelCallStore;
 use crate::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
+use crate::plan_revision_projection::{project_plan_revision, PlanRevisionScope};
 use crate::reported_token_budget::ReportedTokenBudget;
 use crate::runtime_config::RuntimeConfig;
 use crate::state_store::StateStore;
@@ -814,43 +815,42 @@ fn history_for_run(
         effects: effects.len(),
     };
 
-    let plan = events.iter().rev().find(|e| {
-        matches!(
-            e.event_type.as_str(),
-            "plan_execution_started"
-                | "plan_execution_stage_changed"
-                | "plan_execution_completed"
-                | "plan_execution_failed"
-                | "goal_revised_and_plan_replaced"
-        )
+    let plan = project_plan_revision(
+        history,
+        &PlanRevisionScope {
+            project_id: project,
+            goal_id: goal,
+            loop_run_id,
+            task_run_id,
+        },
+    )
+    .map_err(|_| InconsistentHistory)?;
+    let plan_present = plan.is_some();
+    let plan_stage = plan.as_ref().map(|plan| plan.stage);
+    let plan_terminal = plan.as_ref().and_then(|plan| {
+        plan.terminal
+            .as_ref()
+            .map(|terminal| terminal.event_sequence)
     });
-    let plan_stage = plan.and_then(|e| match e.event_type.as_str() {
-        "plan_execution_started" | "goal_revised_and_plan_replaced" => {
-            Some(PlanExecutionStage::Planning)
-        }
-        "plan_execution_completed" => Some(PlanExecutionStage::Completed),
-        "plan_execution_failed" => Some(PlanExecutionStage::Failed),
-        _ => serde_json::from_value(e.payload["to_stage"].clone()).ok(),
+    let plan_verification = plan.as_ref().and_then(|plan| {
+        plan.terminal
+            .as_ref()
+            .and_then(|terminal| terminal.verification_sequence)
     });
-    let terminal = plan.filter(|e| {
-        matches!(
-            e.event_type.as_str(),
-            "plan_execution_completed" | "plan_execution_failed"
-        )
-    });
-    let explicit_verification = terminal.and_then(|end| {
-        let seq = end.payload["verification_sequence"].as_u64()?;
-        if seq == 0 || seq >= end.sequence_no? {
+    let explicit_verification = (|| {
+        let end_sequence = plan_terminal?;
+        let sequence = plan_verification?;
+        if sequence == 0 || sequence >= end_sequence {
             return None;
         }
-        let mut matching = history.iter().filter(|e| e.sequence_no == Some(seq));
+        let mut matching = history.iter().filter(|e| e.sequence_no == Some(sequence));
         let check = matching.next()?;
         (matching.next().is_none()
             && check.event_type == "tool_call_completed"
             && check.payload["tool_id"] == VERIFY
-            && events.iter().any(|e| e.sequence_no == Some(seq)))
-        .then_some(seq)
-    });
+            && events.iter().any(|e| e.sequence_no == Some(sequence)))
+        .then_some(sequence)
+    })();
     let verified = events.iter().any(|e| {
         e.event_type == "model_action_verified"
             && e.payload["tool_id"] == EDIT
@@ -1156,7 +1156,7 @@ fn history_for_run(
             && check.payload["tool_id"] == VERIFY)
             .then_some(checked)
     };
-    let verification_sequence = if plan.is_some() && !feedback {
+    let verification_sequence = if plan_present && !feedback {
         explicit_verification
     } else if verification_failed {
         failed_verification()
@@ -1289,7 +1289,7 @@ fn history_for_run(
                 return None;
             }
         }
-        if plan.is_some()
+        if plan_present
             || !consistent_calls()
             || completed.payload["provider_id"] != edited.provider_id
             || completed.payload["endpoint_id"] != edited.endpoint_id
@@ -1616,7 +1616,7 @@ fn history_for_run(
         if correction
             || feedback
             || draft_terminals != 0
-            || plan.is_some()
+            || plan_present
             || !consistent_calls()
             || artifact_sequences.is_none()
             || has("task_run_audit_blocked")
@@ -1673,8 +1673,8 @@ fn history_for_run(
     } else if draft_terminals != 0 {
         None
     } else if feedback {
-        feedback_complete().filter(|_| plan.is_none() && consistent_calls())
-    } else if plan.is_some() {
+        feedback_complete().filter(|_| !plan_present && consistent_calls())
+    } else if plan_present {
         (plan_stage == Some(PlanExecutionStage::Completed)
             && explicit_verification.is_some()
             && write_evidence(None)
@@ -1749,7 +1749,7 @@ fn history_for_run(
     let verified_artifact = artifact_sequences.and_then(|(check, outcome)| {
         let (_, model_start, _) = bound_call?;
         if status != MarkdownResultStatus::Success
-            || plan.is_some()
+            || plan_present
             || verification_sequence != Some(check)
             || edit_complete()?.0.attempt_id != model_start.attempt_id
         {
@@ -1795,7 +1795,7 @@ fn history_for_run(
     });
     let mut failed_root_hash = None;
     let failed_target = (summary.status == MarkdownResultStatus::Failed
-        && plan.is_none()
+        && !plan_present
         && verification_sequence.is_some())
     .then(|| {
         let [intent, observed] = checkpoints.as_slice() else {

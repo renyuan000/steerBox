@@ -33,7 +33,9 @@ mod markdown {
             ("tool_call_requested", json!({"tool_id":"markdown_link_check"})),
             ("tool_call_completed", json!({"tool_id":"markdown_link_check"})),
             ("model_action_verified", json!({"tool_id":"edit_markdown","verifier_tool_id":"markdown_link_check"})),
-            ("plan_execution_completed", json!({"plan_id":"plan","plan_revision":1,"goal_revision":1,"to_stage":"completed","verification_sequence":8})),
+            ("plan_execution_stage_changed", json!({"plan_id":"plan","plan_revision":1,"goal_revision":1,"from_stage":"planning","to_stage":"executing","object_version":2})),
+            ("plan_execution_stage_changed", json!({"plan_id":"plan","plan_revision":1,"goal_revision":1,"from_stage":"executing","to_stage":"verifying","object_version":3})),
+            ("plan_execution_completed", json!({"plan_id":"plan","plan_revision":1,"goal_revision":1,"from_stage":"verifying","to_stage":"completed","object_version":4,"verification_sequence":8})),
             ("loop_completed", json!({"status":"completed"})),
         ].into_iter().enumerate().map(|(index,(kind,payload))| {
             let mut row = event(index as u64 + 1, kind, kind, "loop_run", "loop", payload);
@@ -42,6 +44,14 @@ mod markdown {
             row.goal_id = Some("goal".into());
             if kind == "policy_decision" {
                 row.step_id = Some(if index == 3 { "step-1" } else { "step-1:verification" }.into());
+            }
+            if matches!(
+                kind,
+                "plan_execution_started"
+                    | "plan_execution_stage_changed"
+                    | "plan_execution_completed"
+            ) {
+                row.attempt_id = Some("attempt".into());
             }
             row
         }).collect()
@@ -1621,8 +1631,8 @@ mod markdown {
             terminal.event_type = "loop_cancelled".into();
             terminal.payload = json!({"command_id":"cancel"});
             if kind != "loop_cancelled" {
-                rows[9].event_type = kind.into();
-                rows[9].payload = json!({"side_effect_status":"uncertain"});
+                rows[11].event_type = kind.into();
+                rows[11].payload = json!({"side_effect_status":"uncertain"});
             }
             seed(&c, &rows);
             let effect = |run: &str, goal: &str, status: &str| {
@@ -1847,7 +1857,7 @@ mod markdown {
         for (index, row) in events.iter_mut().enumerate() {
             row.sequence_no = Some(20 + 2 * index as u64);
         }
-        events[9].payload["verification_sequence"] = json!(34);
+        events[11].payload["verification_sequence"] = json!(34);
         let mut other = events[0].clone();
         other.loop_run_id = Some("private-other-loop".into());
         other.task_run_id = Some("private-other-task".into());
@@ -1887,7 +1897,7 @@ mod markdown {
         let refs: &steerbox::execution_query::MarkdownEvidenceRefs = &result.refs;
         assert_eq!(
             refs.event_sequences,
-            [20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40]
+            [20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44]
         );
         assert_eq!(refs.tool_rows, [2, 4, 5, 6]);
         assert_eq!(refs.trace_rows, [3, 5, 6]);
@@ -1905,8 +1915,8 @@ mod markdown {
         let root = tempfile::tempdir().unwrap();
         let c = config(&root);
         let mut events = history();
-        events[10].event_type = "loop_failed".into();
-        for row in events[..5].iter().chain(&events[10..]) {
+        events[12].event_type = "loop_failed".into();
+        for row in events[..5].iter().chain(&events[12..]) {
             append_jsonl(c.events_path(), row).unwrap();
         }
         let failure = json!({
@@ -1941,7 +1951,7 @@ mod markdown {
             .unwrap()
             .unwrap();
         assert_eq!(result.status, MarkdownResultStatus::Failed);
-        assert_eq!(result.refs.event_sequences, [1, 2, 3, 4, 5, 11]);
+        assert_eq!(result.refs.event_sequences, [1, 2, 3, 4, 5, 13]);
         assert_eq!(result.refs.model_rows, [3, 5]);
         assert_eq!(result.refs.failure_rows, [2, 4]);
         assert!(result.refs.tool_rows.is_empty());
@@ -2011,9 +2021,9 @@ mod markdown {
             match index {
                 0 => events[7].task_run_id = Some("other".into()),
                 1 => events[7].loop_run_id = Some("other".into()),
-                2 => events[9].payload["verification_sequence"] = json!(7),
+                2 => events[11].payload["verification_sequence"] = json!(7),
                 3 => {
-                    events.remove(9);
+                    events.remove(11);
                 }
                 _ => {}
             }
@@ -2047,8 +2057,8 @@ mod markdown {
             .unwrap();
         assert_eq!(result.status, MarkdownResultStatus::Partial);
         assert_eq!(result.loop_status, LoopStatus::Running);
-        events[10].event_type = "loop_failed".into();
-        append_jsonl(c.events_path(), &events[10]).unwrap();
+        events[12].event_type = "loop_failed".into();
+        append_jsonl(c.events_path(), &events[12]).unwrap();
         let result = provider_markdown_summary(&c, "loop", "task")
             .unwrap()
             .unwrap();
@@ -2057,6 +2067,29 @@ mod markdown {
         let error = provider_markdown_summary(&c, "loop", "task").unwrap_err();
         assert_eq!(error, MarkdownSummaryError::UnreadableEvidence);
         assert!(!error.to_string().contains("private"));
+    }
+
+    #[test]
+    fn invalid_plan_history_is_inconsistent_and_never_reported_successful() {
+        for mutate in [
+            (|rows: &mut Vec<EventEnvelope>| {
+                rows[11].payload["from_stage"] = json!("planning");
+                rows[11].payload["object_version"] = json!(2);
+            }) as fn(&mut Vec<EventEnvelope>),
+            |rows| {
+                rows.remove(10);
+            },
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let c = config(&root);
+            let mut rows = history();
+            mutate(&mut rows);
+            seed(&c, &rows);
+            assert_eq!(
+                provider_markdown_summary(&c, "loop", "task").unwrap_err(),
+                MarkdownSummaryError::InconsistentHistory
+            );
+        }
     }
 }
 

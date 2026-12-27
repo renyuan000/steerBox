@@ -27,6 +27,7 @@ pub mod model_contracts;
 pub mod model_economics;
 pub mod model_registry;
 pub mod model_router;
+pub mod plan_revision_projection;
 pub mod policy_gate;
 pub mod prompt_registry;
 pub mod provider_adapter;
