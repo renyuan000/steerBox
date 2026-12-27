@@ -1,5 +1,24 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 恢复检查重复事件身份拒绝
+
+`recovery_inspector` 的有界事件扫描新增 `invalid_event_id` 拒绝：空或重复的
+`event_id` 在第一条坏记录处停止，后续不进入投影比较，`recovery rebuild-state`
+因此也不会用带重复身份的日志重建或改写状态。覆盖命令：
+
+```bash
+cargo test --test recovery_inspect_cli
+cargo test --test recovery_rebuild_cli
+cargo test --test recovery_inspect_audits_cli
+```
+
+分别通过 22、18、8 项；`cargo fmt --check` 与
+`cargo clippy --lib --bins -- -D warnings` 通过。新增用例验证重复身份与空白
+身份都产生固定的 `invalid_event_id` 诊断、保留已封口前缀计数；`rebuild-state`
+在事件、State 前缀或身份被破坏时失败且不重写历史。该结果只覆盖事件身份门禁，
+不关闭统一 current-state 更新、缺失/损坏历史下的跨账本恢复或完整 JSONL/JSON
+恢复验收。
+
 ## 2026-12-28 P13 终态证据与任务收尾离线验收
 
 实现提交 `d0fbb06`。先于同一源码目录运行 `cargo build --bin steerbox`，确保库测试

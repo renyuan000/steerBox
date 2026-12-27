@@ -1,5 +1,11 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 恢复检查拒绝重复或空事件身份
+
+`recovery inspect` 与 `recovery rebuild-state` 共用的有界事件扫描现在在投影前检查每个事件的非空、唯一 `event_id`：空身份或重复身份在首个坏记录处停止，报告 `invalid_event_id`，不继续比较或重建 State，也不改写事件历史。此前该检查已存在于 `recovery_input` 的严格读取路径，但恢复检查/重建路径只校验封口、UTF-8、schema 与连续序号，存在重复身份可进入投影的缺口。新增 `recovery_inspect_cli` 与 `recovery_rebuild_cli` 回归验证错误定位、前缀保护、失败的 rebuild 保留事件与 State 字节。
+
+定向验收：`recovery_inspect_cli` 22 项、`recovery_rebuild_cli` 18 项、`recovery_inspect_audits_cli` 8 项通过；严格 Clippy 与格式检查通过。该结果只关闭事件身份检查的一个缺口，不代表统一 current-state 更新、跨账本恢复验收或完整 JSONL/JSON 恢复验收完成。
+
 ## 2026-12-28 P13 修复终态证据与 TaskRun 收尾（固定 empty-sum-v1 离线）
 
 提交 `d0fbb06` 新增 Linux `dev close-empty-sum-recheck`。它只在既有修复的全部证据重新推导通过时，写入连续的 `task_run_repair_verified`、`attempt_finished(succeeded)`、`task_run_succeeded` 三条终态事件，并在 TaskRun 中保留可选 `repair_verified` 投影；父失败 Attempt、原始证据、预算、token、模型 settlement 与审批不重写、不重复消费。StateStore 在完整证据链上方接受该事件，并以精确 identity、序列、时间和证据引用约束后续 Attempt/TaskRun 终态；裸、重复、错绑或预算已超限的终态仍拒绝，计数器恰好达到上限允许关闭。

@@ -35,7 +35,7 @@ source/code/line/byte_offset。line 从1、offset 从0，指异常记录起点�
 
 | 字段 | 状态词汇 |
 | --- | --- |
-| events.status | complete, missing, unsafe_path, unreadable, unstable, limit_reached, unterminated_record, invalid_utf8, invalid_json, unsupported_schema, invalid_sequence |
+| events.status | complete, missing, unsafe_path, unreadable, unstable, limit_reached, unterminated_record, invalid_utf8, invalid_json, unsupported_schema, invalid_sequence, invalid_event_id |
 | projection.status | not_rebuilt, rebuilt, invalid |
 | state.status | not_requested, not_compared, missing, matches, mismatch, invalid, unsafe_path, unreadable, unstable, limit_reached |
 
