@@ -1315,6 +1315,23 @@ fn assert_original_verification(applied: &Output, output: Output) {
     for key in ["verification_event_id", "verification_sequence"] {
         assert_eq!(result[key], receipt[key], "{key}");
     }
+    let receipt_feedback = &receipt["model_feedback"];
+    let result_feedback = &result["model_feedback"];
+    assert_eq!(receipt_feedback, result_feedback);
+    assert_eq!(result_feedback["schema"], "steerbox-source-feedback:1");
+    assert_eq!(result_feedback["status"], "verified");
+    assert_eq!(result_feedback["bytes_verified"], true);
+    assert_eq!(result_feedback["tests_run"], false);
+    assert_eq!(result_feedback["after_sha256"], result["after_sha256"]);
+    assert_eq!(result_feedback["path"], receipt_feedback["path"]);
+    assert_eq!(
+        result_feedback["verification_event_id"],
+        result["verification_event_id"]
+    );
+    assert_eq!(
+        result_feedback["verification_sequence"],
+        result["verification_sequence"]
+    );
 }
 
 fn published_source() -> Fixture {

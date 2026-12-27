@@ -2,10 +2,12 @@
 use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::sync::Arc;
 use steerbox::http_transport::{
     valid_environment_reference, CredentialResolver, HttpAnthropicTransport, HttpProviderTransport,
 };
+use steerbox::loop_controller::source_patch::SourceFeedback;
 use steerbox::provider_runner::ReadOnlyRuntimePathCheck;
 use steerbox::recovery_input::proposal::ProposalDestination;
 use steerbox::runtime_config::ANTHROPIC_MESSAGES_PROTOCOL;
@@ -17,6 +19,7 @@ const AUTHORIZATION: &str = "matching source proposal authorization required";
 pub(super) struct Options {
     directory: Option<PathBuf>,
     authorization: Option<String>,
+    verification: Option<PathBuf>,
 }
 
 impl Options {
@@ -25,6 +28,9 @@ impl Options {
             "--proposal-dir" if self.directory.is_none() => self.directory = Some(value.into()),
             "--authorize-proposal" if self.authorization.is_none() => {
                 self.authorization = Some(value)
+            }
+            "--after-verification" if self.verification.is_none() => {
+                self.verification = Some(value.into())
             }
             _ => return Err(REFUSED),
         }
@@ -47,6 +53,19 @@ fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
+fn read_feedback(path: &std::path::Path) -> Result<serde_json::Value, &'static str> {
+    const MAX_FEEDBACK_BYTES: u64 = 64 * 1024;
+    let file = std::fs::File::open(path).map_err(|_| REFUSED)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FEEDBACK_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| REFUSED)?;
+    if bytes.len() as u64 > MAX_FEEDBACK_BYTES {
+        return Err(REFUSED);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| REFUSED)
+}
+
 fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'static str> {
     let mut options = Options::default();
     let args = parse_scope(args, Some(&mut options)).map_err(|_| REFUSED)?;
@@ -58,7 +77,20 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
     let directory = options.directory.ok_or(REFUSED)?;
     let provider = args.share_with_provider.ok_or(REFUSED)?;
     let config = RuntimeConfig::load_bounded(&args.config_path)?;
-    let request = args.request;
+    let mut request = args.request;
+    if let Some(path) = options.verification.as_ref() {
+        let feedback = SourceFeedback::from_result(&read_feedback(path)?).ok_or(REFUSED)?;
+        let index = args
+            .run
+            .allowed_paths
+            .iter()
+            .position(|allowed| allowed == &feedback.path)
+            .ok_or(REFUSED)?;
+        if args.sha256.get(index) != Some(&feedback.after_sha256) {
+            return Err(REFUSED);
+        }
+        request.observation = feedback.observation().ok_or(REFUSED)?;
+    }
     let profile = config
         .model_profiles
         .iter()

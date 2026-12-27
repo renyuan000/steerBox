@@ -258,6 +258,71 @@ fn offline_preflight_is_repeatable_and_execution_requires_explicit_approval() {
 }
 
 #[test]
+fn after_verification_feedback_changes_the_authorization_scope_without_history() {
+    let f = Fixture::new();
+    let args = f.args();
+    let base = f.ready(&args);
+    let feedback_path = f.root.path().join("feedback.json");
+    let feedback = json!({"model_feedback": {
+        "schema":"steerbox-source-feedback:1", "status":"verified",
+        "path":FILE, "before_sha256":digest("previous source"),
+        "after_sha256":digest(SOURCE), "bytes_verified":true, "tests_run":false,
+        "verification_event_id":"step-1:bytes_verified", "verification_sequence":7,
+        "loop_run_id":"loop-fix", "task_run_id":"task-fix",
+        "attempt_id":"loop-fix:attempt:1",
+    }});
+    fs::write(&feedback_path, feedback.to_string()).unwrap();
+    let mut with_feedback = args.clone();
+    with_feedback.extend([
+        "--after-verification".into(),
+        feedback_path.to_str().unwrap().into(),
+    ]);
+    let approved = f.ready(&with_feedback);
+    assert_ne!(base, approved);
+
+    let mut stale = feedback.clone();
+    stale["model_feedback"]["after_sha256"] = json!(digest("stale source"));
+    fs::write(&feedback_path, stale.to_string()).unwrap();
+    assert_eq!(
+        f.reject(PREFLIGHT, &with_feedback),
+        "steerbox: source proposal scope refused"
+    );
+
+    let mut wrong_path = feedback.clone();
+    wrong_path["model_feedback"]["path"] = json!("src/other.rs");
+    fs::write(&feedback_path, wrong_path.to_string()).unwrap();
+    assert_eq!(
+        f.reject(PREFLIGHT, &with_feedback),
+        "steerbox: source proposal scope refused"
+    );
+    fs::write(&feedback_path, b"{").unwrap();
+    assert_eq!(
+        f.reject(PREFLIGHT, &with_feedback),
+        "steerbox: source proposal scope refused"
+    );
+    let mut oversize = feedback.clone();
+    oversize["padding"] = json!("x".repeat(64 * 1024));
+    fs::write(&feedback_path, oversize.to_string()).unwrap();
+    assert_eq!(
+        f.reject(PREFLIGHT, &with_feedback),
+        "steerbox: source proposal scope refused"
+    );
+    fs::remove_file(&feedback_path).unwrap();
+    assert_eq!(
+        f.reject(PREFLIGHT, &with_feedback),
+        "steerbox: source proposal scope refused"
+    );
+
+    fs::write(&feedback_path, feedback.to_string()).unwrap();
+    let mut old_authorization = with_feedback.clone();
+    old_authorization.extend(["--authorize-proposal".into(), base]);
+    assert_eq!(
+        f.reject(EXECUTE, &old_authorization),
+        "steerbox: matching source proposal authorization required"
+    );
+}
+
+#[test]
 fn switching_endpoints_for_the_same_provider_invalidates_approval() {
     let f = Fixture::new();
     let args = f.args();
