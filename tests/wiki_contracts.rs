@@ -378,9 +378,11 @@ fn scoped_event_ids_are_preserved_only_in_citations() {
 
 mod query {
     use super::*;
-    use steerbox::domain::EventEnvelope;
+    use steerbox::domain::{EventEnvelope, GoalContract, LoopBudget};
     use steerbox::event_log::EventLog;
+    use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
     use steerbox::memory::MemoryQuery;
+    use steerbox::tool_registry::PROJECT_WIKI_RETRIEVAL_TOOL;
     use steerbox::wiki::{query_project_wiki, WikiPublication, WikiReadHost, WikiSourceState};
 
     const TOPIC: &str = "build-check";
@@ -392,6 +394,7 @@ mod query {
         sources: Vec<EvidenceSource>,
         source_project: &'static str,
         revoked: bool,
+        publication_reads: std::cell::Cell<usize>,
     }
 
     impl WikiReadHost for Host {
@@ -400,6 +403,7 @@ mod query {
         }
 
         fn publications(&self) -> &[WikiPublication] {
+            self.publication_reads.set(self.publication_reads.get() + 1);
             self.scope.as_ref().expect("authorization before lookup");
             &self.pages
         }
@@ -438,6 +442,7 @@ mod query {
             now: UPDATED,
             source_project: "project-a",
             revoked: false,
+            publication_reads: std::cell::Cell::new(0),
         };
         (dir, log, host)
     }
@@ -605,5 +610,159 @@ mod query {
         assert_eq!(events[1].sequence_no, Some(2));
         assert_eq!(events[1].event_type, "wiki_page_staled");
         assert_eq!(events[1].payload["reason"], "source_revoked");
+    }
+
+    fn start_controller(log: EventLog, allowed_tools: Vec<&str>) -> ReadOnlyLoopController {
+        let mut goal = GoalContract::new(
+            "goal-1",
+            "project-a",
+            "inspect repository",
+            vec![".".into()],
+            Vec::new(),
+            vec!["manual_review".into()],
+        );
+        goal.allowed_tools = allowed_tools.into_iter().map(str::to_owned).collect();
+        ReadOnlyLoopController::start(
+            log,
+            goal,
+            "loop-wiki",
+            "task-1",
+            LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn controller_retrieval_requires_scope_and_policy_and_returns_citations() {
+        assert!(steerbox::tool_registry::ToolRegistry::baseline()
+            .unwrap()
+            .get(PROJECT_WIKI_RETRIEVAL_TOOL)
+            .is_none());
+        let (dir, log, host) = fixture();
+        let path = dir.path().join("events.jsonl");
+        let mut controller = start_controller(log, vec![PROJECT_WIKI_RETRIEVAL_TOOL]);
+        let hit = controller
+            .retrieve_project_wiki(&host, TOPIC, "wiki-read-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.wiki_page_id, "page-1");
+        assert_eq!(hit.citations.len(), 2);
+        let events = EventLog::read_existing(&path).unwrap();
+        let policy = events
+            .iter()
+            .find(|event| event.event_type == "policy_decision")
+            .unwrap();
+        assert_eq!(policy.payload["tool_id"], PROJECT_WIKI_RETRIEVAL_TOOL);
+        assert_eq!(policy.step_id.as_deref(), Some("wiki-read-1"));
+        assert_eq!(policy.loop_run_id.as_deref(), Some("loop-wiki"));
+        assert_eq!(policy.task_run_id.as_deref(), Some("task-1"));
+        let wiki = events
+            .iter()
+            .filter(|event| event.event_type == "wiki_page_revalidated")
+            .collect::<Vec<_>>();
+        assert_eq!(wiki.len(), 1);
+        assert!(policy.sequence_no.unwrap() < wiki[0].sequence_no.unwrap());
+        assert_eq!(host.publication_reads.get(), 1);
+    }
+
+    #[test]
+    fn controller_retrieval_rejects_foreign_scope_and_denied_policy() {
+        let (dir, log, mut host) = fixture();
+        let path = dir.path().join("events.jsonl");
+        host.scope =
+            Some(MemoryQuery::new("project-a", Some("other-goal"), Some("task-1")).unwrap());
+        let mut controller = start_controller(log, vec![PROJECT_WIKI_RETRIEVAL_TOOL]);
+        assert!(matches!(
+            controller.retrieve_project_wiki(&host, TOPIC, "wiki-read-scope"),
+            Err(LoopControllerError::ProjectWikiScopeMismatch)
+        ));
+        host.scope =
+            Some(MemoryQuery::new("other-project", Some("goal-1"), Some("task-1")).unwrap());
+        assert!(matches!(
+            controller.retrieve_project_wiki(&host, TOPIC, "wiki-read-project"),
+            Err(LoopControllerError::ProjectWikiScopeMismatch)
+        ));
+        host.scope =
+            Some(MemoryQuery::new("project-a", Some("goal-1"), Some("other-task")).unwrap());
+        assert!(matches!(
+            controller.retrieve_project_wiki(&host, TOPIC, "wiki-read-task"),
+            Err(LoopControllerError::ProjectWikiScopeMismatch)
+        ));
+        host.scope = None;
+        assert!(matches!(
+            controller.retrieve_project_wiki(&host, TOPIC, "wiki-read-missing-scope"),
+            Err(LoopControllerError::ProjectWikiScopeMismatch)
+        ));
+        host.scope = Some(MemoryQuery::new("project-a", None, Some("task-1")).unwrap());
+        assert!(matches!(
+            controller.retrieve_project_wiki(&host, TOPIC, "wiki-read-task-only"),
+            Err(LoopControllerError::ProjectWikiScopeMismatch)
+        ));
+        assert_eq!(host.publication_reads.get(), 0);
+        let events = EventLog::read_existing(&path).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "policy_decision"
+                || event.event_type.starts_with("wiki_page_")));
+
+        let (_dir, log, host) = fixture();
+        let path = _dir.path().join("events.jsonl");
+        let mut controller = start_controller(log, vec!["git_status"]);
+        let error = match controller.retrieve_project_wiki(&host, TOPIC, "wiki-read-denied") {
+            Err(error) => error,
+            Ok(_) => panic!("denied wiki retrieval returned a hit"),
+        };
+        assert!(matches!(error, LoopControllerError::PolicyDenied { .. }));
+        assert_eq!(host.publication_reads.get(), 0);
+        let events = EventLog::read_existing(&path).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.event_type == "policy_decision"));
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type.starts_with("wiki_page_")));
+    }
+
+    #[test]
+    fn controller_retrieval_validates_topic_and_retrieval_ids_before_policy() {
+        let (dir, log, host) = fixture();
+        let path = dir.path().join("events.jsonl");
+        let mut controller = start_controller(log, vec![PROJECT_WIKI_RETRIEVAL_TOOL]);
+        for (topic, retrieval_id) in [
+            (TOPIC, String::new()),
+            (TOPIC, "bad id".to_owned()),
+            (TOPIC, "a".repeat(161)),
+            ("bad topic", "wiki-read-bad-topic".to_owned()),
+        ] {
+            assert!(matches!(
+                controller.retrieve_project_wiki(&host, topic, retrieval_id),
+                Err(LoopControllerError::ProjectWikiInvalid)
+            ));
+        }
+        assert_eq!(host.publication_reads.get(), 0);
+        let events = EventLog::read_existing(&path).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "policy_decision"
+                || event.event_type.starts_with("wiki_page_")));
+    }
+
+    #[test]
+    fn controller_project_wide_scope_does_not_leak_goal_or_task_bound_pages() {
+        let (dir, log, mut host) = fixture();
+        host.scope = Some(MemoryQuery::new("project-a", None, None).unwrap());
+        let path = dir.path().join("events.jsonl");
+        let mut controller = start_controller(log, vec![PROJECT_WIKI_RETRIEVAL_TOOL]);
+        assert!(matches!(
+            controller.retrieve_project_wiki(&host, TOPIC, "wiki-project-wide"),
+            Ok(None)
+        ));
+        let events = EventLog::read_existing(&path).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.event_type == "policy_decision"));
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type.starts_with("wiki_page_")));
     }
 }

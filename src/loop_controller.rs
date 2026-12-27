@@ -48,12 +48,13 @@ use crate::tool_executor::{
     ReadOnlyToolExecutor, StructuredToolAction, ToolCallInput, ToolCallOutput, ToolExecutionError,
     VerificationBinding, WorkspaceToolExecutor,
 };
-use crate::tool_registry::ToolRegistry;
+use crate::tool_registry::{ToolRegistry, PROJECT_WIKI_RETRIEVAL_TOOL};
 use crate::user_command_inbox::{
     CommandDrainResult, CommandDrainStopReason, CommandKind, CommandPollResult, CommandPoller,
     CommandStatus, NonBlockingCommandReader, RuntimeTick, RuntimeTickError, UserCommand,
     UserCommandInbox, UserCommandInboxError,
 };
+use crate::wiki::{query_project_wiki, WikiError, WikiHit, WikiReadHost};
 use crate::workspace_read::{
     read_regular_bounded, workspace_content_hash, MAX_WORKSPACE_VERIFICATION_BYTES,
 };
@@ -119,6 +120,12 @@ pub enum LoopControllerError {
     WorkingMemoryUnavailable,
     #[error("project memory evidence is unavailable or inconsistent")]
     ProjectMemoryUnavailable,
+    #[error("project wiki query scope does not match current loop")]
+    ProjectWikiScopeMismatch,
+    #[error("project wiki query is invalid or unavailable")]
+    ProjectWikiInvalid,
+    #[error("project wiki audit write uncertain")]
+    ProjectWikiAuditUncertain,
     #[error("memory candidate scope does not match current loop")]
     MemoryCandidateScopeMismatch,
     #[error("memory candidate is invalid: {field}: {reason}")]
@@ -998,6 +1005,84 @@ impl ReadOnlyLoopController {
             attempt_id,
         )?;
         Ok(candidates)
+    }
+
+    /// Explicit trusted-host retrieval of one published project wiki topic.
+    ///
+    /// The host supplies an authorized scope, published pages and current source
+    /// state; this controller checks the scope against the current run, requires
+    /// an allowing PolicyGate decision for the host-only retrieval tool, and then
+    /// delegates to the existing wiki query audit. It does not publish pages,
+    /// promote candidates, inject prompts or authorize model use. The wiki
+    /// revalidation event is project-scoped (not loop/attempt-bound); only the
+    /// policy decision is tied to this run.
+    pub fn retrieve_project_wiki<'a, H: WikiReadHost>(
+        &mut self,
+        host: &'a H,
+        topic_key: &str,
+        retrieval_id: impl Into<String>,
+    ) -> Result<Option<WikiHit<'a>>, LoopControllerError> {
+        self.prepare_action()?;
+        if !crate::wiki::valid_topic_key(topic_key) {
+            return Err(LoopControllerError::ProjectWikiInvalid);
+        }
+        let retrieval_id = retrieval_id.into();
+        if !crate::memory_store::valid_memory_id(&retrieval_id) {
+            return Err(LoopControllerError::ProjectWikiInvalid);
+        }
+        let scope = host
+            .authorized_scope(topic_key)
+            .ok_or(LoopControllerError::ProjectWikiScopeMismatch)?;
+        if (scope.task_id.is_some() && scope.goal_id.is_none())
+            || scope.project_id != self.goal.project_id
+            || scope
+                .goal_id
+                .as_deref()
+                .is_some_and(|goal_id| goal_id != self.goal.goal_id)
+            || scope
+                .task_id
+                .as_deref()
+                .is_some_and(|task_id| task_id != self.task_run.task_id)
+        {
+            return Err(LoopControllerError::ProjectWikiScopeMismatch);
+        }
+        self.event_log
+            .ensure_memory_capacity(2)
+            .map_err(|_| LoopControllerError::ProjectWikiInvalid)?;
+        let run = self.loop_run.loop_run_id.clone();
+        let request = PolicyRequest {
+            policy_event_id: self
+                .event_log
+                .controller_id(&run, &format!("{retrieval_id}:policy"))?,
+            tool_id: PROJECT_WIKI_RETRIEVAL_TOOL.into(),
+            project_id: self.goal.project_id.clone(),
+            goal_id: self.goal.goal_id.clone(),
+            task_run_id: self.task_run.task_run_id.clone(),
+            loop_run_id: run.clone(),
+            step_id: retrieval_id,
+            correlation_id: run,
+            human_steering_mode: self.goal.human_steering_mode,
+        };
+        let registry = ToolRegistry::project_wiki_retrieval()
+            .map_err(|_| LoopControllerError::ProjectWikiInvalid)?;
+        let gate = PolicyGate::new();
+        let policy = gate.evaluate(&registry, &self.goal, &request);
+        let policy_seq = gate.record_decision(&mut self.event_log, &request, &policy)?;
+        if policy.decision != PolicyDecision::Allow {
+            return Err(LoopControllerError::PolicyDenied {
+                decision: policy.decision,
+                reason: policy.reason,
+                audit_seq: Some(policy_seq),
+            });
+        }
+
+        match query_project_wiki(host, &mut self.event_log, topic_key) {
+            Ok(hit) => Ok(hit),
+            Err(WikiError::Invalid) => Err(LoopControllerError::ProjectWikiInvalid),
+            Err(WikiError::AuditWriteUncertain) => {
+                Err(LoopControllerError::ProjectWikiAuditUncertain)
+            }
+        }
     }
 
     /// Records a validated candidate in the caller-owned memory store and appends

@@ -134,6 +134,10 @@ opaque_debug!(
     EvidenceSource
 );
 
+pub(crate) fn valid_topic_key(value: &str) -> bool {
+    id(value).is_ok()
+}
+
 fn id(value: &str) -> Result<(), WikiError> {
     if value.is_empty()
         || value.len() > 192

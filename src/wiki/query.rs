@@ -33,7 +33,8 @@ pub struct WikiCitation<'a> {
     pub source: &'a EvidenceSource,
 }
 
-/// No execution or model-use grant. Navigation never carries claim text.
+/// No execution or model-use grant. Claim summaries are present only for a
+/// current page; original page and evidence bodies are never included.
 pub struct WikiHit<'a> {
     pub wiki_page_id: &'a str,
     pub revision_id: &'a str,

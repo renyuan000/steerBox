@@ -137,6 +137,7 @@ pub struct ToolRegistry {
 pub const PROJECT_MEMORY_PROMOTION_TOOL: &str = "promote_project_memory";
 pub const PROJECT_MEMORY_RETRIEVAL_TOOL: &str = "retrieve_project_memory";
 pub const MEMORY_CANDIDATE_RETRIEVAL_TOOL: &str = "retrieve_memory_candidates";
+pub const PROJECT_WIKI_RETRIEVAL_TOOL: &str = "retrieve_project_wiki";
 
 /// Built-in advisory content. Reading a recipe grants no tool permission.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -315,6 +316,18 @@ impl ToolRegistry {
             "Retrieve project memory",
             "Read one currently applicable project memory",
             "project-memory-retrieval",
+        ))?;
+        Ok(registry)
+    }
+
+    /// Host-only published wiki retrieval; never added to the model-facing baseline.
+    pub(crate) fn project_wiki_retrieval() -> Result<Self, ToolRegistryError> {
+        let mut registry = Self::new();
+        registry.register(readonly_profile(
+            PROJECT_WIKI_RETRIEVAL_TOOL,
+            "Retrieve project wiki",
+            "Read one published project wiki topic for trusted-host review",
+            "project-wiki-retrieval",
         ))?;
         Ok(registry)
     }
