@@ -1,5 +1,26 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 前台观察进程内 stdin
+
+`loop provider --stdin-commands once` 启动 stdin 命令桥并同步执行一次首轮 poll：预排队命令
+可在首个模型发送前提交；调用期间桥线程继续读取，controller 通过 `observe_during_call` 分类，
+并在调用后的安全边界应用，不能打断在途 HTTP。非法 JSON 行被拒绝并继续；读取 I/O 失败、
+超长行或 EOF 残缺行标记桥失败；若 loop 尚未开始不提交取消，避免污染同身份重试；已开始时
+尝试提交取消；首轮 poll 后、`loop_started` 写入前的窄窗口内不提交取消，若 provider 随后继续
+启动则可能完成调用并由 bridge failure 返回错误。桥失败让本次调用返回错误，但不自行重试模型。
+`preflight-provider` 拒绝该执行选项，解析拒绝缺失、非 `once` 或重复的标志。
+
+```bash
+cargo test --bin steerbox stdin_    # 5 passed
+cargo test --bin steerbox           # 193 passed
+cargo test --test user_command_inbox # 34 passed
+```
+
+当前五项测试验证：预排队取消零模型调用、调用期间读取失败后一次模型调用被取消、loop 未开始
+时读取失败不留下取消且同身份重试成功、残缺 stdin 行在 provider 运行前失败、标志解析/预检拒绝。
+该选项只接入纯观察 `loop provider`；
+`provider-markdown` 进程内 stdin、常驻控制面和 live E2E 仍未验收。
+
 ## 2026-12-28 真实 OS stdin 命令桥与共享标志修复
 
 `steerbox command listen <config.json>` 通过 `UnixCommandReader::stdin` 和 `CommandPoller`
@@ -15,8 +36,8 @@ cargo test --test user_command_inbox       # 34 passed
 cargo test --test runtime_cli              # 33 passed
 ```
 
-本切片只验证真实 stdin 到持久化 inbox 的桥接和标志安全；provider 进程内 stdin、
-常驻后台 Agent、live provider 中断实测及完整包 4 E2E 仍未验收。
+本切片只验证独立进程 stdin 到持久化 inbox 的桥接和标志安全；它不接入 provider 进程内
+stdin（后续切片见上文），live provider 中断实测及完整包 4 E2E 仍未验收。
 
 ## 2026-12-28 源码验证反馈输入
 
