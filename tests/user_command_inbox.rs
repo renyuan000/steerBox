@@ -67,18 +67,25 @@ impl Read for ScriptedRead {
 }
 
 #[test]
-fn read_command_reader_maps_would_block_data_eof_and_io_error() {
+fn read_command_reader_maps_would_block_interruptions_data_eof_and_io_error() {
     let mut reader = ReadCommandReader::new(ScriptedRead {
         events: VecDeque::from([
             Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
             Ok(b"data".to_vec()),
             Ok(Vec::new()),
-            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Err(io::Error::other("synthetic read failure")),
         ]),
     });
 
     assert_eq!(
         reader.read_available().expect("would block maps"),
+        CommandRead::NoInput
+    );
+    assert_eq!(
+        reader
+            .read_available()
+            .expect("interrupted read retries as no input"),
         CommandRead::NoInput
     );
     assert_eq!(

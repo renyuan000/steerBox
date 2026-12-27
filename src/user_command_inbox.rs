@@ -203,7 +203,12 @@ impl<R: Read> NonBlockingCommandReader for ReadCommandReader<R> {
         match self.reader.read(&mut bytes) {
             Ok(0) => Ok(CommandRead::Eof),
             Ok(count) => Ok(CommandRead::Data(bytes[..count].to_vec())),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
                 Ok(CommandRead::NoInput)
             }
             Err(error) => Err(io_error(error)),

@@ -15,6 +15,7 @@ use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::{
     ProgressDetails, ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject, StreamReporter,
 };
+use steerbox::user_command_inbox::{CommandKind, UserCommand, UserCommandInbox};
 
 pub(crate) struct ProviderProgress<S, W> {
     inner: S,
@@ -96,7 +97,7 @@ impl<S: ProgressSink, W: std::io::Write> ProgressSink for ProviderProgress<S, W>
     }
 }
 
-const INVALID: &str = "invalid provider options; use [--credential-source env] [--recover-once --total-timeout-ms <1..120000> | --fallback-model <id> [--fallback-model <id>] [--total-timeout-ms <1..120000>]]; no inline credentials";
+const INVALID: &str = "invalid provider options; use [--credential-source env] [--stdin-commands once] [--recover-once --total-timeout-ms <1..120000> | --fallback-model <id> [--fallback-model <id>] [--total-timeout-ms <1..120000>]]; no inline credentials";
 const MAX_TIMEOUT_MS: u64 = 120_000;
 
 fn project_running_loop(
@@ -129,6 +130,7 @@ struct Arguments {
     request: ProviderRunRequest,
     credentials: CliCredentialResolver,
     mode: Mode,
+    stdin_commands: bool,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static str> {
@@ -143,6 +145,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
         observation: args.next().ok_or("missing observation")?,
     };
     let mut credentials = None;
+    let mut stdin_commands = false;
     let mut recover_once = false;
     let mut fallback_models = Vec::new();
     let mut total_timeout_ms = None;
@@ -155,6 +158,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
                     );
                 }
                 credentials = Some(CliCredentialResolver::Environment);
+            }
+            "--stdin-commands" if !stdin_commands => {
+                if args.next().as_deref() != Some("once") {
+                    return Err(INVALID);
+                }
+                stdin_commands = true;
             }
             "--recover-once" if !recover_once => recover_once = true,
             "--fallback-model" if fallback_models.len() < 2 => {
@@ -196,6 +205,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Arguments, &'static s
         request,
         credentials: credentials.unwrap_or(CliCredentialResolver::Unconfigured),
         mode,
+        stdin_commands,
     })
 }
 
@@ -228,6 +238,9 @@ fn prepare(config: &RuntimeConfig, args: &Arguments) -> Result<Prepared, Provide
 /// Offline only: do not construct a transport or open any runtime store.
 pub fn preflight(args: impl Iterator<Item = String>) -> Result<String, Box<dyn Error>> {
     let args = parse(args)?;
+    if args.stdin_commands {
+        return Err("stdin commands are only available for provider execution".into());
+    }
     let config = RuntimeConfig::load(&args.config_path)?;
     let _prepared = prepare(&config, &args)?;
     let recovery = match args.mode {
@@ -346,6 +359,25 @@ impl Error for ExecutionAndProjectionFailed {
     }
 }
 
+fn start_stdin_bridge(
+    inbox: UserCommandInbox,
+    cancel: UserCommand,
+    events_path: std::path::PathBuf,
+) -> Result<crate::provider_stdin::StdinCommandBridge, String> {
+    #[cfg(unix)]
+    {
+        let reader = steerbox::user_command_inbox::UnixCommandReader::stdin()
+            .map_err(|_| "stdin command reader unavailable".to_string())?;
+        crate::provider_stdin::StdinCommandBridge::start(reader, inbox, cancel, events_path)
+            .map_err(str::to_string)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (inbox, cancel, events_path);
+        Err("stdin command bridge is not supported on this platform".into())
+    }
+}
+
 // Same private test seam as the bounded read-only CLI; production has no fixture bypass.
 fn run_with(
     args: impl Iterator<Item = String>,
@@ -356,18 +388,69 @@ fn run_with(
         ModelCallStore,
     ) -> Result<ProviderRunOutcome, ProviderRunError>,
 ) -> Result<String, Box<dyn Error>> {
+    run_with_bridge(args, execute, start_stdin_bridge)
+}
+
+fn run_with_bridge<F>(
+    args: impl Iterator<Item = String>,
+    execute: impl FnOnce(
+        Prepared,
+        CliCredentialResolver,
+        EventLog,
+        ModelCallStore,
+    ) -> Result<ProviderRunOutcome, ProviderRunError>,
+    start_bridge: F,
+) -> Result<String, Box<dyn Error>>
+where
+    F: FnOnce(
+        UserCommandInbox,
+        UserCommand,
+        std::path::PathBuf,
+    ) -> Result<crate::provider_stdin::StdinCommandBridge, String>,
+{
     let args = parse(args)?;
     let config = RuntimeConfig::load(&args.config_path)?;
     let prepared = prepare(&config, &args)?;
     let mut events = EventLog::open(config.events_path())?;
     let _writer = events.try_run_writer()?;
     let calls = ModelCallStore::open(config.model_calls_path())?;
+    let bridge = if args.stdin_commands {
+        let request = &args.request;
+        let command_id = format!("stdin-reader-error-{}", request.loop_run_id);
+        let cancel = UserCommand::new(
+            &command_id,
+            "steerbox-stdin",
+            &request.project_id,
+            &request.goal_id,
+            &request.task_run_id,
+            &request.loop_run_id,
+            CommandKind::Cancel,
+            &command_id,
+            serde_json::json!({}),
+        )
+        .map_err(|_| "invalid stdin command target")?;
+        Some(
+            start_bridge(
+                UserCommandInbox::open(config.commands_path()),
+                cancel,
+                config.events_path(),
+            )
+            .map_err(|_| "stdin command bridge unavailable")?,
+        )
+    } else {
+        None
+    };
     let result = execute(prepared, args.credentials, events, calls);
-    let outcome = finish_with_projection(&config, result, || Ok(()))?;
-    Ok(format!(
-        "decision={:?} loop_status={:?}",
-        outcome.decision, outcome.loop_status
-    ))
+    let bridge_result = bridge.map(|bridge| bridge.finish()).transpose();
+    let outcome = finish_with_projection(&config, result, || Ok(()));
+    match (outcome, bridge_result) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(_)) => Err("stdin command bridge failed".into()),
+        (Ok(outcome), Ok(_)) => Ok(format!(
+            "decision={:?} loop_status={:?}",
+            outcome.decision, outcome.loop_status
+        )),
+    }
 }
 
 // The caller retains its run writer until both execution and projection finish.
@@ -1136,6 +1219,26 @@ mod tests {
     }
 
     #[test]
+    fn stdin_flag_requires_once_and_is_rejected_by_preflight() {
+        let fixture = Fixture::new(PROTOCOLS[0]);
+        let base: Vec<String> = fixture.args(false).collect();
+        assert!(!parse(base.clone().into_iter()).unwrap().stdin_commands);
+        for suffix in [
+            vec!["--stdin-commands"],
+            vec!["--stdin-commands", "twice"],
+            vec!["--stdin-commands", "once", "--stdin-commands", "once"],
+        ] {
+            let mut args = base.clone();
+            args.extend(suffix.into_iter().map(str::to_owned));
+            assert!(parse(args.into_iter()).is_err());
+        }
+        let mut args = base;
+        args.extend(["--stdin-commands".into(), "once".into()]);
+        assert!(parse(args.clone().into_iter()).unwrap().stdin_commands);
+        assert!(preflight(args.into_iter()).is_err());
+    }
+
+    #[test]
     fn routed_observation_preserves_order_and_reports_shared_timeout() {
         let mut fixture = Fixture::new(PROTOCOLS[0]);
         for (id, protocol) in [("second", PROTOCOLS[2]), ("third", PROTOCOLS[1])] {
@@ -1399,6 +1502,341 @@ mod tests {
             final_state.step("loop", "step-1").unwrap().status,
             LoopStepStatus::Completed
         );
+    }
+
+    #[test]
+    fn stdin_bridge_delivers_queued_cancel_before_provider_send() {
+        use std::io::Cursor;
+        use steerbox::domain::LoopStatus;
+        use steerbox::user_command_inbox::{
+            CommandKind, CommandStatus, ReadCommandReader, UserCommand, UserCommandInbox,
+        };
+
+        let fixture = Fixture::new(PROTOCOLS[0]);
+        let cancel = UserCommand::new(
+            "stdin-cancel",
+            "operator",
+            "project",
+            "goal",
+            "task",
+            "loop",
+            CommandKind::Cancel,
+            "stdin-cancel",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let line = format!("{}\n", serde_json::to_string(&cancel).unwrap());
+        let mut args: Vec<String> = fixture.args(false).collect();
+        args.extend(["--stdin-commands".into(), "once".into()]);
+        assert!(preflight(args.clone().into_iter()).is_err());
+
+        let (transport, sends) = Transport::new(vec![]);
+        let result = run_with_bridge(
+            args.into_iter(),
+            |prepared, credentials, events, calls| {
+                assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
+                execute(prepared, fixture.protocol, transport, events, calls)
+            },
+            move |inbox, fallback, events_path| {
+                let reader = ReadCommandReader::new(Cursor::new(line.into_bytes()));
+                Ok(crate::provider_stdin::StdinCommandBridge::start(
+                    reader,
+                    inbox,
+                    fallback,
+                    events_path,
+                )
+                .unwrap())
+            },
+        );
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ProviderRunError>(),
+            Some(ProviderRunError::Cancelled)
+        ));
+        assert_eq!(sends.get(), 0);
+        let inbox = UserCommandInbox::open(fixture.config.commands_path());
+        assert_eq!(
+            inbox.latest("stdin-cancel").unwrap().status,
+            CommandStatus::Applied
+        );
+        assert!(inbox.latest("stdin-reader-error-loop").is_err());
+        let events = fixture.events();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "model_call_started"));
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        assert_eq!(state, StateStore::rebuild(&events).unwrap());
+        assert_eq!(
+            state.loop_run("loop").unwrap().status,
+            LoopStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn stdin_read_failure_during_call_requests_cancel() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc, Arc,
+        };
+        use std::time::Instant;
+        use steerbox::domain::LoopStatus;
+        use steerbox::user_command_inbox::{
+            CommandRead, CommandStatus, NonBlockingCommandReader, UserCommandInbox,
+            UserCommandInboxError,
+        };
+
+        struct FailAfterStart {
+            fail: Arc<AtomicBool>,
+            failed: Arc<AtomicBool>,
+        }
+        impl NonBlockingCommandReader for FailAfterStart {
+            fn read_available(&mut self) -> Result<CommandRead, UserCommandInboxError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    self.failed.store(true, Ordering::SeqCst);
+                    Err(UserCommandInboxError::Io {
+                        message: "synthetic stdin failure".into(),
+                    })
+                } else {
+                    Ok(CommandRead::NoInput)
+                }
+            }
+        }
+
+        struct BlockingTransport {
+            fail: Arc<AtomicBool>,
+            sends: Arc<AtomicUsize>,
+            release: mpsc::Receiver<()>,
+        }
+        impl ProviderTransport for BlockingTransport {
+            fn send(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+                _: Duration,
+                _: bool,
+            ) -> Result<TransportResponse, TransportError> {
+                self.sends.fetch_add(1, Ordering::SeqCst);
+                self.fail.store(true, Ordering::SeqCst);
+                self.release
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("cancel client did not release the blocked response");
+                answer(PROTOCOLS[0], "complete_loop")
+            }
+        }
+
+        let fixture = Fixture::new(PROTOCOLS[0]);
+        let mut args: Vec<String> = fixture.args(false).collect();
+        args.extend(["--stdin-commands".into(), "once".into()]);
+        let fail = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let sends = Arc::new(AtomicUsize::new(0));
+        let (release, blocked) = mpsc::channel();
+        let monitor_inbox = UserCommandInbox::open(fixture.config.commands_path());
+        let monitor = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let classified = monitor_inbox
+                    .latest("stdin-reader-error-loop")
+                    .is_ok_and(|entry| entry.status != CommandStatus::Pending);
+                if classified {
+                    let _ = release.send(());
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = release.send(());
+                    panic!("fallback cancel was not classified");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let result = run_with_bridge(
+            args.into_iter(),
+            |prepared, credentials, events, calls| {
+                assert!(matches!(credentials, CliCredentialResolver::Unconfigured));
+                assert!(matches!(prepared, Prepared::Single(_)));
+                let transport = BlockingTransport {
+                    fail: Arc::clone(&fail),
+                    sends: Arc::clone(&sends),
+                    release: blocked,
+                };
+                match prepared {
+                    Prepared::Single(run) => run.run_with_transport(
+                        transport,
+                        events,
+                        calls,
+                        StreamReporter::new(Vec::new()),
+                    ),
+                    _ => unreachable!(),
+                }
+            },
+            {
+                let fail = Arc::clone(&fail);
+                let failed = Arc::clone(&failed);
+                move |inbox, fallback, events_path| {
+                    let reader = FailAfterStart { fail, failed };
+                    Ok(crate::provider_stdin::StdinCommandBridge::start(
+                        reader,
+                        inbox,
+                        fallback,
+                        events_path,
+                    )
+                    .unwrap())
+                }
+            },
+        );
+        let error = result.unwrap_err();
+        let _ = monitor.join().unwrap();
+        assert!(failed.load(Ordering::SeqCst));
+        assert!(matches!(
+            error.downcast_ref::<ProviderRunError>(),
+            Some(ProviderRunError::Cancelled)
+        ));
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        let inbox = UserCommandInbox::open(fixture.config.commands_path());
+        assert_eq!(
+            inbox.latest("stdin-reader-error-loop").unwrap().status,
+            CommandStatus::Applied
+        );
+        let events = fixture.events();
+        let count = |kind: &str| {
+            events
+                .iter()
+                .filter(|event| event.event_type == kind)
+                .count()
+        };
+        assert_eq!(count("model_call_started"), 1);
+        assert_eq!(count("loop_cancelled"), 1);
+        assert_eq!(count("tool_call_requested"), 0);
+        let state = StateStore::load(fixture.config.state_path()).unwrap();
+        assert_eq!(state, StateStore::rebuild(&events).unwrap());
+        assert_eq!(
+            state.loop_run("loop").unwrap().status,
+            LoopStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn stdin_failure_before_loop_start_does_not_poison_retry() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Instant;
+        use steerbox::user_command_inbox::{
+            CommandRead, NonBlockingCommandReader, UserCommandInbox, UserCommandInboxError,
+        };
+
+        struct FailAfterStart {
+            fail: Arc<AtomicBool>,
+            failed: Arc<AtomicBool>,
+        }
+        impl NonBlockingCommandReader for FailAfterStart {
+            fn read_available(&mut self) -> Result<CommandRead, UserCommandInboxError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    self.failed.store(true, Ordering::SeqCst);
+                    Err(UserCommandInboxError::Io {
+                        message: "synthetic stdin failure".into(),
+                    })
+                } else {
+                    Ok(CommandRead::NoInput)
+                }
+            }
+        }
+
+        let fixture = Fixture::new(PROTOCOLS[0]);
+        let mut args: Vec<String> = fixture.args(false).collect();
+        args.extend(["--stdin-commands".into(), "once".into()]);
+        let fail = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let result = run_with_bridge(
+            args.into_iter(),
+            {
+                let fail = Arc::clone(&fail);
+                let failed = Arc::clone(&failed);
+                move |_, _, _, _| {
+                    fail.store(true, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !failed.load(Ordering::SeqCst) {
+                        assert!(Instant::now() < deadline, "stdin reader did not fail");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(ProviderRunError::InvalidRequest)
+                }
+            },
+            {
+                let fail = Arc::clone(&fail);
+                let failed = Arc::clone(&failed);
+                move |inbox, fallback, events_path| {
+                    let reader = FailAfterStart { fail, failed };
+                    Ok(crate::provider_stdin::StdinCommandBridge::start(
+                        reader,
+                        inbox,
+                        fallback,
+                        events_path,
+                    )
+                    .unwrap())
+                }
+            },
+        );
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ProviderRunError>(),
+            Some(ProviderRunError::InvalidRequest)
+        ));
+        let inbox = UserCommandInbox::open(fixture.config.commands_path());
+        assert!(inbox.read_all().unwrap().is_empty());
+        assert!(!fixture
+            .events()
+            .iter()
+            .any(|event| event.event_type == "loop_started"));
+
+        let (transport, sends) = Transport::new(vec![answer(PROTOCOLS[0], "complete_loop")]);
+        let output = fixture.execute(false, transport).unwrap();
+        assert!(output.contains("loop_status=Completed"));
+        assert_eq!(sends.get(), 1);
+        assert_eq!(
+            inbox
+                .read_all()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.command.command_kind == CommandKind::Cancel)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn stdin_incomplete_line_fails_bridge_start_before_provider() {
+        use std::io::Cursor;
+        use steerbox::user_command_inbox::ReadCommandReader;
+
+        let fixture = Fixture::new(PROTOCOLS[0]);
+        let mut args: Vec<String> = fixture.args(false).collect();
+        args.extend(["--stdin-commands".into(), "once".into()]);
+        let result = run_with_bridge(
+            args.into_iter(),
+            |_, _, _, _| panic!("provider must not run after a failed initial stdin poll"),
+            move |inbox, fallback, events_path| {
+                let reader =
+                    ReadCommandReader::new(Cursor::new(b"partial-line-without-lf".to_vec()));
+                crate::provider_stdin::StdinCommandBridge::start(
+                    reader,
+                    inbox,
+                    fallback,
+                    events_path,
+                )
+                .map_err(str::to_string)
+            },
+        );
+        assert!(result.is_err());
+        assert!(fixture.events().is_empty());
+        assert!(steerbox::user_command_inbox::UserCommandInbox::open(
+            fixture.config.commands_path()
+        )
+        .read_all()
+        .unwrap()
+        .is_empty());
     }
 
     #[test]

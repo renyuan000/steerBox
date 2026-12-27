@@ -49,6 +49,7 @@ mod provider_cli;
 mod provider_credential_check_cli;
 mod provider_markdown_cli;
 mod provider_readonly_cli;
+mod provider_stdin;
 mod recovery_inspect_cli;
 mod recovery_report_cli;
 #[cfg(target_os = "linux")]
@@ -2252,11 +2253,11 @@ fn print_usage() {
     eprintln!("  steerbox board list <config.json>");
     eprintln!("  steerbox loop readonly <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <step_id> <objective> <observation>");
     eprintln!("  steerbox loop fixture <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> [continue_observation|complete_loop|request_human] <observation> [summary]");
-    eprintln!("  steerbox loop provider <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> [--credential-source env] [--recover-once --total-timeout-ms <1..120000> | --fallback-model <id> [--fallback-model <id>] [--total-timeout-ms <1..120000>]]");
+    eprintln!("  steerbox loop provider <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> [--credential-source env] [--stdin-commands once] [--recover-once --total-timeout-ms <1..120000> | --fallback-model <id> [--fallback-model <id>] [--total-timeout-ms <1..120000>]]");
     eprintln!(
         "    Fallback models are tried in order (maximum 2); default total timeout: 120000 ms."
     );
-    eprintln!("  steerbox loop preflight-provider <same arguments as provider; offline only>");
+    eprintln!("  steerbox loop preflight-provider <same observation arguments as provider, without --stdin-commands; offline only>");
     eprintln!("    Recovery permits at most two observation-only model calls sharing one deadline/budget; no tools or writes.");
     eprintln!("  steerbox loop provider-readonly <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --max-iterations <1..16> --path <relative.md>... [--credential-source env]");
     eprintln!("  steerbox loop preflight-readonly <same arguments as provider-readonly>");
