@@ -1,5 +1,22 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 私有恢复快照的计划元数据
+
+`RecoveryState` 现在可捕获当前 controller 的 plan 元数据：schema_version、plan_id、plan_revision、
+goal_revision、stage、object_version；不保存 plan body（目标正文仍沿用既有 `GoalContract` 字段），
+也不新增恢复授权。字段是可选且
+`skip_serializing_if=None`，旧记录缺少该字段仍可加载；字段包含未知字段或非法值会被拒绝。
+`RecoveryInput::assess` 使用严格只读 `plan_revision_projection` 对完整 EventLog 对账：日志与快照
+的计划存在性、plan ID、修订、阶段或对象版本不一致，或计划事件历史非法时，报告
+`InconsistentState`。旧快照缺失 plan 但日志已有 plan 时必须重新捕获，不静默迁移。
+
+`recovery_input` 60 项通过（新增 round-trip、全部 plan 字段篡改、旧记录缺失 plan 且已有 goal
+revision、注入 plan 与非法 plan 字段回归），lib 单元测试新增 plan 字段校验；
+`resume_authorized` 和 `complete_recovery_coverage` 仍为 false，不构造 controller、不重放计划、
+不派发新 Attempt、不改变 StateStore 或事件日志。StateStore 仍不重放 plan revision 对 TaskRun/
+goal_revisions_used 的影响；带 task_run_started 的观察路径在目标修订后可能仍需额外对账，本切片
+不扩大 StateStore。
+
 ## 2026-12-28 项目记忆 promotion decision 的 project 与 policy 锚定
 
 `record_memory_promotion_decision` 现只接受 `to_scope=project`；`policy_decision_ref` 必须唯一
@@ -1624,7 +1641,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 | 2 | prompt 解析、后端绑定与实际调用审计 | 首个受限可用版本门槛 | opt-in resolved bridge、成功 ModelCallStore 和 adapter-error 的独立 failure JSONL 已接线；routed fixture/model-adapter fallback 以及 resolved-provider local contract fallback 已有 child Attempt、parent lineage、失败 JSONL 保留和共享预算；真实 live provider/fallback、provider resolver 的生产接入和完整恢复绑定仍未交付 |
 | 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；仍不包含真实模型驱动的通用编辑、通用文件写入、Bash 或多步 coding loop |
 | 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、独立进程 `command listen` 和 `loop provider`/`loop provider-markdown` 的 `--stdin-commands once` 进程内 stdin 已有；常驻 Agent 入口、live provider 控制及 E2E 未交付 |
-| 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧；严格只读 goal/plan revision 投影已接入 Markdown summary 防误报，但正式修订事件合同、StateStore 重放、controller 恢复和跨进程 resume 仍未交付 |
+| 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧；严格只读 goal/plan revision 投影已接入 Markdown summary 防误报，RecoveryState 可捕获 plan 元数据并由 assess 对账，但正式修订事件合同、StateStore 重放、controller 恢复和跨进程 resume 仍未交付 |
 | 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、MemoryCandidate/Catalog、JSONL store、scoped retrieval、promotion decision 的 project/policy 锚定、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口及 WorkingMemory 当前计划元数据投影已交付局部切片；promotion 完整接线与 materialization、默认 wiki-first retrieval、可信发布存储、低风险发布及 WorkingMemory 持续闭环仍未交付 |
 
 包 1–4 必须共同通过，才能称为“首个受限可用、连接真实模型的开发 Agent”；该版本只承诺经过验收的工具和任务范围，不承诺任意代码任务。包 5–6 和正式规范中的其余适用验收一并通过后，才可称完整 Phase 1。受限版本仍必须遵守现有 Contracts，不得以分包为理由取消授权、预算、证据或副作用边界。
@@ -1720,6 +1737,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - [domain.rs](../src/domain.rs) 已有 Task 状态迁移、GoalContract、LoopRun、LoopBudget 和 NoProgressTracker；[board_projection.rs](../src/board_projection.rs) 可重建最小只读 board。
 - [user_command_inbox.rs](../src/user_command_inbox.rs) 提供持久化、command_id 幂等和冲突拒绝；controller 目前应用 pause／resume／cancel，其余命令未实现的分支会拒绝。
 - [state_store.rs](../src/state_store.rs) 可重建／持久化／reopen loop/step projection；[audit_store.rs](../src/audit_store.rs) 的 checkpoint 是覆盖范围 metadata，不是完整 controller/process snapshot。严格只读计划修订投影见 [plan_revision_projection.rs](../src/plan_revision_projection.rs)；它服务执行摘要与 WorkingMemory 的防误报/只读元数据投影，不作为恢复/续跑合同。
+- 私有 `RecoveryState` 现捕获可选 plan 元数据（schema_version、plan_id、plan_revision、goal_revision、stage、object_version），`RecoveryInput::assess` 用严格 plan 投影对账并拒绝缺失/不一致/非法历史；不保存 plan body，仍没有 resumed-controller constructor、不重放计划、不授权 resume，`resume_authorized=false`。
 - [workspace_snapshot.rs](../src/workspace_snapshot.rs) 新增 Unix-only 单个既有 UTF-8 Markdown 文件的 capture/显式 restore primitive，并已由 bounded Markdown controller opt in 接线。仅配置 `with_snapshot_store(...)` 时 mutation 前 capture；restore 由 controller 的唯一授权入口显式调用，不是自动 rollback。底层 storage primitive 不接收 approval 布尔值，也不自行决定策略。正文不超过 1 MiB，private record 不超过 6 MiB + 64 KiB，store 在 workspace 外且检查 effective owner/私有权限；正文不进入公共 metadata/错误或自动模型/事件上下文。controller restore 要求 PolicyGate、`ApprovalScope::Once`、controller-run binding、project/goal/canonical workspace/scope/path 绑定、record 完整性和预期当前 content hash 匹配；已检测到的人类后续修改拒绝覆盖。snapshot hash 是 `SHA256(file bytes)`，旧 controller checkpoint 是 `SHA256(relative_path + NUL + file bytes)`，不可混用。权限不是加密/同用户隔离，hash 不是认证；仅保留 Unix permission mode，不保留 inode/owner/ACL/xattrs，不抗恶意并发或保证完整 crash transaction，replacement 后 sync 错误须检查当前文件。
 
 - controller opt-in focused 验收：`tests/controller_snapshot_integration.rs` 17 passed；另有 `workspace_snapshot` 42 项、`loop_controller` 37 项、`workspace_edit_audit_gates` 14 项 focused 回归。覆盖 capture 前失败、公开 root、未配置兼容、非法 hash 不落事件、pre-mutation audit 失败不注册 binding、verification failure 不自动 restore、Paused/terminal 拒绝、authorized restore 的失败边界、snapshot preflight failure 不消费 Once approval、过期 Once approval 的 blocked 审计，以及 post-restore audit failure 的 `side_effect_uncertain` 语义。该证据不扩展为完整 rollback、TaskRun/Attempt、进程/跨进程或外部副作用恢复。

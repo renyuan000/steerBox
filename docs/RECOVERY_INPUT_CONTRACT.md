@@ -9,8 +9,12 @@ recovery and does not complete Phase 1.
 An explicit mutable controller call captures GoalContract, LoopRun, TaskRun and
 its complete Attempt parent chain, cumulative eight-dimensional and reported-token
 budgets, next step number, no-progress tracker, strategy and strategy revision.
-Capture does not change the loop, consume an approval, reset a counter or call a
-provider. The host must stop concurrent writers before capture and assessment.
+When a plan execution exists it also captures plan schema version, plan ID, plan
+revision, goal revision, stage and object version. It does not capture a plan body,
+goal objective text beyond the existing GoalContract, timestamps or a resume grant.
+Records without a plan omit the optional field; older records lacking it still
+load. Capture does not change the loop, consume an approval, reset a counter or call
+a provider. The host must stop concurrent writers before capture and assessment.
 
 The record contains private task text. New model-action fingerprints use a
 domain-separated SHA-256 digest of length-prefixed model ID, goal ID and
@@ -25,6 +29,14 @@ Entry points are `ReadOnlyLoopController::capture_recovery_input`,
 There is no capture timer, automatic startup reload or resumed controller
 constructor. The comparison CLI below does not load or resume a controller.
 Existing runs do not begin saving private inputs by default.
+
+Plan metadata is reconciled against the strict read-only plan revision projection
+over the supplied EventLog for the recorded project, goal, loop and TaskRun. If the
+log and snapshot disagree on plan presence, plan ID, plan revision, goal revision,
+stage or object version, or if the plan event history is invalid, assessment reports
+`inconsistent_state`. A legacy record without plan metadata therefore requires a
+fresh capture once the live history contains plans. Assessment never creates a
+controller, replays a plan or authorizes resume.
 
 ## Source boundaries
 

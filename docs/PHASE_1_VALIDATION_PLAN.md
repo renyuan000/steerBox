@@ -1,5 +1,24 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 恢复快照计划元数据
+
+`RecoveryState` 捕获可选 plan 元数据（schema_version、plan_id、plan_revision、goal_revision、
+stage、object_version），`RecoveryInput::assess` 使用严格只读 `plan_revision_projection` 对账。
+缺失 plan 字段的旧记录可反序列化，但当日志已有 plan 时报告 `InconsistentState`；快照注入 plan
+而日志无 plan、字段被篡改、未知字段或非法值均拒绝。此切片不保存 plan body、不构造 controller、
+不重放、不派发新 Attempt，`resume_authorized`/`complete_recovery_coverage` 仍为 false。
+
+```bash
+cargo test --test recovery_input   # 60 passed
+```
+
+新增回归覆盖实际 controller 计划（启动、Executing、目标修订后 plan revision 2/goal revision 2/
+Planning/object_version 3）的捕获与持久化、恢复访问器、篡改/缺失 plan 的对账失败、旧记录无 plan
+字段和日志无 plan 时注入快照 plan、未知 plan 字段；lib 另覆盖非法 plan 字段校验。StateStore 仍
+不重放 plan revision 对 TaskRun/goal_revisions_used 的影响；带 task_run_started 的观察路径在目标
+修订后可能仍需额外对账。正式修订事件合同、StateStore 计划重放、controller 恢复和跨进程
+resume 仍未完成。
+
 ## 2026-12-28 Memory promotion decision policy 锚定
 
 `record_memory_promotion_decision` 只接受 project target；`policy_decision_ref` 必须唯一指向
