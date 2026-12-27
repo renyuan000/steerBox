@@ -29,18 +29,22 @@ scope 与当前 loop 的 project/goal/task 兼容，再用 host-only 只读工�
 
 该入口是显式库层接线，不是默认 wiki-first：没有可信发布目录或持久化 publication store，
 不自动发布/提升候选、不更改 `ToolRegistry::baseline()`、不注入 prompt、不授权模型使用。
-既有 wiki 查询的过期、低置信、来源撤销/漂移和失败语义保持不变；其
-`wiki_page_revalidated`/`wiki_page_staled` 事件仍是项目范围，未绑定 loop/attempt，
-只有本次策略决定绑定当前 loop/task_run。完整 run-bound 检索审计与默认 wiki-first 仍需后续合同。
+既有 wiki 查询的过期、低置信、来源撤销/漂移和失败语义保持不变。控制器路径在查询时把本次
+运行的 loop_run_id、task_run_id、当前 attempt（存在时）以及 retrieval_id/policy_event_id 写入
+`wiki_page_revalidated`/`wiki_page_staled` 事件；事件信封的 goal/task 使用当前控制器身份
+（项目级页面自身的 None 不覆盖），payload 另存 page_goal_id/page_task_id。直接调用
+`query_project_wiki` 仍保持项目范围、不带运行绑定。策略事件仍不记录授权 scope，默认 wiki-first
+仍需后续合同。
 控制器在评估策略前拒绝缺失/非法 topic、非法 retrieval_id、自身 project/goal/task 身份不合法、
 project/goal/task 不一致和 `task_id Some + goal_id None` 的 scope；读取并克隆一次 host scope 后
-将它传给查询，避免二次授权读取。策略前检查两事件日志容量，策略允许后再查询。完整 run-bound
-检索审计和策略事件 scope 元数据记录仍需后续合同。
+将它传给查询，避免二次授权读取。策略前检查两事件日志容量，策略允许后再查询。
 
-定向测试 `wiki_contracts` 25 项通过，新增四项验证匹配 scope + 策略允许返回 citations 且
-按序记录 `policy_decision`/wiki 事件、foreign/missing/task-only scope 与策略拒绝（拒绝前不读
-publications、scope 只读取一次）、非法 topic/retrieval_id 在策略前拒绝，以及 project-wide
-scope 不泄露 goal/task 绑定页面；host-only 工具不在 baseline。
+定向测试 `wiki_contracts` 26 项通过，新增测试验证匹配 scope + 策略允许返回 citations 且
+按序记录 `policy_decision`/wiki 事件、wiki 事件绑定 loop/task_run/attempt 并带 retrieval/policy
+引用、项目级页面使用当前控制器 goal/task 身份且 recovery 不报 InconsistentState、foreign/
+missing/task-only scope 与策略拒绝（拒绝前不读 publications、scope 只读取一次）、非法 topic/
+retrieval_id 在策略前拒绝，以及 project-wide scope 不泄露 goal/task 绑定页面；host-only 工具
+不在 baseline。
 
 ## 2026-12-28 WorkingMemory 计划元数据
 
@@ -1742,7 +1746,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - `record_memory_promotion_decision` 已收紧 promotion 决策审计：只允许 project target，且 policy ref 必须唯一指向当前运行中工具为 `promote_project_memory` 的真实同作用域 policy decision；accept/supersede 要求 allow 或 require_human_approval。事件仍为 metadata-only、`materialized=false`，不消费审批、不创建 MemoryRecord。
 - Wiki schema 子集和 source byte-readback -> 项目 `WikiPageCandidate` 的事件接线已通过本轮离线定向测试：证据包绑定完整指纹，来源被撤销、workspace 漂移、审计锁不可用、候选事件被篡改及候选早于 loop completion 均拒绝；独立运行的 `@loop:` 事件引用可回放。候选只证明批准的变更字节已回读，未运行目标功能测试，也不代表来源认证、PolicyGate、wiki-first 检索、低风险自动发布或完整 memory/wiki 闭环。
 - WorkingMemory 当前计划元数据（阶段、目标/计划修订版本、对象版本及终态/验证序号）已通过严格只读计划投影接入；视图不返回 ID、正文或项目候选，非法计划历史 fail-closed。该扩展不构成本地 recipe/promotion、默认 wiki-first 或完整持续 WorkingMemory 闭环。
-- 显式可信宿主 Wiki 检索已接入 controller：调用方提供已授权 scope、已发布页面快照和来源状态，host-only `retrieve_project_wiki` 经 PolicyGate 后复用 `query_project_wiki`。它不是默认检索路径，不包含可信发布目录、自动发布、promotion 或 prompt 注入；wiki 复核事件仍缺 loop/attempt 绑定。
+- 显式可信宿主 Wiki 检索已接入 controller：调用方提供已授权 scope、已发布页面快照和来源状态，host-only `retrieve_project_wiki` 经 PolicyGate 后复用 `query_project_wiki`。它不是默认检索路径，不包含可信发布目录、自动发布、promotion 或 prompt 注入；控制器路径的 wiki 复核/失效事件已绑定 loop/task_run/attempt 与 retrieval/policy 引用，直接查询仍保持项目范围无运行绑定。
 
 剩余：
 

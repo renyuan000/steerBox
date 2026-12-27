@@ -245,8 +245,9 @@ Phase 1 可以做轻量版本：
 
 当前实现状态（2026-12-28）：已有 `wiki` schema、source-readback candidate 和
 `query_project_wiki` 可信宿主查询，以及显式 `ReadOnlyLoopController::retrieve_project_wiki`
-的 host-only PolicyGate 入口；这些切片不建立默认 wiki-first、可信发布目录/持久化存储、
-自动发布或 promotion，也不等同于本节的完整 Phase 1 进入方式。
+的 host-only PolicyGate 入口；控制器路径会在 wiki 复核/失效事件上绑定当前 loop/task_run/attempt
+和 retrieval/policy 引用。这些切片不建立默认 wiki-first、可信发布目录/持久化存储、自动发布或
+promotion，也不等同于本节的完整 Phase 1 进入方式。
 
 Phase 1 不做：
 
