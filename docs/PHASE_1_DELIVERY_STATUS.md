@@ -1,5 +1,26 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 源码验证反馈的可选历史 provenance
+
+`loop preflight-source-proposal` / `provider-source-proposal` 新增 opt-in
+`--require-verification-history once`，必须与 `--after-verification` 同用。启用时，来源预检在
+不解析凭据、不联网、不写历史的条件下读取同一配置的 EventLog，并要求 request project 与
+`config.project_ref` 一致；随后调用 `SourceFeedback::matches_history`：要求唯一匹配
+`source_bytes_verified` 事件的 ID、序号、project/loop/task_run/attempt、路径、after 摘要、
+`tests_run=false`、`tool_id=edit_source` 和 `verification_result.status=passed`；同时要求该事件之前
+存在唯一、序号为正且严格递增的 `source_patch_authorized`（paths、before/after 摘要和 workspace root）、
+`source_patch_started` 和 `file_change_recorded`（tool_id=edit_source）。该检查只绑定这些字段和 status，
+不解析完整 VerificationResult。匹配失败返回固定拒绝；该 flag 只有在成功匹配后才使
+`history_checked=true` 并进入授权摘要。不启用时保持原先不读取历史的 `history_checked=false` 语义。
+此检查不重新读取工作区字节、不验证审批或授权模型调用；反馈仍不能自动批准、写入、构建、测试或继承
+原 TaskRun/Attempt。
+
+验收：`source_patch` 反馈单元测试 3 项、`source_proposal_preflight_cli` 11 项、`source_patch_apply_cli`
+78 项通过；覆盖合法链、错误 project、before/after 摘要、authorized 缺失/零/乱序序号、started/
+file_change/verified 的 tool_id 篡改、verification 状态、序号、attempt、缺事件、重复 event、顺序
+篡改，以及 CLI 在缺失历史、无 feedback、flag 非法值/重复时的拒绝、启用后授权摘要变化和真实
+apply-source 事件链的 provenance 匹配。
+
 ## 2026-12-28 当前提交本地归档安装复核
 
 在提交 `3f985c26835123df77b50beffb598d88a30b1c8e` 上执行
@@ -198,14 +219,16 @@ OS stdin 桥，不是 provider 进程内 stdin（`loop provider` 的进程内选
 测试已运行、空/越界路径、非法摘要及不一致摘要。`loop preflight-source-proposal` /
 `provider-source-proposal` 新增 `--after-verification <apply-or-verify-result.json>`：读取该元数据，
 要求路径在本次 `--source` 清单中且 after 摘要等于当前源码摘要，然后用反馈 observation 替换位置参数
-observation 并纳入来源预授权摘要。标识只做格式校验，入口不查事件历史；带非 `updated` `state_projection`
-的回执被拒绝。该命令仍不检查历史或网络，仍须新的费用授权；它不自动批准、写入、构建或测试，也不继承原运行
-标识。完整同 TaskRun/Attempt 模型反馈闭环仍开放。
+observation 并纳入来源预授权摘要。默认标识只做格式校验，入口不查事件历史；显式
+`--require-verification-history once` 时读取同一配置的 EventLog，把反馈绑定到
+`source_bytes_verified` 事件及其 authorized/started/file_change 链并纳入授权摘要；带非 `updated`
+`state_projection` 的回执被拒绝。该命令仍不检查网络，仍须新的费用授权；它不自动批准、写入、构建或测试，
+也不继承原运行标识。完整同 TaskRun/Attempt 模型反馈闭环仍开放。
 
-定向回归：`source_patch` 新增 2 项反馈单元测试通过；`source_patch_apply_cli` 78 项通过（含 apply/verify
-回执反馈一致）；`source_proposal_preflight_cli` 10 项通过（含反馈改变授权摘要、陈旧 after 摘要拒绝）；
-`provider_readonly_cli` 17 项通过。该切片把验证结果送回下一次有界源码提案的输入，不构成完整 P1-P4
-源码开发闭环或 live 模型验收。
+定向回归：`source_patch` 反馈单元测试 3 项通过；`source_patch_apply_cli` 78 项通过（含 apply/verify
+回执反馈一致）；`source_proposal_preflight_cli` 11 项通过（含反馈改变授权摘要、陈旧 after 摘要拒绝和
+history provenance 链）；`provider_readonly_cli` 17 项通过。该切片把验证结果送回下一次有界源码提案的
+输入，不构成完整 P1-P4 源码开发闭环或 live 模型验收。
 
 ## 2026-12-28 恢复检查拒绝重复或空事件身份
 

@@ -105,7 +105,9 @@ scope=("$config" "$project" goal-sum loop-sum-1 task-sum-1 "$model"
 steerbox loop preflight-source-proposal "${scope[@]}"
 ```
 
-预检不联网、不解析凭据、不检查历史。确认外发范围和费用后，单独将本次 `authorization_sha256` 赋给
+默认预检不联网、不解析凭据、不检查历史；显式加 `--require-verification-history once`（须配合
+`--after-verification`）时，按合同核对同一配置 EventLog 中的 source verification provenance。确认
+外发范围和费用后，单独将本次 `authorization_sha256` 赋给
 `approval`。以下命令**会调用供应商，可能收费**，示例最多两次请求，不切换模型、不自动重试：
 
 ```bash
@@ -220,11 +222,13 @@ steerbox loop provider-source-proposal "${scope[@]}" \
 ```
 
 `--after-verification <apply-or-verify-result.json>` 只读取该 JSON 的 `model_feedback` 对象，校验 schema、
-状态、摘要和标识的格式，并用 metadata-only observation 替换位置参数中的 `observation`。标识只做格式校验，
-预检不读取事件历史，不证明标识真实或与验证事件对应；若回执带 `state_projection` 且不是 `updated`，该回执
-不能用作反馈。被写入的源码路径必须在本次 `--source` 清单中，且 `after_sha256` 必须等于本次传入的当前源码摘要；
-反馈内容进入来源预检的授权摘要，凭证、网络和费用授权仍须单独确认。该参数不自动批准、写入、构建或测试，
-也不继承原运行标识；
+状态、摘要和标识的格式，并用 metadata-only observation 替换位置参数中的 `observation`。默认标识只做格式校验，
+预检不读取事件历史，不证明标识真实或与验证事件对应；可加 `--require-verification-history once`（须与
+`--after-verification` 同用）读取同一配置的 EventLog，把反馈绑定到匹配的
+`source_bytes_verified` 及 authorized/started/file_change 链，并将该事实纳入授权摘要和
+`history_checked` 输出。若回执带 `state_projection` 且不是 `updated`，该回执不能用作反馈。被写入的源码
+路径必须在本次 `--source` 清单中，且 `after_sha256` 必须等于本次传入的当前源码摘要；反馈内容进入来源
+预检的授权摘要，凭证、网络和费用授权仍须单独确认。该参数不自动批准、写入、构建或测试，也不继承原运行标识；
 真正的模型提出、人工审查和写入仍由现有独立步骤完成（见[源码提案合同](docs/PHASE_1_CONTRACTS.md)）。
 当前这是把验证结果返回下一次有界提案的输入通道，不是同一 TaskRun/Attempt 的自动闭环，完整反馈闭环仍待接线。
 

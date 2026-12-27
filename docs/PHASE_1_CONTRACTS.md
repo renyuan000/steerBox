@@ -227,11 +227,17 @@ metadata，不记录决策正文。一次性审批不能重放。人工独立提
 前后摘要、验证事件和序号、loop/task/attempt 标识及 `bytes_verified`/`tests_run`，不含源码正文。
 下一次有界源码提案可通过 `--after-verification <apply-or-verify-result.json>` 将其转换为只含元数据的
 observation；反馈路径必须在该次授权的源码清单中，且 `after_sha256` 必须与当前源码摘要一致，反馈内容纳入
-来源预检的授权摘要。标识字段只做格式校验，预检和提案入口不核对事件历史，不证明标识真实或与验证事件对应；
+来源预检的授权摘要。默认情况下标识字段只做格式校验，预检和提案入口不核对事件历史，不证明标识真实或与
+验证事件对应。显式 `--require-verification-history once`（须与 `--after-verification` 同用）时，预检读取
+同一配置的 EventLog，并要求 request project 与 `config.project_ref` 一致；它要求唯一的
+`source_bytes_verified` 事件匹配 ID、序号、project/loop/task_run/attempt、path、after 摘要、
+`tests_run=false`、`tool_id=edit_source` 与 `verification_result.status=passed`，并要求其前存在唯一、
+序号为正且严格递增的 `source_patch_authorized`（before/after 摘要与 workspace root）、
+`source_patch_started` 与 `file_change_recorded`（tool_id=edit_source）。该检查只绑定上述字段和 status，
+不解析完整 VerificationResult、不重读工作区字节、不验证审批或授权模型调用。
 `state_projection` 存在但非 `updated` 的回执不接收为反馈输入。该反馈不授予、也不自动执行后续写入或测试，
-不证明模型身份，不绑定为同一
-TaskRun/Attempt 的自动续跑；每次后续提案仍须新的来源预检、费用授权和人工审查，写入仍须独立批准。
-同一 TaskRun/Attempt 的完整源码反馈闭环仍待实现。
+不证明模型身份，不绑定为同一 TaskRun/Attempt 的自动续跑；每次后续提案仍须新的来源预检、费用授权和人工审查，
+写入仍须独立批准。同一 TaskRun/Attempt 的完整源码反馈闭环仍待实现。
 
 源码发布在启动、审批、写入和完成边界检查恢复输入容量。事件预留包含完整写入后同步失败的尾部，
 命令安全边界检查与消费同一批 pending 快照，新到命令保留待处理。容量不足时拒绝继续，

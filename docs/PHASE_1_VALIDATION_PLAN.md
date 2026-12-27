@@ -1,5 +1,27 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 源码验证反馈历史 provenance
+
+`provider-source-proposal`/`preflight-source-proposal` 可选
+`--require-verification-history once`（必须配合 `--after-verification`）。启用时读取同一配置的
+EventLog，并要求 request project 与 `config.project_ref` 一致；检查绑定 `source_bytes_verified` 的
+ID/序号/project/loop/task_run/attempt/path/after 摘要/`tests_run=false`/`tool_id=edit_source`/
+`verification_result.status=passed`，以及唯一、正序号严格递增的 `source_patch_authorized`
+（before/after/root）与 `source_patch_started`/`file_change_recorded`（tool_id=edit_source）；不解析
+完整 VerificationResult。失败固定拒绝。成功时 preflight 的 `history_checked=true`，授权摘要包含历史
+校验标记；不启用时保持 `history_checked=false` 的原行为。
+
+```bash
+cargo test --lib source_patch::source_feedback_tests   # 3 passed
+cargo test --test source_proposal_preflight_cli         # 11 passed
+```
+
+新增单元/命令行/真实 apply-source 回归覆盖合法 provenance 链、项目/摘要/工具/结果/序号/attempt
+篡改、authorized 缺失或零序号、started/verified 工具伪造、缺失事件、重复 event、顺序错误、无 feedback
+或 flag 非法值/重复时拒绝和授权摘要变化。该检查不读取工作区字节、不验证审批、不解析完整
+VerificationResult、不联网、不批准写入或执行；不解决同一 TaskRun/Attempt 的源码反馈闭环，也不替代
+P1-P4 live 验收。
+
 ## 2026-12-28 当前提交本地归档安装复核
 
 ```bash
@@ -219,14 +241,15 @@ stdin（后续切片见上文），live provider 中断实测及完整包 4 E2E 
 metadata-only observation，以及 `loop preflight-source-proposal` /
 `provider-source-proposal --after-verification <apply-or-verify-result.json>`。预检会读取该 JSON，
 要求反馈路径在本次源码清单中且 `after_sha256` 等于当前源码摘要，然后替换 observation 并
-计入 `authorization_sha256`；不解析凭据、不写历史、不联网、不批准写入、不运行测试。
+计入 `authorization_sha256`；默认不查历史，显式 `--require-verification-history once` 才校验事件
+provenance。不解析凭据、不写历史、不联网、不批准写入、不运行测试。
 
 命令与结果：
 
 ```bash
-cargo test --lib source_patch::source_feedback_tests          # 2 passed
+cargo test --lib source_patch::source_feedback_tests          # 3 passed
 cargo test --test source_patch_apply_cli                     # 78 passed
-cargo test --test source_proposal_preflight_cli              # 10 passed
+cargo test --test source_proposal_preflight_cli              # 11 passed
 cargo test --bin steerbox provider_readonly_cli              # 17 passed
 ```
 
