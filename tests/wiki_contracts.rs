@@ -378,10 +378,11 @@ fn scoped_event_ids_are_preserved_only_in_citations() {
 
 mod query {
     use super::*;
-    use steerbox::domain::{EventEnvelope, GoalContract, LoopBudget};
+    use steerbox::domain::{AttemptReason, EventEnvelope, GoalContract, LoopBudget, TaskRun};
     use steerbox::event_log::EventLog;
     use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
     use steerbox::memory::MemoryQuery;
+    use steerbox::recovery_input::{RecoveryInputPaths, RecoveryVerdict};
     use steerbox::tool_registry::PROJECT_WIKI_RETRIEVAL_TOOL;
     use steerbox::wiki::{query_project_wiki, WikiPublication, WikiReadHost, WikiSourceState};
 
@@ -561,6 +562,10 @@ mod query {
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].event_type, "wiki_page_staled");
             assert_eq!(events[0].payload["reason"], "low_confidence");
+            assert_eq!(events[0].loop_run_id, None);
+            assert_eq!(events[0].task_run_id, None);
+            assert_eq!(events[0].attempt_id, None);
+            assert!(events[0].payload.get("retrieval_id").is_none());
         }
     }
 
@@ -625,14 +630,11 @@ mod query {
             vec!["manual_review".into()],
         );
         goal.allowed_tools = allowed_tools.into_iter().map(str::to_owned).collect();
-        ReadOnlyLoopController::start(
-            log,
-            goal,
-            "loop-wiki",
-            "task-1",
-            LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1),
-        )
-        .unwrap()
+        let budget = LoopBudget::new(2, 0, 0, 1, 0, 1, 1, 1);
+        let mut task = TaskRun::new("task-1", "task-1", budget).unwrap();
+        task.start_attempt("attempt-1", AttemptReason::Initial, None)
+            .unwrap();
+        ReadOnlyLoopController::start_with_task_run(log, goal, "loop-wiki", task).unwrap()
     }
 
     #[test]
@@ -665,6 +667,11 @@ mod query {
             .collect::<Vec<_>>();
         assert_eq!(wiki.len(), 1);
         assert!(policy.sequence_no.unwrap() < wiki[0].sequence_no.unwrap());
+        assert_eq!(wiki[0].loop_run_id.as_deref(), Some("loop-wiki"));
+        assert_eq!(wiki[0].task_run_id.as_deref(), Some("task-1"));
+        assert_eq!(wiki[0].attempt_id.as_deref(), Some("attempt-1"));
+        assert_eq!(wiki[0].payload["retrieval_id"], "wiki-read-1");
+        assert_eq!(wiki[0].payload["policy_event_id"], policy.event_id.as_str());
         assert_eq!(host.publication_reads.get(), 1);
         assert_eq!(host.scope_reads.get(), 1);
     }
@@ -769,5 +776,35 @@ mod query {
         assert!(!events
             .iter()
             .any(|event| event.event_type.starts_with("wiki_page_")));
+    }
+
+    #[test]
+    fn controller_project_page_retrieval_uses_current_run_identity_for_recovery() {
+        let (dir, log, mut host) = fixture();
+        host.pages[0].page.goal_id = None;
+        host.pages[0].page.task_id = None;
+        let path = dir.path().join("events.jsonl");
+        let mut controller = start_controller(log, vec![PROJECT_WIKI_RETRIEVAL_TOOL]);
+        let hit = controller
+            .retrieve_project_wiki(&host, TOPIC, "wiki-read-project-page")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.wiki_page_id, "page-1");
+        let events = EventLog::read_existing(&path).unwrap();
+        let wiki = events
+            .iter()
+            .find(|event| event.event_type == "wiki_page_revalidated")
+            .expect("wiki event");
+        assert_eq!(wiki.goal_id.as_deref(), Some("goal-1"));
+        assert_eq!(wiki.task_id.as_deref(), Some("task-1"));
+        assert_eq!(wiki.task_run_id.as_deref(), Some("task-1"));
+        assert_eq!(wiki.loop_run_id.as_deref(), Some("loop-wiki"));
+        assert_eq!(wiki.attempt_id.as_deref(), Some("attempt-1"));
+        assert_eq!(wiki.payload["page_goal_id"], serde_json::Value::Null);
+        assert_eq!(wiki.payload["page_task_id"], serde_json::Value::Null);
+        let paths = RecoveryInputPaths::events_only(&path);
+        let input = controller.capture_recovery_input(&paths).unwrap();
+        let assessment = input.assess(&paths);
+        assert_ne!(assessment.verdict, RecoveryVerdict::InconsistentState);
     }
 }

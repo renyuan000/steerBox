@@ -56,7 +56,9 @@ use crate::user_command_inbox::{
     CommandStatus, NonBlockingCommandReader, RuntimeTick, RuntimeTickError, UserCommand,
     UserCommandInbox, UserCommandInboxError,
 };
-use crate::wiki::{query_project_wiki_with_scope, WikiError, WikiHit, WikiReadHost};
+use crate::wiki::{
+    query_project_wiki_with_scope, WikiError, WikiHit, WikiReadHost, WikiRetrievalBinding,
+};
 use crate::workspace_read::{
     read_regular_bounded, workspace_content_hash, MAX_WORKSPACE_VERIFICATION_BYTES,
 };
@@ -1016,8 +1018,8 @@ impl ReadOnlyLoopController {
     /// an allowing PolicyGate decision for the host-only retrieval tool, and then
     /// delegates to the existing wiki query audit. It does not publish pages,
     /// promote candidates, inject prompts or authorize model use. The wiki
-    /// revalidation event is project-scoped (not loop/attempt-bound); only the
-    /// policy decision is tied to this run.
+    /// revalidation/stale event carries this run/attempt binding and the
+    /// retrieval/policy references; the policy decision is tied to this run too.
     pub fn retrieve_project_wiki<'a, H: WikiReadHost>(
         &mut self,
         host: &'a H,
@@ -1057,6 +1059,10 @@ impl ReadOnlyLoopController {
             .ensure_memory_capacity(2)
             .map_err(|_| LoopControllerError::ProjectWikiInvalid)?;
         let run = self.loop_run.loop_run_id.clone();
+        let task_run_id = self.task_run.task_run_id.clone();
+        let goal_id = self.goal.goal_id.clone();
+        let task_id = self.task_run.task_id.clone();
+        let attempt_id = self.task_run.current_attempt_id.clone();
         let request = PolicyRequest {
             policy_event_id: self
                 .event_log
@@ -1064,10 +1070,10 @@ impl ReadOnlyLoopController {
             tool_id: PROJECT_WIKI_RETRIEVAL_TOOL.into(),
             project_id: self.goal.project_id.clone(),
             goal_id: self.goal.goal_id.clone(),
-            task_run_id: self.task_run.task_run_id.clone(),
+            task_run_id: task_run_id.clone(),
             loop_run_id: run.clone(),
-            step_id: retrieval_id,
-            correlation_id: run,
+            step_id: retrieval_id.clone(),
+            correlation_id: run.clone(),
             human_steering_mode: self.goal.human_steering_mode,
         };
         let registry = ToolRegistry::project_wiki_retrieval()
@@ -1083,7 +1089,22 @@ impl ReadOnlyLoopController {
             });
         }
 
-        match query_project_wiki_with_scope(host, &mut self.event_log, topic_key, &scope) {
+        let binding = WikiRetrievalBinding {
+            loop_run_id: &run,
+            task_run_id: &task_run_id,
+            goal_id: &goal_id,
+            task_id: &task_id,
+            attempt_id: attempt_id.as_deref(),
+            retrieval_id: &retrieval_id,
+            policy_event_id: &request.policy_event_id,
+        };
+        match query_project_wiki_with_scope(
+            host,
+            &mut self.event_log,
+            topic_key,
+            &scope,
+            Some(&binding),
+        ) {
             Ok(hit) => Ok(hit),
             Err(WikiError::Invalid) => Err(LoopControllerError::ProjectWikiInvalid),
             Err(WikiError::AuditWriteUncertain) => {

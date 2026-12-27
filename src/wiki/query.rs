@@ -43,6 +43,18 @@ pub struct WikiHit<'a> {
     pub claims: Option<&'a [WikiClaim]>,
 }
 
+/// Trusted controller identity attached to a revalidation/stale event. The
+/// direct host query leaves these fields and payload references absent.
+pub(crate) struct WikiRetrievalBinding<'a> {
+    pub(crate) loop_run_id: &'a str,
+    pub(crate) task_run_id: &'a str,
+    pub(crate) goal_id: &'a str,
+    pub(crate) task_id: &'a str,
+    pub(crate) attempt_id: Option<&'a str>,
+    pub(crate) retrieval_id: &'a str,
+    pub(crate) policy_event_id: &'a str,
+}
+
 /// Exact topic lookup. Missing, out-of-scope and revoked sources yield no hit.
 /// Do not choose between conflicting publications by input order.
 pub fn query_project_wiki<'a>(
@@ -52,7 +64,7 @@ pub fn query_project_wiki<'a>(
 ) -> Result<Option<WikiHit<'a>>, WikiError> {
     id(topic_key)?;
     let scope = host.authorized_scope(topic_key).ok_or(Invalid)?;
-    query_project_wiki_with_scope(host, log, topic_key, scope)
+    query_project_wiki_with_scope(host, log, topic_key, scope, None)
 }
 
 /// Trusted-host controller bridge: reuse the already validated scope instead of
@@ -62,6 +74,7 @@ pub(crate) fn query_project_wiki_with_scope<'a>(
     log: &mut EventLog,
     topic_key: &str,
     scope: &MemoryQuery,
+    binding: Option<&WikiRetrievalBinding<'_>>,
 ) -> Result<Option<WikiHit<'a>>, WikiError> {
     id(topic_key)?;
     id(&scope.project_id)?;
@@ -127,6 +140,19 @@ pub(crate) fn query_project_wiki_with_scope<'a>(
     if events.iter().any(|e| e.event_id == event_id) {
         return Err(Invalid);
     }
+    let mut payload = json!({
+        "revision_id": revision.revision_id,
+        "object_version": page.object_version,
+        "reason": reason,
+        "evidence_pack_ids": revision.evidence_pack_ids,
+        "source_refs": revision.source_refs,
+    });
+    if let Some(binding) = binding {
+        payload["retrieval_id"] = json!(binding.retrieval_id);
+        payload["policy_event_id"] = json!(binding.policy_event_id);
+        payload["page_goal_id"] = json!(page.goal_id);
+        payload["page_task_id"] = json!(page.task_id);
+    }
     let mut event = EventEnvelope::new(
         "wiki_page",
         &event_id,
@@ -137,18 +163,23 @@ pub(crate) fn query_project_wiki_with_scope<'a>(
         },
         &page.wiki_page_id,
         &event_id,
-        json!({
-            "revision_id": revision.revision_id,
-            "object_version": page.object_version,
-            "reason": reason,
-            "evidence_pack_ids": revision.evidence_pack_ids,
-            "source_refs": revision.source_refs,
-        }),
+        payload,
     )
     .map_err(|_| Invalid)?;
     event.project_id = Some(page.project_id.clone());
-    event.goal_id = page.goal_id.clone();
-    event.task_id = page.task_id.clone();
+    if let Some(binding) = binding {
+        // Recovery identity compares a run-bound event with the current loop,
+        // which requires the controller's goal, not the page's optional scope.
+        event.goal_id = Some(binding.goal_id.to_owned());
+        event.task_id = Some(binding.task_id.to_owned());
+        event.loop_run_id = Some(binding.loop_run_id.to_owned());
+        event.task_run_id = Some(binding.task_run_id.to_owned());
+        event.attempt_id = binding.attempt_id.map(str::to_owned);
+        event.correlation_id = binding.loop_run_id.to_owned();
+    } else {
+        event.goal_id = page.goal_id.clone();
+        event.task_id = page.task_id.clone();
+    }
     event.occurred_at = now.to_rfc3339();
     log.append_with_writer(event, &writer)
         .map_err(|_| WikiError::AuditWriteUncertain)?;
