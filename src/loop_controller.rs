@@ -1056,7 +1056,7 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::ProjectWikiScopeMismatch);
         }
         self.event_log
-            .ensure_memory_capacity(2)
+            .ensure_memory_capacity(3)
             .map_err(|_| LoopControllerError::ProjectWikiInvalid)?;
         let run = self.loop_run.loop_run_id.clone();
         let task_run_id = self.task_run.task_run_id.clone();
@@ -1088,6 +1088,21 @@ impl ReadOnlyLoopController {
                 audit_seq: Some(policy_seq),
             });
         }
+        append_loop_event(
+            &mut self.event_log,
+            &self.goal,
+            &self.loop_run,
+            "wiki_retrieval_requested",
+            &format!("{retrieval_id}:requested"),
+            json!({
+                "retrieval_id": retrieval_id,
+                "policy_event_id": request.policy_event_id,
+                "project_id": &scope.project_id,
+                "goal_id": &scope.goal_id,
+                "task_id": &scope.task_id,
+            }),
+            attempt_id.clone(),
+        )?;
 
         let binding = WikiRetrievalBinding {
             loop_run_id: &run,

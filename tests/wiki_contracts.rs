@@ -661,12 +661,27 @@ mod query {
         assert_eq!(policy.step_id.as_deref(), Some("wiki-read-1"));
         assert_eq!(policy.loop_run_id.as_deref(), Some("loop-wiki"));
         assert_eq!(policy.task_run_id.as_deref(), Some("task-1"));
+        let request = events
+            .iter()
+            .find(|event| event.event_type == "wiki_retrieval_requested")
+            .expect("wiki request event");
+        assert_eq!(request.payload["retrieval_id"], "wiki-read-1");
+        assert_eq!(request.payload["policy_event_id"], policy.event_id.as_str());
+        assert_eq!(request.payload["project_id"], "project-a");
+        assert_eq!(request.payload["goal_id"], "goal-1");
+        assert_eq!(request.payload["task_id"], "task-1");
+        assert_eq!(request.loop_run_id.as_deref(), Some("loop-wiki"));
+        assert_eq!(request.task_run_id.as_deref(), Some("task-1"));
+        assert_eq!(request.attempt_id.as_deref(), Some("attempt-1"));
         let wiki = events
             .iter()
             .filter(|event| event.event_type == "wiki_page_revalidated")
             .collect::<Vec<_>>();
         assert_eq!(wiki.len(), 1);
-        assert!(policy.sequence_no.unwrap() < wiki[0].sequence_no.unwrap());
+        assert!(
+            policy.sequence_no.unwrap() < request.sequence_no.unwrap()
+                && request.sequence_no.unwrap() < wiki[0].sequence_no.unwrap()
+        );
         assert_eq!(wiki[0].loop_run_id.as_deref(), Some("loop-wiki"));
         assert_eq!(wiki[0].task_run_id.as_deref(), Some("task-1"));
         assert_eq!(wiki[0].attempt_id.as_deref(), Some("attempt-1"));
@@ -711,10 +726,12 @@ mod query {
         ));
         assert_eq!(host.publication_reads.get(), 0);
         let events = EventLog::read_existing(&path).unwrap();
-        assert!(!events
-            .iter()
-            .any(|event| event.event_type == "policy_decision"
-                || event.event_type.starts_with("wiki_page_")));
+        assert!(!events.iter().any(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "policy_decision" | "wiki_retrieval_requested"
+            ) || event.event_type.starts_with("wiki_page_")
+        }));
 
         let (_dir, log, host) = fixture();
         let path = _dir.path().join("events.jsonl");
@@ -729,9 +746,10 @@ mod query {
         assert!(events
             .iter()
             .any(|event| event.event_type == "policy_decision"));
-        assert!(!events
-            .iter()
-            .any(|event| event.event_type.starts_with("wiki_page_")));
+        assert!(!events.iter().any(|event| {
+            event.event_type == "wiki_retrieval_requested"
+                || event.event_type.starts_with("wiki_page_")
+        }));
     }
 
     #[test]
@@ -753,10 +771,12 @@ mod query {
         assert_eq!(host.publication_reads.get(), 0);
         assert_eq!(host.scope_reads.get(), 0);
         let events = EventLog::read_existing(&path).unwrap();
-        assert!(!events
-            .iter()
-            .any(|event| event.event_type == "policy_decision"
-                || event.event_type.starts_with("wiki_page_")));
+        assert!(!events.iter().any(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "policy_decision" | "wiki_retrieval_requested"
+            ) || event.event_type.starts_with("wiki_page_")
+        }));
     }
 
     #[test]
@@ -773,6 +793,13 @@ mod query {
         assert!(events
             .iter()
             .any(|event| event.event_type == "policy_decision"));
+        let request = events
+            .iter()
+            .find(|event| event.event_type == "wiki_retrieval_requested")
+            .expect("wiki request event");
+        assert_eq!(request.payload["project_id"], "project-a");
+        assert_eq!(request.payload["goal_id"], serde_json::Value::Null);
+        assert_eq!(request.payload["task_id"], serde_json::Value::Null);
         assert!(!events
             .iter()
             .any(|event| event.event_type.starts_with("wiki_page_")));
