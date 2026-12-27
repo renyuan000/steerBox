@@ -1,5 +1,17 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 P13 修复终态证据与 TaskRun 收尾（固定 empty-sum-v1 离线）
+
+提交 `d0fbb06` 新增 Linux `dev close-empty-sum-recheck`。它只在既有修复的全部证据重新推导通过时，写入连续的 `task_run_repair_verified`、`attempt_finished(succeeded)`、`task_run_succeeded` 三条终态事件，并在 TaskRun 中保留可选 `repair_verified` 投影；父失败 Attempt、原始证据、预算、token、模型 settlement 与审批不重写、不重复消费。StateStore 在完整证据链上方接受该事件，并以精确 identity、序列、时间和证据引用约束后续 Attempt/TaskRun 终态；裸、重复、错绑或预算已超限的终态仍拒绝，计数器恰好达到上限允许关闭。
+
+生产者在事件、审批、模型成功/失败账本和已存在命令历史的锁内重新推导原始失败、claim、模型结算、发布、双构建/双测试、已消费审批、当前工作区与人类控制状态，并在这些锁保持期间追加三条事件。它不发起模型请求、构建、测试或新审批；输出包含 `actual_cost="unknown"` 与本地结算金额，后者不冒充供应商发票。命令历史不存在时按空前缀处理；存在时持锁读取并在有任何待处理暂停、取消、接管、拒绝或不确定状态时拒绝关闭。命令与事件账本不做跨账本原子事务；已有部分终态前缀时拒绝自动补齐，重复调用失败并要求人工核对。
+
+验收证据：先以当前源码构建匹配 CLI，再运行
+`cargo test --lib offline_repair_through_recheck_test_once -- --ignored --test-threads=1`，
+一次完整复跑 52.05 秒通过。该离线联合测试执行两套隔离的本地构建与测试，之后验证正常关闭、evidence-only/attempt-only 前缀回放、重复关闭拒绝、待处理 Pause 否决、审批锁/命令历史锁/模型账本锁占用拒绝、错误 correlation/loop/sequence 拒绝，以及关闭前后模型账本、审批文件、proposal、预算和 token 计数不变。同时 `cargo test --lib -- --test-threads=1` 为 471 passed / 1 ignored，`empty_sum_reproduce_cli` 为 29 passed / 4 ignored，严格 Clippy 与格式检查通过。该测试依赖同 profile 的匹配 CLI 二进制；沙箱中早期审批/构建阶段出现过间歇失败，完整成功复跑已记录，详见验证计划。
+
+这完成了固定 `empty-sum-v1` 修复的本地终态证据、Attempt 完成与 TaskRun 成功收尾切片；不包含真实付费 provider 的 P13 调用、跨主机恢复或完整 Phase 1 验收。
+
 ## 2026-12-28 受控 Markdown 追加真实闭环通过（Chat，限定范围）
 
 以提交 `3bc6723`（代码包含 `4824032` 的 Markdown 提示与 append 路径修复）的本地归档安装调试版到 `.steerbox/p14-live-20261228/install`，在新项目 `p14live-20261227-165614-fd2387a2` 上使用既有第三方中转 profile（`deepseek-v4.1-flash-1017`、`openai-compatible-chat`、`reported_token_limit=4096`）执行一次 `loop provider-markdown --authorize-markdown once --append-only once --credential-source env`。仅调用模型一次，未启用重试、fallback、反馈、修正或修复。`config check-credential` 与 `loop preflight-markdown` 通过；执行退出 0，输出 `decision=CompleteLoop loop_status=Completed scope=markdown`。模型调用成功（`finish_reason=stop`，输入 639、输出 264、reasoning 126、上报合计 903 Tokens，无失败记录）；`execution summary` 为 `success/completed/passed`、验证序号 15；`execution verify-markdown` 返回 `verified=true`、`artifact_status=matches_checkpoint`、`content_hash_matches=true`、`missing_local_links=0`；`model-call coverage` 为 1 次启动、1 次成功、0 缺口、0 失败。工作区仅 `README.md` 追加 `## Phase 1 Acceptance`，从 `sha256:e8da78ddb5e1a3d78a6f3c20bf199a03139c2d9df0a9e8310a01174abb915bc7` 变为 `sha256:528972151e643f63076751918c55ee3dd065445a8218650f39aad00dd8d8b079`，`git status` 为 `M README.md`。命令输出、事件、账本和摘要位于 `.steerbox/p14-live-20261228/evidence-markdown/`；输出与审计文件未检出认证值。实际金额仍未与第三方账单核对，调用为未定价。

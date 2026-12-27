@@ -599,8 +599,9 @@ review. A test result must be reconciled separately before closing the task.
 
 ### Repair verification inspection v1
 
-The entry point is wired; full positive joint acceptance for the current
-version remains unverified. See `PHASE_1_VALIDATION_PLAN.md` for the attempts.
+The entry point is wired; the 2026-12-28 offline joint acceptance completed
+the read-only inspection and terminal closure for the fixed sample. No live
+provider was involved. See `PHASE_1_VALIDATION_PLAN.md` for the evidence.
 
 Linux `dev inspect-empty-sum-recheck` takes the same eleven selectors as
 `dev test-empty-sum-recheck`. It only reads an existing task. Rebuild the
@@ -724,12 +725,29 @@ These are required regression cases, not claims of tests already present or pass
 4. **Independent candidate verification:** bind new one-time build and test approvals to the candidate's exact intents and artifacts; enforce fresh staging and no stale-artifact execution. Add crash/replay/uncertain recovery tests.
 5. **End-to-end acceptance and documentation:** run the minimum regression matrix, inspect persisted lineage after process restart, and update the existing P13 status documents with actual evidence. Do not mark P13 complete from design, synthetic claims, or counterfactual baseline comparison alone.
 
-## Proposed / 未实现：Repair terminal evidence and TaskRun closure v1
+## Repair terminal evidence and TaskRun closure v1
 
-This section is a proposal, not an implemented event, authorization, recovery
-path, or acceptance result. `repair_verified` remains read-only and
-`task_closed=false`. A caller-supplied inspection report or digest alone must
-never close an Attempt or TaskRun.
+Status (2026-12-28): the fixed `empty-sum-v1` terminal path is implemented by
+Linux `dev close-empty-sum-recheck`. It rederives the original failure, claim,
+model journal, settlement, publication, both builds and tests, consumed
+approvals and current workspace under the event, approval, model-call and
+command-history locks, then appends one contiguous
+`task_run_repair_verified` / `attempt_finished` / `task_run_succeeded` batch
+and updates the optional `repair_verified` projection. It does not consume a
+new approval and does not call a model, build or test. The read-only
+`inspect-empty-sum-recheck` still reports `task_closed=false`; a
+caller-supplied inspection report or digest alone never closes an Attempt or
+TaskRun.
+
+The three-event append is not transactionally atomic with approvals, model
+ledgers, state or commands. A command history already present at the final
+check is locked and read under the existing inbox protocol, and a command
+observed there blocks closure. If no command history exists, closure treats
+the inbox as empty; commands recorded after that observation cannot
+retroactively cancel the committed terminal batch and are handled against the
+terminal TaskRun. State persistence failure is reported as
+`failed_or_uncertain` and does not roll back the append. An incomplete prefix
+is replayable only as an incomplete TaskRun and is never auto-completed.
 
 ### Versioned evidence and producer gate
 

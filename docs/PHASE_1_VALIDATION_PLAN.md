@@ -1,5 +1,40 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 P13 终态证据与任务收尾离线验收
+
+实现提交 `d0fbb06`。先于同一源码目录运行 `cargo build --bin steerbox`，确保库测试
+使用的相邻 CLI 与当前源码一致，再执行：
+
+```bash
+cargo test --lib offline_repair_through_recheck_test_once -- --ignored --test-threads=1
+```
+
+一次完整复跑通过，耗时 52.05 秒。测试使用合成中转，不调用真实付费模型；它在两个隔离
+构建目录执行修前、修后构建与测试，核对已消费审批、模型账本、发布、回执与工作区字节，
+然后通过真实 CLI 写入三条终态事件：
+
+- 第 22 号 `task_run_repair_verified`，第 23 号 `attempt_finished(succeeded)`，
+  第 24 号 `task_run_succeeded`；父失败 Attempt、`repair_verified`、预算与 80 个已报告
+  token 保持不变。
+- evidence-only 和 evidence+attempt_finished 前缀均可重建为未完成 TaskRun，不会被
+  当成成功；成功后的第二次关闭被拒绝且不再追加事件。
+- 待处理 Pause、被占用的审批锁、命令历史锁和模型成功账本锁，都会在追加前拒绝关闭；
+  关闭成功前后模型账本、审批文件、proposal 与工作区源文件摘要不变。
+- 错误 correlation、错误 loop 绑定、缺失或重复 attempt 终态序列均被 StateStore 拒绝。
+  关闭报告明确给出 `actual_cost="unknown"` 和与预先 settlement 一致的本地金额；
+  该金额不是供应商发票。
+
+本地配套门禁：`cargo test --lib -- --test-threads=1` 为 471 passed / 1 ignored；
+`cargo test --test empty_sum_reproduce_cli` 为 29 passed / 4 ignored；
+`cargo test --lib state_store::task_run::closure_tests` 为 1 passed；
+`cargo test --lib loop_controller::empty_sum::testing::inspection::parent::preflight::control::tests:: -- --test-threads=1`
+为 10 passed；`cargo fmt --check` 与 `cargo clippy --lib --bins -- -D warnings` 通过。
+本沙箱并行全量曾出现 3 项无关的 control 测试不稳定，但定向 10 项与单线程全量均通过。
+
+注意：该 ignored 联合测试依赖同 profile 的匹配 CLI，且在本沙箱的若干次尝试中于更早的
+审批/构建阶段间歇失败；上述 52.05 秒结果是一次完整成功复跑。它不包含真实 provider
+live 调用、跨主机恢复或完整 P1-P4/Phase 1 验收。
+
 ## 2026-12-28 受控 Markdown 追加真实闭环（Chat，限定范围）
 
 从提交 `3bc6723` 的 `git archive HEAD` 归档，在 `.steerbox/p14-live-20261228/src` 中用
