@@ -48,7 +48,9 @@ use crate::tool_executor::{
     ReadOnlyToolExecutor, StructuredToolAction, ToolCallInput, ToolCallOutput, ToolExecutionError,
     VerificationBinding, WorkspaceToolExecutor,
 };
-use crate::tool_registry::{ToolRegistry, PROJECT_WIKI_RETRIEVAL_TOOL};
+use crate::tool_registry::{
+    ToolRegistry, PROJECT_MEMORY_PROMOTION_TOOL, PROJECT_WIKI_RETRIEVAL_TOOL,
+};
 use crate::user_command_inbox::{
     CommandDrainResult, CommandDrainStopReason, CommandKind, CommandPollResult, CommandPoller,
     CommandStatus, NonBlockingCommandReader, RuntimeTick, RuntimeTickError, UserCommand,
@@ -1158,8 +1160,9 @@ impl ReadOnlyLoopController {
     }
 
     /// Records promotion decision evidence without changing candidate state or
-    /// creating active memory. Policy authorization and materialization remain
-    /// separate Phase 1 work.
+    /// creating active memory. The referenced policy decision must be a real
+    /// same-loop decision for the promotion tool; approval consumption and
+    /// materialization remain separate.
     #[allow(clippy::too_many_arguments)]
     pub fn record_memory_promotion_decision(
         &mut self,
@@ -1174,6 +1177,13 @@ impl ReadOnlyLoopController {
         approver_ref: Option<&str>,
     ) -> Result<(), LoopControllerError> {
         self.prepare_action()?;
+        if to_scope != MemoryScope::Project {
+            return Err(LoopControllerError::MemoryPromotionInvalid {
+                field: "to_scope".into(),
+                reason: "only project promotion decisions are supported".into(),
+            });
+        }
+        let history = self.event_log.read_all()?;
         if candidate.project_id != self.goal.project_id
             || candidate
                 .goal_id
@@ -1187,7 +1197,7 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::MemoryCandidateScopeMismatch);
         }
         candidate
-            .validate_source_events(&self.event_log.read_all()?)
+            .validate_source_events(&history)
             .map_err(memory_candidate_error)?;
         if from_scope != candidate.scope {
             return Err(LoopControllerError::MemoryPromotionInvalid {
@@ -1199,6 +1209,50 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::MemoryPromotionInvalid {
                 field: "policy_decision_ref".into(),
                 reason: "must not be blank".into(),
+            });
+        }
+        let mut policy_events = history
+            .iter()
+            .filter(|event| event.event_id == policy_decision_ref);
+        let policy_event =
+            policy_events
+                .next()
+                .ok_or_else(|| LoopControllerError::MemoryPromotionInvalid {
+                    field: "policy_decision_ref".into(),
+                    reason: "must reference an existing policy decision event".into(),
+                })?;
+        if policy_events.next().is_some()
+            || policy_event.event_type != "policy_decision"
+            || policy_event.aggregate_type != "policy"
+            || policy_event.aggregate_id != PROJECT_MEMORY_PROMOTION_TOOL
+            || policy_event.schema_version != 1
+            || policy_event.project_id.as_deref() != Some(self.goal.project_id.as_str())
+            || policy_event.goal_id.as_deref() != Some(self.goal.goal_id.as_str())
+            || policy_event.task_run_id.as_deref() != Some(self.task_run.task_run_id.as_str())
+            || policy_event.loop_run_id.as_deref() != Some(self.loop_run.loop_run_id.as_str())
+            || policy_event.payload["tool_id"].as_str() != Some(PROJECT_MEMORY_PROMOTION_TOOL)
+        {
+            return Err(LoopControllerError::MemoryPromotionInvalid {
+                field: "policy_decision_ref".into(),
+                reason: "must identify one same-loop promotion policy decision".into(),
+            });
+        }
+        let policy_decision =
+            serde_json::from_value::<PolicyDecision>(policy_event.payload["decision"].clone())
+                .map_err(|_| LoopControllerError::MemoryPromotionInvalid {
+                    field: "policy_decision_ref".into(),
+                    reason: "policy decision is not recognized".into(),
+                })?;
+        if matches!(
+            decision,
+            MemoryPromotionDecision::Accept | MemoryPromotionDecision::Supersede
+        ) && !matches!(
+            policy_decision,
+            PolicyDecision::Allow | PolicyDecision::RequireHumanApproval
+        ) {
+            return Err(LoopControllerError::MemoryPromotionInvalid {
+                field: "policy_decision_ref".into(),
+                reason: "accept or supersede requires allow or human-approval policy".into(),
             });
         }
         if matches!(

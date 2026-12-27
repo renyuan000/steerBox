@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use steerbox::audit_store::{CheckpointStore, SideEffectLedger, TraceStore};
 use steerbox::domain::{
-    AttemptStatus, BudgetKind, GoalContract, HumanSteeringMode, LoopBudget, LoopStatus,
-    PlanExecutionStage, PlanRevision, TaskRunStatus,
+    AttemptStatus, BudgetKind, EventEnvelope, GoalContract, HumanSteeringMode, LoopBudget,
+    LoopStatus, PlanExecutionStage, PlanRevision, TaskRunStatus,
 };
 use steerbox::event_log::EventLog;
 use steerbox::loop_controller::{
@@ -22,11 +22,13 @@ use steerbox::model_adapter::{
     ModelResponse, ModelResponseWithAction,
 };
 use steerbox::model_contracts::{ActionPathScope, ModelActionEnvelope, VerificationContract};
-use steerbox::policy_gate::{PolicyDecision, PolicyGate};
+use steerbox::policy_gate::{PolicyDecision, PolicyGate, PolicyRequest, PolicyResult};
 use steerbox::stream_reporter::{ProgressEvent, ProgressSink, ProgressStatus, ProgressSubject};
 use steerbox::tool_call_store::ToolCallRecordStore;
 use steerbox::tool_executor::{ReadOnlyToolExecutor, ToolCallInput, WorkspaceToolExecutor};
-use steerbox::tool_registry::{ToolRegistry, MEMORY_CANDIDATE_RETRIEVAL_TOOL};
+use steerbox::tool_registry::{
+    ToolRegistry, MEMORY_CANDIDATE_RETRIEVAL_TOOL, PROJECT_MEMORY_PROMOTION_TOOL,
+};
 use steerbox::user_command_inbox::{
     CommandDrainStopReason, CommandKind, CommandPollResult, CommandPoller, CommandRead,
     CommandStatus, NonBlockingCommandReader, UserCommand, UserCommandInbox, UserCommandInboxError,
@@ -1022,16 +1024,204 @@ fn controller_records_promotion_decision_without_activating_candidate() {
     fs::create_dir_all(&directory).expect("test directory creates");
     let event_path = directory.join("events.jsonl");
     let memory_store = MemoryStore::open(directory.join("memory.jsonl"));
+    let goal = GoalContract::new(
+        "goal-memory-promotion",
+        "project-memory-promotion",
+        "record a promotion decision",
+        vec![".".into()],
+        Vec::new(),
+        vec!["completed".into()],
+    );
+    let mut event_log = EventLog::open(&event_path).expect("event log opens");
+    let record_policy = |event_log: &mut EventLog,
+                         id: &str,
+                         tool: &str,
+                         project_id: &str,
+                         goal_id: &str,
+                         task_run_id: &str,
+                         loop_run_id: &str,
+                         decision: PolicyDecision| {
+        let request = PolicyRequest {
+            policy_event_id: id.into(),
+            tool_id: tool.into(),
+            project_id: project_id.into(),
+            goal_id: goal_id.into(),
+            task_run_id: task_run_id.into(),
+            loop_run_id: loop_run_id.into(),
+            step_id: "promotion-1".into(),
+            correlation_id: "loop-memory-promotion".into(),
+            human_steering_mode: HumanSteeringMode::HumanSteerableLoop,
+        };
+        let result = PolicyResult {
+            decision,
+            reason: "fixture policy".into(),
+            tool_id: tool.into(),
+            side_effect_class: None,
+            risk_level: None,
+        };
+        PolicyGate::new()
+            .record_decision(event_log, &request, &result)
+            .unwrap();
+    };
+    record_policy(
+        &mut event_log,
+        "policy-decision-1",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "project-memory-promotion",
+        "goal-memory-promotion",
+        "task-run-memory-promotion",
+        "loop-memory-promotion",
+        PolicyDecision::RequireHumanApproval,
+    );
+    record_policy(
+        &mut event_log,
+        "policy-decision-block",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "project-memory-promotion",
+        "goal-memory-promotion",
+        "task-run-memory-promotion",
+        "loop-memory-promotion",
+        PolicyDecision::Block,
+    );
+    record_policy(
+        &mut event_log,
+        "policy-decision-warn",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "project-memory-promotion",
+        "goal-memory-promotion",
+        "task-run-memory-promotion",
+        "loop-memory-promotion",
+        PolicyDecision::Warn,
+    );
+    record_policy(
+        &mut event_log,
+        "policy-decision-wrong-tool",
+        "git_status",
+        "project-memory-promotion",
+        "goal-memory-promotion",
+        "task-run-memory-promotion",
+        "loop-memory-promotion",
+        PolicyDecision::Allow,
+    );
+    record_policy(
+        &mut event_log,
+        "policy-decision-wrong-goal",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "project-memory-promotion",
+        "other-goal",
+        "task-run-memory-promotion",
+        "loop-memory-promotion",
+        PolicyDecision::Allow,
+    );
+    record_policy(
+        &mut event_log,
+        "policy-decision-wrong-project",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "other-project",
+        "goal-memory-promotion",
+        "task-run-memory-promotion",
+        "loop-memory-promotion",
+        PolicyDecision::Allow,
+    );
+    record_policy(
+        &mut event_log,
+        "policy-decision-wrong-task",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "project-memory-promotion",
+        "goal-memory-promotion",
+        "other-task",
+        "loop-memory-promotion",
+        PolicyDecision::Allow,
+    );
+    record_policy(
+        &mut event_log,
+        "policy-decision-wrong-loop",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "project-memory-promotion",
+        "goal-memory-promotion",
+        "task-run-memory-promotion",
+        "other-loop",
+        PolicyDecision::Allow,
+    );
+    record_policy(
+        &mut event_log,
+        "policy-decision-require-checkpoint",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "project-memory-promotion",
+        "goal-memory-promotion",
+        "task-run-memory-promotion",
+        "loop-memory-promotion",
+        PolicyDecision::RequireCheckpoint,
+    );
+    record_policy(
+        &mut event_log,
+        "policy-decision-duplicate",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "project-memory-promotion",
+        "goal-memory-promotion",
+        "task-run-memory-promotion",
+        "loop-memory-promotion",
+        PolicyDecision::Allow,
+    );
+    record_policy(
+        &mut event_log,
+        "policy-decision-duplicate",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "project-memory-promotion",
+        "goal-memory-promotion",
+        "task-run-memory-promotion",
+        "loop-memory-promotion",
+        PolicyDecision::Allow,
+    );
+    let mut schema_event = EventEnvelope::new(
+        "policy",
+        "policy-decision-schema-v2",
+        "policy_decision",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "loop-memory-promotion",
+        serde_json::json!({"decision":"allow","reason":"fixture policy","tool_id":PROJECT_MEMORY_PROMOTION_TOOL}),
+    )
+    .unwrap();
+    schema_event.schema_version = 2;
+    schema_event.project_id = Some("project-memory-promotion".into());
+    schema_event.goal_id = Some("goal-memory-promotion".into());
+    schema_event.task_run_id = Some("task-run-memory-promotion".into());
+    schema_event.loop_run_id = Some("loop-memory-promotion".into());
+    schema_event.step_id = Some("promotion-1".into());
+    event_log.append(schema_event).unwrap();
+    let mut bad_decision = EventEnvelope::new(
+        "policy",
+        "policy-decision-bad-decision",
+        "policy_decision",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "loop-memory-promotion",
+        serde_json::json!({"decision":"bogus","reason":"fixture policy","tool_id":PROJECT_MEMORY_PROMOTION_TOOL}),
+    )
+    .unwrap();
+    bad_decision.project_id = Some("project-memory-promotion".into());
+    bad_decision.goal_id = Some("goal-memory-promotion".into());
+    bad_decision.task_run_id = Some("task-run-memory-promotion".into());
+    bad_decision.loop_run_id = Some("loop-memory-promotion".into());
+    bad_decision.step_id = Some("promotion-1".into());
+    event_log.append(bad_decision).unwrap();
+    let mut missing_decision = EventEnvelope::new(
+        "policy",
+        "policy-decision-missing-decision",
+        "policy_decision",
+        PROJECT_MEMORY_PROMOTION_TOOL,
+        "loop-memory-promotion",
+        serde_json::json!({"reason":"fixture policy","tool_id":PROJECT_MEMORY_PROMOTION_TOOL}),
+    )
+    .unwrap();
+    missing_decision.project_id = Some("project-memory-promotion".into());
+    missing_decision.goal_id = Some("goal-memory-promotion".into());
+    missing_decision.task_run_id = Some("task-run-memory-promotion".into());
+    missing_decision.loop_run_id = Some("loop-memory-promotion".into());
+    missing_decision.step_id = Some("promotion-1".into());
+    event_log.append(missing_decision).unwrap();
     let mut controller = ReadOnlyLoopController::start(
-        EventLog::open(&event_path).expect("event log opens"),
-        GoalContract::new(
-            "goal-memory-promotion",
-            "project-memory-promotion",
-            "record a promotion decision",
-            vec![".".into()],
-            Vec::new(),
-            vec!["completed".into()],
-        ),
+        event_log,
+        goal,
         "loop-memory-promotion",
         "task-run-memory-promotion",
         LoopBudget::new(3, 0, 0, 1, 0, 1, 1, 1),
@@ -1079,6 +1269,45 @@ fn controller_records_promotion_decision_without_activating_candidate() {
         memory_store.read_all().expect("memory store rereads"),
         before
     );
+    controller
+        .record_memory_promotion_decision(
+            &candidate,
+            "promotion-supersede",
+            MemoryScope::Project,
+            MemoryScope::Project,
+            MemoryPromotionDecision::Supersede,
+            "validated supersede",
+            &["source-step:completed".into()],
+            "policy-decision-1",
+            Some("human-review-2"),
+        )
+        .expect("supersede decision audit succeeds");
+    controller
+        .record_memory_promotion_decision(
+            &candidate,
+            "promotion-reject",
+            MemoryScope::Project,
+            MemoryScope::Project,
+            MemoryPromotionDecision::Reject,
+            "rejected by block policy",
+            &[],
+            "policy-decision-block",
+            None,
+        )
+        .expect("reject decision audit accepts a block policy");
+    controller
+        .record_memory_promotion_decision(
+            &candidate,
+            "promotion-defer",
+            MemoryScope::Project,
+            MemoryScope::Project,
+            MemoryPromotionDecision::Defer,
+            "deferred by warn policy",
+            &[],
+            "policy-decision-warn",
+            None,
+        )
+        .expect("defer decision audit accepts a warn policy");
     let events = EventLog::open(&event_path)
         .expect("event log reopens")
         .read_all()
@@ -1090,9 +1319,164 @@ fn controller_records_promotion_decision_without_activating_candidate() {
     assert_eq!(decision.payload["decision"], "accept");
     assert_eq!(decision.payload["materialized"], false);
     assert_eq!(decision.payload["validation_ref_count"], 1);
+    assert_eq!(decision.payload["policy_decision_ref"], "policy-decision-1");
+    assert_eq!(decision.payload["from_scope"], "project");
+    assert_eq!(decision.payload["to_scope"], "project");
     let payload = decision.payload.to_string();
     assert!(!payload.contains("synthetic-memory-secret"));
     assert!(!payload.contains("validated password"));
+
+    let event_count_before_invalid = events.len();
+    let loop_started_id = events
+        .iter()
+        .find(|event| event.event_type == "loop_started")
+        .expect("loop started event")
+        .event_id
+        .clone();
+    let before_invalid = memory_store.read_all().expect("memory store reads");
+    let invalid_cases = [
+        (
+            "to_scope",
+            MemoryScope::Goal,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-1",
+        ),
+        (
+            "to_scope",
+            MemoryScope::Task,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-1",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "missing-policy",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-block",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-warn",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-wrong-tool",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-wrong-goal",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-wrong-project",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-wrong-task",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-wrong-loop",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-require-checkpoint",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-duplicate",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-schema-v2",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-bad-decision",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            "policy-decision-missing-decision",
+        ),
+        (
+            "policy_decision_ref",
+            MemoryScope::Project,
+            MemoryPromotionDecision::Accept,
+            loop_started_id.as_str(),
+        ),
+    ];
+    for (index, (field, to_scope, decision, policy_ref)) in invalid_cases.into_iter().enumerate() {
+        let error = controller
+            .record_memory_promotion_decision(
+                &candidate,
+                format!("promotion-invalid-{index}"),
+                MemoryScope::Project,
+                to_scope,
+                decision,
+                "validated invalid promotion",
+                &["source-step:completed".into()],
+                policy_ref,
+                Some("human-review-invalid"),
+            )
+            .expect_err("invalid promotion decision must be rejected");
+        assert!(
+            matches!(
+                error,
+                LoopControllerError::MemoryPromotionInvalid { field: ref actual, .. }
+                    if actual == field
+            ),
+            "{index}: {error:?}"
+        );
+    }
+    assert_eq!(
+        memory_store.read_all().expect("memory store rereads"),
+        before_invalid
+    );
+    let events = EventLog::open(&event_path)
+        .expect("event log reopens")
+        .read_all()
+        .expect("events read");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "memory_promotion_decision_recorded")
+            .count(),
+        4
+    );
+    assert_eq!(events.len(), event_count_before_invalid);
+    assert!(!events.iter().any(|event| {
+        matches!(
+            event.event_type.as_str(),
+            "memory_promotion_requested" | "memory_promoted"
+        )
+    }));
 }
 
 #[test]
