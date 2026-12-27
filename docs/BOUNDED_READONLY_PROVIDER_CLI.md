@@ -121,6 +121,17 @@ steerbox execution show "$config" review-loop-1
 历史快照无法证明有进程在消费命令。若提交时运行恰好结束、同步入口已经返回，或入口未接入收件箱，
 命令可能一直处于 `pending`。此时核对执行事件，不要用新 ID 重复提交。
 
+### 通过 stdin 投递命令
+
+`steerbox command listen <config.json>` 从当前进程的真实 stdin 读取逐行 `UserCommand` JSON，
+经现有非阻塞完整行轮询器校验后提交到持久化 inbox；每接受一条命令，向 stdout 输出一行
+metadata-only 命令摘要（不含 payload）。EOF 时正常退出，坏 JSON/非法命令或额外参数时失败。
+它不把 stdin 嵌入 provider 进程，也不直接应用命令；provider 仍按安全边界从 inbox 拉取。
+每行必须以换行结束，EOF 时的残缺行会被拒绝。示例见 [CLI 测试](../tests/command_listen_cli.rs)。Linux 下该入口使用独立文件描述读取 stdin；无法通过 procfs 安全重开 stdin 时直接失败，
+不会退回修改调用方终端的共享 `O_NONBLOCK` 标志。`from_fd` 在 drop 时恢复原标志，调用方不应为
+同一打开文件描述并发创建多个 reader。
+真实 provider 进程内 stdin 与常驻后台 Agent 仍未接线。
+
 ## 人工接管
 
 要暂停自动工作并由人接手，请在另一个终端对仍在运行的示例执行以下命令，替代上面的取消操作：

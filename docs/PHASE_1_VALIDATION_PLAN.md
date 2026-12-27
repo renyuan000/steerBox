@@ -1,5 +1,23 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 真实 OS stdin 命令桥与共享标志修复
+
+`steerbox command listen <config.json>` 通过 `UnixCommandReader::stdin` 和 `CommandPoller`
+读取真实子进程 stdin 的 `UserCommand` JSONL，提交持久化 inbox 并输出 metadata-only 摘要；
+EOF 退出，坏 JSON/非法命令/额外参数拒绝。它不把 stdin 嵌入 provider 进程，也不替代后台 worker。
+
+`UnixCommandReader` 的 Linux `stdin()` 改为以独立文件描述读取，避免调用方终端遗留
+`O_NONBLOCK`；`from_fd` 在 drop 时恢复原共享文件状态标志，并增加管道标志回归。
+
+```bash
+cargo test --test command_listen_cli      # 2 passed
+cargo test --test user_command_inbox       # 34 passed
+cargo test --test runtime_cli              # 33 passed
+```
+
+本切片只验证真实 stdin 到持久化 inbox 的桥接和标志安全；provider 进程内 stdin、
+常驻后台 Agent、live provider 中断实测及完整包 4 E2E 仍未验收。
+
 ## 2026-12-28 源码验证反馈输入
 
 源码 apply/verify 输出现在带闭合 `model_feedback` 元数据对象。新增库类型校验与

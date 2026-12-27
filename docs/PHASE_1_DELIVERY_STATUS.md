@@ -1,5 +1,22 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 真实 OS stdin 命令桥与 stdio 标志修复
+
+新增 `steerbox command listen <config.json>`：使用现有 `UnixCommandReader`/`CommandPoller`
+从当前进程 stdin 逐行读取 `UserCommand` JSONL，校验后提交持久化 `UserCommandInbox`，
+每条成功命令输出一行不含 payload 的元数据；EOF 正常退出，坏 JSON、非法命令或额外参数失败。
+provider/controller 继续在既有安全边界轮询 inbox 并应用命令。该入口是独立进程的真实 OS stdin
+桥，不是 provider 进程内 stdin，也没有常驻后台 Agent；因此只推进“真实 stdin 接入”，不关闭
+包 4 的 live 控制或 E2E 门槛。
+
+同时修复 `UnixCommandReader` 的共享标志副作用：Linux `stdin()` 通过 `/proc/self/fd/0`
+打开独立文件描述并以 `O_NONBLOCK|O_CLOEXEC` 读取，不修改调用方终端；`from_fd` 保留兼容行为，
+但在 drop 时恢复原共享文件状态标志，避免终端/管道在调用后遗留非阻塞状态。
+
+定向回归：`command_listen_cli` 2 项（真实子进程 stdin 投递与坏输入/额外参数拒绝）、
+`user_command_inbox` 34 项（含 `from_fd` 标志恢复回归）、`runtime_cli` 33 项通过；
+严格 Clippy 与格式检查通过。未调用真实模型、未修改真实凭据。
+
 ## 2026-12-28 源码验证反馈输入 v1
 
 源码发布的 apply/verify 回执新增闭合 `model_feedback` 元数据对象：只含源码相对路径、前后摘要、
@@ -1480,7 +1497,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 | 1 | 真实网络 transport 与隔离 credential 配置 | 首个受限可用版本门槛 | non-stream OpenAI-compatible/Anthropic HTTP transport、注入式 credential resolver、`EnvironmentCredentialResolver` 的 opaque `env:NAME` 边界、secret-free provider profile binding、Anthropic profile binding、Anthropic library-only foreground runner 和 localhost 安全集成测试已通过；bounded Markdown runner 现在也有 OpenAI-compatible 与 Anthropic injected/fake transport 覆盖；CLI 默认仍 fail-closed，显式 env source 仅提供受限本地凭据解析，live 凭据与 live 调用仍未交付 |
 | 2 | prompt 解析、后端绑定与实际调用审计 | 首个受限可用版本门槛 | opt-in resolved bridge、成功 ModelCallStore 和 adapter-error 的独立 failure JSONL 已接线；routed fixture/model-adapter fallback 以及 resolved-provider local contract fallback 已有 child Attempt、parent lineage、失败 JSONL 保留和共享预算；真实 live provider/fallback、provider resolver 的生产接入和完整恢复绑定仍未交付 |
 | 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；仍不包含真实模型驱动的通用编辑、通用文件写入、Bash 或多步 coding loop |
-| 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary 和可测试的完整行命令轮询已有；真实 OS stdin、常驻 Agent 入口、live 控制及 E2E 未交付 |
+| 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、完整行命令轮询和独立进程 `command listen` 真实 stdin→inbox 桥已有；provider 进程内 stdin、常驻 Agent 入口、live provider 控制及 E2E 未交付 |
 | 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧，但尚未接入 controller 恢复、目标/计划修订或跨进程 resume |
 | 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、MemoryCandidate/Catalog、JSONL store、scoped retrieval、Wiki schema、受控 source-readback candidate 和可信宿主查询已交付局部切片；PolicyGate/promotion 完整接线、默认 wiki-first retrieval、低风险发布及 WorkingMemory 持续闭环仍未交付 |
 
@@ -1556,7 +1573,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - `loop preflight-markdown` 已接线现有 library 纯预检：双协议绑定、1..256 个显式授权文件、十一条审计/状态目的地及 CLI 独立的 runtime/workspace 双向隔离；固定输出明确 `execution=disabled`，无凭据解析、历史正文读取、模型/工具运行或运行文件创建。17 项新测试与既有37项通过，规格/质量审核通过；全量/提交/合入复验见验证计划及外置收据。合同见 `BOUNDED_MARKDOWN_PREFLIGHT_CLI.md`；不关闭下述执行、状态/取消及 live 待办。
 - [main.rs](../src/main.rs) 已有 runtime init、config validate、event、execution list/show/page、board、loop readonly/fixture/provider/provider-readonly/provider-markdown、两种 preflight 和 dev markdown；只读 provider CLI 不等于模型驱动编辑。单动作 Markdown 执行 CLI 已通过合成验收，仍不能声称真实模型开发任务 E2E 已交付。
 - [stream_reporter.rs](../src/stream_reporter.rs) 已接入 readonly／fixture CLI 的生命周期反馈；[execution_query.rs](../src/execution_query.rs) 是 metadata-only detached 历史投影，不是后台 live worker。
-- inbox/controller 已支持 pause／resume／cancel 安全边界应用；`ReadCommandReader` 和 Unix `UnixCommandReader` 已把非阻塞 `Read`／stdin/pipe 接到 `CommandPoller` 的 reader 边界，并保留注入式测试路径，但尚未接到常驻后台 loop、同步模型调用期间轮询或 CLI live control。
+- inbox/controller 已支持 pause／resume／cancel 安全边界应用；`ReadCommandReader` 和 Unix `UnixCommandReader` 已把非阻塞 `Read`／stdin/pipe 接到 `CommandPoller` 的 reader 边界，并保留注入式测试路径。`command listen` 现在将独立进程的真实 stdin 接到持久化 inbox；provider 进程内 stdin、常驻后台 loop、同步模型调用期间的同进程轮询以及 live 控制 E2E 仍未接线。
 - `466c45f` 将进度通知移至命令回执与应用审计之后。若仅通知失败，控制器仍返回 `ProgressReport`，已生效命令的回执保留为 `Applied`。检查任务最终状态时另查运行历史。可用 `cargo test --offline --locked --test loop_controller applied_commands_survive_loop_progress_failure_without_replay` 复验。
 
 剩余：
