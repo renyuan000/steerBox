@@ -1,8 +1,12 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 真实 Markdown 追加尝试（响应合同拒绝）
+
+充值后使用第二次授权调用：以 `13fef8d` 归档安装的二进制，在新项目 `p14live-20261227-162554-e3823ff1` 上用既有中转 profile 执行一次 `loop provider-markdown --append-only once`；未启用重试、fallback、反馈、修正或修复，`reported_token_limit=4096`。`config check-credential` 与预检通过；上游返回了可解析的成功响应（`finish_reason=stop`，输入 525、输出 529、reasoning 389、上报合计 1054），但严格 decision envelope 校验拒绝，事件错误为 `provider decision output rejected: invalid decision envelope`（`failure_stage=provider_response`、`failure_class=response_unmappable`）。无成功模型记录、无编辑、工作区哈希未变；`model-call coverage` 记录 1 次已启动调用与 1 次匹配失败，无未决缺口。两次授权模型调用均已使用，实际账单尚未查询。证据位于 `.steerbox/p14-live-20261227/evidence-markdown/`。随后提交 `4824032` 收紧了 Markdown 动作提示与 append 的实际路径 schema；相关离线回归通过，但该改动尚未做付费调用复验。P1-P4 联合验收仍未通过。
+
 ## 2026-12-27 P1-P4 离线安装复核与真实中转尝试未通过
 
-对提交 `13fef8d` 执行 `bash scripts/verify_local_install.sh --committed`，退出码 0，最终输出 `local_install=passed`。该离线检查覆盖独立安装、初始化、模板与 profile 导入、预检、发送前取消、禁用凭据失败及三协议 loopback，不调用真实模型。随后用该提交归档安装的二进制在新项目 `p14live-20261227-154038-8a182f37` 中执行一次受权纯观察任务：`config check-credential` 与 `loop preflight-provider` 通过，正式 `loop provider` 仅发起 1 次请求，记录 `model_call_failed`（`failure_stage=provider_invocation`、`failure_class=permission`，HTTP 403），无成功模型记录、重试、切换或工作区修改。未进入 Markdown 编辑任务，第二次授权调用未使用。证据位于 `.steerbox/p14-live-20261227/evidence/`（含 `commands.json`、`summary.json`、失败账本和事件）。本次仍不关闭 P1-P4 联合验收；需要新的可用中转凭据或权限后再完成真实开发任务。
+对提交 `13fef8d` 执行 `bash scripts/verify_local_install.sh --committed`，退出码 0，最终输出 `local_install=passed`。该离线检查覆盖独立安装、初始化、模板与 profile 导入、预检、发送前取消、禁用凭据失败及三协议 loopback，不调用真实模型。随后用该提交归档安装的二进制在新项目 `p14live-20261227-154038-8a182f37` 中执行一次受权纯观察任务：`config check-credential` 与 `loop preflight-provider` 通过，正式 `loop provider` 仅发起 1 次请求，记录 `model_call_failed`（`failure_stage=provider_invocation`、`failure_class=permission`，HTTP 403），无成功模型记录、重试、切换或工作区修改。当时未进入 Markdown 编辑任务，第二次授权调用尚未使用（后续见 2026-12-28 记录）。证据位于 `.steerbox/p14-live-20261227/evidence/`（含 `commands.json`、`summary.json`、失败账本和事件）。本次仍不关闭 P1-P4 联合验收；需要新的可用中转凭据或权限后再完成真实开发任务。
 
 ## 2026-12-27 EventLog 公共追加遵守重建写锁
 

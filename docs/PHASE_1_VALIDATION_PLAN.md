@@ -1,5 +1,26 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 真实 Markdown 追加响应合同拒绝
+
+使用 `13fef8d` 归档安装的调试版二进制，在提交后新建项目
+`p14live-20261227-162554-e3823ff1` 上以同一第三方中转 profile 执行一次
+`loop provider-markdown ... --authorize-markdown once --append-only once --credential-source env`。
+未启用 `--recover-once`、`--fallback-model`、反馈、修正、修复或重试，
+`reported_token_limit=4096`，`config check-credential` 与 `loop preflight-markdown` 通过。
+请求得到上游响应并记录 `finish_reason=stop`；失败账本为
+`failure_stage=provider_response`、`failure_class=response_unmappable`，事件错误为
+`provider decision output rejected: invalid decision envelope`。该次上报输入 525、
+输出 529、reasoning 389、总 Tokens 1054；无成功 `model-calls.jsonl` 记录，无编辑，
+工作区 `README.md` 哈希保持 `sha256:e8da78ddb5e1a3d78a6f3c20bf199a03139c2d9df0a9e8310a01174abb915bc7`。
+`model-call coverage` 为 1 次已启动、1 次匹配失败、0 个未决缺口。命令输出、事件、
+失败账本与命令摘要位于 `.steerbox/p14-live-20261227/evidence-markdown/`；输出与审计文件
+已检查不含认证值。两次获准模型调用至此均已使用，实际账单仍未知。
+
+后续提交 `4824032` 将 Markdown 顶层响应提示明确为条件化 action，并在 append 动作
+schema 中使用实际 workspace/授权路径；离线 `provider_markdown_runner`、三组 CLI/门禁
+回归、库测试、格式与严格 Clippy 通过。该修复尚未用新的付费调用验证，P1-P4 联合验收
+仍保持未完成。
+
 ## 2026-12-27 P1-P4 真实中转尝试（未通过）
 
 以 `git archive HEAD` 导出提交 `13fef8d`，在 `.steerbox/p14-live-20261227/src` 中用
@@ -10,7 +31,7 @@
 `loop preflight-provider` 通过。正式 `loop provider` 只发起一次请求；模型调用记录
 `model_call_failed`，`failure_stage=provider_invocation`、`failure_class=permission`
 （HTTP 403），无成功 `model-calls.jsonl` 记录；未启用 `--recover-once`、`--fallback-model`、
-反馈、修正或修复。随后未进入 Markdown 任务，工作区 `README.md` 摘要未变。命令输出、
+反馈、修正或修复。当时未进入 Markdown 任务，工作区 `README.md` 摘要未变（后续见 2026-12-28 记录）。命令输出、
 事件、失败账本及摘要位于 `.steerbox/p14-live-20261227/evidence/`；已检查输出和审计文件
 不含本次认证值，配置与凭据副本不在证据目录中。该次仅证明到达中转并得到权限拒绝，
 不证明凭据、余额或模型可用；P1-P4 联合验收仍未完成。
