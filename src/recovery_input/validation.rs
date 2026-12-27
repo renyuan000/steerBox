@@ -236,6 +236,16 @@ pub(super) fn validate(state: &RecoveryState) -> Result<(), RecoveryInputError> 
         None if state.strategy_revision != 0 => return Err(RecoveryInputError::InvalidRecord),
         None => {}
     }
+    if let Some(plan) = &state.plan {
+        if plan.schema_version != 1
+            || plan.plan_id.trim().is_empty()
+            || plan.plan_revision == 0
+            || plan.goal_revision == 0
+            || plan.object_version == 0
+        {
+            return Err(RecoveryInputError::InvalidRecord);
+        }
+    }
     Ok(())
 }
 
@@ -280,7 +290,46 @@ mod tests {
             no_progress: NoProgressTracker::new(2, 2),
             strategy: None,
             strategy_revision: 0,
+            plan: None,
         }
+    }
+
+    #[test]
+    fn recovery_plan_metadata_rejects_invalid_fields() {
+        use crate::domain::PlanExecutionStage;
+        use crate::recovery_input::RecoveryPlanState;
+        let mut invalid = state();
+        for mutate in [
+            (|plan: &mut RecoveryPlanState| plan.schema_version = 2) as fn(&mut RecoveryPlanState),
+            |plan| plan.plan_id = " ".into(),
+            |plan| plan.plan_revision = 0,
+            |plan| plan.goal_revision = 0,
+            |plan| plan.object_version = 0,
+        ] {
+            let mut state = invalid.clone();
+            state.plan = Some(RecoveryPlanState {
+                schema_version: 1,
+                plan_id: "plan".into(),
+                plan_revision: 1,
+                goal_revision: 1,
+                stage: PlanExecutionStage::Planning,
+                object_version: 1,
+            });
+            mutate(state.plan.as_mut().unwrap());
+            assert_eq!(
+                validate(&state),
+                Err(crate::recovery_input::RecoveryInputError::InvalidRecord)
+            );
+        }
+        invalid.plan = Some(RecoveryPlanState {
+            schema_version: 1,
+            plan_id: "plan".into(),
+            plan_revision: 1,
+            goal_revision: 1,
+            stage: PlanExecutionStage::Planning,
+            object_version: 1,
+        });
+        assert!(validate(&invalid).is_ok());
     }
 
     #[test]

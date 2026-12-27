@@ -1757,7 +1757,9 @@ impl ReadOnlyLoopController {
         paths: &crate::recovery_input::RecoveryInputPaths,
     ) -> Result<crate::recovery_input::RecoveryInput, crate::recovery_input::RecoveryInputError>
     {
-        use crate::recovery_input::{RecoveryInput, RecoveryInputError, RecoveryState};
+        use crate::recovery_input::{
+            RecoveryInput, RecoveryInputError, RecoveryPlanState, RecoveryState,
+        };
         if !paths.matches_events(self.event_log.path())
             || paths.commands().is_some_and(|path| {
                 self.command_inbox
@@ -1774,6 +1776,14 @@ impl ReadOnlyLoopController {
         }
         let mut task_run = self.task_run.clone();
         task_run.budget = self.budget.clone();
+        let plan = self.plan_execution.as_ref().map(|plan| RecoveryPlanState {
+            schema_version: 1,
+            plan_id: plan.plan_revision.plan_id.clone(),
+            plan_revision: plan.plan_revision.revision,
+            goal_revision: plan.plan_revision.goal_revision,
+            stage: plan.stage,
+            object_version: plan.object_version,
+        });
         RecoveryInput::capture(
             RecoveryState {
                 goal: self.goal.clone(),
@@ -1783,6 +1793,7 @@ impl ReadOnlyLoopController {
                 no_progress: self.no_progress.clone(),
                 strategy: self.strategy.clone(),
                 strategy_revision: self.strategy_revision,
+                plan,
             },
             paths,
         )

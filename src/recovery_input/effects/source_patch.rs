@@ -1073,6 +1073,7 @@ mod tests {
                 no_progress: NoProgressTracker::new(1, 1),
                 strategy: None,
                 strategy_revision: 0,
+                plan: None,
             };
             let input = RecoveryInput::capture(state, &self.paths).unwrap();
             let result = input.assess(&self.paths);

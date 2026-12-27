@@ -4,7 +4,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use steerbox::domain::{
-    AttemptReason, AttemptStatus, EventEnvelope, GoalContract, LoopBudget, TaskRun,
+    AttemptReason, AttemptStatus, EventEnvelope, GoalContract, LoopBudget, PlanExecutionStage,
+    PlanRevision, TaskRun,
 };
 use steerbox::event_log::EventLog;
 use steerbox::loop_controller::ReadOnlyLoopController;
@@ -1799,6 +1800,7 @@ fn malformed_saved_state_never_loads_and_errors_do_not_echo_private_content() {
         "next_step",
         "counter",
         "token",
+        "plan_unknown",
     ] {
         let dir = private_dir();
         let (mut c, paths) = controller(dir.path());
@@ -1817,6 +1819,17 @@ fn malformed_saved_state_never_loads_and_errors_do_not_echo_private_content() {
             "counter" => value["state"]["task_run"]["budget"]["attempts_used"] = 0.into(),
             "token" => {
                 value["state"]["task_run"]["reported_token_budget"] = serde_json::json!({"limit":2})
+            }
+            "plan_unknown" => {
+                value["state"]["plan"] = serde_json::json!({
+                    "schema_version": 1,
+                    "plan_id": "plan",
+                    "plan_revision": 1,
+                    "goal_revision": 1,
+                    "stage": "planning",
+                    "object_version": 1,
+                    "unexpected": true
+                });
             }
             _ => unreachable!(),
         });
@@ -1890,4 +1903,94 @@ fn inconsistent_event_identity_is_diagnostic_not_resume_authority() {
     let result = input.assess(&paths);
     assert_eq!(result.verdict, RecoveryVerdict::InconsistentState);
     assert!(!result.resume_authorized);
+}
+
+#[test]
+fn recovery_plan_metadata_round_trips_and_is_reconciled() {
+    let dir = private_dir();
+    let (mut controller, paths) = controller(dir.path());
+    controller
+        .begin_plan_execution(PlanRevision::initial("plan-1", "goal", 1))
+        .unwrap();
+    controller
+        .advance_plan_execution(PlanExecutionStage::Executing)
+        .unwrap();
+    controller
+        .revise_plan_objective(1, 2, "private revised objective")
+        .unwrap();
+    let input = controller.capture_recovery_input(&paths).unwrap();
+    let plan = input.state().plan().unwrap();
+    assert_eq!(plan.schema_version(), 1);
+    assert_eq!(plan.plan_id(), "plan-1");
+    assert_eq!(plan.plan_revision(), 2);
+    assert_eq!(plan.goal_revision(), 2);
+    assert_eq!(plan.stage(), PlanExecutionStage::Planning);
+    assert_eq!(plan.object_version(), 3);
+    let saved = dir.path().join("recovery.json");
+    input.persist_new(&saved, &paths).unwrap();
+    let loaded = RecoveryInput::load(&saved).unwrap();
+    assert_eq!(loaded.state(), input.state());
+    let loaded_plan = loaded.state().plan().unwrap();
+    assert_eq!(loaded_plan.plan_revision(), 2);
+    assert_eq!(loaded_plan.goal_revision(), 2);
+    assert_eq!(loaded_plan.stage(), PlanExecutionStage::Planning);
+    let assessment = loaded.assess(&paths);
+    assert_eq!(assessment.verdict, RecoveryVerdict::InputsMatchOnly);
+    assert!(!assessment.resume_authorized);
+    assert!(!format!("{loaded_plan:?}").contains("plan-1"));
+
+    let valid_record = fs::read(&saved).unwrap();
+    let check_tampered = |edit: &dyn Fn(&mut serde_json::Value)| {
+        fs::write(&saved, &valid_record).unwrap();
+        rewrite_record(&saved, |record| edit(record));
+        let tampered = RecoveryInput::load(&saved).unwrap();
+        assert_eq!(
+            tampered.assess(&paths).verdict,
+            RecoveryVerdict::InconsistentState
+        );
+    };
+    check_tampered(&|record| record["state"]["plan"]["plan_id"] = "plan-9".into());
+    check_tampered(&|record| record["state"]["plan"]["plan_revision"] = 9.into());
+    check_tampered(&|record| record["state"]["plan"]["goal_revision"] = 9.into());
+    check_tampered(&|record| record["state"]["plan"]["stage"] = "executing".into());
+    check_tampered(&|record| record["state"]["plan"]["object_version"] = 9.into());
+
+    fs::write(&saved, &valid_record).unwrap();
+    rewrite_record(&saved, |record| {
+        record["state"].as_object_mut().unwrap().remove("plan");
+    });
+    let legacy = RecoveryInput::load(&saved).unwrap();
+    assert!(legacy.state().plan().is_none());
+    assert!(legacy.state().task_run().budget.goal_revisions_used > 0);
+    assert_eq!(
+        legacy.assess(&paths).verdict,
+        RecoveryVerdict::InconsistentState
+    );
+}
+
+#[test]
+fn recovery_plan_metadata_requires_matching_event_history() {
+    let dir = private_dir();
+    let (mut controller, paths) = controller(dir.path());
+    let input = controller.capture_recovery_input(&paths).unwrap();
+    assert!(input.state().plan().is_none());
+    let saved = dir.path().join("recovery.json");
+    input.persist_new(&saved, &paths).unwrap();
+    assert!(!fs::read_to_string(&saved).unwrap().contains("\"plan\""));
+    rewrite_record(&saved, |record| {
+        record["state"]["plan"] = serde_json::json!({
+            "schema_version": 1,
+            "plan_id": "plan-1",
+            "plan_revision": 1,
+            "goal_revision": 1,
+            "stage": "planning",
+            "object_version": 1
+        });
+    });
+    let loaded = RecoveryInput::load(&saved).unwrap();
+    assert!(loaded.state().plan().is_some());
+    assert_eq!(
+        loaded.assess(&paths).verdict,
+        RecoveryVerdict::InconsistentState
+    );
 }

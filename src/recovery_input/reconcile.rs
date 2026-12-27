@@ -1467,6 +1467,32 @@ fn projected_state_matches(events: &[EventEnvelope], state: &RecoveryState) -> b
     let Some(loop_state) = projected.loop_run(&state.loop_run.loop_run_id) else {
         return false;
     };
+    let projected_plan = match crate::plan_revision_projection::project_plan_revision(
+        events,
+        &crate::plan_revision_projection::PlanRevisionScope {
+            project_id: &state.goal.project_id,
+            goal_id: &state.goal.goal_id,
+            loop_run_id: &state.loop_run.loop_run_id,
+            task_run_id: &state.task_run.task_run_id,
+        },
+    ) {
+        Ok(plan) => plan,
+        Err(_) => return false,
+    };
+    let plan_matches = match (projected_plan, &state.plan) {
+        (None, None) => true,
+        (Some(view), Some(plan)) => {
+            view.plan_id == plan.plan_id
+                && view.plan_revision == plan.plan_revision
+                && view.goal_revision == plan.goal_revision
+                && view.stage == plan.stage
+                && view.object_version == plan.object_version
+        }
+        _ => false,
+    };
+    if !plan_matches {
+        return false;
+    }
     // Legacy histories lack run facts. Once present, an incomplete or divergent
     // lineage must not be reported as matching a more advanced private snapshot.
     if let Some(run) = projected.task_run(&state.task_run.task_run_id) {
@@ -1557,6 +1583,7 @@ pub(crate) fn check_repair_start(
         no_progress: NoProgressTracker::new(2, 2),
         strategy: None,
         strategy_revision: 0,
+        plan: None,
     };
     let check = |state: &RecoveryState, paths: &RecoveryInputPaths, expected| {
         let input = RecoveryInput::capture(state.clone(), paths).unwrap();

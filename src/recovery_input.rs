@@ -23,7 +23,7 @@ mod validation;
 pub(crate) use reconcile::check_repair_start;
 pub(crate) use validation::{decode as decode_strict, UniqueJson};
 
-use crate::domain::{GoalContract, LoopRun, NoProgressTracker, TaskRun};
+use crate::domain::{GoalContract, LoopRun, NoProgressTracker, PlanExecutionStage, TaskRun};
 use crate::model_call_store::ModelCallStore;
 use crate::runtime_config::RuntimeConfig;
 use crate::strategy_selector::StrategyDecision;
@@ -101,6 +101,46 @@ pub enum RecoveryInputError {
     SourcesChanged,
 }
 
+/// Plan metadata captured from the controller's current plan execution state.
+/// It contains no plan or goal body and is not a recovery authorization.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryPlanState {
+    pub(super) schema_version: u32,
+    pub(super) plan_id: String,
+    pub(super) plan_revision: u64,
+    pub(super) goal_revision: u64,
+    pub(super) stage: PlanExecutionStage,
+    pub(super) object_version: u64,
+}
+
+impl RecoveryPlanState {
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+    pub fn plan_id(&self) -> &str {
+        &self.plan_id
+    }
+    pub fn plan_revision(&self) -> u64 {
+        self.plan_revision
+    }
+    pub fn goal_revision(&self) -> u64 {
+        self.goal_revision
+    }
+    pub fn stage(&self) -> PlanExecutionStage {
+        self.stage
+    }
+    pub fn object_version(&self) -> u64 {
+        self.object_version
+    }
+}
+
+impl fmt::Debug for RecoveryPlanState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RecoveryPlanState { private: true }")
+    }
+}
+
 /// Contains private task text. Host access is not permission to send it to a model.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +152,8 @@ pub struct RecoveryState {
     pub(super) no_progress: NoProgressTracker,
     pub(super) strategy: Option<StrategyDecision>,
     pub(super) strategy_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) plan: Option<RecoveryPlanState>,
 }
 
 impl RecoveryState {
@@ -135,6 +177,9 @@ impl RecoveryState {
     }
     pub fn strategy_revision(&self) -> u64 {
         self.strategy_revision
+    }
+    pub fn plan(&self) -> Option<&RecoveryPlanState> {
+        self.plan.as_ref()
     }
 }
 
