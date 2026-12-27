@@ -1,5 +1,17 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 当前提交本地归档安装复核
+
+在提交 `3f985c26835123df77b50beffb598d88a30b1c8e` 上执行
+`bash scripts/verify_local_install.sh --committed`（在隔离 mount namespace 中为 `/temp` 提供可写
+目录）。脚本从该提交归档源码，在临时隔离目录离线构建/安装程序并运行安装版测试；退出码 0，最终
+输出 `credentials_disabled=failed recorded_failures=1 workspace=unchanged` 与
+`local_install=passed`。安装版回环测试覆盖 Markdown append 的 Chat/Responses/Messages 三协议成功、
+写后断链失败不重试、部分拒绝脱敏和模型路由高风险审批等；未请求真实 provider，未调用收费模型，
+工作区保持不变。此前安装证据（如 `b45c43d`/`ba0751e`）保留为历史记录。本结果只证明该提交的
+本地离线安装路径可执行，不关闭真实第三方中转、真实供应商/E2E、live fallback、实际账单或完整
+P1-P4 联合验收。
+
 ## 2026-12-28 成功工具事件的显式调用 identity
 
 `tool_call_completed` 的 payload 现在包含与请求/失败事件一致的 `step_id` 和 `tool_call_id`；它与

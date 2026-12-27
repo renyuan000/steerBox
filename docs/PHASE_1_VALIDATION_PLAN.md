@@ -1,5 +1,19 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 当前提交本地归档安装复核
+
+```bash
+# 在 /temp 可写的隔离 mount namespace 中执行
+bash scripts/verify_local_install.sh --committed
+```
+
+针对提交 `3f985c26835123df77b50beffb598d88a30b1c8e`：脚本从归档源码隔离构建安装，退出码 0，
+最终输出 `credentials_disabled=failed recorded_failures=1 workspace=unchanged` 和
+`local_install=passed`。安装版回环测试覆盖三协议 Markdown append 成功、写后断链失败不重试、
+部分拒绝脱敏和高风险路由审批；未使用真实 provider、付费调用或工作区写入。该检查不替代 P1-P4
+真实 provider、实际账单、live fallback 或真实开发任务联合验收，也未改变上轮工具 success
+identity 或恢复限制。
+
 ## 2026-12-28 成功工具事件 identity
 
 `tool_call_completed` 现在写入与 `tool_call_requested`/`tool_call_failed` 一致的 `step_id` 和
