@@ -453,6 +453,37 @@ fn unsupported_schema_and_missing_repeated_or_skipped_sequences_stop_the_prefix(
 }
 
 #[test]
+fn empty_or_repeated_event_ids_stop_the_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("events.jsonl");
+    let first = event(1, "loop_started");
+    let prefix = sealed(&first);
+    let mut duplicate = event(2, "future_event");
+    duplicate["event_id"] = first["event_id"].clone();
+    let mut empty = event(2, "future_event");
+    empty["event_id"] = json!(" \t");
+    for bad in [duplicate, empty] {
+        let mut bytes = prefix.clone();
+        bytes.extend(sealed(&bad));
+        bytes.extend(sealed(&event(3, "future_event")));
+        fs::write(&path, bytes).unwrap();
+        let report = inspect(root.path(), &path, None, 2);
+        assert_eq!(report["events"]["status"], "invalid_event_id");
+        assert_eq!(report["events"]["sealed_records"], 1);
+        assert_eq!(report["events"]["sealed_prefix_bytes"], prefix.len());
+        assert_eq!(report["events"]["last_sequence_no"], 1);
+        assert_eq!(report["projection"]["status"], "not_rebuilt");
+        issue(
+            &report,
+            "events",
+            "invalid_event_id",
+            Some(2),
+            Some(prefix.len() as u64),
+        );
+    }
+}
+
+#[test]
 fn unknown_events_are_counted_but_not_claimed_as_fully_reconciled() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("events.jsonl");

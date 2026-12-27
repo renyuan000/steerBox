@@ -354,6 +354,25 @@ fn rejects_unterminated_final_event_even_when_json_is_complete() {
 }
 
 #[test]
+fn rejects_duplicate_or_empty_event_ids() {
+    for empty in [false, true] {
+        let project = Project::new();
+        let path = project.config.events_path();
+        let mut events = EventLog::open(&path).unwrap().read_all().unwrap();
+        let first = events[0].event_id.clone();
+        let last = events.last_mut().unwrap();
+        last.event_id = if empty { " ".into() } else { first };
+        let mut history = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut history, &event).unwrap();
+            history.push(b'\n');
+        }
+        fs::write(path, history).unwrap();
+        project.rejected();
+    }
+}
+
+#[test]
 fn rejects_sequence_gap_in_final_event() {
     let project = Project::new();
     let path = project.config.events_path();

@@ -6,6 +6,7 @@ pub use audits::{inspect_files_with_audits, AuditInspectLimits, AuditRecoveryIns
 use crate::{audit_store::AuditParent, domain::EventEnvelope, state_store::StateStore};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::File,
     io::{self, Read},
     path::Path,
@@ -261,6 +262,7 @@ fn scan_events(
     report: &mut RecoveryInspectionReport,
 ) -> Vec<EventEnvelope> {
     let mut parsed = Vec::new();
+    let mut event_ids = HashSet::new();
     let mut offset = 0;
     let mut line_no = 1;
     while offset < bytes.len() {
@@ -307,6 +309,10 @@ fn scan_events(
             let expected = Some(parsed.len() as u64 + 1);
             if event.sequence_no != expected {
                 report.event_issue("invalid_sequence", line_no, offset);
+                return parsed;
+            }
+            if event.event_id.trim().is_empty() || !event_ids.insert(event.event_id.clone()) {
+                report.event_issue("invalid_event_id", line_no, offset);
                 return parsed;
             }
             if !crate::state_store::is_lifecycle_event(&event)
