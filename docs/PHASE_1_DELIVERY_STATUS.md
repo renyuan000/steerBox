@@ -14,14 +14,15 @@ scope 与当前 loop 的 project/goal/task 兼容，再用 host-only 只读工�
 既有 wiki 查询的过期、低置信、来源撤销/漂移和失败语义保持不变；其
 `wiki_page_revalidated`/`wiki_page_staled` 事件仍是项目范围，未绑定 loop/attempt，
 只有本次策略决定绑定当前 loop/task_run。完整 run-bound 检索审计与默认 wiki-first 仍需后续合同。
-控制器在评估策略前拒绝缺失/非法 topic、非法 retrieval_id、project/goal/task 不一致和
-`task_id Some + goal_id None` 的 scope，并在策略前检查两事件日志容量；策略允许后再查询。完整 run-bound 检索
-审计、scope 元数据记录和 TOCTOU 单次读取仍需后续合同。
+控制器在评估策略前拒绝缺失/非法 topic、非法 retrieval_id、自身 project/goal/task 身份不合法、
+project/goal/task 不一致和 `task_id Some + goal_id None` 的 scope；读取并克隆一次 host scope 后
+将它传给查询，避免二次授权读取。策略前检查两事件日志容量，策略允许后再查询。完整 run-bound
+检索审计和策略事件 scope 元数据记录仍需后续合同。
 
 定向测试 `wiki_contracts` 25 项通过，新增四项验证匹配 scope + 策略允许返回 citations 且
 按序记录 `policy_decision`/wiki 事件、foreign/missing/task-only scope 与策略拒绝（拒绝前不读
-publications）、非法 topic/retrieval_id 在策略前拒绝，以及 project-wide scope 不泄露
-goal/task 绑定页面。
+publications、scope 只读取一次）、非法 topic/retrieval_id 在策略前拒绝，以及 project-wide
+scope 不泄露 goal/task 绑定页面；host-only 工具不在 baseline。
 
 ## 2026-12-28 WorkingMemory 计划元数据
 
