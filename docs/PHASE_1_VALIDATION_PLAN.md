@@ -45,19 +45,23 @@ accept 的 block/warn/require_checkpoint，断言完整事件数和 decision 事
 `retrieve_project_wiki` 通过 PolicyGate 并记录策略决定，再调用既有 `query_project_wiki`
 返回 citations/claims 或 `None`。策略拒绝前不读取出版物，拒绝后不写 wiki 事件；非法 topic/
 retrieval_id、自身 project/goal/task 身份、project/goal/task 不一致或 `task_id Some + goal_id None`
-的 scope 在策略前拒绝；授权 scope 只读取并克隆一次后传入查询。策略事件绑定当前 loop/task_run，
-控制器路径的 wiki 复核/失效事件绑定 loop/task_run/attempt 并带 retrieval/policy 引用，信封
-goal/task 使用当前控制器身份并另存 page_goal_id/page_task_id；直接查询仍保持项目范围、无运行绑定。
+的 scope 在策略前拒绝；授权 scope 只读取并克隆一次后传入查询。策略事件绑定当前 loop/task_run；
+策略允许后先追加 run-bound `wiki_retrieval_requested`（记录授权 project/goal/task scope 与
+retrieval/policy 引用），再执行查询；控制器路径的 wiki 复核/失效事件绑定 loop/task_run/attempt
+并带 retrieval/policy 引用，信封 goal/task 使用当前控制器身份并另存 page_goal_id/page_task_id。
+直接查询仍保持项目范围、无运行绑定。scope 无效或策略拒绝不写 request/wiki 事件；request
+追加失败则不查询，先前 policy allow 事件可能保留（fail-closed 审计部分失败窗口）。
 
 ```bash
 cargo test --test wiki_contracts   # 26 passed
 ```
 
-新增测试验证允许策略下返回 citation 与按序的 policy/wiki 事件、foreign/missing/task-only
-scope 拒绝且 publications 未被读取、scope 只读取一次、策略拒绝仅留下 policy decision、非法
-topic/retrieval_id 拒绝、project-wide scope 不泄露 goal/task 绑定页面，以及控制器路径的 wiki
-事件携带 loop/task_run/attempt 和 retrieval/policy 引用；项目级页面经恢复评估不报告
-InconsistentState；host-only 工具不在 baseline。该入口不建立默认 wiki-first、
+新增测试验证允许策略下返回 citation 与按序的 policy/request/wiki 事件、request 记录授权
+scope、foreign/missing/task-only scope 拒绝且 publications 未被读取、scope 只读取一次、策略拒绝
+仅留下 policy decision 且不写 request/wiki、非法 topic/retrieval_id 拒绝、project-wide scope
+不泄露 goal/task 绑定页面并记录空 scope request，以及控制器路径的 wiki 事件携带
+loop/task_run/attempt 和 retrieval/policy 引用；项目级页面经恢复评估不报告 InconsistentState；
+host-only 工具不在 baseline。该入口不建立默认 wiki-first、
 可信发布目录/存储、promotion、低风险自动发布或 prompt 注入；这些包 6 验收仍未完成。
 
 ## 2026-12-28 WorkingMemory 计划元数据
