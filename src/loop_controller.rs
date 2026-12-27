@@ -5291,7 +5291,13 @@ impl ReadOnlyLoopController {
         let sequence = self.append_model_event(
             "tool_call_completed",
             &format!("{step_id}:tool_completed"),
-            redacted_tool_success_payload(&input.tool_id, recipe_ref.as_deref(), &output),
+            redacted_tool_success_payload(
+                &input.tool_id,
+                &step_id,
+                &tool_call_id,
+                recipe_ref.as_deref(),
+                &output,
+            ),
         )?;
         if let Some(progress) = progress {
             progress.verification_sequence = Some(sequence);
@@ -7852,12 +7858,16 @@ fn tool_failure_payload(
 
 fn redacted_tool_success_payload(
     tool_id: &str,
+    step_id: &str,
+    tool_call_id: &str,
     recipe_ref: Option<&str>,
     output: &ToolCallOutput,
 ) -> serde_json::Value {
     let result = &output.result;
     json!({
         "tool_id": tool_id,
+        "step_id": step_id,
+        "tool_call_id": tool_call_id,
         "recipe_ref": recipe_ref,
         "executed": result.get("executed").and_then(serde_json::Value::as_bool),
         "exit_code": result.get("exit_code"),

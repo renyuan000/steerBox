@@ -210,8 +210,8 @@ pub fn project_recipe_candidate(
     {
         return Err(InvalidRequestEvidence);
     }
-    // Successful tool outcomes have neither tool_call_id nor step metadata.
-    // The producer's event IDs and next request delimit this invocation.
+    // Current outcomes carry explicit step and tool-call identity. Historical
+    // outcomes without those fields keep the event-ID/next-request delimiter.
     for event in events.iter().filter(|event| {
         event.sequence_no > request.sequence_no
             && (event.loop_run_id.as_deref() == Some(scope.loop_run_id)
@@ -238,6 +238,19 @@ pub fn project_recipe_candidate(
             "tool_call_failed" => "tool_failed",
             _ => continue,
         };
+        let explicit = event.payload.get("tool_call_id");
+        if explicit.is_some() {
+            match explicit.and_then(|value| value.as_str()) {
+                Some(id) if id == tool_call_id => {
+                    if event.event_id != failure.event_id {
+                        return Err(InvalidRequestEvidence);
+                    }
+                }
+                Some(_) => continue,
+                None => return Err(InvalidRequestEvidence),
+            }
+            continue;
+        }
         let local = event.local_event_id();
         let expected = format!("{step_id}:{outcome}");
         if event.event_id != failure.event_id

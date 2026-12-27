@@ -4871,11 +4871,21 @@ fn controller_redacts_raw_search_output_from_persisted_audit_records() {
         .expect("side effects read");
     let persisted = format!("{events:?}{traces:?}{side_effects:?}");
     assert!(!persisted.contains(marker));
+    let requested = events
+        .iter()
+        .find(|event| event.event_type == "tool_call_requested")
+        .expect("requested event exists");
+    let expected_call_id = format!(
+        "loop-redaction:tool:{}:step-redaction:rg_fixed",
+        requested.sequence_no.unwrap()
+    );
     let completed = events
         .iter()
         .find(|event| event.event_type == "tool_call_completed")
         .expect("completed event exists");
     assert_eq!(completed.payload["tool_id"], "rg_fixed");
+    assert_eq!(completed.payload["step_id"], "step-redaction");
+    assert_eq!(completed.payload["tool_call_id"], expected_call_id);
     assert_eq!(completed.payload["recipe_ref"], "rg-fixed-search");
     assert_eq!(completed.payload["output_redacted"], true);
     assert!(completed.payload.get("stdout").is_none());

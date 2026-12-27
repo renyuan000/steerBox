@@ -614,8 +614,9 @@ fn real_retry_success_is_separate_unless_it_claims_the_failed_call() {
     let mut history = EventLog::open(&path).unwrap().read_all().unwrap();
     let success = history.last_mut().unwrap();
     assert_eq!(success.event_type, "tool_call_completed");
-    assert!(success.payload.get("tool_call_id").is_none());
-    assert!(success.payload.get("step_id").is_none());
+    assert_eq!(success.payload["step_id"], "step-1");
+    let success_call_id = success.payload["tool_call_id"].as_str().unwrap().to_owned();
+    assert_ne!(success_call_id, events[3].payload["tool_call_id"]);
     let candidate = controller
         .recipe_candidate_for_failure(&events[3].event_id)
         .unwrap();
@@ -627,6 +628,86 @@ fn real_retry_success_is_separate_unless_it_claims_the_failed_call() {
         project_recipe_candidate(&mutated, scope(), &events[3].event_id),
         Err(RecipeCandidateError::InvalidRequestEvidence)
     );
+}
+
+#[test]
+fn explicit_identity_separates_independent_outcomes_before_any_followup_request() {
+    let (directory, _, events) = fixture();
+    let path = directory.path().join("mutated.jsonl");
+    for event_type in ["tool_call_completed", "tool_call_failed"] {
+        let mut mutated = events.clone();
+        let mut other = events[2].clone();
+        other.event_type = event_type.into();
+        other.event_id = format!("step-1:independent-{event_type}");
+        other.sequence_no = Some(5);
+        other.payload = serde_json::json!({
+            "tool_id":"git_status",
+            "step_id":"step-1",
+            "tool_call_id":"independent-call",
+            "recipe_ref":"git-status-readonly",
+            "executed":true,
+            "exit_code":0,
+            "output_redacted":true
+        });
+        mutated.push(other);
+        write_events(&path, &mutated);
+        assert!(
+            project_recipe_candidate(&path, scope(), &events[3].event_id).is_ok(),
+            "{event_type}"
+        );
+    }
+}
+
+#[test]
+fn non_string_explicit_success_identity_fails_closed() {
+    let (directory, _, events) = fixture();
+    let path = directory.path().join("mutated.jsonl");
+    for (index, value) in [serde_json::Value::Null, 7.into(), serde_json::json!([])]
+        .into_iter()
+        .enumerate()
+    {
+        let mut mutated = events.clone();
+        let mut success = events[2].clone();
+        success.event_type = "tool_call_completed".into();
+        success.event_id = format!("step-1:bad-identity-{index}");
+        success.sequence_no = Some(5);
+        success.payload = serde_json::json!({
+            "tool_id":"git_status",
+            "tool_call_id": value,
+            "recipe_ref":"git-status-readonly",
+            "executed":true,
+            "exit_code":0,
+            "output_redacted":true
+        });
+        mutated.push(success);
+        write_events(&path, &mutated);
+        assert_eq!(
+            project_recipe_candidate(&path, scope(), &events[3].event_id),
+            Err(RecipeCandidateError::InvalidRequestEvidence),
+            "{index}"
+        );
+    }
+}
+
+#[test]
+fn legacy_success_without_identity_remains_compatible_when_unambiguous() {
+    let (directory, _, events) = fixture();
+    let path = directory.path().join("mutated.jsonl");
+    let mut success = events[2].clone();
+    success.event_type = "tool_call_completed".into();
+    success.event_id = "legacy-success-without-identity".into();
+    success.sequence_no = Some(5);
+    success.payload = serde_json::json!({
+        "tool_id":"git_status",
+        "recipe_ref":"git-status-readonly",
+        "executed":true,
+        "exit_code":0,
+        "output_redacted":true
+    });
+    let mut mutated = events;
+    mutated.push(success);
+    write_events(&path, &mutated);
+    assert!(project_recipe_candidate(&path, scope(), &mutated[3].event_id).is_ok());
 }
 
 #[test]
