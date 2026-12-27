@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+use steerbox::domain::EventEnvelope;
 use tempfile::TempDir;
 
 const PREFLIGHT: &str = "preflight-source-proposal";
@@ -320,6 +321,134 @@ fn after_verification_feedback_changes_the_authorization_scope_without_history()
         f.reject(EXECUTE, &old_authorization),
         "steerbox: matching source proposal authorization required"
     );
+}
+
+#[test]
+fn verification_history_flag_binds_feedback_to_the_exact_event_chain() {
+    let f = Fixture::new();
+    let project = f
+        .data
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut args = f.args();
+    args[1] = project.clone();
+    let feedback_path = f.root.path().join("feedback.json");
+    let feedback = json!({"model_feedback": {
+        "schema":"steerbox-source-feedback:1", "status":"verified",
+        "path":FILE, "before_sha256":digest("previous source"),
+        "after_sha256":digest(SOURCE), "bytes_verified":true, "tests_run":false,
+        "verification_event_id":"step-1:bytes_verified", "verification_sequence":4,
+        "loop_run_id":"loop-fix", "task_run_id":"task-fix",
+        "attempt_id":"loop-fix:attempt:1",
+    }});
+    fs::write(&feedback_path, feedback.to_string()).unwrap();
+    let mut with_feedback = args.clone();
+    with_feedback.extend([
+        "--after-verification".into(),
+        feedback_path.to_str().unwrap().into(),
+    ]);
+    let base = f.ready(&with_feedback);
+    let mut with_history = with_feedback.clone();
+    with_history.extend(["--require-verification-history".into(), "once".into()]);
+    assert_eq!(
+        f.reject(PREFLIGHT, &with_history),
+        "steerbox: source proposal scope refused"
+    );
+    let mut history_only = args.clone();
+    history_only.extend(["--require-verification-history".into(), "once".into()]);
+    assert_eq!(
+        f.reject(PREFLIGHT, &history_only),
+        "steerbox: source proposal scope refused"
+    );
+    let mut bad_value = with_feedback.clone();
+    bad_value.extend(["--require-verification-history".into(), "twice".into()]);
+    assert_eq!(
+        f.reject(PREFLIGHT, &bad_value),
+        "steerbox: source proposal scope refused"
+    );
+    let mut duplicate = with_history.clone();
+    duplicate.extend(["--require-verification-history".into(), "once".into()]);
+    assert_eq!(
+        f.reject(PREFLIGHT, &duplicate),
+        "steerbox: source proposal scope refused"
+    );
+
+    let root = digest("workspace root");
+    let event = |kind: &str, id: &str, sequence: u64, payload: Value| {
+        let mut event =
+            EventEnvelope::new("loop_run", id, kind, "loop-fix", "loop-fix", payload).unwrap();
+        event.project_id = Some(project.clone());
+        event.goal_id = Some("goal".into());
+        event.task_id = Some("task".into());
+        event.task_run_id = Some("task-fix".into());
+        event.loop_run_id = Some("loop-fix".into());
+        event.attempt_id = Some("loop-fix:attempt:1".into());
+        event.sequence_no = Some(sequence);
+        event
+    };
+    let events = [
+        event(
+            "source_patch_authorized",
+            "authorized",
+            1,
+            json!({
+                "path":FILE,
+                "before_sha256":digest("previous source"),
+                "after_sha256":digest(SOURCE),
+                "workspace_root_hash":root
+            }),
+        ),
+        event(
+            "source_patch_started",
+            "started",
+            2,
+            json!({"tool_id":"edit_source","path":FILE,"workspace_root_hash":root}),
+        ),
+        event(
+            "file_change_recorded",
+            "changed",
+            3,
+            json!({"tool_id":"edit_source","path":FILE,"workspace_root_hash":root}),
+        ),
+        event(
+            "source_bytes_verified",
+            "step-1:bytes_verified",
+            4,
+            json!({
+                "tool_id":"edit_source",
+                "path":FILE,
+                "after_sha256":digest(SOURCE),
+                "tests_run":false,
+                "workspace_root_hash":root,
+                "verification_result":{"status":"passed"}
+            }),
+        ),
+    ];
+    let mut bytes = Vec::new();
+    for event in &events {
+        bytes.extend(serde_json::to_vec(event).unwrap());
+        bytes.push(b'\n');
+    }
+    let event_path = f.data.path().join(".steerbox").join("events.jsonl");
+    fs::write(&event_path, bytes).unwrap();
+    fs::set_permissions(&event_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut wrong_project = with_history.clone();
+    wrong_project[1] = "other-project".into();
+    assert_eq!(
+        f.reject(PREFLIGHT, &wrong_project),
+        "steerbox: source proposal scope refused"
+    );
+    let out = f.invoke(PREFLIGHT, &with_history);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["history_checked"], true);
+    let approved = summary["authorization_sha256"].as_str().unwrap().to_owned();
+    assert_ne!(base, approved);
 }
 
 #[test]

@@ -18,6 +18,7 @@ use steerbox::{
     audit_store::CheckpointStore,
     domain::EventEnvelope,
     event_log::EventLog,
+    loop_controller::source_patch::SourceFeedback,
     model_call_store::ModelCallStore,
     provider_adapter::{ProviderTransport, TransportError, TransportResponse},
     provider_runner::{
@@ -293,6 +294,9 @@ fn apply_source_writes_exact_candidate_and_records_metadata_only() {
             && event.payload["side_effect_class"] == "workspace_write"
             && event.payload["decision"] == "require_human_approval"
     }));
+    let feedback = SourceFeedback::from_result(&result).expect("apply receipt has feedback");
+    assert!(feedback.matches_history(&events, &fixture.config.project_ref));
+    assert!(!feedback.matches_history(&events, "other-project"));
 }
 
 #[test]

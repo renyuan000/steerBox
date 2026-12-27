@@ -125,6 +125,93 @@ impl SourceFeedback {
             && feedback_reference(&self.attempt_id)
     }
 
+    /// Bind this closed metadata object to a matching event history. This
+    /// checks the source patch authorization/start/file-change/verification chain
+    /// and exact identities, but does not re-read workspace bytes, approvals or
+    /// authorize the next proposal/write.
+    pub fn matches_history(&self, events: &[EventEnvelope], project_id: &str) -> bool {
+        if !self.validate() || project_id.trim().is_empty() {
+            return false;
+        }
+        let mut verified_matches = events
+            .iter()
+            .filter(|event| event.event_id == self.verification_event_id);
+        let Some(verified) = verified_matches.next() else {
+            return false;
+        };
+        if verified_matches.next().is_some() {
+            return false;
+        }
+        let same_scope = |event: &EventEnvelope| {
+            event.project_id.as_deref() == Some(project_id)
+                && event.loop_run_id.as_deref() == Some(self.loop_run_id.as_str())
+                && event.task_run_id.as_deref() == Some(self.task_run_id.as_str())
+                && event.attempt_id.as_deref() == Some(self.attempt_id.as_str())
+        };
+        let root = verified.payload["workspace_root_hash"].as_str();
+        if verified.schema_version != 1
+            || verified.event_type != "source_bytes_verified"
+            || !same_scope(verified)
+            || verified.sequence_no != Some(self.verification_sequence)
+            || verified.payload["path"].as_str() != Some(self.path.as_str())
+            || verified.payload["after_sha256"].as_str() != Some(self.after_sha256.as_str())
+            || verified.payload["tests_run"] != false
+            || verified.payload["tool_id"].as_str() != Some(TOOL)
+            || verified.payload["verification_result"]["status"].as_str() != Some("passed")
+            || root.is_none()
+        {
+            return false;
+        }
+        let root = root.unwrap_or_default();
+        let chain = |event_type: &str| {
+            events
+                .iter()
+                .filter(|event| {
+                    event.schema_version == 1
+                        && event.event_type == event_type
+                        && same_scope(event)
+                        && event.payload["path"].as_str() == Some(self.path.as_str())
+                        && event.payload["workspace_root_hash"].as_str() == Some(root)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut authorized_iter = chain("source_patch_authorized")
+            .into_iter()
+            .filter(|event| {
+                event.payload["before_sha256"].as_str() == Some(self.before_sha256.as_str())
+                    && event.payload["after_sha256"].as_str() == Some(self.after_sha256.as_str())
+            });
+        let Some(authorized) = authorized_iter.next() else {
+            return false;
+        };
+        if authorized_iter.next().is_some() {
+            return false;
+        }
+        let started = chain("source_patch_started");
+        let changed = chain("file_change_recorded");
+        let [started] = started.as_slice() else {
+            return false;
+        };
+        let [changed] = changed.as_slice() else {
+            return false;
+        };
+        if started.payload["tool_id"].as_str() != Some(TOOL)
+            || changed.payload["tool_id"].as_str() != Some(TOOL)
+        {
+            return false;
+        }
+        let (Some(authorized_sequence), Some(started_sequence), Some(changed_sequence)) = (
+            authorized.sequence_no.filter(|sequence| *sequence > 0),
+            started.sequence_no.filter(|sequence| *sequence > 0),
+            changed.sequence_no.filter(|sequence| *sequence > 0),
+        ) else {
+            return false;
+        };
+        authorized_sequence < started_sequence
+            && started_sequence < changed_sequence
+            && changed_sequence < self.verification_sequence
+    }
+
     /// Render the metadata-only observation for the next bounded source
     /// proposal. The caller still needs its own proposal authorization and
     /// human review before any write.
@@ -2642,5 +2729,142 @@ mod source_feedback_tests {
         }
         assert!(SourceFeedback::from_result(&json!({})).is_none());
         assert!(SourceFeedback::from_result(&json!({"model_feedback": "bad"})).is_none());
+    }
+    #[test]
+    fn feedback_history_binds_to_the_exact_verification_chain() {
+        let feedback = SourceFeedback::from_result(&json!({"model_feedback": valid()})).unwrap();
+        let root = hash('c');
+        let event = |kind: &str, id: &str, sequence: u64, payload: Value| {
+            let mut event =
+                EventEnvelope::new("loop_run", id, kind, "loop-fix", "loop-fix", payload).unwrap();
+            event.project_id = Some("project".into());
+            event.goal_id = Some("goal".into());
+            event.task_id = Some("task".into());
+            event.task_run_id = Some("task-fix".into());
+            event.loop_run_id = Some("loop-fix".into());
+            event.attempt_id = Some("loop-fix:attempt:1".into());
+            event.sequence_no = Some(sequence);
+            event
+        };
+        let events = vec![
+            event(
+                "source_patch_authorized",
+                "authorized",
+                4,
+                json!({
+                    "path":"src/totals.rs",
+                    "before_sha256":hash('a'),
+                    "after_sha256":hash('b'),
+                    "workspace_root_hash":root
+                }),
+            ),
+            event(
+                "source_patch_started",
+                "started",
+                5,
+                json!({"tool_id":TOOL,"path":"src/totals.rs","workspace_root_hash":root}),
+            ),
+            event(
+                "file_change_recorded",
+                "changed",
+                6,
+                json!({"tool_id":TOOL,"path":"src/totals.rs","workspace_root_hash":root}),
+            ),
+            event(
+                "source_bytes_verified",
+                "step-1:bytes_verified",
+                7,
+                json!({
+                    "tool_id":TOOL,
+                    "path":"src/totals.rs",
+                    "after_sha256":hash('b'),
+                    "tests_run":false,
+                    "workspace_root_hash":root,
+                    "verification_result":{"status":"passed"}
+                }),
+            ),
+        ];
+        assert!(feedback.matches_history(&events, "project"));
+        assert!(!feedback.matches_history(&events, "other"));
+
+        let mut wrong = events.clone();
+        wrong[0].payload["before_sha256"] = json!(hash('c'));
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[0].payload["after_sha256"] = json!(hash('c'));
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[2].payload["tool_id"] = json!("other");
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[3].payload["verification_result"]["status"] = json!("failed");
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[3].sequence_no = Some(8);
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[3].attempt_id = Some("other-attempt".into());
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong.pop();
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong.remove(1);
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        let mut duplicate = wrong[3].clone();
+        duplicate.sequence_no = Some(8);
+        wrong.push(duplicate);
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[0].sequence_no = Some(8);
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[0].sequence_no = None;
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[0].sequence_no = Some(0);
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[1].sequence_no = None;
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[2].sequence_no = None;
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[1].payload["tool_id"] = json!("other");
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        wrong[3].payload["tool_id"] = json!("other");
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        let mut duplicate = wrong[0].clone();
+        duplicate.event_id = "authorized-2".into();
+        duplicate.sequence_no = Some(5);
+        wrong.insert(1, duplicate);
+        assert!(!feedback.matches_history(&wrong, "project"));
+
+        let mut wrong = events.clone();
+        let mut duplicate = wrong[1].clone();
+        duplicate.event_id = "started-2".into();
+        duplicate.sequence_no = Some(6);
+        wrong.insert(2, duplicate);
+        assert!(!feedback.matches_history(&wrong, "project"));
     }
 }

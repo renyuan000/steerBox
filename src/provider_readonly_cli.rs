@@ -124,7 +124,10 @@ fn parse_scope(
             "--credential-source" if credentials.is_none() && value == "env" => {
                 credentials = Some(CliCredentialResolver::Environment);
             }
-            "--proposal-dir" | "--authorize-proposal" | "--after-verification" => {
+            "--proposal-dir"
+            | "--authorize-proposal"
+            | "--after-verification"
+            | "--require-verification-history" => {
                 proposal.as_deref_mut().ok_or(INVALID)?.set(&flag, value)?;
             }
             _ => return Err(INVALID),

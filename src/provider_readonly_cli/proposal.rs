@@ -4,6 +4,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::sync::Arc;
+use steerbox::event_log::EventLog;
 use steerbox::http_transport::{
     valid_environment_reference, CredentialResolver, HttpAnthropicTransport, HttpProviderTransport,
 };
@@ -20,6 +21,7 @@ pub(super) struct Options {
     directory: Option<PathBuf>,
     authorization: Option<String>,
     verification: Option<PathBuf>,
+    require_history: bool,
 }
 
 impl Options {
@@ -31,6 +33,9 @@ impl Options {
             }
             "--after-verification" if self.verification.is_none() => {
                 self.verification = Some(value.into())
+            }
+            "--require-verification-history" if !self.require_history && value == "once" => {
+                self.require_history = true
             }
             _ => return Err(REFUSED),
         }
@@ -47,6 +52,7 @@ struct Plan {
     max_calls: u32,
     files: usize,
     messages: bool,
+    history_checked: bool,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -78,6 +84,7 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
     let provider = args.share_with_provider.ok_or(REFUSED)?;
     let config = RuntimeConfig::load_bounded(&args.config_path)?;
     let mut request = args.request;
+    let mut history_checked = false;
     if let Some(path) = options.verification.as_ref() {
         let feedback = SourceFeedback::from_result(&read_feedback(path)?).ok_or(REFUSED)?;
         let index = args
@@ -89,7 +96,19 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         if args.sha256.get(index) != Some(&feedback.after_sha256) {
             return Err(REFUSED);
         }
+        if options.require_history {
+            if request.project_id != config.project_ref {
+                return Err(REFUSED);
+            }
+            let events = EventLog::read_existing(config.events_path()).map_err(|_| REFUSED)?;
+            if !feedback.matches_history(&events, &request.project_id) {
+                return Err(REFUSED);
+            }
+            history_checked = true;
+        }
         request.observation = feedback.observation().ok_or(REFUSED)?;
+    } else if options.require_history {
+        return Err(REFUSED);
     }
     let profile = config
         .model_profiles
@@ -133,7 +152,7 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
     let max_calls = args.run.max_iterations;
     let files = args.run.allowed_paths.len();
     // Bind normalized profiles (including opaque references), never resolved credentials.
-    let scope = json!({
+    let mut scope = json!({
         "contract":"source-proposal-v1", "config":config, "credentials":"env",
         "provider":provider, "model":request.model_id,
         "project":request.project_id, "goal":request.goal_id, "loop":request.loop_run_id,
@@ -142,6 +161,9 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         "workspace":args.run.workspace, "paths":args.run.allowed_paths, "sha256":args.sha256,
         "destination":directory,
     });
+    if history_checked {
+        scope["feedback_history"] = json!(true);
+    }
     let digest = digest(&serde_json::to_vec(&scope).map_err(|_| REFUSED)?);
     if execute && options.authorization.as_deref() != Some(digest.as_str()) {
         return Err(AUTHORIZATION);
@@ -155,6 +177,7 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         max_calls,
         files,
         messages,
+        history_checked,
     })
 }
 
@@ -163,7 +186,7 @@ pub(crate) fn preflight(args: impl Iterator<Item = String>) -> Result<String, Bo
     Ok(json!({
         "status":"ready", "authorization_sha256":plan.digest, "max_calls":plan.max_calls,
         "source_files":plan.files, "reported_token_limit":plan.config.reported_token_limit,
-        "credentials_checked":false, "history_checked":false, "network_used":false,
+        "credentials_checked":false, "history_checked":plan.history_checked, "network_used":false,
         "workspace_write_authorized":false,
     })
     .to_string())
