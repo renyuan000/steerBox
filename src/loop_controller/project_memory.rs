@@ -26,12 +26,34 @@ impl ReadOnlyLoopController {
         environment: &MemoryApplicability,
         retrieval_id: &str,
     ) -> Result<Option<ProjectMemoryHit>, LoopControllerError> {
-        use LoopControllerError::ProjectMemoryUnavailable;
-
-        let _writer = self
+        let writer = self
             .event_log
             .try_scoped_writer()
-            .map_err(|_| ProjectMemoryUnavailable)?;
+            .map_err(|_| LoopControllerError::ProjectMemoryUnavailable)?;
+        let previous = self.event_log.swap_writer(writer);
+        let result = self.retrieve_project_memory_locked(
+            store,
+            publishing_goal,
+            approvals,
+            memory_id,
+            environment,
+            retrieval_id,
+        );
+        self.event_log.restore_writer(previous);
+        result
+    }
+
+    fn retrieve_project_memory_locked(
+        &mut self,
+        store: &MemoryStore,
+        publishing_goal: &GoalContract,
+        approvals: &Path,
+        memory_id: &str,
+        environment: &MemoryApplicability,
+        retrieval_id: &str,
+    ) -> Result<Option<ProjectMemoryHit>, LoopControllerError> {
+        use LoopControllerError::ProjectMemoryUnavailable;
+
         self.prepare_action()?;
         if publishing_goal.project_id != self.goal.project_id
             || environment.project_id != self.goal.project_id

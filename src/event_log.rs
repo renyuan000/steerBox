@@ -38,6 +38,16 @@ pub struct RunWriter {
     lock: std::sync::Arc<AuditLock>,
 }
 
+impl RunWriter {
+    /// Wrap a history file whose exclusive lock has already been acquired by
+    /// this process. The caller remains responsible for keeping it alive.
+    pub(crate) fn from_locked_file(file: File) -> Self {
+        Self {
+            lock: std::sync::Arc::new(AuditLock::from_locked(file)),
+        }
+    }
+}
+
 // Observation preflight and direct controller startup must agree before either
 // can append history. A claim's event ID survives a missing payload binding.
 fn repair_conflict<'a>(
@@ -342,6 +352,83 @@ impl EventLog {
     }
 
     pub fn append(&mut self, event: EventEnvelope) -> Result<u64, EventLogError> {
+        if self.writer.is_some() {
+            return self.append_under_writer(event);
+        }
+        let writer = self.lock_writer()?;
+        self.refresh_append_state(&writer)?;
+        self.append_under_writer(event)
+    }
+
+    fn refresh_append_state(&mut self, writer: &RunWriter) -> Result<(), EventLogError> {
+        let current = self
+            .open_history()?
+            .ok_or_else(|| event_io_error("history open", io::ErrorKind::NotFound.into()))?;
+        if crate::recovery_inspector::metadata_changed(
+            &writer.lock.file().metadata()?,
+            &current.metadata()?,
+        ) {
+            return Err(
+                event_io_error("history replaced", io::ErrorKind::InvalidData.into()).into(),
+            );
+        }
+        let fresh = if self.uncertain_append {
+            Self::open_for_append(&self.path)?
+        } else {
+            Self::open(&self.path)?
+        };
+        if fresh.next_sequence < self.next_sequence {
+            return Err(
+                event_io_error("history regressed", io::ErrorKind::InvalidData.into()).into(),
+            );
+        }
+        self.next_sequence = fresh.next_sequence;
+        self.owners = fresh.owners;
+        Ok(())
+    }
+
+    /// Adopt an existing history writer held by a containing gate lock.
+    pub(crate) fn attach_writer(&mut self, writer: &RunWriter) -> Result<(), EventLogError> {
+        self.refresh_append_state(writer)?;
+        self.writer = Some(writer.clone());
+        Ok(())
+    }
+
+    /// Append under a caller-held history writer. The lock must already be
+    /// held by the same open file description represented by `writer`.
+    pub(crate) fn append_with_writer(
+        &mut self,
+        event: EventEnvelope,
+        writer: &RunWriter,
+    ) -> Result<u64, EventLogError> {
+        self.refresh_append_state(writer)?;
+        self.append_under_writer(event)
+    }
+
+    /// Replace the active writer for a scoped operation, returning the
+    /// previous one so the caller can restore it before releasing the guard.
+    pub(crate) fn swap_writer(&mut self, writer: RunWriter) -> Option<RunWriter> {
+        self.writer.replace(writer)
+    }
+
+    pub(crate) fn restore_writer(&mut self, previous: Option<RunWriter>) {
+        self.writer = previous;
+    }
+
+    /// Temporarily let the log use a caller-held writer. This keeps scoped
+    /// writers from being mistaken for an unlocked public append.
+    pub(crate) fn with_writer<T>(
+        &mut self,
+        writer: RunWriter,
+        callback: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = self.writer.replace(writer);
+        let result = callback(self);
+        self.writer = previous;
+        result
+    }
+
+    fn append_under_writer(&mut self, event: EventEnvelope) -> Result<u64, EventLogError> {
         if self.uncertain_append {
             let reopened = Self::open_for_append(&self.path)?;
             if reopened.next_sequence < self.next_sequence {
@@ -596,6 +683,44 @@ mod tests {
             EventLog::open(&path).unwrap().try_run_writer(),
             Err(EventLogError::WriterBusy)
         ));
+    }
+
+    #[test]
+    fn append_respects_another_writer_and_releases_its_temporary_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.jsonl");
+        let mut log = EventLog::open(&path).unwrap();
+        let mut other = EventLog::open(&path).unwrap();
+        let guard = other.try_run_writer().unwrap();
+        assert!(matches!(
+            log.append(event()),
+            Err(EventLogError::WriterBusy)
+        ));
+        drop(guard);
+        drop(other);
+        assert_eq!(log.append(event()).unwrap(), 1);
+        let mut next = EventLog::open(&path).unwrap();
+        let _guard = next.try_run_writer().unwrap();
+    }
+
+    #[test]
+    fn append_cannot_use_a_writer_only_held_by_a_scoped_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.jsonl");
+        let mut log = EventLog::open(&path).unwrap();
+        let mut other = EventLog::open(&path).unwrap();
+        let writer = log.try_scoped_writer().unwrap();
+        assert!(matches!(
+            other.try_run_writer(),
+            Err(EventLogError::WriterBusy)
+        ));
+        assert!(matches!(
+            log.append(event()),
+            Err(EventLogError::WriterBusy)
+        ));
+        assert_eq!(log.append_with_writer(event(), &writer).unwrap(), 1);
+        drop(writer);
+        assert!(other.try_run_writer().is_ok());
     }
 
     #[test]

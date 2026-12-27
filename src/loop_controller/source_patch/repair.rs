@@ -179,6 +179,7 @@ pub(in crate::loop_controller) fn publish_reviewed(
     bytes.push(b'\n');
     persist_pinned_evidence(ledger.event_path, ledger.event_metadata, Some(&bytes))?.ok()?;
     events = EventLog::open_for_append(ledger.event_path).ok()?;
+    events.attach_writer(ledger.event_writer).ok()?;
     let mut goal = GoalContract::new(
         format!("goal-{id}"),
         config.project_ref.clone(),

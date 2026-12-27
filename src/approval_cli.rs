@@ -134,7 +134,7 @@ fn run_with(
         ));
     }
     let mut events = EventLog::open(config.events_path())?;
-    let _writer = events.try_run_writer()?;
+    let _ = events.try_run_writer()?;
     let result = execute(
         prepared,
         events,

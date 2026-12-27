@@ -70,7 +70,7 @@ impl MemoryStore {
         log: &mut EventLog,
         approval_path: &Path,
     ) -> Result<u64, MemoryPromotionError> {
-        let _writer = log.try_scoped_writer().map_err(|_| InvalidEvidence)?;
+        let writer = log.try_scoped_writer().map_err(|_| InvalidEvidence)?;
         log.ensure_memory_capacity(1).map_err(|_| InvalidEvidence)?;
         let snapshot = self.memory_snapshot(log, approval_path)?;
         if !log.matches_snapshot(snapshot.events.len()) {
@@ -91,7 +91,8 @@ impl MemoryStore {
             return Err(InvalidEvidence);
         }
         snapshot.recheck()?;
-        log.append(event).map_err(|_| MemoryPromotionError::Audit)
+        log.append_with_writer(event, &writer)
+            .map_err(|_| MemoryPromotionError::Audit)
     }
 
     pub(crate) fn active_record(

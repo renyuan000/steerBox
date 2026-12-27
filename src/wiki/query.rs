@@ -81,7 +81,7 @@ pub fn query_project_wiki<'a>(
     } = entry;
     page.validate(revision, packs)?;
 
-    let _writer = log.try_scoped_writer().map_err(|_| Invalid)?;
+    let writer = log.try_scoped_writer().map_err(|_| Invalid)?;
     log.ensure_memory_capacity(1).map_err(|_| Invalid)?;
     let events = EventLog::read_existing(log.path()).map_err(|_| Invalid)?;
     if !log.matches_snapshot(events.len()) {
@@ -137,7 +137,7 @@ pub fn query_project_wiki<'a>(
     event.goal_id = page.goal_id.clone();
     event.task_id = page.task_id.clone();
     event.occurred_at = now.to_rfc3339();
-    log.append(event)
+    log.append_with_writer(event, &writer)
         .map_err(|_| WikiError::AuditWriteUncertain)?;
 
     if failure.is_some() {

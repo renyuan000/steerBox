@@ -35,7 +35,7 @@ impl MemoryStore {
             return Err(InvalidEvidence);
         }
         let (id, prior) = refs.split_last().ok_or(InvalidEvidence)?;
-        let _writer = log.try_scoped_writer().map_err(|_| InvalidEvidence)?;
+        let writer = log.try_scoped_writer().map_err(|_| InvalidEvidence)?;
         log.ensure_memory_capacity(1).map_err(|_| InvalidEvidence)?;
         let mut file = AuditParent::open(log.path(), false)
             .map_err(|_| InvalidEvidence)?
@@ -90,6 +90,7 @@ impl MemoryStore {
             return Err(InvalidEvidence);
         }
         event.project_id = Some(candidate.project_id.clone());
-        log.append(event).map_err(|_| MemoryPromotionError::Audit)
+        log.append_with_writer(event, &writer)
+            .map_err(|_| MemoryPromotionError::Audit)
     }
 }

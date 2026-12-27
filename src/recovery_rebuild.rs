@@ -4,6 +4,12 @@ use crate::recovery_inspector::{bounded_state, decode_state_strict, sealed_event
 use crate::runtime_config::RuntimeConfig;
 use crate::state_store::StateStore;
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_HISTORY_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 pub fn rebuild_state(
     config_path: impl AsRef<std::path::Path>,
 ) -> Result<&'static str, &'static str> {
@@ -96,6 +102,12 @@ fn rebuild_config(config: &RuntimeConfig) -> Result<&'static str, &'static str> 
     ) {
         return Err("event history changed during rebuild");
     }
+    #[cfg(test)]
+    AFTER_HISTORY_CHECK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
     rebuilt
         .persist(&state)
         .map_err(|_| "state publication uncertain; inspect before retry")?;
@@ -103,6 +115,82 @@ fn rebuild_config(config: &RuntimeConfig) -> Result<&'static str, &'static str> 
         return Err("state verification failed");
     }
     Ok("rebuilt")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::domain::{EventEnvelope, LoopBudget};
+    use crate::event_log::{EventLog, EventLogError};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn start(task: &str) -> EventEnvelope {
+        let mut event = EventEnvelope::new(
+            "task_run",
+            format!("{task}:started"),
+            "task_run_started",
+            task,
+            task,
+            serde_json::json!({"budget": LoopBudget::new(1, 1, 1, 1, 0, 1, 1, 1)}),
+        )
+        .unwrap();
+        event.task_id = Some(task.into());
+        event.task_run_id = Some(task.into());
+        event
+    }
+
+    #[test]
+    fn append_cannot_run_between_history_check_and_state_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::default_for_project("race-fixture").unwrap();
+        config.data_root = directory.path().to_path_buf();
+        let mut first = EventLog::open(config.events_path()).unwrap();
+        assert_eq!(first.append(start("before")).unwrap(), 1);
+        drop(first);
+        let mut writer = EventLog::open(config.events_path()).unwrap();
+        let (checked_tx, checked_rx) = mpsc::channel();
+        let (appended_tx, appended_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            checked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(
+                writer.try_run_writer(),
+                Err(EventLogError::WriterBusy)
+            ));
+            assert!(matches!(
+                writer.append(start("after")),
+                Err(EventLogError::WriterBusy)
+            ));
+            appended_tx.send(()).unwrap();
+            writer
+        });
+        AFTER_HISTORY_CHECK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                checked_tx.send(()).unwrap();
+                appended_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+        });
+
+        assert_eq!(rebuild_config(&config), Ok("rebuilt"));
+        let mut writer = thread.join().unwrap();
+        let published = StateStore::load(config.state_path()).unwrap();
+        assert!(published.task_run("before").is_some());
+        assert!(published.task_run("after").is_none());
+        let history = EventLog::read_existing(config.events_path()).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            published,
+            StateStore::rebuild(&history).unwrap(),
+            "state must match the history visible at publication"
+        );
+
+        assert_eq!(writer.append(start("after")).unwrap(), 2);
+        assert_eq!(rebuild_config(&config), Ok("rebuilt"));
+        let history = EventLog::read_existing(config.events_path()).unwrap();
+        let current = StateStore::rebuild(&history).unwrap();
+        assert!(current.task_run("after").is_some());
+        assert_eq!(StateStore::load(config.state_path()).unwrap(), current);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

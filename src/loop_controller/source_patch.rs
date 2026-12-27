@@ -369,6 +369,7 @@ pub(crate) struct VerifiedSourcePublication {
 pub(super) struct PinnedApprovalLedger<'a> {
     event_path: &'a Path,
     event_metadata: &'a std::fs::Metadata,
+    pub(super) event_writer: &'a crate::event_log::RunWriter,
     pub(super) events: &'a [EventEnvelope],
     pub(super) runtime: &'a Path,
     pub(super) parent: &'a crate::audit_store::AuditParent,
@@ -443,7 +444,11 @@ pub(super) fn original_history(
     config: &RuntimeConfig,
     root: &str,
     target: &str,
-) -> Option<(std::fs::File, std::fs::Metadata, Vec<EventEnvelope>)> {
+) -> Option<(
+    crate::event_log::RunWriter,
+    std::fs::Metadata,
+    Vec<EventEnvelope>,
+)> {
     let history = locked_events(config)?;
     require_unpublished(&history.2, root, target)?;
     Some(history)
@@ -451,7 +456,11 @@ pub(super) fn original_history(
 
 fn locked_events(
     config: &RuntimeConfig,
-) -> Option<(std::fs::File, std::fs::Metadata, Vec<EventEnvelope>)> {
+) -> Option<(
+    crate::event_log::RunWriter,
+    std::fs::Metadata,
+    Vec<EventEnvelope>,
+)> {
     let mut file = crate::audit_store::AuditParent::open(&config.events_path(), false)
         .ok()??
         .open_read()
@@ -459,7 +468,11 @@ fn locked_events(
     file.try_lock().ok()?;
     let metadata = file.metadata().ok()?;
     let events = crate::recovery_input::read_memory_events(&mut file).ok()?;
-    Some((file, metadata, events))
+    Some((
+        crate::event_log::RunWriter::from_locked_file(file),
+        metadata,
+        events,
+    ))
 }
 
 fn require_unpublished(events: &[EventEnvelope], root: &str, target: &str) -> Option<()> {
@@ -540,7 +553,7 @@ fn with_pinned_inputs<T, I>(
     use crate::recovery_input::read_pinned_approvals;
     let path = config.events_path();
     let open = |p: &Path| AuditParent::open(p, false).ok()??.open_read().ok()?;
-    let (_lock, event_metadata, events) = locked_events(config)?;
+    let (event_writer, event_metadata, events) = locked_events(config)?;
     let inputs = check_inputs(&events)?;
     let approvals = config.approvals_path();
     let parent = AuditParent::open(&approvals, false).ok()??;
@@ -584,6 +597,7 @@ fn with_pinned_inputs<T, I>(
         PinnedApprovalLedger {
             event_path: &path,
             event_metadata: &event_metadata,
+            event_writer: &event_writer,
             events: &events,
             runtime: &config.data_root,
             parent: &parent,
@@ -620,6 +634,7 @@ pub(super) fn verified_source_publication<T, I>(
     let open = |path: &Path| AuditParent::open(path, false).ok()??.open_read().ok()?;
     let mut events = open(&config.events_path())?;
     events.try_lock().ok()?;
+    let event_writer = crate::event_log::RunWriter::from_locked_file(events.try_clone().ok()?);
     let event_meta = events.metadata().ok()?;
     // ApprovalStore serializes writes on the sibling lock, not on the ledger.
     // Open the existing lock read-only: missing evidence must never initialize a store.
@@ -691,6 +706,7 @@ pub(super) fn verified_source_publication<T, I>(
         PinnedApprovalLedger {
             event_path: &config.events_path(),
             event_metadata: &event_meta,
+            event_writer: &event_writer,
             events: &history.events,
             runtime: &config.data_root,
             parent: &approval_parent,
@@ -905,15 +921,16 @@ mod original_event_tests {
         )
         .unwrap();
         let prefix = fs::read(&path).unwrap();
-        let (mut lock, pinned, history) = original_history(&config, &root, "src/value.rs").unwrap();
+        let (_lock, pinned, history) = original_history(&config, &root, "src/value.rs").unwrap();
         assert_eq!(history, rows[..1]);
         let append = || append_original_events(&path, &pinned, &history, project, &rows[1..4]);
         assert_eq!(append(), Some(()));
         assert_eq!(append(), None);
         assert!(fs::read(&path).unwrap().starts_with(&prefix));
-        lock.rewind().unwrap();
+        let mut reader = fs::File::open(&path).unwrap();
+        reader.rewind().unwrap();
         assert_eq!(
-            crate::recovery_input::read_memory_events(&mut lock).unwrap(),
+            crate::recovery_input::read_memory_events(&mut reader).unwrap(),
             rows[..4]
         );
     }

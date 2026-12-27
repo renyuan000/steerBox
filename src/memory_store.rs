@@ -178,91 +178,93 @@ impl MemoryStore {
             self.promotion_binding(promotion, goal, request, log)?;
         log.refresh_memory_writer(&writer)
             .map_err(|_| MemoryPromotionError::Audit)?;
-        log.ensure_memory_capacity(3)
-            .map_err(|_| MemoryPromotionError::Audit)?;
-        let registry = ToolRegistry::project_memory_promotion()
-            .map_err(|_| MemoryPromotionError::PolicyDenied)?;
-        let gate = PolicyGate::new();
-        let policy = gate.evaluate(&registry, goal, request);
-        if policy.decision != PolicyDecision::RequireHumanApproval {
+        log.with_writer(writer, |log| {
+            log.ensure_memory_capacity(3)
+                .map_err(|_| MemoryPromotionError::Audit)?;
+            let registry = ToolRegistry::project_memory_promotion()
+                .map_err(|_| MemoryPromotionError::PolicyDenied)?;
+            let gate = PolicyGate::new();
+            let policy = gate.evaluate(&registry, goal, request);
+            if policy.decision != PolicyDecision::RequireHumanApproval {
+                gate.record_decision(log, request, &policy)
+                    .map_err(|_| MemoryPromotionError::Audit)?;
+                return Err(MemoryPromotionError::PolicyDenied);
+            }
+
+            let records = approvals
+                .read_all()
+                .map_err(|_| MemoryPromotionError::ApprovalStorage)?;
+            let record = records
+                .iter()
+                .find(|record| record.request.request_id == promotion.approval_request_id)
+                .ok_or(MemoryPromotionError::ApprovalRequired)?;
+            let bound = &record.request;
+            let matches_action = |r: &ApprovalRequest| {
+                r.project_id == goal.project_id
+                    && r.tool_id == PROJECT_MEMORY_PROMOTION_TOOL
+                    && r.capability == capability
+                    && r.data_class == "metadata_only"
+                    && r.summary == PROMOTION_APPROVAL_SUMMARY
+            };
+            if record.status != ApprovalStatus::Approved
+                || record.scope != Some(ApprovalScope::Once)
+                || !matches_action(bound)
+                || bound.session_id != request.loop_run_id
+                || bound.task_run_id != request.task_run_id
+                || records.iter().any(|other| {
+                    other.status == ApprovalStatus::Approved
+                        && matches!(
+                            other.scope,
+                            Some(ApprovalScope::Task | ApprovalScope::Session)
+                        )
+                        && matches_action(&other.request)
+                        && other.request.session_id == bound.session_id
+                        && (other.scope == Some(ApprovalScope::Session)
+                            || other.request.task_run_id == bound.task_run_id)
+                })
+            {
+                return Err(MemoryPromotionError::ApprovalRequired);
+            }
+
+            let snapshot = self.memory_snapshot(log, approvals.path())?;
+            if !log.matches_snapshot(snapshot.events.len())
+                || !snapshot.matches_candidate(promotion.candidate_id, &fingerprint)
+            {
+                return Err(MemoryPromotionError::InvalidEvidence);
+            }
+            let (intent, event) = Self::promotion_events(
+                promotion,
+                goal,
+                request,
+                &fingerprint,
+                review_sequence,
+                &capability,
+            )?;
+            // Keep a pending request retryable. Persist the policy gate before spending the grant.
+            snapshot.recheck()?;
             gate.record_decision(log, request, &policy)
                 .map_err(|_| MemoryPromotionError::Audit)?;
-            return Err(MemoryPromotionError::PolicyDenied);
-        }
-
-        let records = approvals
-            .read_all()
-            .map_err(|_| MemoryPromotionError::ApprovalStorage)?;
-        let record = records
-            .iter()
-            .find(|record| record.request.request_id == promotion.approval_request_id)
-            .ok_or(MemoryPromotionError::ApprovalRequired)?;
-        let bound = &record.request;
-        let matches_action = |r: &ApprovalRequest| {
-            r.project_id == goal.project_id
-                && r.tool_id == PROJECT_MEMORY_PROMOTION_TOOL
-                && r.capability == capability
-                && r.data_class == "metadata_only"
-                && r.summary == PROMOTION_APPROVAL_SUMMARY
-        };
-        if record.status != ApprovalStatus::Approved
-            || record.scope != Some(ApprovalScope::Once)
-            || !matches_action(bound)
-            || bound.session_id != request.loop_run_id
-            || bound.task_run_id != request.task_run_id
-            || records.iter().any(|other| {
-                other.status == ApprovalStatus::Approved
-                    && matches!(
-                        other.scope,
-                        Some(ApprovalScope::Task | ApprovalScope::Session)
-                    )
-                    && matches_action(&other.request)
-                    && other.request.session_id == bound.session_id
-                    && (other.scope == Some(ApprovalScope::Session)
-                        || other.request.task_run_id == bound.task_run_id)
-            })
-        {
-            return Err(MemoryPromotionError::ApprovalRequired);
-        }
-
-        let snapshot = self.memory_snapshot(log, approvals.path())?;
-        if !log.matches_snapshot(snapshot.events.len())
-            || !snapshot.matches_candidate(promotion.candidate_id, &fingerprint)
-        {
-            return Err(MemoryPromotionError::InvalidEvidence);
-        }
-        let (intent, event) = Self::promotion_events(
-            promotion,
-            goal,
-            request,
-            &fingerprint,
-            review_sequence,
-            &capability,
-        )?;
-        // Keep a pending request retryable. Persist the policy gate before spending the grant.
-        snapshot.recheck()?;
-        gate.record_decision(log, request, &policy)
-            .map_err(|_| MemoryPromotionError::Audit)?;
-        log.append(intent)
-            .map_err(|_| MemoryPromotionError::Audit)?;
-        if !approvals
-            .consume(bound)
-            .map_err(|_| MemoryPromotionError::ApprovalStorage)?
-        {
-            return Err(MemoryPromotionError::ApprovalRequired);
-        }
-        let consumed = approvals
-            .read_all()
-            .map_err(|_| MemoryPromotionError::PublicationUncertain)?;
-        if !consumed.iter().any(|current| {
-            current.request == *bound
-                && current.scope == Some(ApprovalScope::Once)
-                && current.status == ApprovalStatus::Consumed
-        }) {
-            return Err(MemoryPromotionError::ApprovalRequired);
-        }
-        log.append(event)
-            .map_err(|_| MemoryPromotionError::PublicationUncertain)
+            log.append(intent)
+                .map_err(|_| MemoryPromotionError::Audit)?;
+            if !approvals
+                .consume(bound)
+                .map_err(|_| MemoryPromotionError::ApprovalStorage)?
+            {
+                return Err(MemoryPromotionError::ApprovalRequired);
+            }
+            let consumed = approvals
+                .read_all()
+                .map_err(|_| MemoryPromotionError::PublicationUncertain)?;
+            if !consumed.iter().any(|current| {
+                current.request == *bound
+                    && current.scope == Some(ApprovalScope::Once)
+                    && current.status == ApprovalStatus::Consumed
+            }) {
+                return Err(MemoryPromotionError::ApprovalRequired);
+            }
+            log.append(event)
+                .map_err(|_| MemoryPromotionError::PublicationUncertain)
+        })
     }
 
     fn promotion_events(
