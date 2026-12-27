@@ -243,6 +243,11 @@ Phase 1 可以做轻量版本：
 - 支持低风险项目页自动发布，global/cross-project 页只生成 candidate；
 - 把编译、发布、撤销和过期写入 EventLog。
 
+当前实现状态（2026-12-28）：已有 `wiki` schema、source-readback candidate 和
+`query_project_wiki` 可信宿主查询，以及显式 `ReadOnlyLoopController::retrieve_project_wiki`
+的 host-only PolicyGate 入口；这些切片不建立默认 wiki-first、可信发布目录/持久化存储、
+自动发布或 promotion，也不等同于本节的完整 Phase 1 进入方式。
+
 Phase 1 不做：
 
 - 让 Wiki 替代 EventLog 或原始 source corpus；

@@ -1,5 +1,28 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 显式可信宿主 Wiki 检索
+
+新增 `ReadOnlyLoopController::retrieve_project_wiki(host, topic_key, retrieval_id)`：调用方
+提供可信的 `WikiReadHost` 快照（授权 scope、已发布页面、当前来源状态）。控制器先校验 host
+scope 与当前 loop 的 project/goal/task 兼容，再用 host-only 只读工具
+`retrieve_project_wiki` 走 `PolicyGate` 并记录策略决定；允许后调用既有
+`query_project_wiki`，返回 citation/claim 或 `None`/错误。被拒绝的 scope 不读取 publication
+且不写策略事件；策略拒绝会记录 decision 后失败且不写 wiki 事件。
+
+该入口是显式库层接线，不是默认 wiki-first：没有可信发布目录或持久化 publication store，
+不自动发布/提升候选、不更改 `ToolRegistry::baseline()`、不注入 prompt、不授权模型使用。
+既有 wiki 查询的过期、低置信、来源撤销/漂移和失败语义保持不变；其
+`wiki_page_revalidated`/`wiki_page_staled` 事件仍是项目范围，未绑定 loop/attempt，
+只有本次策略决定绑定当前 loop/task_run。完整 run-bound 检索审计与默认 wiki-first 仍需后续合同。
+控制器在评估策略前拒绝缺失/非法 topic、非法 retrieval_id、project/goal/task 不一致和
+`task_id Some + goal_id None` 的 scope，并在策略前检查两事件日志容量；策略允许后再查询。完整 run-bound 检索
+审计、scope 元数据记录和 TOCTOU 单次读取仍需后续合同。
+
+定向测试 `wiki_contracts` 25 项通过，新增四项验证匹配 scope + 策略允许返回 citations 且
+按序记录 `policy_decision`/wiki 事件、foreign/missing/task-only scope 与策略拒绝（拒绝前不读
+publications）、非法 topic/retrieval_id 在策略前拒绝，以及 project-wide scope 不泄露
+goal/task 绑定页面。
+
 ## 2026-12-28 WorkingMemory 计划元数据
 
 `WorkingMemory::plan()` 现在为该运行暴露当前计划的 `plan_revision`、`goal_revision`、
@@ -1579,7 +1602,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 | 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；仍不包含真实模型驱动的通用编辑、通用文件写入、Bash 或多步 coding loop |
 | 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、独立进程 `command listen` 和 `loop provider`/`loop provider-markdown` 的 `--stdin-commands once` 进程内 stdin 已有；常驻 Agent 入口、live provider 控制及 E2E 未交付 |
 | 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧；严格只读 goal/plan revision 投影已接入 Markdown summary 防误报，但正式修订事件合同、StateStore 重放、controller 恢复和跨进程 resume 仍未交付 |
-| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、MemoryCandidate/Catalog、JSONL store、scoped retrieval、Wiki schema、受控 source-readback candidate、可信宿主查询及 WorkingMemory 当前计划元数据投影已交付局部切片；PolicyGate/promotion 完整接线、默认 wiki-first retrieval、低风险发布及 WorkingMemory 持续闭环仍未交付 |
+| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、MemoryCandidate/Catalog、JSONL store、scoped retrieval、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口及 WorkingMemory 当前计划元数据投影已交付局部切片；promotion 完整接线、默认 wiki-first retrieval、可信发布存储、低风险发布及 WorkingMemory 持续闭环仍未交付 |
 
 包 1–4 必须共同通过，才能称为“首个受限可用、连接真实模型的开发 Agent”；该版本只承诺经过验收的工具和任务范围，不承诺任意代码任务。包 5–6 和正式规范中的其余适用验收一并通过后，才可称完整 Phase 1。受限版本仍必须遵守现有 Contracts，不得以分包为理由取消授权、预算、证据或副作用边界。
 
@@ -1699,12 +1722,13 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - `MemoryCandidate`/`MemoryCatalog` 的来源、confidence/lifecycle 和 scope 查询、`MemoryStore` JSONL 及锁内 `read_catalog()` 已有测试。controller 显式检索要求当前 project 与指定 goal/task 匹配，并记录 requested/filtered/used；used 仅表示返回 metadata，事件不复制摘要/source payload，Paused/terminal 或审计错误不返回结果，不自动注入 prompt、promotion 或授权。
 - Wiki schema 子集和 source byte-readback -> 项目 `WikiPageCandidate` 的事件接线已通过本轮离线定向测试：证据包绑定完整指纹，来源被撤销、workspace 漂移、审计锁不可用、候选事件被篡改及候选早于 loop completion 均拒绝；独立运行的 `@loop:` 事件引用可回放。候选只证明批准的变更字节已回读，未运行目标功能测试，也不代表来源认证、PolicyGate、wiki-first 检索、低风险自动发布或完整 memory/wiki 闭环。
 - WorkingMemory 当前计划元数据（阶段、目标/计划修订版本、对象版本及终态/验证序号）已通过严格只读计划投影接入；视图不返回 ID、正文或项目候选，非法计划历史 fail-closed。该扩展不构成本地 recipe/promotion、默认 wiki-first 或完整持续 WorkingMemory 闭环。
+- 显式可信宿主 Wiki 检索已接入 controller：调用方提供已授权 scope、已发布页面快照和来源状态，host-only `retrieve_project_wiki` 经 PolicyGate 后复用 `query_project_wiki`。它不是默认检索路径，不包含可信发布目录、自动发布、promotion 或 prompt 注入；wiki 复核事件仍缺 loop/attempt 绑定。
 
 剩余：
 
 - 实现 baseline recipes 及 `ToolUseErrorEvent → LessonCandidate → verified local recipe` 的候选链；tool call 能关联 recipe ID，提升有验证、版本和回滚引用，不自动修改全局 policy。
 - 在当前运行步骤视图与项目候选查询基础上补齐工作内容、PolicyGate、发布与检索激活的完整闭环；检索不应自动改变信任或访问权限。
-- 补齐 wiki-first 查询与有效期/as-of 门禁、来源改变后的 revalidation/stale/revoked 事件、可信 Risk/PolicyGate 发布授权、父修订冲突检查，以及低风险项目页发布与默认查询的事件闭环。高风险、global、cross-project 只产生候选，不自动提升。
+- 在显式可信宿主查询基础上补齐默认 wiki-first 优先路径、可信发布目录/快照、有效期/as-of 门禁、来源改变后的 revalidation/stale/revoked 事件、可信 Risk/PolicyGate 发布授权、父修订冲突检查，以及低风险项目页发布与默认查询的事件闭环。高风险、global、cross-project 只产生候选，不自动提升。
 
 可复现验收入口：`cargo test --test memory --test memory_store --test loop_controller --test tool_policy` 覆盖候选 metadata、catalog 加载、scoped retrieval 审计和失败来源/registry 边界。完整验收仍需从失败生成并验证 local recipe，从验证形成项目 memory/wiki 候选并反查 EvidencePack，验收 PolicyGate、expiry/revalidation 和 promotion 事件；当前不能称为 memory/wiki 完整通过。
 

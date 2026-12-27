@@ -1,5 +1,23 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 显式可信宿主 Wiki 检索
+
+新增 `ReadOnlyLoopController::retrieve_project_wiki`：宿主提供授权 scope、已发布页面快照和
+当前来源状态；控制器校验当前 project/goal/task 兼容后，以 host-only 只读工具
+`retrieve_project_wiki` 通过 PolicyGate 并记录策略决定，再调用既有 `query_project_wiki`
+返回 citations/claims 或 `None`。策略拒绝前不读取出版物，拒绝后不写 wiki 事件；非法 topic/
+retrieval_id、project/goal/task 不一致或 `task_id Some + goal_id None` 的 scope 在策略前拒绝；
+策略事件绑定当前 loop/task_run，wiki 复核事件仍为项目范围、缺少 loop/attempt 绑定。
+
+```bash
+cargo test --test wiki_contracts   # 25 passed
+```
+
+新增测试验证允许策略下返回 citation 与按序的 policy/wiki 事件、foreign/missing/task-only
+scope 拒绝且 publications 未被读取、策略拒绝仅留下 policy decision、非法 topic/retrieval_id
+拒绝，以及 project-wide scope 不泄露 goal/task 绑定页面。该入口不建立默认 wiki-first、
+可信发布目录/存储、promotion、低风险自动发布或 prompt 注入；这些包 6 验收仍未完成。
+
 ## 2026-12-28 WorkingMemory 计划元数据
 
 `WorkingMemory::plan()` 经严格只读 `plan_revision_projection` 暴露当前计划的
