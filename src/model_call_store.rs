@@ -27,6 +27,15 @@ pub enum ModelCallStoreError {
     DuplicateModelCallId,
     #[error("model call record serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("existing model call snapshot is unavailable or inconsistent")]
+    SnapshotUnavailable,
+}
+
+/// A single existing outcome, valid only for the locked read callback.
+#[allow(dead_code)]
+pub(crate) enum ExistingModelOutcome<'a> {
+    Success(&'a ModelCallRecord),
+    Failure(&'a ModelCallFailureRecord),
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +45,103 @@ pub struct ModelCallStore {
 }
 
 impl ModelCallStore {
+    /// Read one existing identity while holding both existing append locks.
+    /// Locks are nonblocking and ordered success then failure. The callback
+    /// must not re-enter this store. The result is not a durable authorization;
+    /// locks are released before this method returns. Missing files fail closed.
+    #[allow(dead_code)]
+    pub(crate) fn with_existing_outcome<T>(
+        &self,
+        task_run_id: &str,
+        model_call_id: &str,
+        callback: impl FnOnce(ExistingModelOutcome<'_>) -> Result<T, ModelCallStoreError>,
+    ) -> Result<T, ModelCallStoreError> {
+        if task_run_id.trim().is_empty() || model_call_id.trim().is_empty() {
+            return Err(ModelCallStoreError::SnapshotUnavailable);
+        }
+        let paths = self.storage_paths();
+        let success =
+            AuditParent::open(&paths[0], false)?.ok_or(ModelCallStoreError::SnapshotUnavailable)?;
+        let failure = success.sibling(
+            paths[1]
+                .file_name()
+                .ok_or(ModelCallStoreError::SnapshotUnavailable)?,
+        )?;
+        let lock = |path: &Path| -> Result<(AuditParent, AuditLock), ModelCallStoreError> {
+            let parent = success.sibling(
+                path.file_name()
+                    .ok_or(ModelCallStoreError::SnapshotUnavailable)?,
+            )?;
+            let file = parent
+                .open_read()?
+                .ok_or(ModelCallStoreError::SnapshotUnavailable)?;
+            file.try_lock()
+                .map_err(|_| ModelCallStoreError::SnapshotUnavailable)?;
+            Ok((parent, AuditLock::from_locked(file)))
+        };
+        let (success_lock_parent, success_lock) = lock(&paths[2])?;
+        let (failure_lock_parent, failure_lock) = lock(&paths[3])?;
+        let mut successes_file = success
+            .open_read()?
+            .ok_or(ModelCallStoreError::SnapshotUnavailable)?;
+        let mut failures_file = failure
+            .open_read()?
+            .ok_or(ModelCallStoreError::SnapshotUnavailable)?;
+        let pinned = [
+            success_lock.file().metadata()?,
+            failure_lock.file().metadata()?,
+            successes_file.metadata()?,
+            failures_file.metadata()?,
+        ];
+        let successes: Vec<ModelCallRecord> =
+            crate::recovery_input::read_memory_records(&mut successes_file)
+                .map_err(|_| ModelCallStoreError::SnapshotUnavailable)?;
+        let failures: Vec<ModelCallFailureRecord> =
+            crate::recovery_input::read_memory_records(&mut failures_file)
+                .map_err(|_| ModelCallStoreError::SnapshotUnavailable)?;
+        let mut outcome = None;
+        for row in &successes {
+            row.validate()?;
+            if row.task_run_id == task_run_id || row.model_call_id == model_call_id {
+                if row.task_run_id != task_run_id
+                    || row.model_call_id != model_call_id
+                    || outcome.is_some()
+                {
+                    return Err(ModelCallStoreError::SnapshotUnavailable);
+                }
+                outcome = Some(ExistingModelOutcome::Success(row));
+            }
+        }
+        for row in &failures {
+            row.validate()?;
+            if row.task_run_id == task_run_id || row.model_call_id == model_call_id {
+                if row.task_run_id != task_run_id
+                    || row.model_call_id != model_call_id
+                    || outcome.is_some()
+                {
+                    return Err(ModelCallStoreError::SnapshotUnavailable);
+                }
+                outcome = Some(ExistingModelOutcome::Failure(row));
+            }
+        }
+        let outcome = outcome.ok_or(ModelCallStoreError::SnapshotUnavailable)?;
+        let parents = [
+            &success_lock_parent,
+            &failure_lock_parent,
+            &success,
+            &failure,
+        ];
+        for (parent, before) in parents.into_iter().zip(&pinned) {
+            let current = parent
+                .open_read()?
+                .ok_or(ModelCallStoreError::SnapshotUnavailable)?;
+            if crate::recovery_inspector::metadata_changed(before, &current.metadata()?) {
+                return Err(ModelCallStoreError::SnapshotUnavailable);
+            }
+        }
+        callback(outcome)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ModelCallStoreError> {
         let path = path.as_ref().to_path_buf();
         AuditParent::open(&path, true)?

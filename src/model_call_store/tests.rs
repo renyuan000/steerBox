@@ -459,6 +459,136 @@ fn unused_identity_releases_success_lock_if_failure_lock_cannot_open() {
 }
 
 #[test]
+fn existing_outcome_reads_both_ledgers_under_locks_and_propagates_callback_error() {
+    for failure in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+        append(&store, failure, &mut FaultIo::default()).unwrap();
+        let paths = store.storage_paths();
+        for path in &paths {
+            if !path.exists() {
+                fs::write(path, b"").unwrap();
+            }
+        }
+        let before = paths
+            .iter()
+            .map(fs::read)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let result = store.with_existing_outcome("run-1", "call-1", |outcome| {
+            for path in &paths[2..] {
+                assert!(matches!(
+                    File::open(path).unwrap().try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+            }
+            match outcome {
+                ExistingModelOutcome::Success(record) => {
+                    assert!(!failure);
+                    assert_eq!(record, &success_record());
+                }
+                ExistingModelOutcome::Failure(record) => {
+                    assert!(failure);
+                    assert_eq!(record, &failure_record());
+                }
+            }
+            Err::<(), _>(ModelCallStoreError::DuplicateModelCallId)
+        });
+        assert!(matches!(
+            result,
+            Err(ModelCallStoreError::DuplicateModelCallId)
+        ));
+        assert_eq!(
+            paths
+                .iter()
+                .map(fs::read)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            before
+        );
+        for path in &paths[2..] {
+            let lock = File::open(path).unwrap();
+            lock.try_lock().unwrap();
+            lock.unlock().unwrap();
+        }
+    }
+}
+
+#[test]
+fn existing_outcome_lock_contention_is_nonblocking_and_success_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+    store.append(&success_record()).unwrap();
+    let paths = store.storage_paths();
+    fs::create_dir(&paths[3]).unwrap();
+    let held = File::open(&paths[2]).unwrap();
+    held.try_lock().unwrap();
+    assert!(matches!(
+        store.with_existing_outcome::<()>("run-1", "call-1", |_| panic!("busy")),
+        Err(ModelCallStoreError::SnapshotUnavailable)
+    ));
+    held.unlock().unwrap();
+    assert!(matches!(
+        store.with_existing_outcome::<()>("run-1", "call-1", |_| panic!("unsafe failure lock")),
+        Err(ModelCallStoreError::Io(_))
+    ));
+    fs::remove_dir(&paths[3]).unwrap();
+    fs::write(&paths[3], b"").unwrap();
+    let held = File::open(&paths[3]).unwrap();
+    held.try_lock().unwrap();
+    assert!(matches!(
+        store.with_existing_outcome::<()>("run-1", "call-1", |_| panic!("busy")),
+        Err(ModelCallStoreError::SnapshotUnavailable)
+    ));
+    let success = File::open(&paths[2]).unwrap();
+    success.try_lock().unwrap();
+    success.unlock().unwrap();
+    held.unlock().unwrap();
+}
+
+#[test]
+fn existing_outcome_rejects_missing_corruption_and_identity_conflicts() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
+    let paths = store.storage_paths();
+    assert!(store
+        .with_existing_outcome::<()>("run-1", "call-1", |_| panic!("missing"))
+        .is_err());
+    assert!(paths.iter().all(|path| !path.exists()));
+    store.append(&success_record()).unwrap();
+    fs::write(&paths[3], b"").unwrap();
+    assert!(store
+        .with_existing_outcome::<()>("run-1", "call-1", |_| panic!("missing history"))
+        .is_err());
+    fs::write(&paths[1], b"").unwrap();
+    for (run, call) in [
+        ("run-1", "other"),
+        ("other", "call-1"),
+        ("other", "other"),
+        ("", "call-1"),
+    ] {
+        assert!(store
+            .with_existing_outcome::<()>(run, call, |_| panic!("conflict"))
+            .is_err());
+    }
+    fs::write(&paths[1], b"{}\n").unwrap();
+    assert!(store
+        .with_existing_outcome::<()>("run-1", "call-1", |_| panic!("invalid"))
+        .is_err());
+    fs::write(&paths[1], serde_json::to_vec(&failure_record()).unwrap()).unwrap();
+    assert!(store
+        .with_existing_outcome::<()>("run-1", "call-1", |_| panic!("unsealed"))
+        .is_err());
+    let mut row = serde_json::to_vec(&failure_record()).unwrap();
+    row.push(b'\n');
+    fs::write(&paths[1], &row).unwrap();
+    assert!(store
+        .with_existing_outcome::<()>("run-1", "call-1", |_| panic!("opposite outcome"))
+        .is_err());
+    assert_eq!(fs::read(&paths[1]).unwrap(), row);
+}
+
+#[test]
 fn invalid_inputs_fail_before_lock_or_any_io_seam() {
     let directory = tempfile::tempdir().unwrap();
     let store = ModelCallStore::open(directory.path().join("calls.jsonl")).unwrap();
