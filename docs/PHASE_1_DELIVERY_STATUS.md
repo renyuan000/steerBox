@@ -1,5 +1,21 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 当前提交离线安装复核
+
+对提交 `ba0751e613dae94aa8bbe4eb4054940ec3a08381` 运行
+`bash scripts/verify_local_install.sh --committed`（在可写 `/temp` 的隔离 mount namespace 中执行），
+退出码 0，最终输出 `local_install=passed`。安装源为 Git archive 的该提交，脚本使用隔离
+`CARGO_HOME`、离线锁定依赖和临时安装目录，未使用真实外部模型或真实凭据。
+
+输出覆盖：工具发现、源码预览/评审、初始化与重复配置保护、合成 credential 检查、
+profile 导入与预检、Markdown 预检、源只读与源码提案预检、取消重放与终态拒绝、普通及
+append-only/Markdown 发送前取消零调用、takeover、draft correction、安装版跨协议 draft
+写入与在途 loopback 取消、写后失败证据、源码 apply/set 摘要验证、受限高风险路由审批及
+禁用凭据失败。安装版中 `installed_inflight_cancel=passed`、`installed_draft_delivery=passed`
+等回归通过；未验证外部中转的 live 调用、Responses/Messages 真实服务、真实跨供应商 fallback
+或实际账单，因此不关闭 P1-P4 联合验收。新接入的 stdin 选项由 `cargo test --bin steerbox`
+的 stdin 定向回归单独覆盖，本安装脚本不专门执行该选项。
+
 ## 2026-12-28 provider-markdown 进程内 stdin
 
 `loop provider-markdown` 新增可选 `--stdin-commands once`，复用与 `loop provider` 相同的

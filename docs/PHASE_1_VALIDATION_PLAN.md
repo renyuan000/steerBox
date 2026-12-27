@@ -1,5 +1,24 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 当前提交离线安装复核
+
+对 `ba0751e` 的 Git archive 安装版本执行离线安装验收：
+
+```bash
+unshare -m bash -c 'mount -t tmpfs tmpfs /temp && mkdir -p /temp/steerbox && bash scripts/verify_local_install.sh --committed'
+# install_source=committed sha=ba0751e613dae94aa8bbe4eb4054940ec3a08381
+# local_install=passed
+```
+
+脚本退出 0；安装实现、初始化与防覆盖、profile/预检、取消与 takeover 发送前零调用、安装版
+Markdown draft 写入、loopback 在途取消、写后失败保留、三协议 append-only 取消/成功/断链、
+源码 apply/set、受限路由审批和禁用凭据失败等检查均通过。该运行不解析真实凭据、不调用
+外部模型、不验证实际账单或 live P1-P4；stdin 新选项由 bin 级定向测试覆盖，不包含在本脚本
+的专门检查中。
+
+主沙箱的 `/temp` 默认只读，第一次尝试在完成安装后于 `/temp` 临时目录创建处失败；改用与
+测试相同的隔离 tmpfs `/temp` 后完整重跑通过。该环境失败不计为产品回归。
+
 ## 2026-12-28 provider-markdown 进程内 stdin
 
 `loop provider-markdown` 新增 `--stdin-commands once` 并复用 `StdinCommandBridge` 与相同的
