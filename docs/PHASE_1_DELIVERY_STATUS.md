@@ -1,5 +1,23 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 项目记忆 promotion decision 的 project 与 policy 锚定
+
+`record_memory_promotion_decision` 现只接受 `to_scope=project`；`policy_decision_ref` 必须唯一
+指向当前 event log 中真实的 `policy_decision` 事件，且该事件的 schema_version、project、goal、
+task_run、loop_run 与当前控制器一致、`payload.tool_id` 为 `promote_project_memory`。accept 和
+supersede 还要求该策略决定为 `allow` 或 `require_human_approval`；对 accept/supersede，
+block、warn、require_checkpoint 或无法识别的决定在追加任何事件前拒绝。有效路径仍只写入 metadata-only 的
+`memory_promotion_decision_recorded`（`materialized=false`），不创建 MemoryRecord、不消费审批、
+不验证 validation_refs 的事件存在性、不实现目标 MemoryRecord 或 rollback。reject/defer 仍要求
+合法同作用域 promotion policy 事件，但不限制其为 allow/require_human_approval；block/warn 等策略
+可用于支撑拒绝或延后。
+
+`loop_controller` 72 项通过；positive 测试改用真实同作用域 policy 事件，覆盖 accept、
+supersede、reject（block policy）和 defer（warn policy）。负例覆盖 goal/task to_scope、缺失、
+重复、非 policy、坏 schema、不可解析/缺失 decision、跨 project/goal/task/loop policy、非
+promotion 工具以及 accept 对 block/warn/require_checkpoint 的拒绝；所有负例均不增加任何事件、
+不增加 decision 事件且 MemoryStore 不变。
+
 ## 2026-12-28 显式可信宿主 Wiki 检索
 
 新增 `ReadOnlyLoopController::retrieve_project_wiki(host, topic_key, retrieval_id)`：调用方
@@ -1603,7 +1621,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 | 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；仍不包含真实模型驱动的通用编辑、通用文件写入、Bash 或多步 coding loop |
 | 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、独立进程 `command listen` 和 `loop provider`/`loop provider-markdown` 的 `--stdin-commands once` 进程内 stdin 已有；常驻 Agent 入口、live provider 控制及 E2E 未交付 |
 | 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧；严格只读 goal/plan revision 投影已接入 Markdown summary 防误报，但正式修订事件合同、StateStore 重放、controller 恢复和跨进程 resume 仍未交付 |
-| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、MemoryCandidate/Catalog、JSONL store、scoped retrieval、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口及 WorkingMemory 当前计划元数据投影已交付局部切片；promotion 完整接线、默认 wiki-first retrieval、可信发布存储、低风险发布及 WorkingMemory 持续闭环仍未交付 |
+| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、MemoryCandidate/Catalog、JSONL store、scoped retrieval、promotion decision 的 project/policy 锚定、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口及 WorkingMemory 当前计划元数据投影已交付局部切片；promotion 完整接线与 materialization、默认 wiki-first retrieval、可信发布存储、低风险发布及 WorkingMemory 持续闭环仍未交付 |
 
 包 1–4 必须共同通过，才能称为“首个受限可用、连接真实模型的开发 Agent”；该版本只承诺经过验收的工具和任务范围，不承诺任意代码任务。包 5–6 和正式规范中的其余适用验收一并通过后，才可称完整 Phase 1。受限版本仍必须遵守现有 Contracts，不得以分包为理由取消授权、预算、证据或副作用边界。
 
@@ -1721,6 +1739,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - [tool_registry.rs](../src/tool_registry.rs) 已保留 `recipe_ref`；controller 的失败事件内嵌 LessonCandidate，其 source_event_ids 精确引用实际持久化失败事件，已有回归。
 - [MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md](MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md)、[RAG_WIKI_KNOWLEDGE_COMPILATION.md](RAG_WIKI_KNOWLEDGE_COMPILATION.md) 已规定 scope、来源、生命周期、promotion 和派生知识边界；设计存在不等于运行时已实现。
 - `MemoryCandidate`/`MemoryCatalog` 的来源、confidence/lifecycle 和 scope 查询、`MemoryStore` JSONL 及锁内 `read_catalog()` 已有测试。controller 显式检索要求当前 project 与指定 goal/task 匹配，并记录 requested/filtered/used；used 仅表示返回 metadata，事件不复制摘要/source payload，Paused/terminal 或审计错误不返回结果，不自动注入 prompt、promotion 或授权。
+- `record_memory_promotion_decision` 已收紧 promotion 决策审计：只允许 project target，且 policy ref 必须唯一指向当前运行中工具为 `promote_project_memory` 的真实同作用域 policy decision；accept/supersede 要求 allow 或 require_human_approval。事件仍为 metadata-only、`materialized=false`，不消费审批、不创建 MemoryRecord。
 - Wiki schema 子集和 source byte-readback -> 项目 `WikiPageCandidate` 的事件接线已通过本轮离线定向测试：证据包绑定完整指纹，来源被撤销、workspace 漂移、审计锁不可用、候选事件被篡改及候选早于 loop completion 均拒绝；独立运行的 `@loop:` 事件引用可回放。候选只证明批准的变更字节已回读，未运行目标功能测试，也不代表来源认证、PolicyGate、wiki-first 检索、低风险自动发布或完整 memory/wiki 闭环。
 - WorkingMemory 当前计划元数据（阶段、目标/计划修订版本、对象版本及终态/验证序号）已通过严格只读计划投影接入；视图不返回 ID、正文或项目候选，非法计划历史 fail-closed。该扩展不构成本地 recipe/promotion、默认 wiki-first 或完整持续 WorkingMemory 闭环。
 - 显式可信宿主 Wiki 检索已接入 controller：调用方提供已授权 scope、已发布页面快照和来源状态，host-only `retrieve_project_wiki` 经 PolicyGate 后复用 `query_project_wiki`。它不是默认检索路径，不包含可信发布目录、自动发布、promotion 或 prompt 注入；wiki 复核事件仍缺 loop/attempt 绑定。

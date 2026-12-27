@@ -231,8 +231,13 @@ Phase 1 的 `MemoryPromotion` 是 `schema_version=1` 的已实现类型；局部
 `to_scope` 仅允许 project。ID、策略/审核/审批/回滚及验证引用均为非空不透明标识，
 不规定 URI 语法。`decision_basis` 是经过 Redactor 的有界摘要。accept 必须带验证引用及
 `target_memory_id`；但该 typed 对象仍不替代真实的候选指纹、审核、策略、一次性审批、来源事件顺序和
-持久化核验，也不自动产生可检索 MemoryRecord。当前的决策记录入口未校验 `to_scope`，项目发布 API
-则独立限定为项目范围；后续实现 typed decision 时必须显式拒绝非 project 目标。
+持久化核验，也不自动产生可检索 MemoryRecord。`record_memory_promotion_decision` 现在只接受
+`to_scope=project`，并要求 `policy_decision_ref` 唯一指向当前 project/goal/task_run/loop 中工具为
+`promote_project_memory` 的真实 `policy_decision` 事件；accept/supersede 还要求该决策为
+`allow` 或 `require_human_approval`，reject/defer 仅要求该真实同作用域事件存在。这些门禁只收紧
+决策审计，仍不消费审批、不校验
+validation_refs 的事件存在性、不产生目标 MemoryRecord。typed decision 与项目发布 API 仍须独立
+验证完整审批和持久化。
 
 ### CrossProjectLink
 

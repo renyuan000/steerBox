@@ -1,5 +1,24 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 Memory promotion decision policy 锚定
+
+`record_memory_promotion_decision` 只接受 project target；`policy_decision_ref` 必须唯一指向
+当前日志中真实的同作用域 `policy_decision` 事件（正确 project/goal/task_run/loop、工具
+`promote_project_memory`）。accept/supersede 要求策略决定为 allow 或 require_human_approval；
+对这些决定，block/warn/require_checkpoint、跨作用域、错误工具、缺失、重复、非 policy、坏
+schema 或无法解析的 decision 均在 append 前拒绝；reject/defer 只要求合法同作用域 promotion
+policy 事件，block/warn 可用于支撑决定。事件仍写 metadata-only、`materialized=false`，不创建
+MemoryRecord、不消费审批、不验证 validation_refs 的事件存在性。
+
+```bash
+cargo test --test loop_controller   # 72 passed
+```
+
+positive 测试已改用真实 policy 事件，并覆盖 accept/supersede/reject/defer 成功路径；负例覆盖
+goal/task to_scope、缺失/重复/非 policy/坏 schema/坏 decision、跨作用域 policy、错误工具和
+accept 的 block/warn/require_checkpoint，断言完整事件数和 decision 事件数不增加且 MemoryStore
+不变。本切片不构成 promotion materialization、wiki 发布或完整 P6 验收。
+
 ## 2026-12-28 显式可信宿主 Wiki 检索
 
 新增 `ReadOnlyLoopController::retrieve_project_wiki`：宿主提供授权 scope、已发布页面快照和
@@ -2480,7 +2499,7 @@ WSL2 重启恢复检查必须先执行 `git status --short --branch`、`git log 
 | V16 BoardProjection | 已验证最小切片 | `tests/board_projection.rs`、`tests/runtime_cli.rs`；依赖和完整 Attempt 投影仍待实现 |
 | V17 Command 幂等与版本冲突 | 已验证最小切片 | `tests/user_command_inbox.rs` 验证 command_id 幂等和冲突拒绝。`tests/readonly_provider_loop.rs` 覆盖控制器消费命令时的 LoopRun 版本冲突和有效取消。其他目标类型与跨进程并发控制待验收 |
 | V20 Execution Strategy | 已验证最小库接线切片 | `tests/strategy_selector.rs`、`tests/budget_calculator.rs`、`tests/loop_strategy.rs`、`tests/loop_strategy_controls.rs`、`tests/strategy_audit_failure.rs`；纯选择/输入拒绝、审批前零动作、授权 clamp、同实例计数/重复历史保留、工具额度、pause/resume不解除审批及主审计失败不改变策略/预算/revision；补充审批事件写入失败尚无独立注入测试；验证频率仅需求元数据，自定义配置、审批解析、协作执行及策略恢复尚未实现 |
-| V21 Memory candidate metadata | 已验证领域与显式 controller 检索切片 | `tests/memory.rs`、`tests/loop_controller.rs`：schema/scope/provenance、摘要脱敏、稳定排序和 lifecycle 过滤；controller 校验当前 project 与指定 goal/task，记录 requested/filtered/used，Paused/terminal 或审计错误不返回候选。used=returned_metadata_only，不表示模型使用；事件不含摘要，返回值仍是候选 metadata。来源校验仅检查已授权输入集合的引用身份，不自动执行；不含 PolicyGate、prompt 注入或 promotion |
+| V21 Memory candidate metadata | 已验证领域与显式 controller 检索切片 | `tests/memory.rs`、`tests/loop_controller.rs`：schema/scope/provenance、摘要脱敏、稳定排序和 lifecycle 过滤；controller 校验当前 project 与指定 goal/task，记录 requested/filtered/used，Paused/terminal 或审计错误不返回候选。used=returned_metadata_only，不表示模型使用；事件不含摘要，返回值仍是候选 metadata。来源校验仅检查已授权输入集合的引用身份，不自动执行；promotion decision 仅接受 project target 并要求真实同作用域 promotion policy 事件，仍不消费审批、不 materialize 或注入 prompt |
 | V21 运行内工作记忆 | 已验证宿主可见性 | `tests/working_memory.rs`：按运行隔离、已知 Attempt 配对、日志回退拒绝、重复启动、暂停与终态、32 步截断、无正文，以及严格计划的阶段/修订元数据（无 ID/正文）、非法计划 fail-closed 和跨 fallback attempt 接受；不代表跨进程恢复、默认 wiki-first 或自动注入 |
 | V24 Memory candidate persistence | 已验证 JSONL 与 catalog 加载切片 | `tests/memory_store.rs`：round-trip、缺失 JSONL 不创建该日志（可创建锁文件/父目录）、锁内重复 ID 拒绝、物理行 JSON/字段错误不回显摘要；`read_catalog()` 复用 insert，稳定过滤/排序并保留 lifecycle。当前整份加载 catalog，不是分页/向量检索；不自动解析 source events、promotion 或授权 |
 | V25 Goal/Plan revision boundary | 已验证最小领域契约切片 | `tests/domain_contracts.rs`：schema/unknown-field 拒绝、revision/parent/goal_revision 边界、supersede 后旧对象失效、plan 仅对 active 且 goal revision 精确匹配有效；不接后台 takeover、自动重规划或审批恢复 |
