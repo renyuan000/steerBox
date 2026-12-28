@@ -1,5 +1,20 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 P13 只读终态前缀分类
+
+`inspect-empty-sum-recheck` 报告在既有 `empty-sum-v1:repair-verification:1` 中新增只读
+`terminal_prefix`：仅按固定 ID、预期事件类型、task 身份和连续序号识别
+`none` / `evidence_only` / `evidence_and_attempt` / `closed`；跳序、重复、类型或身份不符
+均不返回正向报告。`task_closed=false` 保持“只读命令未执行收尾”的含义；`closed` 表示三条终态
+事件已存在，但不授予重试、恢复或再次收尾权限。新增单元测试覆盖四种前缀、缺口、重复和错误
+类型；未修改终态生产者、审批或状态机。该检查也支持读取已经关闭的修复：只读重建历史 Running
+视图以核对发布/回读，但绝不提交或重置状态，并对已关闭任务报告 `terminal_prefix="closed"`。
+忽略的联合用例 `offline_repair_through_recheck_test_once` 在本地单调 UTC 投影下通过一次（宿主
+时钟存在回退），运行后核对 `terminal_prefix="closed"`、`task_closed=false` 且事件文件不变。
+验证（隔离 `/temp`）：lib 481 passed/1 ignored、bin 194、`empty_sum_reproduce_cli` 29 passed/
+4 ignored；严格 Clippy 与改动文件 rustfmt 通过。该切片改善崩溃/中断前缀的人工对账可见性，
+不改变 P13 真实模型修复、live provider 或完整 Phase 1 验收状态。
+
 ## 2026-12-28 源码反馈历史绑定当前工作区
 
 源码提案预检的 `--require-verification-history once` 现在要求历史链中的 `workspace_root_hash` 等于

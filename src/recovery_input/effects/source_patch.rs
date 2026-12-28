@@ -250,6 +250,48 @@ pub(crate) fn verified_repair_publication_block<'a>(
     Some((verified, end))
 }
 
+#[cfg(target_os = "linux")]
+fn repair_terminal_tail_event(event: &EventEnvelope, root: &str) -> bool {
+    let expected = match event.event_type.as_str() {
+        "task_run_repair_verified" => format!("{root}:repair:verified"),
+        "attempt_finished" => format!("{root}:repair:attempt_finished"),
+        "task_run_succeeded" => format!("{root}:repair:task_run_succeeded"),
+        _ => return false,
+    };
+    event.event_id == expected
+        && event.aggregate_type == "task_run"
+        && event.aggregate_id == root
+        && event.correlation_id == root
+        && event.task_run_id.as_deref() == Some(root)
+}
+
+#[cfg(target_os = "linux")]
+fn publication_task_view(task: &TaskRun) -> Option<TaskRun> {
+    use crate::domain::{AttemptStatus, TaskRunStatus};
+    if task.status == TaskRunStatus::Running {
+        return Some(task.clone());
+    }
+    if task.status != TaskRunStatus::Succeeded || task.repair_verified().is_none() {
+        return None;
+    }
+    let mut view = task.clone();
+    let child = view.attempts.get_mut(1)?;
+    if child.status != AttemptStatus::Succeeded
+        || task.current_attempt_id.as_deref() != Some(child.attempt_id.as_str())
+    {
+        return None;
+    }
+    view.status = TaskRunStatus::Running;
+    child.status = AttemptStatus::Running;
+    view.finished_at = None;
+    Some(view)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn repair_publication_task_view(task: &TaskRun) -> Option<TaskRun> {
+    publication_task_view(task)
+}
+
 /// The caller rebuilt this task from the locked history and checks the original
 /// failure and settled proposal separately. The returned references grant no authority.
 #[cfg(target_os = "linux")]
@@ -274,7 +316,8 @@ pub(crate) fn verified_repair_publication<'a>(
     // The publisher holds the event lock across the entire step. Do not
     // filter out interleaved events to manufacture a complete publication.
     let (block, tail) = rest.split_first_chunk::<9>()?;
-    let (verified, end) = verified_repair_publication_block(project, task, block.each_ref())?;
+    let view = publication_task_view(task)?;
+    let (verified, end) = verified_repair_publication_block(project, &view, block.each_ref())?;
     let [_, _, _, auth, start, ..] = block;
     let grant = approvals.get(auth.payload["approval_request_id"].as_str()?)?;
     if end.recorded_at.parse::<DateTime<Utc>>().ok()? > Utc::now()
@@ -343,6 +386,19 @@ pub(crate) fn verified_repair_publication<'a>(
     if tail.iter().any(|event| {
         if build_start.is_some_and(|build| std::ptr::eq(event, build))
             || test_start.is_some_and(|test| std::ptr::eq(event, test))
+        {
+            return false;
+        }
+        if repair_terminal_tail_event(event, root)
+            && test_start.is_some_and(|start| {
+                event
+                    .sequence_no
+                    .zip(start.sequence_no)
+                    .is_some_and(|(event, start)| event > start)
+            })
+            && event.project_id.as_deref() == Some(project)
+            && event.task_id.as_ref() == Some(&task.task_id)
+            && event.attempt_id.as_deref() == Some(attempt)
         {
             return false;
         }

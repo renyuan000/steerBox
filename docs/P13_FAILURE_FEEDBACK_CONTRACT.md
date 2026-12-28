@@ -617,9 +617,22 @@ pass (0) with distinct source, build, artifact and test references.
 Report `empty-sum-v1:repair-verification:1` with `status="repair_verified"`,
 `baseline_kind="pre_publication_failure"`, `task_run_id`, `attempt_id`,
 `failure_sequence`, `test_start_sequence`, `publication_sha256`, `before`
-and `after` (the two verified ProductRun projections). Set `task_closed=false`.
-Missing or contradictory evidence produces no positive report. This read
-does not consume permissions, change task status or issue a command.
+and `after` (the two verified ProductRun projections), plus the read-only
+`terminal_prefix` observation. `terminal_prefix` is one of `none`,
+`evidence_only`, `evidence_and_attempt` or `closed`, derived only from the
+three fixed terminal event IDs in order (`<root>:repair:verified`,
+`<root>:repair:attempt_finished`, `<root>:repair:task_run_succeeded`),
+their expected event types, task identity and contiguous sequence numbers.
+A non-legal prefix combination, or a sequence, identity or event-type
+inconsistency, produces no positive report. Set
+`task_closed=false`: this read-only command did not append terminal facts.
+`terminal_prefix="closed"` means those terminal facts were already
+persisted; it is not a closure action, retry permission or resume grant.
+For an already closed repair, inspection validates the publication and
+readback using a read-only historical running view of the same locked
+TaskRun; it does not reset persisted state. Missing or contradictory
+evidence produces no positive report. This read does not consume
+permissions, change task status or issue a command.
 
 ### Read-only reservation inspection v1
 

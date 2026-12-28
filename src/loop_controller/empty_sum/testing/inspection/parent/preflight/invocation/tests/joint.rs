@@ -761,6 +761,7 @@ fn offline_repair_through_recheck_test_once() {
     assert_eq!(verification["test_start_sequence"], 21);
     assert_eq!(verification["publication_sha256"], publication);
     assert_eq!(verification["task_closed"], false);
+    assert_eq!(verification["terminal_prefix"], "none");
     let original_dir = f.build_dir(&original);
     let originals = fs::read(original_dir.join("test/tested.json")).unwrap();
     let repaired = fs::read(dir.join("test/tested.json")).unwrap();
@@ -1061,6 +1062,16 @@ fn offline_repair_through_recheck_test_once() {
     assert_eq!(closed["state_projection"], "updated");
     let events = EventLog::read_existing(f.config.events_path()).unwrap();
     assert_eq!(events.len(), 24);
+    let before_inspection = fs::read(f.config.events_path()).unwrap();
+    let closed_inspection = f.dev("inspect-empty-sum-recheck", false, &approved_args);
+    assert_eq!(
+        closed_inspection["schema"],
+        "empty-sum-v1:repair-verification:1"
+    );
+    assert_eq!(closed_inspection["status"], "repair_verified");
+    assert_eq!(closed_inspection["task_closed"], false);
+    assert_eq!(closed_inspection["terminal_prefix"], "closed");
+    assert_eq!(fs::read(f.config.events_path()).unwrap(), before_inspection);
     assert_eq!(events[21].event_type, "task_run_repair_verified");
     assert_eq!(events[21].event_id, format!("{root}:repair:verified"));
     assert_eq!(events[22].event_type, "attempt_finished");

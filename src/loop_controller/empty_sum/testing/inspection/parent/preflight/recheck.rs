@@ -565,8 +565,10 @@ fn select_candidate(
             )
         },
     )?;
+    let publication_task = crate::recovery_input::repair_publication_task_view(run)?;
     if after != publication.after_sha256
-        || run.publication_digest(&original.project_id, debit, &after)? != expected_publication
+        || publication_task.publication_digest(&original.project_id, debit, &after)?
+            != expected_publication
     {
         return None;
     }

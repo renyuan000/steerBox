@@ -10,6 +10,19 @@
 或原文泄露、缺失事件、scope 不匹配和多余参数。`recipe_candidate` 测试由 23 增至 25 项通过。该
 入口不关闭 verified local recipe、registry、版本/回滚或 promotion 缺口。
 
+## 2026-12-28 P13 只读终态前缀分类
+
+`inspect-empty-sum-recheck` 报告新增 `terminal_prefix` 字段，按固定三道终态事件 ID 的顺序、
+事件类型、task 身份及连续序号报告 `none` / `evidence_only` / `evidence_and_attempt` /
+`closed`；任意跳序、重复或类型/身份不符使检查拒绝给出正向报告。`task_closed=false` 仍表示
+只读命令未执行收尾，`closed` 仅表示终态事实已持久存在，不授权重试或恢复。已关闭修复的读取
+使用只读历史 Running 视图核对发布/回读，不写回状态。单元测试覆盖四种合法前缀和缺口、重复、
+错误类型；忽略的 `offline_repair_through_recheck_test_once` 在本地单调 UTC 投影下通过一次，
+关闭后 `inspect-empty-sum-recheck` 返回 `terminal_prefix="closed"`、`task_closed=false`，事件
+文件未被修改。验证（隔离 `/temp`）：lib 481 passed/1 ignored、bin 194、
+`empty_sum_reproduce_cli` 29 passed/4 ignored、严格 Clippy 与改动文件 rustfmt 通过。该切片不修改
+闭包生产者、审批、状态机、真实模型修复或 live provider 验收。
+
 ## 2026-12-28 源码反馈历史绑定当前工作区
 
 `preflight-source-proposal --after-verification ... --require-verification-history once` 现在除核对

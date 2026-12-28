@@ -1,6 +1,8 @@
 //! Private, opt-in recovery inputs. Correspondence never grants execution authority.
 pub mod cold_start;
 mod effects;
+#[cfg(target_os = "linux")]
+pub(crate) use effects::source_patch::repair_publication_task_view;
 pub(crate) use effects::source_patch::verified_publication;
 #[cfg(target_os = "linux")]
 pub(crate) use effects::source_patch::verified_repair_publication;

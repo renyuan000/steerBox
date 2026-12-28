@@ -46,8 +46,61 @@ pub(super) struct VerifiedRepair {
     after: ProductRun,
 }
 
+fn terminal_prefix(events: &[EventEnvelope], root: &str) -> Option<&'static str> {
+    let identities = [
+        (
+            format!("{root}:repair:verified"),
+            "task_run_repair_verified",
+        ),
+        (
+            format!("{root}:repair:attempt_finished"),
+            "attempt_finished",
+        ),
+        (
+            format!("{root}:repair:task_run_succeeded"),
+            "task_run_succeeded",
+        ),
+    ];
+    let mut found: [Option<&EventEnvelope>; 3] = [None, None, None];
+    for event in events {
+        for (index, (event_id, event_type)) in identities.iter().enumerate() {
+            if event.event_id == *event_id {
+                if found[index].is_some()
+                    || event.event_type != *event_type
+                    || event.task_run_id.as_deref() != Some(root)
+                    || event.aggregate_type != "task_run"
+                    || event.aggregate_id != root
+                    || event.correlation_id != root
+                {
+                    return None;
+                }
+                found[index] = Some(event);
+            }
+        }
+    }
+    let adjacent = |before: &EventEnvelope, after: &EventEnvelope| {
+        before
+            .sequence_no
+            .zip(after.sequence_no)
+            .is_some_and(|(before, after)| before.checked_add(1) == Some(after))
+    };
+    match found {
+        [None, None, None] => Some("none"),
+        [Some(_), None, None] => Some("evidence_only"),
+        [Some(verified), Some(attempt), None] if adjacent(verified, attempt) => {
+            Some("evidence_and_attempt")
+        }
+        [Some(verified), Some(attempt), Some(succeeded)]
+            if adjacent(verified, attempt) && adjacent(attempt, succeeded) =>
+        {
+            Some("closed")
+        }
+        _ => None,
+    }
+}
+
 impl VerifiedRepair {
-    fn report(self) -> Value {
+    fn report(self, terminal_prefix: &str) -> Value {
         json!({
             "schema":"empty-sum-v1:repair-verification:1",
             "status":"repair_verified", "baseline_kind":"pre_publication_failure",
@@ -57,6 +110,7 @@ impl VerifiedRepair {
             "test_start_sequence":self.test_start_sequence,
             "publication_sha256":self.publication_sha256,
             "before":self.before, "after":self.after, "task_closed":false,
+            "terminal_prefix":terminal_prefix,
         })
     }
 }
@@ -553,9 +607,17 @@ pub fn inspect_recheck(
     build: &str,
     test: &str,
 ) -> Option<Value> {
-    with_verified_repair(input, publication, key, build, test, |_, _, verified| {
-        Some(verified.report())
-    })
+    with_verified_repair(
+        input,
+        publication,
+        key,
+        build,
+        test,
+        |_, ledger, verified| {
+            let prefix = terminal_prefix(ledger.events, &verified.task_run_id)?;
+            Some(verified.report(prefix))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -621,6 +683,7 @@ mod tests {
             "failure_sequence":5, "test_start_sequence":21,
             "publication_sha256":"publication",
             "before":before, "after":after, "task_closed":false,
+            "terminal_prefix":"none",
         });
         let report = VerifiedRepair {
             task_run_id: "root".into(),
@@ -640,8 +703,8 @@ mod tests {
             recipe_sha256: "recipe".into(),
             before,
             after,
-        }
-        .report();
+        };
+        let report = report.report("none");
         assert_eq!(
             serde_json::to_vec(&report).unwrap(),
             serde_json::to_vec(&expected).unwrap()
@@ -815,5 +878,61 @@ mod tests {
         }
         times[4] = times[5];
         assert!(!valid(&times));
+    }
+    #[test]
+    fn terminal_prefix_classifies_contiguous_prefixes_and_rejects_gaps() {
+        let event = |id: &str, kind: &str, sequence: u64| {
+            let mut event = EventEnvelope::new(
+                "task_run",
+                format!("root:repair:{id}"),
+                kind,
+                "root",
+                "root",
+                json!({}),
+            )
+            .unwrap();
+            event.task_run_id = Some("root".into());
+            event.sequence_no = Some(sequence);
+            event
+        };
+        let verified = event("verified", "task_run_repair_verified", 22);
+        let attempt = event("attempt_finished", "attempt_finished", 23);
+        let succeeded = event("task_run_succeeded", "task_run_succeeded", 24);
+        assert_eq!(terminal_prefix(&[], "root"), Some("none"));
+        assert_eq!(
+            terminal_prefix(std::slice::from_ref(&verified), "root"),
+            Some("evidence_only")
+        );
+        assert_eq!(
+            terminal_prefix(&[verified.clone(), attempt.clone()], "root"),
+            Some("evidence_and_attempt")
+        );
+        assert_eq!(
+            terminal_prefix(
+                &[verified.clone(), attempt.clone(), succeeded.clone()],
+                "root"
+            ),
+            Some("closed")
+        );
+        assert_eq!(
+            terminal_prefix(std::slice::from_ref(&attempt), "root"),
+            None
+        );
+        assert_eq!(
+            terminal_prefix(&[verified.clone(), succeeded.clone()], "root"),
+            None
+        );
+        let mut gap = attempt.clone();
+        gap.sequence_no = Some(24);
+        assert_eq!(terminal_prefix(&[verified.clone(), gap], "root"), None);
+        let mut duplicate = verified.clone();
+        duplicate.sequence_no = Some(23);
+        assert_eq!(
+            terminal_prefix(&[verified.clone(), duplicate], "root"),
+            None
+        );
+        let mut wrong_type = verified.clone();
+        wrong_type.event_type = "other".into();
+        assert_eq!(terminal_prefix(&[wrong_type], "root"), None);
     }
 }

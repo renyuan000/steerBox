@@ -539,7 +539,10 @@ steerbox dev inspect-empty-sum-recheck "${test_args[@]}"
 
 该命令重新读取修前失败和修后测试的构建、测试回执，核对原任务、第二次尝试、
 发布来源、审批及固定测试定义。返回 `repair_verified` 表示这组固定测试的证据一致；
-`task_closed=false` 表示任务尚未持久收尾。回执缺失或不一致时命令拒绝给出结论。
+`terminal_prefix` 只读报告已存在的固定终态事件前缀（`none`、`evidence_only`、
+`evidence_and_attempt`、`closed`），非合法前缀组合或顺序/身份不一致时拒绝给出结论。`task_closed=false`
+表示该只读命令没有执行收尾；`terminal_prefix=closed` 只表示三条终态事实已持久存在，不授予
+重试或恢复权限。回执缺失或不一致时命令拒绝给出结论。
 固定样例的离线联合验收已包含本检查与终态收尾；真实付费模型和跨主机恢复仍未验收，
 见[验收记录](docs/PHASE_1_VALIDATION_PLAN.md)。
 
