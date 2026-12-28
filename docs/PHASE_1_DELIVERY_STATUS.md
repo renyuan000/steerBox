@@ -1,5 +1,26 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 真实中转 Markdown 与在途取消复验（3 次授权已用）
+
+用户明确授权最多 3 次真实模型调用；本会话已使用 3 次，后续未获新授权。当前 HEAD
+`218beec8ca8265020af05e93285e461f00438d14` 的归档干净 release 二进制
+`sha256:97bbb460521a1a1daab668c9979db8f4d5eaa9134ae1543c9e6956dccc74f97e` 在第三方
+Chat 中转上完成一次新的受控 Markdown append：退出 0、`decision=CompleteLoop
+loop_status=Completed`、验证通过（序号 15），模型用量输入 647/输出 313/reasoning 115/
+上报合计 960，无失败或缺口。工作区 `README.md` 仅追加 `## Phase 1 Acceptance`，哈希与
+`execution verify-markdown` 证据保存在 `.steerbox/p14-live-20261228-current/evidence-markdown-clean/`。
+
+另外两次调用使用同一 HEAD 加未提交 `approval_clock` 增量的工作树构建：一次 Markdown
+append 成功（输入 643/输出 303/reasoning 158/上报 946），一次纯观察在 `model_call_started`
+后约 2ms 通过 stdin 提交 `cancel`，模型响应返回后安全边界应用，`loop_cancelled` 与
+`task_run_cancelled` 均为真、未完成 loop/task，模型用量输入 307/输出 95/reasoning 67/上报 402，
+无失败记录。该取消不中断在途 HTTP 请求。影响 release 构建的源码差异仅为已有未提交
+`approval_clock` 加法；干净 build 的 Markdown 复验见上，取消结果仍为补充证据。完整记录见
+[LIVE_P14_REVALIDATION_2026_12_28.md](LIVE_P14_REVALIDATION_2026_12_28.md)。
+
+该结果推进 P1-P4 的实际安装/中转/受控写入与在途命令证据，但不关闭 Responses/Messages live、
+真实跨供应商 fallback、实际账单、真实源码任务或同一 TaskRun/Attempt 源码闭环。
+
 ## 2026-12-28 源码验证反馈的可选历史 provenance
 
 `loop preflight-source-proposal` / `provider-source-proposal` 新增 opt-in

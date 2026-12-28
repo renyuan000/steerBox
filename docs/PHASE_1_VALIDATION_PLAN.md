@@ -1,5 +1,21 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 真实中转 Markdown 与在途取消复验
+
+用户授权最多 3 次真实调用，实际使用 3 次。干净 HEAD `218beec` 归档构建的 release 二进制
+（SHA-256 `97bbb460...`）一次受控 Markdown append 成功：验证序号 15，`verify-markdown`
+verified、content hash 匹配、0 缺失链接，模型用量 647/313/115/960，无失败或缺口；README
+仅追加 `## Phase 1 Acceptance`。另两次使用同一 HEAD 加未提交 `approval_clock` 增量的工作树
+二进制：一次 Markdown 成功（643/303/158/946）；一次纯观察在 `model_call_started` 后约 2ms
+发送 stdin cancel，在安全边界应用，loop/task 取消且未完成，模型成功记录 307/95/67/402，
+无失败。取消不中止在途 HTTP 请求；影响 release 构建的源码差异为未接线的审批时钟加法，干净
+HEAD 的结果以第三次 Markdown 为准。证据在
+`.steerbox/p14-live-20261228-current/evidence-markdown-clean/` 与 `evidence-cancel/`；
+完整记录见 [LIVE_P14_REVALIDATION_2026_12_28.md](LIVE_P14_REVALIDATION_2026_12_28.md)。
+
+三次调用合计输入 1,597/输出 711/reasoning 340/上报 2,308；本地账本未定价，实际中转账单尚未
+核对。Responses/Messages live、真实 fallback、源码任务/反馈闭环与完整 P1-P4 联合验收仍开放。
+
 ## 2026-12-28 源码验证反馈历史 provenance
 
 `provider-source-proposal`/`preflight-source-proposal` 可选
