@@ -966,6 +966,351 @@ fn load_config(config_path: &Path, key: &str) -> Result<RuntimeConfig, ApplyErro
     RuntimeConfig::load(config_path).map_err(|_| ApplyError::Invalid)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn verify_in_task_feedback(
+    events: &[EventEnvelope],
+    project_id: &str,
+    goal_id: &str,
+    task_id: &str,
+    root_task_run_id: &str,
+    workspace_root: &str,
+    proposal_attempt_id: &str,
+    apply_attempt_id: &str,
+    feedback_attempt_id: &str,
+    feedback_loop_id: &str,
+    feedback: &SourceFeedback,
+    apply_verification_event_id: &str,
+    apply_result: &serde_json::Value,
+) -> Option<()> {
+    let scope = |event: &EventEnvelope| {
+        event.project_id.as_deref() == Some(project_id)
+            && event.goal_id.as_deref() == Some(goal_id)
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.loop_run_id.as_deref() == Some(feedback_loop_id)
+            && event.attempt_id.as_deref() == Some(feedback_attempt_id)
+            && event.task_id.as_deref().is_none_or(|id| id == task_id)
+    };
+    let feedback_claim = {
+        let mut starts = events.iter().filter(|event| {
+            event.event_type == "loop_started"
+                && event.loop_run_id.as_deref() == Some(feedback_loop_id)
+        });
+        let started = starts.next()?;
+        if starts.next().is_some()
+            || !scope(started)
+            || started.aggregate_type != "loop_run"
+            || started.aggregate_id != feedback_loop_id
+            || started.payload["status"].as_str() != Some("running")
+        {
+            return None;
+        }
+        started.payload.get("source_feedback")?.as_object()?
+    };
+    let expected_feedback = serde_json::to_value(feedback).ok()?;
+    if feedback_claim
+        .get("schema")
+        .and_then(serde_json::Value::as_str)
+        != Some("source-feedback-v1:run:1")
+        || feedback_claim
+            .get("root_task_run_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(root_task_run_id)
+        || feedback_claim
+            .get("proposal_attempt_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(proposal_attempt_id)
+        || feedback_claim
+            .get("apply_attempt_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(apply_attempt_id)
+        || feedback_claim
+            .get("feedback_attempt_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(feedback_attempt_id)
+        || feedback_claim
+            .get("feedback_loop_run_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(feedback_loop_id)
+        || feedback_claim.get("feedback") != Some(&expected_feedback)
+        || apply_result.get("model_feedback") != Some(&expected_feedback)
+        || feedback_claim
+            .get("prompt_hash")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|hash| !feedback_hash(hash))
+        || feedback_claim
+            .get("workspace_ref")
+            .and_then(serde_json::Value::as_str)
+            != Some(workspace_root)
+    {
+        return None;
+    }
+
+    let attempt_started = {
+        let mut starts = events.iter().filter(|event| {
+            event.event_type == "attempt_started"
+                && event.task_run_id.as_deref() == Some(root_task_run_id)
+                && event.attempt_id.as_deref() == Some(feedback_attempt_id)
+        });
+        let started = starts.next()?;
+        if starts.next().is_some()
+            || started.project_id.as_deref() != Some(project_id)
+            || started.goal_id.as_deref() != Some(goal_id)
+            || started.task_id.as_deref() != Some(task_id)
+            || started.loop_run_id.as_deref() != Some(feedback_loop_id)
+            || started.aggregate_type != "task_run"
+            || started.aggregate_id != root_task_run_id
+            || started.payload["reason"].as_str() != Some("resume")
+            || started.payload["parent_attempt_id"].as_str() != Some(apply_attempt_id)
+        {
+            return None;
+        }
+        started
+    };
+    let route_decision_id = attempt_started.payload["route_decision_id"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())?;
+    let resolved_prompt_pack_id = attempt_started.payload["resolved_prompt_pack_id"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())?;
+    let step_started = {
+        let mut steps = events
+            .iter()
+            .filter(|event| event.event_type == "step_started" && scope(event));
+        let step = steps.next()?;
+        if steps.next().is_some()
+            || step.step_id.as_deref() != Some(STEP)
+            || step.aggregate_type != "loop_step"
+            || step.aggregate_id != STEP
+            || step.payload["phase"].as_str() != Some("model_decision")
+            || step.payload["step_no"].as_u64() != Some(1)
+        {
+            return None;
+        }
+        step
+    };
+    let model_call_id = format!("call-{feedback_loop_id}-step-1");
+    let model_events: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            (event.loop_run_id.as_deref() == Some(feedback_loop_id)
+                || event.attempt_id.as_deref() == Some(feedback_attempt_id))
+                && matches!(
+                    event.event_type.as_str(),
+                    "model_call_started"
+                        | "model_call_completed"
+                        | "model_call_failed"
+                        | "model_call_draft_rejected"
+                        | "model_call_verification_failed"
+                )
+        })
+        .collect();
+    if model_events.len() != 2
+        || model_events
+            .iter()
+            .filter(|event| event.event_type == "model_call_started")
+            .count()
+            != 1
+        || model_events
+            .iter()
+            .filter(|event| event.event_type == "model_call_completed")
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let model_call_started = model_events
+        .iter()
+        .find(|event| event.event_type == "model_call_started")?;
+    let model_call_completed = model_events
+        .iter()
+        .find(|event| event.event_type == "model_call_completed")?;
+    if !scope(model_call_started)
+        || !scope(model_call_completed)
+        || model_call_started.aggregate_type != "loop_run"
+        || model_call_started.aggregate_id != feedback_loop_id
+        || model_call_completed.aggregate_type != "loop_run"
+        || model_call_completed.aggregate_id != feedback_loop_id
+        || model_call_started.payload["model_call_id"].as_str() != Some(model_call_id.as_str())
+        || model_call_completed.payload["model_call_id"].as_str() != Some(model_call_id.as_str())
+        || model_call_completed.payload["model_id"].as_str()
+            != model_call_started.payload["model_id"].as_str()
+        || model_call_started.payload["model_id"]
+            .as_str()
+            .is_none_or(|value| value.trim().is_empty())
+        || model_call_started.payload["route_decision_id"].as_str() != Some(route_decision_id)
+        || model_call_completed.payload["route_decision_id"].as_str() != Some(route_decision_id)
+        || model_call_started.payload["resolved_prompt_pack_id"].as_str()
+            != Some(resolved_prompt_pack_id)
+        || model_call_completed.payload["resolved_prompt_pack_id"].as_str()
+            != Some(resolved_prompt_pack_id)
+        || model_call_completed.payload["provider_id"]
+            .as_str()
+            .is_none_or(|value| value.trim().is_empty())
+        || model_call_completed.payload["endpoint_id"]
+            .as_str()
+            .is_none_or(|value| value.trim().is_empty())
+        || model_call_completed.payload["decision"].as_str() != Some("complete_loop")
+        || model_call_completed.payload["summary"]
+            .as_str()
+            .is_none_or(|summary| summary.trim().is_empty())
+        || model_call_completed
+            .payload
+            .get("action")
+            .is_some_and(|action| !action.is_null())
+    {
+        return None;
+    }
+    if events.iter().any(|event| {
+        (event.loop_run_id.as_deref() == Some(feedback_loop_id)
+            || event.attempt_id.as_deref() == Some(feedback_attempt_id))
+            && (event.event_type.starts_with("tool_call")
+                || event.event_type.starts_with("model_action")
+                || matches!(
+                    event.event_type.as_str(),
+                    "file_change_recorded"
+                        | "source_patch_authorized"
+                        | "source_patch_started"
+                        | "source_bytes_verified"
+                        | "workspace_recovery_required"
+                        | "goal_alignment_checked"
+                        | "side_effect_recorded"
+                        | "checkpoint_created"
+                        | "verification_started"
+                        | "verification_completed"
+                        | "step_failed"
+                        | "loop_failed"
+                        | "task_run_failed"
+                        | "task_run_cancelled"
+                        | "task_run_waiting"
+                ))
+    }) {
+        return None;
+    }
+    let step_completed = {
+        let mut steps = events
+            .iter()
+            .filter(|event| event.event_type == "step_completed" && scope(event));
+        let step = steps.next()?;
+        if steps.next().is_some()
+            || step.step_id.as_deref() != Some(STEP)
+            || step.aggregate_type != "loop_step"
+            || step.aggregate_id != STEP
+            || step.payload["decision"].as_str() != Some("complete_loop")
+            || step.payload["model_call_id"].as_str() != Some(model_call_id.as_str())
+        {
+            return None;
+        }
+        step
+    };
+    let loop_completed = {
+        let mut loops = events
+            .iter()
+            .filter(|event| event.event_type == "loop_completed" && scope(event));
+        let completed = loops.next()?;
+        if loops.next().is_some()
+            || completed.aggregate_type != "loop_run"
+            || completed.aggregate_id != feedback_loop_id
+            || completed.payload["status"].as_str() != Some("completed")
+        {
+            return None;
+        }
+        completed
+    };
+    let attempt_finished = {
+        let mut finished = events.iter().filter(|event| {
+            event.event_type == "attempt_finished"
+                && event.task_run_id.as_deref() == Some(root_task_run_id)
+                && event.attempt_id.as_deref() == Some(feedback_attempt_id)
+        });
+        let finished_event = finished.next()?;
+        if finished.next().is_some()
+            || finished_event.project_id.as_deref() != Some(project_id)
+            || finished_event.goal_id.as_deref() != Some(goal_id)
+            || finished_event.task_id.as_deref() != Some(task_id)
+            || finished_event.loop_run_id.as_deref() != Some(feedback_loop_id)
+            || finished_event.aggregate_type != "task_run"
+            || finished_event.aggregate_id != root_task_run_id
+            || finished_event.payload["status"].as_str() != Some("succeeded")
+            || finished_event.payload["verification_status"].as_str() != Some("not_run")
+        {
+            return None;
+        }
+        finished_event
+    };
+    let evidence = attempt_finished.payload["evidence_refs"].as_array()?;
+    if !evidence
+        .iter()
+        .any(|reference| reference.as_str() == Some(apply_verification_event_id))
+        || !evidence
+            .iter()
+            .any(|reference| reference.as_str() == Some(model_call_completed.event_id.as_str()))
+    {
+        return None;
+    }
+    let task_succeeded = {
+        let mut terminals = events.iter().filter(|event| {
+            event.event_type == "task_run_succeeded"
+                && event.task_run_id.as_deref() == Some(root_task_run_id)
+        });
+        let terminal = terminals.next()?;
+        if terminals.next().is_some()
+            || terminal.project_id.as_deref() != Some(project_id)
+            || terminal.goal_id.as_deref() != Some(goal_id)
+            || terminal.task_id.as_deref() != Some(task_id)
+            || terminal.loop_run_id.as_deref() != Some(feedback_loop_id)
+            || terminal.attempt_id.as_deref() != Some(feedback_attempt_id)
+            || terminal.aggregate_type != "task_run"
+            || terminal.aggregate_id != root_task_run_id
+        {
+            return None;
+        }
+        terminal
+    };
+    let sequence = |event: &EventEnvelope| event.sequence_no.filter(|sequence| *sequence > 0);
+    let (
+        Some(attempt_started_seq),
+        Some(loop_started_seq),
+        Some(step_started_seq),
+        Some(model_started_seq),
+        Some(model_completed_seq),
+        Some(step_completed_seq),
+        Some(loop_completed_seq),
+        Some(attempt_finished_seq),
+        Some(task_succeeded_seq),
+    ) = (
+        sequence(attempt_started),
+        events
+            .iter()
+            .find(|event| {
+                event.event_type == "loop_started"
+                    && event.loop_run_id.as_deref() == Some(feedback_loop_id)
+            })
+            .and_then(sequence),
+        sequence(step_started),
+        sequence(model_call_started),
+        sequence(model_call_completed),
+        sequence(step_completed),
+        sequence(loop_completed),
+        sequence(attempt_finished),
+        sequence(task_succeeded),
+    )
+    else {
+        return None;
+    };
+    if !(attempt_started_seq < loop_started_seq
+        && loop_started_seq < step_started_seq
+        && step_started_seq < model_started_seq
+        && model_started_seq < model_completed_seq
+        && model_completed_seq < step_completed_seq
+        && step_completed_seq < loop_completed_seq
+        && loop_completed_seq < attempt_finished_seq
+        && attempt_finished_seq < task_succeeded_seq)
+    {
+        return None;
+    }
+    Some(())
+}
+
 const IN_TASK_APPLY_KEYS: &[&str] = &[
     "status",
     "written",
@@ -1602,14 +1947,40 @@ fn verify_in_task_with_inputs(
             workspace,
             &task_id,
         )
-        || !crate::workspace_read::verify_published_files(
-            workspace,
-            &path,
-            &after,
-            Some(versions),
-            workspace_root,
-        )
     {
+        return None;
+    }
+    if feedback_attempt.is_some() {
+        verify_in_task_feedback(
+            events,
+            &project_id,
+            &goal_id,
+            &task_id,
+            root_task_run_id,
+            workspace_root,
+            &proposal_attempt_id,
+            &apply_attempt_id,
+            &feedback_attempt_id,
+            &expected_feedback_loop_id,
+            &feedback,
+            &verified.event_id,
+            apply_result,
+        )?;
+        if task
+            .evidence_refs
+            .iter()
+            .all(|reference| reference != &verified.event_id)
+        {
+            return None;
+        }
+    }
+    if !crate::workspace_read::verify_published_files(
+        workspace,
+        &path,
+        &after,
+        Some(versions),
+        workspace_root,
+    ) {
         return None;
     }
 

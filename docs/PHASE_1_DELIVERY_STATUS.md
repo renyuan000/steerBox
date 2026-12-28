@@ -7,19 +7,26 @@
 Attempt 3），但仍独立验证 apply Attempt/Loop、闭合 apply 回执、由调用方 selector 独立推导的 proposal
 source、重算的 same-root approval digest、apply claim/source_patch_authorized/source chain/policy/step/
 loop/attempt evidence、唯一 Consumed/Once 审批记录及当前工作区字节；不写事件/状态/审批/工作区、不消费
-审批、不调用模型，任何不匹配 fail-closed。成功输出 `status=verified`、`bytes_verified=true`、
+审批、不调用模型，任何不匹配 fail-closed。Succeeded 分支进一步验证 feedback 阶段：唯一
+`source_feedback` claim（schema/root/proposal/apply/feedback Attempt/loop、闭合 SourceFeedback、
+prompt_hash 格式、workspace_ref、project/goal/root）、唯一 feedback Attempt 3 attempt_started
+（resume/parent/route/prompt-pack）、唯一一次 feedback model call（complete_loop/非空 summary/无
+action）、无 tool call、step/loop 事件、feedback attempt_finished（succeeded/not_run、evidence 含
+apply verification 与 feedback model completion）及唯一 root `task_run_succeeded`（feedback Attempt，
+最终 evidence 含 apply verification）。成功输出 `status=verified`、`bytes_verified=true`、
 `tests_run=false`、same-root IDs、approval/source-set/workspace 摘要、verification 事件/序列与
 `source_binding`。现有 live 证据链（root `task-propose`，proposal→apply→feedback，3 Attempt/3 Loop）
 在恢复的 runtime backup 上离线独立复验成功，输出已保存到
 `.steerbox/p44-live-same-task/evidence/verify-in-task.json`；使用提交 `233adae` 干净 release
 二进制（SHA-256 `e94864bd...`）复验，runtime/workspace 前后文件哈希一致。未调用付费模型。
 
-验证（隔离 `/tmp`+tmpfs `/temp`）：`source_patch_apply_cli` 84 passed（含 root Running 与 feedback 后
+验证（隔离 `/tmp`+tmpfs `/temp`）：`source_patch_apply_cli` 85 passed（含 root Running 与 feedback 后
 Succeeded 正例、CLI 复验、无写入及 selector/auth/approval/capability/result/bytes/origin/claim/
-verification/policy/step/extra loop/missing approval 负例），`source_proposal_preflight_cli` 14 passed，
+verification/policy/step/extra loop/missing approval 与 feedback claim/model call/tool/evidence/
+root-success 负例），`source_proposal_preflight_cli` 14 passed，
 bin 206 passed，lib 483 passed/1 ignored；changed targets 严格 Clippy、rustfmt、diff check 通过。
-独立复验验证的是 apply 链与当前字节，不包含 feedback model call/claim 的逐项复验、live 模型调用或
-审批消费；第二次源码提案与生产续跑仍未实现。
+独立复验验证的是 apply 链、当前字节与 feedback 阶段事件证据（claim、唯一 model call、无 tool/action、
+evidence、root success）；不执行 live 模型调用或审批消费；第二次源码提案与生产续跑仍未实现。
 
 操作手册：[SAME_ROOT_SOURCE_DEVELOPMENT_RUNBOOK.md](SAME_ROOT_SOURCE_DEVELOPMENT_RUNBOOK.md) 给出当前可用的安装/初始化/
 第三方中转配置、source proposal、review/apply、feedback 和独立 verify 命令模板（命令模板不包含

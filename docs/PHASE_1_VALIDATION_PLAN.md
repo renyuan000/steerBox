@@ -7,10 +7,13 @@ StateStore，允许 root Running（两 Completed Loop）或 feedback 后 Succeed
 feedback Loop 与 Attempt 3），但独立验证 apply Attempt/Loop、闭合 apply 回执、调用方 selector
 独立推导的 proposal source、重算 same-root approval digest、apply claim/source chain/policy/step/
 loop/attempt evidence、唯一 Consumed/Once 审批和当前工作区字节；无写入、无审批消费、无模型调用。
-失败 fail-closed；成功返回 verified 回执与 IDs/摘要/verification 事件序列。
-验证：`source_patch_apply_cli` 84 passed（root Running 与 Succeeded 正例、CLI、无写入与 selector/auth/
+Succeeded 分支同时验证 feedback 阶段：唯一 `source_feedback` claim、feedback Attempt 3
+attempt_started、唯一一次 complete_loop/no-action 模型调用、无 tool call、step/loop/attempt evidence
+与唯一 root `task_run_succeeded`（最终 evidence 含 apply verification）；失败 fail-closed；成功返回
+verified 回执与 IDs/摘要/verification 事件序列。
+验证：`source_patch_apply_cli` 85 passed（root Running 与 Succeeded 正例、CLI、无写入与 selector/auth/
 approval/capability/result/current bytes/origin/claim/verification/policy/step/extra loop/missing
-approval 负例），`source_proposal_preflight_cli` 14 passed，bin 206 passed，lib 483 passed/1 ignored；
+approval 及 feedback claim/model call/tool/evidence/root-success 负例），`source_proposal_preflight_cli` 14 passed，bin 206 passed，lib 483 passed/1 ignored；
 changed targets 严格 Clippy、rustfmt、diff check 通过。现有 live apply/feedback 证据链在恢复
 runtime 上离线复验成功并保存到 `.steerbox/p44-live-same-task/evidence/verify-in-task.json`；
 无付费模型调用。

@@ -2150,6 +2150,92 @@ fn applied_retained_fixture() -> (
     (fixture, receipt, selector, private_root, versions_current)
 }
 
+fn feedback_completed_fixture() -> (
+    Fixture,
+    Value,
+    ProposalSourceSelector,
+    tempfile::TempDir,
+    BTreeMap<String, String>,
+) {
+    let (fixture, receipt, selector, private_root, versions_current) = applied_retained_fixture();
+    let feedback = SourceFeedback::from_result(&receipt).unwrap();
+    let feedback_config = RuntimeConfig::from_json_str(
+        &json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{
+                "model_id":"fixture-model", "provider":"openai-compatible",
+                "endpoint_protocol":OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"secret-ref:synthetic-feedback",
+                "capabilities":["text"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let target = steerbox::provider_runner::source_feedback_target(
+        &feedback_config,
+        fixture.workspace.path(),
+        "task-propose",
+        &feedback,
+    )
+    .unwrap();
+    let observation = feedback
+        .task_feedback_observation("Caller observation: metadata only")
+        .unwrap();
+    let prepared = ForegroundProviderRun::prepare_source_feedback(
+        &feedback_config,
+        ProviderRunRequest {
+            project_id: target.project_id,
+            goal_id: target.goal_id,
+            loop_run_id: target.feedback_loop_id,
+            task_run_id: target.root_task_run_id,
+            model_id: "fixture-model".into(),
+            objective: "Assess the verified source change and complete feedback.".into(),
+            observation,
+        },
+        fixture.workspace.path(),
+        feedback,
+    )
+    .unwrap();
+    struct CompleteScript;
+    impl ProviderTransport for CompleteScript {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert!(!streaming);
+            let content = json!({
+                "decision":"complete_loop",
+                "summary":"Verified source change; no further action."
+            })
+            .to_string();
+            let response = json!({
+                "id":"response-feedback", "model":"fixture-model",
+                "choices":[{"message":{"role":"assistant","content":content},
+                    "finish_reason":"stop"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+            });
+            Ok(TransportResponse::body(200, response.to_string()))
+        }
+    }
+    prepared
+        .run_with_transport(
+            CompleteScript,
+            EventLog::open(fixture.config.events_path()).unwrap(),
+            ModelCallStore::open(fixture.config.model_calls_path()).unwrap(),
+            StreamReporter::new(Vec::new()),
+        )
+        .unwrap();
+    (fixture, receipt, selector, private_root, versions_current)
+}
+
 fn write_events(fixture: &Fixture, events: &[EventEnvelope]) {
     let mut bytes = Vec::new();
     for event in events {
@@ -3371,6 +3457,425 @@ fn in_task_verifier_rejects_tampering_without_writing() {
             snapshot(fixture.workspace.path()),
             before_workspace,
             "verifier wrote workspace for case {case}"
+        );
+    }
+}
+
+#[test]
+fn in_task_verifier_rejects_feedback_tampering_without_writing() {
+    for case in 0..25 {
+        let (fixture, receipt, selector, _private_root, versions) = feedback_completed_fixture();
+        match case {
+            0 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let started = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "loop_started"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap();
+                started
+                    .payload
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("source_feedback");
+                write_events(&fixture, &events);
+            }
+            1 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let started = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "loop_started"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap();
+                started.payload["source_feedback"]["feedback_loop_run_id"] =
+                    json!("other-feedback-loop");
+                write_events(&fixture, &events);
+            }
+            2 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let started = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "loop_started"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap();
+                started.payload["source_feedback"]["workspace_ref"] = json!(
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                );
+                write_events(&fixture, &events);
+            }
+            3 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let completed = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "model_call_completed"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap();
+                completed.payload["decision"] = json!("request_human");
+                write_events(&fixture, &events);
+            }
+            4 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let completed = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "model_call_completed"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap();
+                completed.payload["summary"] = json!(" ");
+                write_events(&fixture, &events);
+            }
+            5 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let completed = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "model_call_completed"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap();
+                completed.payload["action"] = json!({"tool_id":"read_file"});
+                write_events(&fixture, &events);
+            }
+            6 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let next = events
+                    .iter()
+                    .filter_map(|event| event.sequence_no)
+                    .max()
+                    .unwrap()
+                    + 1;
+                let mut extra = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "model_call_started"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap()
+                    .clone();
+                extra.event_id = "feedback-extra-model-started".into();
+                extra.sequence_no = Some(next);
+                events.push(extra);
+                write_events(&fixture, &events);
+            }
+            7 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                events.retain(|event| {
+                    !(event.event_type == "model_call_completed"
+                        && event.loop_run_id.as_deref() == Some("task-propose-source-feedback-3"))
+                });
+                write_events(&fixture, &events);
+            }
+            8 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let next = events
+                    .iter()
+                    .filter_map(|event| event.sequence_no)
+                    .max()
+                    .unwrap()
+                    + 1;
+                let mut tool = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "step_completed"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap()
+                    .clone();
+                tool.event_id = "feedback-tool-requested".into();
+                tool.event_type = "tool_call_requested".into();
+                tool.sequence_no = Some(next);
+                tool.payload = json!({});
+                events.push(tool);
+                write_events(&fixture, &events);
+            }
+            9 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let started = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "attempt_started"
+                            && event.attempt_id.as_deref() == Some("task-propose:attempt:3")
+                    })
+                    .unwrap();
+                started.payload["parent_attempt_id"] = json!("task-propose:attempt:1");
+                write_events(&fixture, &events);
+            }
+            10 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let started = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "attempt_started"
+                            && event.attempt_id.as_deref() == Some("task-propose:attempt:3")
+                    })
+                    .unwrap();
+                started.payload["route_decision_id"] = json!("");
+                write_events(&fixture, &events);
+            }
+            11 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let finished = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "attempt_finished"
+                            && event.attempt_id.as_deref() == Some("task-propose:attempt:3")
+                    })
+                    .unwrap();
+                let refs = finished.payload["evidence_refs"].as_array_mut().unwrap();
+                refs.retain(|value| value.as_str() != Some("step-1:bytes_verified"));
+                write_events(&fixture, &events);
+            }
+            12 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let finished = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "attempt_finished"
+                            && event.attempt_id.as_deref() == Some("task-propose:attempt:3")
+                    })
+                    .unwrap();
+                let refs = finished.payload["evidence_refs"].as_array_mut().unwrap();
+                refs.retain(|value| {
+                    value.as_str()
+                        != Some("@loop:task-propose-source-feedback-3:step-1:model_completed")
+                });
+                write_events(&fixture, &events);
+            }
+            13 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let terminal = events
+                    .iter_mut()
+                    .find(|event| event.event_type == "task_run_succeeded")
+                    .unwrap();
+                terminal.attempt_id = Some("task-propose:attempt:2".into());
+                write_events(&fixture, &events);
+            }
+            14 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let finished = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "attempt_finished"
+                            && event.attempt_id.as_deref() == Some("task-propose:attempt:3")
+                    })
+                    .unwrap();
+                finished.payload["verification_status"] = json!("passed");
+                write_events(&fixture, &events);
+            }
+            15 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let completed = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "loop_completed"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap();
+                completed.payload["status"] = json!("running");
+                write_events(&fixture, &events);
+            }
+            16 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                events.retain(|event| {
+                    !(event.event_type == "task_run_succeeded"
+                        && event.task_run_id.as_deref() == Some("task-propose"))
+                });
+                write_events(&fixture, &events);
+            }
+            17 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let started = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "loop_started"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap();
+                started.payload["source_feedback"]["prompt_hash"] = json!("");
+                write_events(&fixture, &events);
+            }
+            18 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let next = events
+                    .iter()
+                    .filter_map(|event| event.sequence_no)
+                    .max()
+                    .unwrap()
+                    + 1;
+                let mut duplicate = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "loop_started"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap()
+                    .clone();
+                duplicate.event_id = "feedback-duplicate-loop-started".into();
+                duplicate.sequence_no = Some(next);
+                events.push(duplicate);
+                write_events(&fixture, &events);
+            }
+            19 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let next = events
+                    .iter()
+                    .filter_map(|event| event.sequence_no)
+                    .max()
+                    .unwrap()
+                    + 1;
+                let mut action = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "step_completed"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap()
+                    .clone();
+                action.event_id = "feedback-model-action-started".into();
+                action.event_type = "model_action_started".into();
+                action.sequence_no = Some(next);
+                action.payload = json!({});
+                events.push(action);
+                write_events(&fixture, &events);
+            }
+            20 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let next = events
+                    .iter()
+                    .filter_map(|event| event.sequence_no)
+                    .max()
+                    .unwrap()
+                    + 1;
+                let mut action = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "step_completed"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap()
+                    .clone();
+                action.event_id = "feedback-model-action-verified".into();
+                action.event_type = "model_action_verified".into();
+                action.sequence_no = Some(next);
+                action.payload = json!({});
+                events.push(action);
+                write_events(&fixture, &events);
+            }
+            21 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let next = events
+                    .iter()
+                    .filter_map(|event| event.sequence_no)
+                    .max()
+                    .unwrap()
+                    + 1;
+                let mut change = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "step_completed"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap()
+                    .clone();
+                change.event_id = "feedback-file-change".into();
+                change.event_type = "file_change_recorded".into();
+                change.sequence_no = Some(next);
+                change.payload = json!({});
+                events.push(change);
+                write_events(&fixture, &events);
+            }
+            22 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let next = events
+                    .iter()
+                    .filter_map(|event| event.sequence_no)
+                    .max()
+                    .unwrap()
+                    + 1;
+                let mut extra = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "model_call_started"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap()
+                    .clone();
+                extra.event_id = "feedback-other-loop-model-started".into();
+                extra.sequence_no = Some(next);
+                extra.loop_run_id = None;
+                extra.aggregate_id = "other-loop".into();
+                events.push(extra);
+                write_events(&fixture, &events);
+            }
+            23 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let started = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "model_call_started"
+                            && event.loop_run_id.as_deref()
+                                == Some("task-propose-source-feedback-3")
+                    })
+                    .unwrap();
+                started.aggregate_id = "other-loop".into();
+                write_events(&fixture, &events);
+            }
+            _ => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                events.retain(|event| {
+                    !(event.event_type == "loop_started"
+                        && event.loop_run_id.as_deref() == Some("task-propose-source-feedback-3"))
+                });
+                write_events(&fixture, &events);
+            }
+        }
+        let before_project = snapshot(fixture.project.path());
+        let before_workspace = snapshot(fixture.workspace.path());
+        let verified = steerbox::loop_controller::source_patch::verify_source_in_task(
+            fixture.config.config_path().as_path(),
+            "task-propose",
+            fixture.workspace.path(),
+            &versions,
+            &receipt,
+            selector.clone(),
+        );
+        assert!(
+            verified.is_none(),
+            "accepted feedback tampering case {case}"
+        );
+        assert_eq!(
+            snapshot(fixture.project.path()),
+            before_project,
+            "verifier wrote project state for feedback case {case}"
+        );
+        assert_eq!(
+            snapshot(fixture.workspace.path()),
+            before_workspace,
+            "verifier wrote workspace for feedback case {case}"
         );
     }
 }

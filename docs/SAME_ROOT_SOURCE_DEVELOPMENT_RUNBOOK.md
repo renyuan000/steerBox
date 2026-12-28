@@ -174,8 +174,9 @@ export AFTER=$(jq -r .after_sha256 apply.json)
 - 真实中转必须使用明确授权；设置 `reported_token_limit`，默认不要启用 fallback、retry 或额外模型调用。
 - 每个 apply 只能使用一次性审批；`review-source-set-in-task` 和 `verify-source-in-task` 不应消费审批。
 - 不要将 `STEERBOX_TEST_API_KEY` 写入命令、日志、仓库或证据文件；只在环境中提供。
-- 当前源码反馈是 metadata-only，不替代对当前字节的人工/工具复核；`verify-source-in-task` 只验证
-  apply 链与当前字节，**不复核 feedback 的 model call/claim/evidence**。
+- 当前源码反馈是 metadata-only，不替代对当前字节的人工/工具复核；`verify-source-in-task` 在
+  root 已 feedback 完成时同时复核 apply 链、当前字节及 feedback 的 claim/model-call/evidence 事件边界；
+  它不重放真实 provider 响应、不重新计算 prompt_hash，也不证明真实模型身份/计费。
 - 当前不支持同一 root TaskRun 的第二次 source proposal、生产续跑、通用 Bash/文件工具、功能测试执行、
   嵌套审批或自动恢复；这些工作仍需新的显式授权和后续实现。
 - 已知 live 证据：[LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md](LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md)。

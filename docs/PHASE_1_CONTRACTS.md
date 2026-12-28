@@ -371,9 +371,18 @@ project/session/task/tool/capability 绑定重新计算的审批摘要及其他�
 `resolved_at` 必须满足 `request.created_at <= resolved_at <= source_patch_authorized.occurred_at < expires_at`；
 工作区用
 `verify_published_files` 对照 supplied 当前版本验证 target 当前摘要等于 after。任何不匹配 fail-closed；
-`Succeeded` 分支只验证 feedback Loop/Attempt 的确定性 ID、start Attempt、终态与前驱关系及 root 形状，
-不复核 feedback model call/claim/evidence；独立 verify 的对象仍是 apply 链。成功输出 `status=verified`、`bytes_verified=true`、`tests_run=false`、IDs、审批摘要、验证事件/序列、
-source set/workspace root 与 `source_binding`。
+当 root 为 feedback 后 `Succeeded` 时，还验证唯一 feedback `loop_started` 的 `source_feedback` claim
+（schema、root/proposal/apply/feedback Attempt、feedback Loop、闭合 SourceFeedback 与回执一致、
+prompt_hash 格式、workspace_ref、project/goal/root 绑定）、唯一 feedback Attempt 3 `attempt_started`
+（resume/parent=apply/route 与 prompt-pack 标识）、唯一一次 feedback model call（started/completed
+identity、model_call_id、route/prompt pack、decision=complete_loop、非空 summary、无 action）、无
+feedback tool/action/file_change/source-write/failure 事件、step_started/step_completed/loop_completed、feedback attempt_finished
+（succeeded/not_run，evidence 含 apply verification 与实际 feedback model completion），以及唯一
+root `task_run_succeeded` 指向 feedback Attempt 且最终 evidence 含 apply verification。当前事件只有
+claim 记录 rendered prompt hash，没有第二个 durable prompt artifact 可重算该哈希，因此
+`prompt_hash` 仅做非空/合法 sha256 校验；其余 claim 字段均与事件、回执或状态交叉绑定。成功输出
+`status=verified`、`bytes_verified=true`、`tests_run=false`、IDs、审批摘要、验证事件/序列、source
+set/workspace root 与 `source_binding`。
 
 源码发布在启动、审批、写入和完成边界检查恢复输入容量。事件预留包含完整写入后同步失败的尾部，
 命令安全边界检查与消费同一批 pending 快照，新到命令保留待处理。容量不足时拒绝继续，
