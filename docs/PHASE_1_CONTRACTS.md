@@ -270,8 +270,10 @@ observation；反馈路径必须在该次授权的源码清单中，且 `after_s
 `source_bytes_verified` 事件匹配 ID、序号、project/loop/task_run/attempt、path、after 摘要、
 `tests_run=false`、`tool_id=edit_source` 与 `verification_result.status=passed`，并要求其前存在唯一、
 序号为正且严格递增的 `source_patch_authorized`（before/after 摘要与 workspace root）、
-`source_patch_started` 与 `file_change_recorded`（tool_id=edit_source）。该检查只绑定上述字段和 status，
-不解析完整 VerificationResult、不重读工作区字节、不验证审批或授权模型调用。
+`source_patch_started` 与 `file_change_recorded`（tool_id=edit_source）。链中的
+`workspace_root_hash` 还必须等于本次请求工作区按 canonical/dev/inode 规则计算的 root；同一相对路径
+和文件摘要但不同工作区的历史仍拒绝。该检查只绑定上述字段和 status，不解析完整 VerificationResult、
+不重读工作区源码字节、不验证审批或授权模型调用。
 `state_projection` 存在但非 `updated` 的回执不接收为反馈输入。该反馈不授予、也不自动执行后续写入或测试，
 不证明模型身份，不绑定为同一 TaskRun/Attempt 的自动续跑；每次后续提案仍须新的来源预检、费用授权和人工审查，
 写入仍须独立批准。同一 TaskRun/Attempt 的完整源码反馈闭环仍待实现。

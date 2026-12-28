@@ -112,7 +112,11 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
                 return Err(REFUSED);
             }
             let events = EventLog::read_existing(config.events_path()).map_err(|_| REFUSED)?;
-            if !feedback.matches_history(&events, &request.project_id) {
+            if !feedback.matches_history_in_workspace(
+                &events,
+                &request.project_id,
+                &args.run.workspace,
+            ) {
                 return Err(REFUSED);
             }
             history_checked = true;

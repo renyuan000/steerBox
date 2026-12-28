@@ -1,5 +1,14 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 源码反馈历史绑定当前工作区
+
+源码提案预检的 `--require-verification-history once` 现在要求历史链中的 `workspace_root_hash` 等于
+当前请求工作区按 canonical/dev/inode 计算的 root；同一路径和文件摘要但来自不同工作区的反馈历史
+会被固定拒绝。新增 `SourceFeedback::matches_history_in_workspace`，保留原只读 `matches_history`
+接口；预检入口改用工作区绑定版本。`source_proposal_preflight_cli` 12 项通过，新增不同工作区同摘要
+拒绝回归。该检查不重读源码字节、不验证审批、不构造 controller，也不改变同一 TaskRun/Attempt 闭环
+缺口。
+
 ## 2026-12-28 失败工具 recipe candidate 只读 CLI
 
 新增顶层只读命令：

@@ -10,6 +10,15 @@
 或原文泄露、缺失事件、scope 不匹配和多余参数。`recipe_candidate` 测试由 23 增至 25 项通过。该
 入口不关闭 verified local recipe、registry、版本/回滚或 promotion 缺口。
 
+## 2026-12-28 源码反馈历史绑定当前工作区
+
+`preflight-source-proposal --after-verification ... --require-verification-history once` 现在除核对
+feedback 链外，还要求链中的 `workspace_root_hash` 等于本次请求工作区的 canonical/dev/inode root；
+同一相对路径和源码摘要、但来自另一工作区的历史被固定拒绝。`SourceFeedback::matches_history` 保持
+原接口用于只读历史检查，预检入口改用新的 `matches_history_in_workspace`。CLI 测试改为写入实际工作区
+root 的事件链，并新增另一工作区同文件摘要的拒绝回归；`source_proposal_preflight_cli` 12 项通过。
+该绑定不重读源码字节、不验证审批、不构造 controller，也不关闭同一 TaskRun/Attempt 反馈闭环。
+
 ## 2026-12-28 源码提案预检凭据可用性
 
 `preflight-source-proposal` 新增 opt-in `--check-credential once`。预检在 profile/endpoint/
@@ -122,8 +131,8 @@ HEAD 的结果以第三次 Markdown 为准。证据在
 EventLog，并要求 request project 与 `config.project_ref` 一致；检查绑定 `source_bytes_verified` 的
 ID/序号/project/loop/task_run/attempt/path/after 摘要/`tests_run=false`/`tool_id=edit_source`/
 `verification_result.status=passed`，以及唯一、正序号严格递增的 `source_patch_authorized`
-（before/after/root）与 `source_patch_started`/`file_change_recorded`（tool_id=edit_source）；不解析
-完整 VerificationResult。失败固定拒绝。成功时 preflight 的 `history_checked=true`，授权摘要包含历史
+（before/after/root）与 `source_patch_started`/`file_change_recorded`（tool_id=edit_source），并要求
+`workspace_root_hash` 等于当前请求工作区的 canonical/dev/inode root；不解析完整 VerificationResult。失败固定拒绝。成功时 preflight 的 `history_checked=true`，授权摘要包含历史
 校验标记；不启用时保持 `history_checked=false` 的原行为。
 
 ```bash
@@ -132,8 +141,9 @@ cargo test --test source_proposal_preflight_cli         # 12 passed
 ```
 
 新增单元/命令行/真实 apply-source 回归覆盖合法 provenance 链、项目/摘要/工具/结果/序号/attempt
-篡改、authorized 缺失或零序号、started/verified 工具伪造、缺失事件、重复 event、顺序错误、无 feedback
-或 flag 非法值/重复时拒绝和授权摘要变化。该检查不读取工作区字节、不验证审批、不解析完整
+篡改、authorized 缺失或零序号、started/verified 工具伪造、缺失事件、重复 event、顺序错误、不同工作区
+但相同源码摘要、无 feedback 或 flag 非法值/重复时拒绝和授权摘要变化。该检查不重读工作区源码字节、
+不验证审批、不解析完整
 VerificationResult、不联网、不批准写入或执行；不解决同一 TaskRun/Attempt 的源码反馈闭环，也不替代
 P1-P4 live 验收。
 

@@ -229,8 +229,9 @@ steerbox loop provider-source-proposal "${scope[@]}" \
 状态、摘要和标识的格式，并用 metadata-only observation 替换位置参数中的 `observation`。默认标识只做格式校验，
 预检不读取事件历史，不证明标识真实或与验证事件对应；可加 `--require-verification-history once`（须与
 `--after-verification` 同用）读取同一配置的 EventLog，把反馈绑定到匹配的
-`source_bytes_verified` 及 authorized/started/file_change 链，并将该事实纳入授权摘要和
-`history_checked` 输出。若回执带 `state_projection` 且不是 `updated`，该回执不能用作反馈。被写入的源码
+`source_bytes_verified` 及 authorized/started/file_change 链，并要求链中的 `workspace_root_hash`
+等于当前预检工作区按 canonical/dev/inode 计算的 root，再将事实纳入授权摘要和 `history_checked`
+输出。若回执带 `state_projection` 且不是 `updated`，该回执不能用作反馈。被写入的源码
 路径必须在本次 `--source` 清单中，且 `after_sha256` 必须等于本次传入的当前源码摘要；反馈内容进入来源
 预检的授权摘要，凭证、网络和费用授权仍须单独确认。该参数不自动批准、写入、构建或测试，也不继承原运行标识；
 真正的模型提出、人工审查和写入仍由现有独立步骤完成（见[源码提案合同](docs/PHASE_1_CONTRACTS.md)）。

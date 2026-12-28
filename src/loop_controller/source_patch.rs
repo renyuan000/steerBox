@@ -130,6 +130,31 @@ impl SourceFeedback {
     /// and exact identities, but does not re-read workspace bytes, approvals or
     /// authorize the next proposal/write.
     pub fn matches_history(&self, events: &[EventEnvelope], project_id: &str) -> bool {
+        self.matches_history_with_root(events, project_id, None)
+    }
+
+    /// Like `matches_history`, additionally requires the verified source chain
+    /// to belong to the canonical current workspace root. This binds provenance
+    /// to this workspace without re-reading workspace bytes, approvals or
+    /// authorizing the next proposal/write.
+    pub fn matches_history_in_workspace(
+        &self,
+        events: &[EventEnvelope],
+        project_id: &str,
+        workspace: &Path,
+    ) -> bool {
+        let Ok(root) = workspace_identity(workspace) else {
+            return false;
+        };
+        self.matches_history_with_root(events, project_id, Some(&root))
+    }
+
+    fn matches_history_with_root(
+        &self,
+        events: &[EventEnvelope],
+        project_id: &str,
+        expected_root: Option<&str>,
+    ) -> bool {
         if !self.validate() || project_id.trim().is_empty() {
             return false;
         }
@@ -163,6 +188,9 @@ impl SourceFeedback {
             return false;
         }
         let root = root.unwrap_or_default();
+        if expected_root.is_some_and(|expected| expected != root) {
+            return false;
+        }
         let chain = |event_type: &str| {
             events
                 .iter()

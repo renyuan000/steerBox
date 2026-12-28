@@ -7,6 +7,7 @@ use std::{
     fs,
     io::ErrorKind,
     net::TcpListener,
+    os::unix::ffi::OsStrExt,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -23,6 +24,17 @@ const SOURCE: &str = "fn private_source_marker() {}\n";
 
 fn digest(text: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn workspace_root(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap();
+    let meta = fs::metadata(&canonical).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(b"steerbox:workspace:v1\0");
+    hasher.update(meta.dev().to_be_bytes());
+    hasher.update(meta.ino().to_be_bytes());
+    hasher.update(canonical.as_os_str().as_bytes());
+    format!("sha256:{:x}", hasher.finalize())
 }
 
 // Include directories so even a transient history file can change the snapshot.
@@ -381,7 +393,7 @@ fn verification_history_flag_binds_feedback_to_the_exact_event_chain() {
         "steerbox: source proposal scope refused"
     );
 
-    let root = digest("workspace root");
+    let root = workspace_root(&f.workspace());
     let event = |kind: &str, id: &str, sequence: u64, payload: Value| {
         let mut event =
             EventEnvelope::new("loop_run", id, kind, "loop-fix", "loop-fix", payload).unwrap();
@@ -444,6 +456,23 @@ fn verification_history_flag_binds_feedback_to_the_exact_event_chain() {
     wrong_project[1] = "other-project".into();
     assert_eq!(
         f.reject(PREFLIGHT, &wrong_project),
+        "steerbox: source proposal scope refused"
+    );
+    let other_workspace = f.root.path().join("other-workspace");
+    fs::create_dir(&other_workspace).unwrap();
+    fs::set_permissions(&other_workspace, fs::Permissions::from_mode(0o700)).unwrap();
+    let other_source = other_workspace.join(FILE);
+    fs::create_dir_all(other_source.parent().unwrap()).unwrap();
+    fs::write(&other_source, SOURCE).unwrap();
+    fs::set_permissions(&other_source, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut wrong_workspace = with_history.clone();
+    let workspace_index = wrong_workspace
+        .iter()
+        .position(|value| value == "--workspace")
+        .unwrap();
+    wrong_workspace[workspace_index + 1] = other_workspace.to_str().unwrap().to_owned();
+    assert_eq!(
+        f.reject(PREFLIGHT, &wrong_workspace),
         "steerbox: source proposal scope refused"
     );
     let out = f.invoke(PREFLIGHT, &with_history);
