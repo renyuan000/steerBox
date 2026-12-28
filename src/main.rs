@@ -31,6 +31,7 @@ use steerbox::model_call_store::ModelCallStore;
 use steerbox::policy_gate::{PolicyDecision, PolicyGate, PolicyRequest};
 use steerbox::provider_runner::check_repair_reservations;
 use steerbox::runtime_config::RuntimeConfig;
+use steerbox::runtime_status::RuntimeStatus;
 use steerbox::state_store::StateStore;
 use steerbox::stream_reporter::{public_id, ProgressSubject, StreamReporter};
 use steerbox::tool_call_store::{ToolCallRecordStore, ToolCallStoreError};
@@ -365,6 +366,28 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 }
             }
             println!("\n发现结果不授予调用权限；实际调用仍须经过 PolicyGate。");
+        }
+        (Some("status"), path) => {
+            let expected = "expected steerbox status <config.json> [--loop <loop_run_id>]";
+            let path = path.ok_or(expected)?;
+            if path.starts_with('-') {
+                return Err(expected.into());
+            }
+            let rest: Vec<_> = args.collect();
+            let loop_filter = match rest.as_slice() {
+                [] => None,
+                [flag, loop_run_id]
+                    if flag == "--loop"
+                        && !loop_run_id.is_empty()
+                        && !loop_run_id.starts_with('-') =>
+                {
+                    Some(loop_run_id.clone())
+                }
+                _ => return Err(expected.into()),
+            };
+            let config = RuntimeConfig::load(path)?;
+            let status = RuntimeStatus::capture(&config, loop_filter.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
         }
         (Some("event"), Some("list")) => {
             let path = args.next().ok_or("missing config path")?;
@@ -2221,6 +2244,7 @@ fn print_usage() {
     eprintln!("  steerbox approval review <config.json> <request_id> <review_run_id> --credential-source env");
     eprintln!("  steerbox event list <config.json> [offset limit]");
     eprintln!("  steerbox event append <config.json> <event_type> <aggregate_type> <aggregate_id> <event_id> <correlation_id> [payload_json]");
+    eprintln!("  steerbox status <config.json> [--loop <loop_run_id>]");
     eprintln!("  steerbox execution list <config.json>");
     eprintln!("  steerbox execution show <config.json> <loop_run_id>");
     eprintln!("  steerbox execution summary <config.json> <loop_run_id> <task_run_id>");

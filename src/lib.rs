@@ -44,6 +44,7 @@ pub mod reported_token_budget;
 pub mod resolved_prompt;
 mod responses_wire;
 pub mod runtime_config;
+pub mod runtime_status;
 pub mod state_store;
 pub mod strategy_selector;
 pub mod stream_reporter;

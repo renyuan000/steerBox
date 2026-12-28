@@ -11,7 +11,9 @@
 [设计](PHASE_1_DESIGN.md#L324)和[交互约束](AGENT_REFERENCE_ARCHITECTURE_REVIEW_2026_10_20.md#L60)
 要求 CLI、TUI、Web 只渲染共享的 `ProgressEvent` 和执行投影，不从文本猜测状态。
 长参数、原始 JSON、trace 和历史不进入默认进度。查看历史用 `execution list <config>`，
-按运行展开用 `execution show <config> <loop_run_id>`，见 [命令入口](../src/main.rs#L361)。
+按运行展开用 `execution show <config> <loop_run_id>`；只读聚合状态快照用
+`status <config> [--loop <loop_run_id>]`（见 [RUNTIME_STATUS.md](RUNTIME_STATUS.md)），
+见 [命令入口](../src/main.rs#L361)。
 详情查询仍受原有权限和脱敏限制。本文不新增查询、TUI、Web 或后台 worker。
 
 只读供应商运行收到无法映射或不符合决策约束的响应时，若本次启动、失败事件和失败账本
@@ -110,7 +112,7 @@ N 个可见事件恰有 N 行，不合并、不重复、不回放历史；禁用
 | [loop provider-readonly](../src/provider_readonly_cli.rs#L214) | `decision=… stop_reason=… iterations=… loop_status=…` |
 | [loop provider-markdown](../src/provider_markdown_cli.rs#L396) | `decision=… loop_status=… scope=markdown` |
 | [loop preflight-readonly](BOUNDED_READONLY_PROVIDER_CLI.md#L57) | 独立固定通过行；失败无通过行，不输出运行进度 |
-| [tool recipe](../src/main.rs#L224)、execution list/show | 一个完整 JSON 值，允许 pretty 多行；不得混入人读标题或生命周期 |
+| [tool recipe](../src/main.rs#L224)、execution list/show、status | 一个完整 JSON 值，允许 pretty 多行；不得混入人读标题或生命周期 |
 
 [只读停止语义](BOUNDED_READONLY_PROVIDER_CLI.md#L94)：同步返回不等于完成。
 `RequestHuman` 或 `ContinueObservationWithoutAction` 可伴随 `loop_status=Running`，不得显示为已完成、

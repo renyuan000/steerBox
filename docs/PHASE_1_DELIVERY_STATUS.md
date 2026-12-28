@@ -21,6 +21,25 @@ append 成功（输入 643/输出 303/reasoning 158/上报 946），一次纯观
 该结果推进 P1-P4 的实际安装/中转/受控写入与在途命令证据，但不关闭 Responses/Messages live、
 真实跨供应商 fallback、实际账单、真实源码任务、干净 HEAD 二进制在途取消或同一 TaskRun/Attempt 源码闭环。
 
+## 2026-12-28 只读统一状态快照
+
+新增公开模块 `runtime_status` 和顶层命令 `steerbox status <config.json> [--loop <loop_run_id>]`。
+输出 schema_version=1，聚合 loops（ExecutionQuery）、可选 task（StateStore）、可选 plan（严格
+计划投影）、活动命令和有效审批，全部为 metadata-only。`--loop` 同时过滤 loops、commands 和
+approvals；未知 loop、事件项目身份缺失/不匹配、非法计划、缺失/损坏事件、损坏命令或审批均
+固定报错且不修复；commands/approvals 缺失为空且不创建；事件日志缺失报错，空事件文件只得到
+空 loops（commands/approvals 仍独立读取）。
+有效审批按本地 wall-clock 判断（Pending 需 resolved_at=None 且 created<=captured<expires；
+Approved 需 resolved_at 存在且 created<=resolved<=captured<expires）。输出不含 command
+payload/actor_ref、approval summary/capability、路径或凭据；错误 Display 固定分类，不显示原始
+账本诊断。查询不写事件/状态/命令/审批、不消费审批、不授权取消或恢复；它是顺序读取的
+detached 非原子快照，不证明进程存活，也不替代常驻控制面。各来源语义、字段、排序和非原子
+边界见 [RUNTIME_STATUS.md](RUNTIME_STATUS.md)。
+
+验证：`cargo test --test runtime_status` 15 项、`cargo test --lib runtime_status` 1 项通过
+（隔离可写 `/temp` 与 `TMPDIR=/temp`）；同一隔离环境 `cargo test --lib -- --test-threads=1` 为
+479 passed / 1 ignored；`cargo fmt --check` 与严格 Clippy 通过。
+
 ## 2026-12-28 正式 goal_revision_created 事件与 StateStore 重放
 
 新增正式 task_run 修订事实 `goal_revision_created`，作为 goal/plan 修订预算的重放依据；内部
@@ -1325,7 +1344,7 @@ steerbox recovery rebuild-state "$config" --apply
 | 1 供应商 | [单一第三方 Chat 观察和只读工具](LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md)、[2026-12-28 真实 Markdown 与在途取消](LIVE_P14_REVALIDATION_2026_12_28.md)；在途取消为工作树二进制纯观察、安全边界应用 | Responses、Messages 真实服务验证及受控网络/认证/超时失败矩阵；clean HEAD 在途取消复验 |
 | 2 路由和审计 | `2026-12-28` 干净 HEAD Chat Markdown 真实调用记录 prompt pack、route、usage、verification；[纯观察 CLI 显式备用链](PROVIDER_OBSERVATION_CLI.md#显式备用模型)、三协议离线两跳、请求绑定、共享预算、Attempt 父链与阶段审计故障收尾 | 真实中转跨供应商切换、写任务路由、跨进程累计预算和成本/缓存验收 |
 | 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)及 2026-12-28 干净 HEAD 真实 Chat 写入/验证；单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归 | 通用源码/文件写入和 Bash、写后修正跨进程故障验收、双调用真实服务验收及通用/跨进程真实任务的产物复验 |
-| 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账；2026-12-28 干净 HEAD Markdown 成功，另有工作树二进制纯观察在途取消补充证据 | 远程安装、通用受限 Agent 的成功/失败/取消端到端复盘、常驻控制与 streaming、clean HEAD 在途取消、其他协议/fallback/账单 |
+| 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账；2026-12-28 干净 HEAD Markdown 成功，另有工作树二进制纯观察在途取消补充证据；只读 `status` 快照 | 远程安装、通用受限 Agent 的成功/失败/取消端到端复盘、常驻控制与 streaming、clean HEAD 在途取消、其他协议/fallback/账单、status 到常驻 live 控制面的接线 |
 | 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒；2026-12-28 正式 `goal_revision_created` 与 StateStore 预算/心跳/对象版本重放 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预 |
 | 6 项目知识 | 候选、审核、授权发布和接受证据重建 | 运行期记忆、已验证的本地 recipe、Wiki 来源和失效复核 |
 
@@ -1826,6 +1845,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 已有：
 
 - 2026-12-28: 干净 HEAD 归档 release 二进制在 Chat 中转完成一次真实受控 Markdown append（退出 0、验证序号 15、输入 647/输出 313/reasoning 115/上报 960、无失败）；工作树二进制另完成一次纯观察在途 stdin cancel（安全边界应用、loop/task 取消、模型用量 307/95/67/402 保留）。完整证据与边界见 live 文档；在途取消不中止 HTTP 请求。
+- 2026-12-28: 只读统一状态快照 `steerbox status <config.json> [--loop <loop_run_id>]` 已交付；聚合 loops/task/plan、活动命令和有效审批，不写 store、不消费审批、不授权控制；详细字段、过滤、错误脱敏和快照边界见 [RUNTIME_STATUS.md](RUNTIME_STATUS.md)。
 - `loop preflight-markdown` 已接线现有 library 纯预检：双协议绑定、1..256 个显式授权文件、十一条审计/状态目的地及 CLI 独立的 runtime/workspace 双向隔离；固定输出明确 `execution=disabled`，无凭据解析、历史正文读取、模型/工具运行或运行文件创建。17 项新测试与既有37项通过，规格/质量审核通过；全量/提交/合入复验见验证计划及外置收据。合同见 `BOUNDED_MARKDOWN_PREFLIGHT_CLI.md`；不关闭下述执行、状态/取消及 live 待办。
 - [main.rs](../src/main.rs) 已有 runtime init、config validate、event、execution list/show/page、board、loop readonly/fixture/provider/provider-readonly/provider-markdown、两种 preflight 和 dev markdown；只读 provider CLI 不等于模型驱动编辑。单动作 Markdown 执行 CLI 已通过合成验收，并在 2026-12-28 完成干净 HEAD 真实 Chat append（受控 Markdown 单任务）；仍不等于通用受限 Agent E2E。
 - [stream_reporter.rs](../src/stream_reporter.rs) 已接入 readonly／fixture CLI 的生命周期反馈；[execution_query.rs](../src/execution_query.rs) 是 metadata-only detached 历史投影，不是后台 live worker。
@@ -1835,7 +1855,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 剩余：
 
 - 现有受限 CLI 中 `loop provider`／`loop provider-readonly` 已有历史 live，`provider-markdown` 有 2026-12-28 live，`provider-source-proposal` 尚无 live；`examples/relay-profile.json` 是合成示例且 live 使用另一份 relay profile；仍缺能自主选择只读、受控编辑、源码提案等路径的通用受限 Agent 入口。现有预检明确不检查 credentials/transport/history，凭据由独立 `config check-credential` 检查；若正式门槛要求预检本身核对 credential 引用，该边界仍未实现。
-- 一次性运行已提供 execution 查询、inbox/cancel 和安全边界状态，并有一次 live cancel 证据；常驻进程内的实时状态/取消、待安全边界与副作用不确定状态的持续查询及接口返回值仍待完成；取消不能被误报为立即完成或清零预算。
+- 一次性运行已提供 execution 查询、inbox/cancel、安全边界状态和只读统一 `status` 快照，并有一次 live cancel 证据；常驻进程内的实时状态/取消、待安全边界与副作用不确定状态的持续查询、status 到 live worker 的接线及接口返回值仍待完成；取消不能被误报为立即完成或清零预算。
 - 接通内部工具／模型阶段的即时反馈；当前 provider `stream()` 取得完整正文后解析事件，不应称为网络增量 streaming。响应灵敏度通过实测记录反馈和取消延迟，不虚构已达到的性能值。
 - clean HEAD 受控 Markdown 成功 live 证据、工作树二进制纯观察在途取消补充证据以及历史失败记录已覆盖一个低风险真实开发任务切片；下一步是通用源码/Bash 任务的成功、失败、取消可复盘 E2E。
 

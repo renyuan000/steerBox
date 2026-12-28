@@ -1,5 +1,22 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 只读统一状态快照
+
+新增 `steerbox status <config.json> [--loop <loop_run_id>]` 和 `runtime_status` 模块。输出
+schema_version=1，聚合 loops、StateStore task、严格 plan 投影、活动命令和有效审批；`--loop`
+同时过滤三类数据，未知 loop、项目不匹配、非法 plan、缺失/损坏来源均固定报错且不修复。
+commands/approvals 缺失为空且不创建；事件日志缺失报错，空事件文件只得到空 loops（commands/approvals
+仍独立读取）；输出不含 command
+payload/actor_ref、approval summary/capability、路径或凭据；错误 Display 固定分类，source 链
+不得输出到不可信界面。查询零写入、非原子 detached 快照、不证明进程存活、不授权控制；
+wall-clock 审批有效性不校验批准时钟 anchor。完整字段与语义见
+[RUNTIME_STATUS.md](RUNTIME_STATUS.md)。
+
+验证：`cargo test --test runtime_status` 15 passed（隔离可写 `/temp` + `TMPDIR=/temp`）；
+`cargo test --lib runtime_status` 1 passed；同一隔离环境 `cargo test --lib -- --test-threads=1`
+为 479 passed / 1 ignored；`cargo fmt --check`、严格 Clippy 通过。该切片不替代常驻控制循环或
+live 状态验收。
+
 ## 2026-12-28 正式 goal_revision_created 与 StateStore 重放
 
 新增正式 task_run `goal_revision_created` 事件，仅非 repair observation controller 在
