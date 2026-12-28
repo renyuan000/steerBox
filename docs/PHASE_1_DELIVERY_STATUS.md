@@ -2,7 +2,7 @@
 
 ## 2026-12-28 真实中转 Markdown 与在途取消复验（3 次授权已用）
 
-用户明确授权最多 3 次真实模型调用；本会话已使用 3 次，后续未获新授权。当前 HEAD
+用户明确授权最多 3 次真实模型调用；本会话已使用 3 次，后续未获新授权。构建所用源码提交
 `218beec8ca8265020af05e93285e461f00438d14` 的归档干净 release 二进制
 `sha256:97bbb460521a1a1daab668c9979db8f4d5eaa9134ae1543c9e6956dccc74f97e` 在第三方
 Chat 中转上完成一次新的受控 Markdown append：退出 0、`decision=CompleteLoop
@@ -10,7 +10,7 @@ loop_status=Completed`、验证通过（序号 15），模型用量输入 647/�
 上报合计 960，无失败或缺口。工作区 `README.md` 仅追加 `## Phase 1 Acceptance`，哈希与
 `execution verify-markdown` 证据保存在 `.steerbox/p14-live-20261228-current/evidence-markdown-clean/`。
 
-另外两次调用使用同一 HEAD 加未提交 `approval_clock` 增量的工作树构建：一次 Markdown
+另外两次调用使用同一源码提交 `218beec` 加未提交 `approval_clock` 增量的工作树构建：一次 Markdown
 append 成功（输入 643/输出 303/reasoning 158/上报 946），一次纯观察在 `model_call_started`
 后约 2ms 通过 stdin 提交 `cancel`，模型响应返回后安全边界应用，`loop_cancelled` 与
 `task_run_cancelled` 均为真、未完成 loop/task，模型用量输入 307/输出 95/reasoning 67/上报 402，
@@ -19,7 +19,7 @@ append 成功（输入 643/输出 303/reasoning 158/上报 946），一次纯观
 [LIVE_P14_REVALIDATION_2026_12_28.md](LIVE_P14_REVALIDATION_2026_12_28.md)。
 
 该结果推进 P1-P4 的实际安装/中转/受控写入与在途命令证据，但不关闭 Responses/Messages live、
-真实跨供应商 fallback、实际账单、真实源码任务或同一 TaskRun/Attempt 源码闭环。
+真实跨供应商 fallback、实际账单、真实源码任务、干净 HEAD 二进制在途取消或同一 TaskRun/Attempt 源码闭环。
 
 ## 2026-12-28 源码验证反馈的可选历史 provenance
 
@@ -273,7 +273,7 @@ history provenance 链）；`provider_readonly_cli` 17 项通过。该切片把�
 
 以提交 `3bc6723`（代码包含 `4824032` 的 Markdown 提示与 append 路径修复）的本地归档安装调试版到 `.steerbox/p14-live-20261228/install`，在新项目 `p14live-20261227-165614-fd2387a2` 上使用既有第三方中转 profile（`deepseek-v4.1-flash-1017`、`openai-compatible-chat`、`reported_token_limit=4096`）执行一次 `loop provider-markdown --authorize-markdown once --append-only once --credential-source env`。仅调用模型一次，未启用重试、fallback、反馈、修正或修复。`config check-credential` 与 `loop preflight-markdown` 通过；执行退出 0，输出 `decision=CompleteLoop loop_status=Completed scope=markdown`。模型调用成功（`finish_reason=stop`，输入 639、输出 264、reasoning 126、上报合计 903 Tokens，无失败记录）；`execution summary` 为 `success/completed/passed`、验证序号 15；`execution verify-markdown` 返回 `verified=true`、`artifact_status=matches_checkpoint`、`content_hash_matches=true`、`missing_local_links=0`；`model-call coverage` 为 1 次启动、1 次成功、0 缺口、0 失败。工作区仅 `README.md` 追加 `## Phase 1 Acceptance`，从 `sha256:e8da78ddb5e1a3d78a6f3c20bf199a03139c2d9df0a9e8310a01174abb915bc7` 变为 `sha256:528972151e643f63076751918c55ee3dd065445a8218650f39aad00dd8d8b079`，`git status` 为 `M README.md`。命令输出、事件、账本和摘要位于 `.steerbox/p14-live-20261228/evidence-markdown/`；输出与审计文件未检出认证值。实际金额仍未与第三方账单核对，调用为未定价。
 
-这证明当前基线的“安装→初始化→配置第三方中转→真实 LLM 受控 Markdown 写入→链接验证→审计复查”正向链路已打通，满足用户 P1-P4 目标中的首个低风险真实开发任务切片。按本文“首个受限可用版本”的完整包 1–4 门槛，Responses/Messages 真实服务、真实跨供应商 fallback、外部账单与按成功交付成本、真实在途取消/常驻控制，以及模型驱动的源码/Bash 开发闭环仍未完成，因此不把本次记录当作完整 P1-P4 或 Phase 1 通过。
+这证明当前基线的“安装→初始化→配置第三方中转→真实 LLM 受控 Markdown 写入→链接验证→审计复查”正向链路已打通，满足用户 P1-P4 目标中的首个低风险真实开发任务切片。按本文“首个受限可用版本”的完整包 1–4 门槛，Responses/Messages 真实服务、真实跨供应商 fallback、外部账单与按成功交付成本、真实在途取消/常驻控制，以及模型驱动的源码/Bash 开发闭环仍未完成，因此不把本次记录当作完整 P1-P4 或 Phase 1 通过。（该段为当时记录；2026-12-28 后续 live 证据见顶部，其中在途取消为工作树二进制纯观察的安全边界补充证据，clean HEAD 在途取消仍未验证。）
 
 ## 2026-12-28 真实 Markdown 追加尝试（响应合同拒绝）
 
@@ -1285,14 +1285,14 @@ steerbox recovery rebuild-state "$config" --apply
 - `cargo test --offline --locked --bin steerbox cross_protocol_draft` 覆盖备用请求已发、
   响应尚未返回时暂停或取消，保留两笔已知用量且无写入（`fb36a21`）。
 - `cargo test --offline --locked --test task_usage_cli --test model_coverage_cli` 通过 25 项。
-  全量离线测试以 `--test-threads=1` 运行通过 1,701 项。真实中转和远程安装仍待验收。
+  全量离线测试以 `--test-threads=1` 运行通过 1,701 项。2026-12-28 Chat 真实中转见顶部 live 记录（干净 HEAD 受控 Markdown 成功；另有工作树二进制纯观察安全边界取消）；远程安装仍待验收。
 
 | 包 | 当前证据 | 剩余验收重点 |
 |---|---|---|
-| 1 供应商 | [单一第三方 Chat 观察和只读工具](LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md) | Responses、Messages 真实服务验证 |
-| 2 路由和审计 | [纯观察 CLI 显式备用链](PROVIDER_OBSERVATION_CLI.md#显式备用模型)，三协议离线两跳、请求绑定、共享预算、Attempt 父链与阶段审计故障收尾 | 真实中转跨供应商切换、写任务路由、跨进程累计预算和成本/缓存验收 |
-| 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)，单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归 | 写后修正跨进程故障验收、双调用真实服务验收及真实任务的产物复验 |
-| 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账 | 远程安装及低风险真实开发任务的成功、失败和取消端到端复盘 |
+| 1 供应商 | [单一第三方 Chat 观察和只读工具](LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md)、[2026-12-28 真实 Markdown 与在途取消](LIVE_P14_REVALIDATION_2026_12_28.md)；在途取消为工作树二进制纯观察、安全边界应用 | Responses、Messages 真实服务验证及受控网络/认证/超时失败矩阵；clean HEAD 在途取消复验 |
+| 2 路由和审计 | `2026-12-28` 干净 HEAD Chat Markdown 真实调用记录 prompt pack、route、usage、verification；[纯观察 CLI 显式备用链](PROVIDER_OBSERVATION_CLI.md#显式备用模型)、三协议离线两跳、请求绑定、共享预算、Attempt 父链与阶段审计故障收尾 | 真实中转跨供应商切换、写任务路由、跨进程累计预算和成本/缓存验收 |
+| 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)及 2026-12-28 干净 HEAD 真实 Chat 写入/验证；单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归 | 通用源码/文件写入和 Bash、写后修正跨进程故障验收、双调用真实服务验收及通用/跨进程真实任务的产物复验 |
+| 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账；2026-12-28 干净 HEAD Markdown 成功，另有工作树二进制纯观察在途取消补充证据 | 远程安装、通用受限 Agent 的成功/失败/取消端到端复盘、常驻控制与 streaming、clean HEAD 在途取消、其他协议/fallback/账单 |
 | 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预 |
 | 6 项目知识 | 候选、审核、授权发布和接受证据重建 | 运行期记忆、已验证的本地 recipe、Wiki 来源和失效复核 |
 
@@ -1700,9 +1700,10 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 ## 六个交付包
 
 下列编号表示验收归并，不表示剩余工时、任务条数或完成百分比。
-下表为分包时的基线。包 1–4 的真实调用边界以本文开头 2026-12-14 的任务记录为准：
-已有指定中转 Chat 的合成 Markdown 单文件抽验和发送前取消，不代表其他协议、在途取消、
-真实项目交付、自动切换或实际账单通过验收。未在本轮重新调用收费模型。
+下表为当前（2026-12-28）包级状态，真实调用证据以本文开头 2026-12-28 Markdown 与在途取消记录为准：
+已有干净 HEAD Chat Markdown 正向证据；另有工作树二进制纯观察在途 stdin cancel 补充证据（安全边界应用，
+不中止 HTTP）。Responses/Messages 真实服务、真实跨供应商 fallback、实际账单、通用源码/Bash、clean HEAD
+在途取消和常驻控制仍未验收。本会话 3 次授权调用已用，未再调用收费模型。
 
 包 5 的增量：宿主可显式传入审批来源，关联快照恢复的策略、单次审批、请求、
 终态与副作用记录（82ecba4）。详见[恢复来源](RECOVERY_INPUT_CONTRACT.md#source-boundaries)。
@@ -1711,10 +1712,10 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 
 | 包 | 交付结果 | 验收层级 | 当前边界 |
 |---|---|---|---|
-| 1 | 真实网络 transport 与隔离 credential 配置 | 首个受限可用版本门槛 | non-stream OpenAI-compatible/Anthropic HTTP transport、注入式 credential resolver、`EnvironmentCredentialResolver` 的 opaque `env:NAME` 边界、secret-free provider profile binding、Anthropic profile binding、Anthropic library-only foreground runner 和 localhost 安全集成测试已通过；bounded Markdown runner 现在也有 OpenAI-compatible 与 Anthropic injected/fake transport 覆盖；CLI 默认仍 fail-closed，显式 env source 仅提供受限本地凭据解析，live 凭据与 live 调用仍未交付 |
-| 2 | prompt 解析、后端绑定与实际调用审计 | 首个受限可用版本门槛 | opt-in resolved bridge、成功 ModelCallStore 和 adapter-error 的独立 failure JSONL 已接线；routed fixture/model-adapter fallback 以及 resolved-provider local contract fallback 已有 child Attempt、parent lineage、失败 JSONL 保留和共享预算；真实 live provider/fallback、provider resolver 的生产接入和完整恢复绑定仍未交付 |
-| 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；仍不包含真实模型驱动的通用编辑、通用文件写入、Bash 或多步 coding loop |
-| 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、独立进程 `command listen` 和 `loop provider`/`loop provider-markdown` 的 `--stdin-commands once` 进程内 stdin 已有；常驻 Agent 入口、live provider 控制及 E2E 未交付 |
+| 1 | 真实网络 transport 与隔离 credential 配置 | 首个受限可用版本门槛 | non-stream OpenAI-compatible/Anthropic HTTP transport、注入式 credential resolver、`EnvironmentCredentialResolver` 的 opaque `env:NAME` 边界、secret-free provider profile binding、Anthropic profile binding、Anthropic library-only foreground runner 和 localhost 安全集成测试已通过；bounded Markdown runner 现在也有 OpenAI-compatible 与 Anthropic injected/fake transport 覆盖；CLI 默认仍 fail-closed，显式 env source 提供受限本地凭据解析；2026-12-28 Chat relay Markdown 与工作树二进制纯观察取消调用已 live（取消在安全边界应用，不中止 HTTP），Responses/Messages live 与受控失败矩阵仍未交付 |
+| 2 | prompt 解析、后端绑定与实际调用审计 | 首个受限可用版本门槛 | opt-in resolved bridge、成功 ModelCallStore 和 adapter-error 的独立 failure JSONL 已接线；routed fixture/model-adapter fallback 以及 resolved-provider local contract fallback 已有 child Attempt、parent lineage、失败 JSONL 保留和共享预算；2026-12-28 干净 HEAD Chat Markdown 已通过真实 provider 记录 prompt/route/usage/verification；真实跨协议 fallback、provider resolver 的其他生产接线和完整恢复绑定仍未交付 |
+| 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；2026-12-28 干净 HEAD 已用真实 Chat 完成一次 bounded Markdown 编辑/验证；写后修正跨进程故障验收、双调用真实服务验收、通用源码/文件写入、Bash 或多步 coding loop 仍未交付 |
+| 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、独立进程 `command listen` 和 `loop provider`/`loop provider-markdown` 的 `--stdin-commands once` 进程内 stdin 已有；2026-12-28 已取得一次干净 HEAD 受控 Markdown 追加 live 证据，另有一次工作树二进制纯观察在途 stdin cancel 补充证据（clean HEAD 取消未验证）；仍缺通用/常驻受限 Agent 入口、通用源码/Bash E2E、streaming、Responses/Messages、fallback、账单 |
 | 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧；严格只读 goal/plan revision 投影已接入 Markdown summary 防误报，RecoveryState 可捕获 plan 元数据并由 assess 对账，但正式修订事件合同、StateStore 重放、controller 恢复和跨进程 resume 仍未交付 |
 | 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、成功工具事件的显式调用 identity、MemoryCandidate/Catalog、JSONL store、scoped retrieval、promotion decision 的 project/policy 锚定、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口及 WorkingMemory 当前计划元数据投影已交付局部切片；verified local recipe／registry、promotion 完整接线与 materialization、默认 wiki-first retrieval、可信发布存储、低风险发布及 WorkingMemory 持续闭环仍未交付 |
 
@@ -1731,14 +1732,15 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - `RuntimeConfig::build_http_provider_adapter` 已将 profile 的 provider／endpoint／model／opaque `auth_ref` 绑定到 `ProviderModelAdapter<HttpProviderTransport<_>>`；factory 不调用 resolver、不读取环境变量、不发起网络请求。
 - [http_transport.rs](../src/http_transport.rs) 已提供 non-stream OpenAI-compatible HTTP transport；credential resolver 可注入，生产默认拒绝普通 HTTP，显式禁用 redirect、自动 retry 和 Referer，并限制响应体大小。
 - `tests/http_transport.rs` 的 localhost-only 测试已覆盖 credential 失败零连接、请求头／body、HTTPS/loopback policy、redirect、响应上限、timeout 和 streaming 明确拒绝。
+- 2026-12-28: 获准真实 Chat 中转调用已发生。干净 HEAD 归档二进制完成受控 Markdown append（1 次模型调用成功）；工作树二进制完成一次纯观察在途 stdin cancel（模型调用完成并保留用量，取消在安全边界应用）。均使用 `env:` 凭据引用，证据未检出凭据正文；见 [LIVE_P14_REVALIDATION_2026_12_28.md](LIVE_P14_REVALIDATION_2026_12_28.md)。
 
 剩余：
 
-- 在获准隔离环境中验证真实 provider endpoint 与 credential resolver；不得把 resolver 返回的 credential 正文写入 registry、prompt、事件、trace、checkpoint、summary 或错误摘要。
-- 配置绑定成功不能冒充 endpoint 可达、凭据可用或 live provider 已验收。
+- Chat relay endpoint 与 `env:` credential resolver 已在 2026-12-28 受控调用中实际使用；Responses/Messages 真实服务、受控超时/认证/网络失败的 live 矩阵、其他中转配置与非成功响应的安全分类仍待验收；不得把 resolver 返回的 credential 正文写入 registry、prompt、事件、trace、checkpoint、summary 或错误摘要。
+- 一次 Chat live 成功不能冒充 Responses/Messages、失败分类或其他 endpoint 已验收。
 - 验证超时、网络失败、认证失败及非成功响应的终止和安全分类，不把上游敏感正文透传给日志。
 
-可复现验收证据：`cargo test --locked --test config_provider_binding --test provider_model_adapter --test resolved_provider_model_adapter` 已通过 17 项（3+5+9），其中配置绑定 focused 测试为 3 项；全量 test、clippy、build、fmt 和 diff 门禁亦已由 master 复跑通过。这些测试覆盖 secret-free metadata binding、fake 请求体与安全错误分类，不能代替 live 验收。后续仍需在获准隔离环境中记录一次 live provider 请求的模型标识、结果、耗时和安全审计引用；不记录 credential 正文。
+可复现验收证据：`cargo test --locked --test config_provider_binding --test provider_model_adapter --test resolved_provider_model_adapter` 已通过 17 项（3+5+9），其中配置绑定 focused 测试为 3 项；全量 test、clippy、build、fmt 和 diff 门禁亦已由 master 复跑通过。这些测试覆盖 secret-free metadata binding、fake 请求体与安全错误分类，不能代替 live 验收。2026-12-28 已记录 Chat live 请求的模型标识、用量与安全审计引用；Responses/Messages、受控失败矩阵和其他 endpoint 仍需在获准环境验证；不记录 credential 正文。
 
 正式依据：Scope「10. 多模型接入最小垂直切片」；Contracts「十一、Secret 与敏感数据边界」；TODO P12；Validation V13。
 
@@ -1751,15 +1753,16 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - provider bridge 的固定输出契约位于 system；用户 objective／observation 经 JSON 编码放入 user。该分层修复不等于完整 prompt resolution 或提示注入防护。
 - `ReadOnlyLoopController::run_resolved_model_step` 已将 `ResolvedPromptPack`、`ProviderModelAdapter`、`ModelCallRecord` 和 `ModelCallStore` 接成 opt-in 路径；成功、provider 失败、审计写入失败、binding mismatch 和审批阻断均有 focused 回归。
 - resolved adapter-error 分支已追加独立 `ModelCallFailureRecord`，成功与 failure JSONL 分开；失败记录不保存原始 provider error，不伪造缺失的 response facts，failure audit 错误 fail-closed。前置 binding/approval 和 routed 等其它失败路径不因此自动获得该覆盖。
+- 2026-12-28: 干净 HEAD 的真实 Chat Markdown 调用沿 `ResolvedPromptPack`／route／`ProviderModelAdapter`／`ModelCallStore` 路径记录 1 次成功调用，包含 route、prompt pack、usage 和 verification_status；工作树二进制的一次在途取消调用也保留了成功模型记录。见 live 文档。
 
 剩余：
 
-- 现有 `PreparedProviderRequest`、resolver、opt-in provider bridge 及 controller 审计接线不等于真实 provider 可达、live credential 可用或 resolved-provider fallback 的生产接线与 live 验收已完成。
-- 在 live provider 和 resolved fallback 的生产接入中复用并验收现有 resolver、冻结请求及模板 binding，扩展适用 skill/context 层；现有静态解析及模板进入最终请求已有回归，不重复列为未实现。
-- 将实际模型调用与 prompt 版本、route、结果和验证状态继续扩展到真实 provider、attempt lineage、trace/output artifact 和验证结果；当前 opt-in 路径已覆盖 fake/localhost transport，不代表完整 coding loop。
+- Chat relay 的 provider bridge 与 ModelCallStore 正向路径已获得干净 HEAD 一次真实调用证据；resolved-provider fallback 的生产接线与 live 验收、Responses/Messages live 仍未完成。
+- 在真实 provider 与 resolved fallback 的生产接入中复用并验收现有 resolver、冻结请求及模板 binding，扩展适用 skill/context 层；干净 HEAD Chat Markdown 已有一次 live 正向证据，其他协议与 fallback 尚未验收。
+- Chat Markdown 已记录 prompt pack、route、model call、usage 与 verification 的 live 关联；通用源码/Bash 多步 coding loop、fallback 父链 live 和更完整 output artifact/lineage 仍待完成。
 - resolved-provider local contract fallback 已有能力兼容校验、非静默事件、新 Attempt／父链／共享累计预算、失败 JSONL 保留及候选 route/prompt 重新解析；剩余为生产入口接线、相关分支和 live 验收。新增路径仍须复用并单独验收 lineage／总预算门禁，未通过时关闭该路径，不事后补记 lineage。
 
-历史验收记录（非 2026-10-14 复跑）：`cargo test --locked --test http_transport --test model_call_controller_audit --test task_attempt_lineage --test prepared_provider_request --test resolved_prompt --test resolved_provider_model_adapter --test provider_adapter --test provider_model_adapter`，49 passed、0 failed；随后 all-targets/all-features test、clippy 和 build 均退出 0。当前基线复跑见末尾；live provider、resolved-provider/live fallback、跨进程恢复和完整 coding loop 仍未验收。
+历史验收记录（非 2026-10-14 复跑）：`cargo test --locked --test http_transport --test model_call_controller_audit --test task_attempt_lineage --test prepared_provider_request --test resolved_prompt --test resolved_provider_model_adapter --test provider_adapter --test provider_model_adapter`，49 passed、0 failed；随后 all-targets/all-features test、clippy 和 build 均退出 0。当前基线复跑见末尾；2026-12-28 Chat Markdown live 见上；resolved-provider/live fallback、Responses/Messages、跨进程恢复和完整 coding loop 仍未验收。
 
 正式依据：Scope「10. 多模型接入最小垂直切片」；TODO P2／P12；Validation V13 及「最小验收命令」。
 
@@ -1772,14 +1775,16 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - [loop_controller.rs](../src/loop_controller.rs) 已有模型步骤、policy 检查、固定 argv 的只读 `git_status` / `git_diff` 执行，以及事件／trace／side-effect 记录。
 - resolved action 与只读工具的持久化审计只保留安全元数据；原始 stdout、stderr、query、路径结果不再进入 EventLog、TraceStore 或 SideEffectLedger。`CommandPoller::poll_many` 和 controller 批量提交接口已限制每个 tick 的命令数，但尚未接入常驻后台 worker。
 - [workspace_edit.rs](../src/workspace_edit.rs)、[tool_executor.rs](../src/tool_executor.rs)、[main.rs](../src/main.rs) 已有受审批的 Markdown 精确修改、链接验证、checkpoint metadata 和成功／失败 RunSummary；`WorkspaceToolExecutor` 仅允许注册的 Markdown edit recipe，必须显式 approval，且 PolicyGate 对 baseline profile 返回 `RequireHumanApproval`；[drift_guard.rs](../src/drift_guard.rs) 已有静态对齐／偏离检查。
+- 2026-12-28: 干净 HEAD 真实 Chat 调用通过 bounded `provider-markdown` 提出并执行一次 README append；PolicyGate、checkpoint、side-effect ledger、链接验证和成功收尾均通过，模型 usage/verification 进入 `ModelCallRecord`；一次调用，未启用 retry/fallback/feedback。见 live 文档。
 
 剩余：
 
-- resolved provider 的 opt-in 路径已接入 `run_resolved_model_step_with_action`：fake provider 响应经 `PolicyGate → ReadOnlyToolExecutor → verification`，最终 `ModelCallRecord` 写入实际 `tool_call_count`、`verification_status` 和错误分类；旧 resolved 入口遇到 action 会 fail-closed。真实 provider、通用文件写入／Bash、完整 artifact 持久化和跨进程恢复仍待完成。
-- 扩展文件读／写／edit、Bash 等副作用工具；当前 bounded Markdown runner 已接入模型动作 controller 的 PolicyGate、checkpoint／side-effect ledger、写后验证和失败证据，失败不自动恢复；CLI／生产接线、模型驱动多步写入与 live 验收仍待完成。通用工具仍必须有 PolicyGate、checkpoint／side-effect ledger、写后验证和失败恢复边界。模型说 complete 不得替代真实验证。
+- resolved provider 的 opt-in 路径已接入 `run_resolved_model_step_with_action`：fake provider 响应经 `PolicyGate → ReadOnlyToolExecutor → verification`，最终 `ModelCallRecord` 写入实际 `tool_call_count`、`verification_status` 和错误分类；旧 resolved 入口遇到 action 会 fail-closed。2026-12-28 真实 Chat 的受控 Markdown 路径已有一次 live 证据；通用文件写入／Bash、通用源码编辑、完整 artifact 持久化和跨进程恢复仍待完成。
+- 扩展文件读／写／edit、Bash 等副作用工具；当前 bounded Markdown runner 已接入模型动作 controller 的 PolicyGate、checkpoint／side-effect ledger、写后验证和失败证据，并在 2026-12-28 有一次干净 HEAD 真实 Chat 成功证据；工作树二进制在途取消属于纯观察 `loop provider` 的补充证据，不是 bounded Markdown 证据；失败不自动恢复；通用模型驱动多步写入、通用源码编辑与 Bash live 验收仍待完成。通用工具仍必须有 PolicyGate、checkpoint／side-effect ledger、写后验证和失败恢复边界。模型说 complete 不得替代真实验证。
 - 将 goal alignment／drift 检查及 ToolCallRecord／VerificationResult 的适用关联接入实际链；限制模型、工具、步骤、重试和无进展，不允许无限自循环。当前只读工具的 raw output 脱敏已接线，`ToolCallOutput::redacted_for_model()` 提供显式的模型交接脱敏边界；多步只读 `run_resolved_model_loop()` 已强制通过该边界构造下一步 observation，全链路审计脱敏验收及通用文件写入／Bash 的副作用验证与恢复仍待完成。
+- 写后修正的跨进程故障验收、双调用真实服务验收和通用/跨进程真实任务产物复验仍待完成；bounded Markdown 的 verify-markdown 已覆盖单次干净 HEAD 写入。
 
-可复现验收证据：现有入口为 `cargo test --test loop_controller --test tool_policy --test tool_executor --test workspace_edit --test dev_vertical_slice --test drift_guard`。新增受控闭环验收须让模型提出一次限定文件修改，验证器检查实际产物后将结果回传，最终 summary 可反查各步骤、policy、工具、diff boundary、验证及副作用。另覆盖越界／未注册／未审批的零副作用路径、验证失败后不伪报成功和预算耗尽停止。现有手工指定 Markdown 替换输入不能作为模型提出动作的证据。
+可复现验收证据：现有入口为 `cargo test --test loop_controller --test tool_policy --test tool_executor --test workspace_edit --test dev_vertical_slice --test drift_guard`。新增受控闭环验收须让模型提出一次限定文件修改，验证器检查实际产物后将结果回传，最终 summary 可反查各步骤、policy、工具、diff boundary、验证及副作用。另覆盖越界／未注册／未审批的零副作用路径、验证失败后不伪报成功和预算耗尽停止。2026-12-28 已记录一次真实 Chat 模型提出并执行限定 Markdown append、通过链接验证的证据；这仍不是通用文件写入/Bash 或任意源码开发验收。
 
 正式依据：Contracts「八、Verification、Artifact 与 Evidence」「九、错误、失败和恢复」；Scope「2. 软件开发智能体垂直切片」及「第一阶段成功标准」；TODO P4–P10／P13；Validation V3／V6–V10／V14。
 
@@ -1787,20 +1792,21 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 
 已有：
 
+- 2026-12-28: 干净 HEAD 归档 release 二进制在 Chat 中转完成一次真实受控 Markdown append（退出 0、验证序号 15、输入 647/输出 313/reasoning 115/上报 960、无失败）；工作树二进制另完成一次纯观察在途 stdin cancel（安全边界应用、loop/task 取消、模型用量 307/95/67/402 保留）。完整证据与边界见 live 文档；在途取消不中止 HTTP 请求。
 - `loop preflight-markdown` 已接线现有 library 纯预检：双协议绑定、1..256 个显式授权文件、十一条审计/状态目的地及 CLI 独立的 runtime/workspace 双向隔离；固定输出明确 `execution=disabled`，无凭据解析、历史正文读取、模型/工具运行或运行文件创建。17 项新测试与既有37项通过，规格/质量审核通过；全量/提交/合入复验见验证计划及外置收据。合同见 `BOUNDED_MARKDOWN_PREFLIGHT_CLI.md`；不关闭下述执行、状态/取消及 live 待办。
-- [main.rs](../src/main.rs) 已有 runtime init、config validate、event、execution list/show/page、board、loop readonly/fixture/provider/provider-readonly/provider-markdown、两种 preflight 和 dev markdown；只读 provider CLI 不等于模型驱动编辑。单动作 Markdown 执行 CLI 已通过合成验收，仍不能声称真实模型开发任务 E2E 已交付。
+- [main.rs](../src/main.rs) 已有 runtime init、config validate、event、execution list/show/page、board、loop readonly/fixture/provider/provider-readonly/provider-markdown、两种 preflight 和 dev markdown；只读 provider CLI 不等于模型驱动编辑。单动作 Markdown 执行 CLI 已通过合成验收，并在 2026-12-28 完成干净 HEAD 真实 Chat append（受控 Markdown 单任务）；仍不等于通用受限 Agent E2E。
 - [stream_reporter.rs](../src/stream_reporter.rs) 已接入 readonly／fixture CLI 的生命周期反馈；[execution_query.rs](../src/execution_query.rs) 是 metadata-only detached 历史投影，不是后台 live worker。
-- inbox/controller 已支持 pause／resume／cancel 安全边界应用；`ReadCommandReader` 和 Unix `UnixCommandReader` 已把非阻塞 `Read`／stdin/pipe 接到 `CommandPoller` 的 reader 边界，并保留注入式测试路径。`command listen` 将独立进程的真实 stdin 接到持久化 inbox；纯观察 `loop provider` 可用 `--stdin-commands once` 在进程内读取 stdin，调用期间桥线程并发读取并由 controller 在安全边界分类/应用，不能打断在途请求。`provider-markdown` 也已接入进程内 stdin；常驻后台 loop 及 live 控制 E2E 仍未接线。
+- inbox/controller 已支持 pause／resume／cancel 安全边界应用；`ReadCommandReader` 和 Unix `UnixCommandReader` 已把非阻塞 `Read`／stdin/pipe 接到 `CommandPoller` 的 reader 边界，并保留注入式测试路径。`command listen` 将独立进程的真实 stdin 接到持久化 inbox；纯观察 `loop provider` 可用 `--stdin-commands once` 在进程内读取 stdin，调用期间桥线程并发读取并由 controller 在安全边界分类/应用，不能打断在途请求。`provider-markdown` 也已接入进程内 stdin；常驻后台 loop 仍未接线；一次性 `--stdin-commands once` 已由 2026-12-28 真实在途取消证据覆盖（安全边界应用，不中止在途 HTTP；取得该取消证据的是带未提交 approval_clock 加法的工作树二进制）。
 - `466c45f` 将进度通知移至命令回执与应用审计之后。若仅通知失败，控制器仍返回 `ProgressReport`，已生效命令的回执保留为 `Applied`。检查任务最终状态时另查运行历史。可用 `cargo test --offline --locked --test loop_controller applied_commands_survive_loop_progress_failure_without_replay` 复验。
 
 剩余：
 
-- 提供实际可运行的受限 Agent CLI 和无认证正文的配置示例；preflight 核对 workspace／scope、model binding、credential 引用可用性、工具／权限及运行数据路径，在必要条件不足时拒绝启动动作。
-- 用户可查运行状态并提交取消，返回值须区分已排队、待安全边界、已应用和副作用不确定；取消不能被误报为立即完成或清零预算。
+- 现有受限 CLI 中 `loop provider`／`loop provider-readonly` 已有历史 live，`provider-markdown` 有 2026-12-28 live，`provider-source-proposal` 尚无 live；`examples/relay-profile.json` 是合成示例且 live 使用另一份 relay profile；仍缺能自主选择只读、受控编辑、源码提案等路径的通用受限 Agent 入口。现有预检明确不检查 credentials/transport/history，凭据由独立 `config check-credential` 检查；若正式门槛要求预检本身核对 credential 引用，该边界仍未实现。
+- 一次性运行已提供 execution 查询、inbox/cancel 和安全边界状态，并有一次 live cancel 证据；常驻进程内的实时状态/取消、待安全边界与副作用不确定状态的持续查询及接口返回值仍待完成；取消不能被误报为立即完成或清零预算。
 - 接通内部工具／模型阶段的即时反馈；当前 provider `stream()` 取得完整正文后解析事件，不应称为网络增量 streaming。响应灵敏度通过实测记录反馈和取消延迟，不虚构已达到的性能值。
-- 用包 1–3 的真实 provider／prompt／受控动作运行至少一个低风险真实开发任务，并保留成功及失败／取消路径的可复盘证据。
+- clean HEAD 受控 Markdown 成功 live 证据、工作树二进制纯观察在途取消补充证据以及历史失败记录已覆盖一个低风险真实开发任务切片；下一步是通用源码/Bash 任务的成功、失败、取消可复盘 E2E。
 
-可复现验收证据：现有入口为 `cargo test --test runtime_cli --test execution_query --test stream_reporter --test user_command_inbox`，证明现有切片边界。最终验收必须提供用户能直接复跑的配置／preflight／run／status／cancel 命令、退出码与产物位置，并反查 event、state、trace、checkpoint、side-effect、route、prompt、model call 与 summary。命令在实现后确定；`loop fixture`、历史查询及预定义 `dev markdown` 不等于真实 Agent E2E。
+可复现验收证据：现有入口为 `cargo test --test runtime_cli --test execution_query --test stream_reporter --test user_command_inbox`，证明现有切片边界。最终验收必须提供用户能直接复跑的配置／preflight／run／status／cancel 命令、退出码与产物位置，并反查 event、state、trace、checkpoint、side-effect、route、prompt、model call 与 summary。2026-12-28 的 `provider-markdown` 正向调用和 `loop provider --stdin-commands once` 取消已提供一次真实链路样例（见 live 文档）；`loop fixture`、历史查询及预定义 `dev markdown` 不等于真实 Agent E2E，通用 Agent、其他协议/fallback/账单/常驻控制仍待验收。
 
 正式依据：Scope「当前可执行切片」「12. User steering 与有限 Loop」；TODO P6／P13／P14 及「完成定义」；Validation V11／V13／V14／V18／V19 及「验证通过标准」。
 
