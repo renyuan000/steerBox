@@ -162,6 +162,17 @@ struct GoalRevisionCreated {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PlanInvalidated {
+    schema_version: u32,
+    invalidated_goal_revision: u64,
+    plan_id: String,
+    invalidated_plan_revision: u64,
+    replacement_goal_revision: u64,
+    replacement_plan_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AttemptStarted {
     reason: AttemptReason,
     parent_attempt_id: Option<String>,
@@ -207,6 +218,8 @@ pub(super) struct Replay<'a> {
     plan_object_versions: BTreeMap<&'a str, u64>,
     plan_ids: BTreeMap<&'a str, String>,
     plan_revision_events: BTreeMap<&'a str, &'a EventEnvelope>,
+    goal_revision_events: BTreeMap<&'a str, &'a EventEnvelope>,
+    invalidated_plan_revisions: BTreeMap<&'a str, BTreeSet<u64>>,
     seen: BTreeSet<&'a str>,
     last_sequence: Option<u64>,
 }
@@ -230,6 +243,7 @@ pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
         | "task_run_evidence"
         | "task_run_cancelled"
         | "goal_revision_created"
+        | "plan_invalidated"
         | "attempt_started"
         | "task_run_succeeded"
         | "task_run_failed"
@@ -1406,6 +1420,131 @@ impl<'a> Replay<'a> {
                 self.plan_object_versions
                     .insert(id, created.plan_object_version);
                 self.plan_ids.insert(id, created.plan_id);
+                self.goal_revision_events.insert(id, event);
+            }
+            ("plan_invalidated", AttemptStatus::Running) => {
+                let invalidated = PlanInvalidated::deserialize(&event.payload)
+                    .map_err(|_| invalid("invalid plan invalidation payload"))?;
+                if invalidated.schema_version != 1
+                    || invalidated.plan_id.trim().is_empty()
+                    || invalidated.invalidated_goal_revision == 0
+                    || invalidated.invalidated_plan_revision == 0
+                    || invalidated.replacement_goal_revision < 2
+                    || invalidated.replacement_plan_revision < 2
+                    || invalidated.invalidated_goal_revision.checked_add(1)
+                        != Some(invalidated.replacement_goal_revision)
+                    || invalidated.invalidated_plan_revision.checked_add(1)
+                        != Some(invalidated.replacement_plan_revision)
+                {
+                    return Err(invalid("invalid plan invalidation payload"));
+                }
+                let Some(loop_run_id) = event
+                    .loop_run_id
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                else {
+                    return Err(invalid("missing plan invalidation loop"));
+                };
+                if event.redaction_class != "metadata_only" {
+                    return Err(invalid("plan invalidation must be metadata_only"));
+                }
+                let causation_id = event
+                    .causation_id
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| invalid("missing plan invalidation causation"))?;
+                let internal = self
+                    .plan_revision_events
+                    .get(causation_id)
+                    .copied()
+                    .ok_or_else(|| invalid("missing plan invalidation plan event"))?;
+                let sequence = event
+                    .sequence_no
+                    .ok_or_else(|| invalid("unsequenced plan invalidation"))?;
+                let internal_sequence = internal
+                    .sequence_no
+                    .ok_or_else(|| invalid("unsequenced plan revision event"))?;
+                if internal_sequence >= sequence
+                    || internal.event_type != "goal_revised_and_plan_replaced"
+                    || internal.aggregate_type != "loop_run"
+                    || internal.schema_version != 1
+                    || internal.aggregate_id != loop_run_id
+                    || internal.task_run_id.as_deref() != event.task_run_id.as_deref()
+                    || internal.loop_run_id.as_deref() != Some(loop_run_id)
+                    || internal.attempt_id.is_none()
+                    || internal.attempt_id != event.attempt_id
+                {
+                    return Err(invalid("invalid plan invalidation plan event"));
+                }
+                let internal_payload = internal
+                    .payload
+                    .as_object()
+                    .ok_or_else(|| invalid("invalid plan revision payload"))?;
+                let payload_matches = internal_payload
+                    .get("goal_revision")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(invalidated.replacement_goal_revision)
+                    && internal_payload
+                        .get("parent_goal_revision")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(invalidated.invalidated_goal_revision)
+                    && internal_payload
+                        .get("plan_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(invalidated.plan_id.as_str())
+                    && internal_payload
+                        .get("plan_revision")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(invalidated.replacement_plan_revision)
+                    && internal_payload
+                        .get("parent_plan_revision")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(invalidated.invalidated_plan_revision);
+                if !payload_matches {
+                    return Err(invalid("plan invalidation plan payload mismatch"));
+                }
+                let goal_event = self
+                    .goal_revision_events
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| invalid("missing source goal revision"))?;
+                let source = GoalRevisionCreated::deserialize(&goal_event.payload)
+                    .map_err(|_| invalid("invalid source goal revision"))?;
+                let goal_sequence = goal_event
+                    .sequence_no
+                    .ok_or_else(|| invalid("unsequenced source goal revision"))?;
+                if sequence <= goal_sequence
+                    || event.causation_id != goal_event.causation_id
+                    || event.correlation_id.as_str() != loop_run_id
+                    || event.correlation_id != goal_event.correlation_id
+                    || event.occurred_at != goal_event.occurred_at
+                    || event.loop_run_id != goal_event.loop_run_id
+                    || event.task_run_id != goal_event.task_run_id
+                    || event.task_id != goal_event.task_id
+                    || event.project_id != goal_event.project_id
+                    || event.goal_id != goal_event.goal_id
+                    || event.attempt_id != goal_event.attempt_id
+                    || invalidated.invalidated_goal_revision != source.parent_goal_revision
+                    || invalidated.invalidated_plan_revision != source.parent_plan_revision
+                    || invalidated.replacement_goal_revision != source.goal_revision
+                    || invalidated.replacement_plan_revision != source.plan_revision
+                    || invalidated.plan_id != source.plan_id
+                {
+                    return Err(invalid(
+                        "plan invalidation does not match source goal revision",
+                    ));
+                }
+                if self
+                    .invalidated_plan_revisions
+                    .get(id)
+                    .is_some_and(|seen| seen.contains(&invalidated.invalidated_plan_revision))
+                {
+                    return Err(invalid("duplicate plan invalidation"));
+                }
+                self.invalidated_plan_revisions
+                    .entry(id)
+                    .or_default()
+                    .insert(invalidated.invalidated_plan_revision);
             }
             _ if !payload.is_empty() => return Err(invalid("expected empty lifecycle payload")),
             ("task_run_verification_failure_consumed", AttemptStatus::Running) => {

@@ -1,5 +1,37 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 独立 plan_invalidated 正式事件（P5）
+
+新增正式 `plan_invalidated` task_run 生命周期事实，记录被替换计划旧 goal/plan revision 的失效关系：
+事件信封使用 `aggregate_type=task_run`、`aggregate_id=task_run_id`，绑定 project/goal/task/task_run/
+attempt/loop，`redaction_class=metadata_only`，`correlation_id=loop_run_id`，`causation_id` 指向同次内部
+`goal_revised_and_plan_replaced` 的 stored event_id，`occurred_at` 复用同次 `goal_revision_created`。
+payload 闭合为 `schema_version=1`、`invalidated_goal_revision`、`plan_id`、
+`invalidated_plan_revision`、`replacement_goal_revision`、`replacement_plan_revision`，不记录目标或
+计划正文。生产者仅在写有 `task_run_started` 的非 repair observation controller 的
+`revise_plan_objective` 路径生成；repair 和未记录 `task_run_started` 的 controller 保持原行为。
+观察路径现按内部计划事件、`goal_revision_created`、`plan_invalidated`、`task_run_evidence` 四次追加并
+预留 4 条容量；任一正式事件或 evidence 失败时不提交 controller 状态、阻断 token 预算，并保留可核对
+且 fail-closed 的前缀；没有 `plan_invalidated` 的旧日志与既有 `goal_revision_created` 记录保持兼容。
+
+StateStore 将该事件纳入 task_run lifecycle 校验：当前 Running Attempt、唯一 event_id、lifecycle sequence
+排序、aggregate/schema/scope、metadata-only、非空 loop 与 causation；要求存在当前 TaskRun 最近一次
+已接受 `goal_revision_created`，事件 sequence 晚于该源事件，project/goal/task/task_run/attempt/loop 与
+源事件一致，causation 指向同 task_run/loop/attempt 且 sequence 更早的内部计划事件，内部 payload 与旧/
+新 plan/goal revision 和 plan_id 完全对应；同一旧 plan revision 重复失效、重复 event_id、乱序、终端或
+非当前 Attempt、缺失源 goal revision 或伪造计划修订均拒绝。成功后作为生命周期事实恰好增加一次
+TaskRun object_version，不消耗 goal revision 预算、不独立刷新 heartbeat（复用同次修订时间）；它不改变
+严格 plan 投影，`RecoveryInput` 继续通过 StateStore 重建整体核对，成功观察路径为 `InputsMatchOnly`，
+失败前缀报告 `InconsistentState` 且 `resume_authorized=false`。未修改 `plan_revision_projection` 或
+`RecoveryInput` 代码；未实现 controller resume、跨进程恢复或完整 P5。
+
+验证（可写 `/temp` 的隔离 mount namespace）：`cargo test --lib loop_controller::observation`
+8 passed、`state_store` 20 passed、`task_run_state` 41 passed、`plan_revision_projection` 9 passed、
+`recovery_input` 60 passed、`loop_controller` 72 passed；`cargo test --lib` 484 passed/1 ignored、
+`cargo test --bins` 206 passed；changed targets 严格 Clippy、`cargo fmt --check`、`git diff --check`
+通过；未发起付费模型调用。合同见 [PHASE_1_CONTRACTS.md](PHASE_1_CONTRACTS.md) `plan_invalidated` 段。
+仍缺 controller resume、跨进程恢复、完整 P5 与真实剩余验收。
+
 ## 2026-12-29 同 TaskRun 独立只读源码复验（同任务反馈切片 4）
 
 新增 `verify_source_in_task` 与 CLI `dev verify-source-in-task`：只读锁定事件/审批账本，重建 StateStore，
@@ -163,7 +195,8 @@ diff check 通过。未发起付费模型调用。
 
 Phase 1 仍未完成，当前剩余主要门禁至少包括：P1–P4 的真实跨供应商 live fallback/账单、
 同一 TaskRun 源码反馈、通用源码/Bash/文件写入、Messages/Responses 原生工具与 SSE、远程安装/
-常驻/streaming；P5 的 `plan_invalidated`、controller resume、跨进程预算与恢复；P6 的
+常驻/streaming；P5 的 controller resume、跨进程预算与恢复（独立 `plan_invalidated` 已由 2026-12-29
+切片补齐）；P6 的
 `compared`/基线/差值、`local_recipe` 采用、新版本替代/再验证、来源变化自动检测、受信 Wiki
 发布存储与 revision/默认 wiki-first/低风险发布、promotion materialization 和 WorkingMemory
 持续闭环。不能将本记录解释为完整 Phase 1 或 P1–P4 联合验收通过。
@@ -707,7 +740,7 @@ StateStore、不追加事件、不改变预算/审批/策略，也不授予恢�
 不再仅取最后一条计划事件而把乱序、缺字段、篡改或终态后事件误报成 `plan_stage=completed`。
 `begin_plan_execution` 也收紧为只接受初始 goal/plan revision（revision 1、无 parent），与投影的
 起始版本要求一致，避免生产者生成投影必然拒绝的起始事件。该投影是只读诊断层，不是新的恢复
-合同；2026-12-28 已补正式 `goal_revision_created` 事实和 StateStore 对修订预算/心跳/对象版本的重放（见顶部），但独立的 `plan_invalidated` 事件、controller 恢复和跨进程 resume 仍未完成。
+合同；2026-12-28 已补正式 `goal_revision_created` 事实和 StateStore 对修订预算/心跳/对象版本的重放，后续 2026-12-29 补齐独立 `plan_invalidated`（见顶部）；controller 恢复和跨进程 resume 仍未完成。
 
 定向测试：`plan_revision_projection` 9 项通过（含真实 controller 计划/目标修订事件、
 完整生命周期、修订链、跨 fallback attempt 允许、错作用域/序号、非法转移、终态后事件及
@@ -1836,7 +1869,7 @@ steerbox recovery rebuild-state "$config" --apply
 | 2 路由和审计 | `2026-12-28` 干净 HEAD Chat Markdown 与源码提案真实调用记录 prompt pack、route、usage、verification；[纯观察 CLI 显式备用链](PROVIDER_OBSERVATION_CLI.md#显式备用模型)、三协议离线两跳、请求绑定、共享预算、Attempt 父链与阶段审计故障收尾；Markdown 显式单备用 provider-failure fallback 合成/本机跨协议回归 | 真实中转跨供应商 live 切换、通用/自动或多候选写任务路由、跨进程累计预算和成本/缓存验收 |
 | 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)及 2026-12-28 干净 HEAD 真实 Chat 写入/验证；2026-12-28 源码提案 2 次 live 调用及隔离审查/apply/字节验证（`tests_run=false`）；单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归；源码提案 `--retain-task` held TaskRun/Attempt、顺序 Loop lineage、同 TaskRun review/apply 子 Attempt、无工具模型反馈子 Attempt（2026-12-28 真实 Chat relay 单文件合成任务 live：`p44live-20261228-154339`；3 次成功模型调用，root 1 个 task_run_started/succeeded，3 Attempt/3 Loop）与独立只读 same-root verify（基于该 live 事件链离线复验成功） | 第二次源码提案与生产续跑入口、通用源码/文件写入和 Bash、写后修正跨进程故障验收、双调用真实服务验收及通用/跨进程真实任务的产物复验 |
 | 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账；2026-12-28 clean HEAD Markdown 与在途取消成功，Responses 与 Messages 受限纯观察 live 成功；只读 `status` 快照；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径；同 TaskRun review/apply 与工具自由 feedback CLI（2026-12-28 真实 Chat relay 单文件合成任务 live 完成）；Markdown 显式单备用 fallback 的 CLI/preflight 接线（合成） | 远程安装、通用受限 Agent 的成功/失败/取消端到端复盘、第二次源码提案/生产续跑、常驻控制与 streaming、Messages 原生工具/SSE、Responses 原生工具/SSE、live 跨供应商 fallback 与账单、status 到常驻 live 控制面的接线 |
-| 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒；2026-12-28 正式 `goal_revision_created`、立即 `task_run_evidence` 边界、RecoveryInput plan revision/预算对账及正式 goal revision object version 单调性校验 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预；`plan_invalidated`、controller resume 与跨进程恢复仍缺 |
+| 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒；2026-12-28 正式 `goal_revision_created`、立即 `task_run_evidence` 边界、RecoveryInput plan revision/预算对账及正式 goal revision object version 单调性校验；2026-12-29 正式 `plan_invalidated` 生产者/StateStore 验证 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预；controller resume 与跨进程恢复仍缺 |
 | 6 项目知识 | 候选、审核、授权发布、接受证据重建、显式 revoke/expire、来源撤销、Wiki 页面撤销生产、model_input 采用审计及 observed-only memory effect（count） | 运行期记忆、compared/完整效果归因、local_recipe 采用、版本替代、来源变化自动检测/再验证、已验证的本地 recipe、受信 Wiki 来源/发布/检索 |
 
 先联合验收包 1–4，启用自动切换前须满足包 5 的父链和总预算要求。完整 Phase 1 还需包 5–6 及适用的[验证计划](PHASE_1_VALIDATION_PLAN.md)。
@@ -2265,7 +2298,7 @@ HTTP）；2026-12-28 clean HEAD 取消已关闭，Responses 与 Messages 均取�
 | 2 | prompt 解析、后端绑定与实际调用审计 | 首个受限可用版本门槛 | opt-in resolved bridge、成功 ModelCallStore 和 adapter-error 的独立 failure JSONL 已接线；routed fixture/model-adapter fallback 以及 resolved-provider local contract fallback 已有 child Attempt、parent lineage、失败 JSONL 保留和共享预算；2026-12-28 干净 HEAD Chat Markdown 与源码提案已通过真实 provider 记录 prompt/route/usage/verification；Markdown 显式单备用 provider-failure fallback 已完成合成/本机跨协议接线与回归；真实跨协议 live fallback、通用自动/多候选 fallback、provider resolver 的其他生产接线和完整恢复绑定仍未交付 |
 | 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；2026-12-28 干净 HEAD 已用真实 Chat 完成一次 bounded Markdown 编辑/验证及一次源码提案+独立 operator 隔离审查/apply/字节验证；写后修正跨进程故障验收、双调用真实服务验收、同一 TaskRun 源码反馈、通用源码/文件写入、Bash 或多步 coding loop 仍未交付 |
 | 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、独立进程 `command listen` 和 `loop provider`/`loop provider-markdown` 的 `--stdin-commands once` 进程内 stdin 已有；2026-12-28 已取得一次干净 HEAD 受控 Markdown 追加 live 证据，另有 clean HEAD 在途取消、Responses 与 Messages 受限纯观察 live 成功（Messages 复验）；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径成功；仍缺通用/常驻受限 Agent 入口、同一 TaskRun 源码闭环、通用源码/Bash E2E、streaming、Messages/Responses 原生工具/SSE、fallback、账单 |
-| 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧；严格只读 goal/plan revision 投影已接入 Markdown summary 防误报，RecoveryState 可捕获 plan 元数据并由 assess 对账；2026-12-28 新增正式 `goal_revision_created` 事实与 StateStore 对修订预算、心跳、对象版本的重放（含 causation/plan_id/内部计划字段核对和失败前缀对账），并补齐观察修订后立即提交 `task_run_evidence` 与 RecoveryInput 的 plan revision/预算对账；独立 `plan_invalidated` 事件、controller 恢复、跨进程 resume 和完整残留历史迁移仍未交付 |
+| 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧；严格只读 goal/plan revision 投影已接入 Markdown summary 防误报，RecoveryState 可捕获 plan 元数据并由 assess 对账；2026-12-28 新增正式 `goal_revision_created` 事实与 StateStore 对修订预算、心跳、对象版本的重放（含 causation/plan_id/内部计划字段核对和失败前缀对账），并补齐观察修订后立即提交 `task_run_evidence` 与 RecoveryInput 的 plan revision/预算对账；2026-12-29 补齐独立 `plan_invalidated` 生产者与 StateStore 验证；controller 恢复、跨进程 resume 和完整残留历史迁移仍未交付 |
 | 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、成功工具事件的显式调用 identity、MemoryCandidate/Catalog、JSONL store、scoped retrieval、promotion decision 的 project/policy 锚定、host-only `memory_revoked`/`memory_expired`/`memory_source_revoked` 生产、`model_input` `memory_adopted` 审计及 observed-only `memory_effect_evaluated`（count）生产、显式 `wiki_page_revoked` 生产、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口及 WorkingMemory 当前计划元数据投影已交付局部切片；compared/完整 memory effect、local_recipe 采用、版本替代、来源变化自动检测/再验证、verified local recipe／registry、完整 promotion materialization、默认 wiki-first retrieval、可信发布存储、低风险发布及 WorkingMemory 持续闭环仍未交付 |
 
 包 1–4 必须共同通过，才能称为“首个受限可用、连接真实模型的开发 Agent”；该版本只承诺经过验收的工具和任务范围，不承诺任意代码任务。包 5–6 和正式规范中的其余适用验收一并通过后，才可称完整 Phase 1。受限版本仍必须遵守现有 Contracts，不得以分包为理由取消授权、预算、证据或副作用边界。
@@ -2373,8 +2406,8 @@ HTTP）；2026-12-28 clean HEAD 取消已关闭，Responses 与 Messages 均取�
 - [user_command_inbox.rs](../src/user_command_inbox.rs) 提供持久化、command_id 幂等和冲突拒绝；controller 目前应用 pause／resume／cancel，其余命令未实现的分支会拒绝。
 - [state_store.rs](../src/state_store.rs) 可重建／持久化／reopen loop/step projection；[audit_store.rs](../src/audit_store.rs) 的 checkpoint 是覆盖范围 metadata，不是完整 controller/process snapshot。严格只读计划修订投影见 [plan_revision_projection.rs](../src/plan_revision_projection.rs)；它服务执行摘要与 WorkingMemory 的防误报/只读元数据投影，不作为恢复/续跑合同。
 - 私有 `RecoveryState` 现捕获可选 plan 元数据（schema_version、plan_id、plan_revision、goal_revision、stage、object_version），`RecoveryInput::assess` 用严格 plan 投影对账并拒绝缺失/不一致/非法历史；不保存 plan body，仍没有 resumed-controller constructor、不重放计划、不授权 resume，`resume_authorized=false`。
-- 2026-12-28 新增正式 `goal_revision_created` task_run 事件与 StateStore 重放：仅非 repair observation controller 生成；事件通过 `causation_id` 绑定内部 `goal_revised_and_plan_replaced`，并核对 goal/plan revision 链、plan_id 连续和内部 payload 字段；StateStore 成功时消费一次 goal revision 预算、更新 heartbeat 和 object_version。正式事件缺失/内部前缀/字段不一致 fail-closed；旧日志不推断或回填。实现与合同见 [PHASE_1_CONTRACTS.md](PHASE_1_CONTRACTS.md) `goal_revision_created` 段和验证计划；该切片当时不包含 controller resume、跨进程恢复、独立 `plan_invalidated` 事件或输出对象版本单调性历史校验；后续已补正式 goal revision object version 单调性，见顶部。
-- 2026-12-28 修订 evidence/预算对账：观察型 controller 在正式事件后立即提交 `task_run_evidence`，使用 refs-count 本地 ID，避免下一次边界重复；三次追加中 evidence 失败不提交控制状态并阻断 token 预算。RecoveryInput 在存在 plan 时核对 `goal_revisions_used <= max_goal_revisions`、goal/plan revision 均等于 used+1；无 plan 的旧记录兼容。该检查不依赖 StateStore TaskRun 投影、不改变 `resume_authorized`；仍不实现 `plan_invalidated`、controller resume 或跨进程恢复。
+- 2026-12-28 新增正式 `goal_revision_created` task_run 事件与 StateStore 重放：仅非 repair observation controller 生成；事件通过 `causation_id` 绑定内部 `goal_revised_and_plan_replaced`，并核对 goal/plan revision 链、plan_id 连续和内部 payload 字段；StateStore 成功时消费一次 goal revision 预算、更新 heartbeat 和 object_version。正式事件缺失/内部前缀/字段不一致 fail-closed；旧日志不推断或回填。实现与合同见 [PHASE_1_CONTRACTS.md](PHASE_1_CONTRACTS.md) `goal_revision_created` 段和验证计划；该切片当时不包含 controller resume、跨进程恢复、独立 `plan_invalidated` 事件或输出对象版本单调性历史校验；后续已补正式 goal revision object version 单调性（见 2026-12-28 小节）及独立 `plan_invalidated`（见顶部 2026-12-29 小节）。
+- 2026-12-28 修订 evidence/预算对账：观察型 controller 在正式事件后立即提交 `task_run_evidence`，使用 refs-count 本地 ID，避免下一次边界重复；追加失败不提交控制状态并阻断 token 预算。RecoveryInput 在存在 plan 时核对 `goal_revisions_used <= max_goal_revisions`、goal/plan revision 均等于 used+1；无 plan 的旧记录兼容。该检查不依赖 StateStore TaskRun 投影、不改变 `resume_authorized`；故本切片当时不包含 `plan_invalidated`，后续 2026-12-29 已补独立 `plan_invalidated`，controller resume 或跨进程恢复仍未实现。
 - [workspace_snapshot.rs](../src/workspace_snapshot.rs) 新增 Unix-only 单个既有 UTF-8 Markdown 文件的 capture/显式 restore primitive，并已由 bounded Markdown controller opt in 接线。仅配置 `with_snapshot_store(...)` 时 mutation 前 capture；restore 由 controller 的唯一授权入口显式调用，不是自动 rollback。底层 storage primitive 不接收 approval 布尔值，也不自行决定策略。正文不超过 1 MiB，private record 不超过 6 MiB + 64 KiB，store 在 workspace 外且检查 effective owner/私有权限；正文不进入公共 metadata/错误或自动模型/事件上下文。controller restore 要求 PolicyGate、`ApprovalScope::Once`、controller-run binding、project/goal/canonical workspace/scope/path 绑定、record 完整性和预期当前 content hash 匹配；已检测到的人类后续修改拒绝覆盖。snapshot hash 是 `SHA256(file bytes)`，旧 controller checkpoint 是 `SHA256(relative_path + NUL + file bytes)`，不可混用。权限不是加密/同用户隔离，hash 不是认证；仅保留 Unix permission mode，不保留 inode/owner/ACL/xattrs，不抗恶意并发或保证完整 crash transaction，replacement 后 sync 错误须检查当前文件。
 
 - controller opt-in focused 验收：`tests/controller_snapshot_integration.rs` 17 passed；另有 `workspace_snapshot` 42 项、`loop_controller` 37 项、`workspace_edit_audit_gates` 14 项 focused 回归。覆盖 capture 前失败、公开 root、未配置兼容、非法 hash 不落事件、pre-mutation audit 失败不注册 binding、verification failure 不自动 restore、Paused/terminal 拒绝、authorized restore 的失败边界、snapshot preflight failure 不消费 Once approval、过期 Once approval 的 blocked 审计，以及 post-restore audit failure 的 `side_effect_uncertain` 语义。该证据不扩展为完整 rollback、TaskRun/Attempt、进程/跨进程或外部副作用恢复。
@@ -2384,7 +2417,7 @@ HTTP）；2026-12-28 clean HEAD 取消已关闭，Responses 与 Messages 均取�
 
 - 补齐单 Portfolio／Project／Task／TaskRun／Attempt 及依赖身份；已有初始 Attempt controller 绑定、完成/失败写回，以及 routed fixture/model-adapter 和 resolved-provider local contract fallback 的新 Attempt、父链和共享累计预算。retry/resume/fork、resolved-provider fallback 的生产接线与 live 验收、完整依赖/evidence 投影及跨进程恢复仍待完成。
 - 新增 fallback 路径必须复用并单独验收 lineage/总预算门禁，未通过时关闭该路径；不能以包 5 其它修订/恢复尚未交付为理由推迟门禁或新建 controller 补额度。
-- 正式 goal revision 预算/心跳/对象版本重放、观察修订后立即提交 `task_run_evidence` 与 RecoveryInput plan revision/预算对账已由 2026-12-28 切片覆盖；相关 steer 创建 GoalRevision、独立 `plan_invalidated`、使旧 PlanRevision 失效后重新规划、controller resume 和跨进程恢复仍待实现；无关请求进入独立 Task。补齐 object_version 冲突、审批／接管及 InterruptRequest 的 side_effect_uncertain 分支。
+- 正式 goal revision 预算/心跳/对象版本重放、观察修订后立即提交 `task_run_evidence` 与 RecoveryInput plan revision/预算对账已由 2026-12-28 切片覆盖；独立 `plan_invalidated` 已由 2026-12-29 切片覆盖；相关 steer 创建 GoalRevision、使旧 PlanRevision 失效后重新规划、controller resume 和跨进程恢复仍待实现；无关请求进入独立 Task。补齐 object_version 冲突、审批／接管及 InterruptRequest 的 side_effect_uncertain 分支。
 - 从事件和已记录边界恢复 controller 的目标、计划、策略修订、预算消耗及无进展历史；执行恢复前协调 workspace／checkpoint／外部副作用，无法确认时等待人工，不自动重放。
 
 可复现验收证据：现有入口为 `cargo test --test domain_contracts --test board_projection --test user_command_inbox --test state_store --test loop_strategy_controls --test strategy_audit_failure`。新增验收需中断／重启进程后创建正确的新 Attempt，确认目标和计划版本、已耗预算、重复动作历史和已执行副作用未被清零或重做；同一 command 重试不产生第二次修改，版本冲突拒绝。StateStore reopen、同实例恢复审计路径或 start_with_strategy 新建运行均不能替代这项验收。

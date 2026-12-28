@@ -5159,6 +5159,20 @@ fn host_goal_revision_replaces_plan_without_resetting_budget() {
         .payload
         .to_string()
         .contains("inspect new heading"));
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.event_type == "goal_revision_created")
+            .count(),
+        0
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.event_type == "plan_invalidated")
+            .count(),
+        0
+    );
 }
 
 #[test]

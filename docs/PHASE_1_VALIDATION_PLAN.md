@@ -1,5 +1,26 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 独立 plan_invalidated 正式事件（P5）
+
+新增闭合 metadata-only task_run 生命周期事实 `plan_invalidated`：仅非 repair observation controller 在
+`revise_plan_objective` 与 `goal_revision_created` 同次生成；信封绑定 project/goal/task/task_run/attempt/
+loop 与 `redaction_class=metadata_only`，`causation_id` 指向内部 `goal_revised_and_plan_replaced`，
+`occurred_at` 与同次 `goal_revision_created` 一致；payload 闭合为 `schema_version=1`、
+`invalidated_goal_revision`、`plan_id`、`invalidated_plan_revision`、`replacement_goal_revision`、
+`replacement_plan_revision`，不带目标/计划正文。StateStore 校验当前 Running Attempt、唯一/有序 event_id、
+正确 scope、与最近源 `goal_revision_created` 及内部计划事件的旧/新 goal/plan revision 和 plan_id 一致、
+causation 命中同 task_run/loop/attempt 且更早的内部事件、不重复失效同一旧 plan revision；缺失源事件、
+错误 predecessor、重复/乱序、终端/非当前 Attempt、foreign scope 或伪造内部字段均拒绝。成功后作为
+生命周期事实恰好增加一次 TaskRun object_version，不消耗 goal revision 预算、不独立刷新 heartbeat；
+成功观察路径 RecoveryInput `InputsMatchOnly`，失败前缀 `InconsistentState` 且不授权 resume。保留旧日志
+无 `plan_invalidated` 兼容；严格 plan 投影和 RecoveryInput 代码无需修改，仍通过 StateStore 重建核对。
+
+验证（可写 `/temp` 的隔离 mount namespace）：`cargo test --lib loop_controller::observation` 8 passed、
+`state_store` 20 passed、`task_run_state` 41 passed、`plan_revision_projection` 9 passed、
+`recovery_input` 60 passed、`loop_controller` 72 passed；`cargo test --lib` 484 passed/1 ignored、
+`cargo test --bins` 206 passed；changed targets 严格 Clippy、`cargo fmt --check`、`git diff --check`
+通过。仍不关闭 controller resume、跨进程恢复或完整 P5。
+
 ## 2026-12-29 同 TaskRun 独立只读源码复验（同任务反馈切片 4）
 
 `verify_source_in_task` / `dev verify-source-in-task` 以只读锁持有事件/审批账本及锁文件，重建
@@ -196,8 +217,8 @@ StateStore 按 TaskRun 校验正式 `goal_revision_created` 的版本历史：�
 TaskRun 历史，也不从旧日志推断或回填。新增测试覆盖首条版本 1 拒绝、后续不递增拒绝、版本跳跃
 接受和两个 TaskRun 的隔离。验证：`state_store` 17、`task_run_state` 36、
 `plan_revision_projection` 9、`recovery_input` 60、lib 481 passed/1 ignored、bin 194 passed；
-lib/bin 与改动测试目标严格 Clippy、rustfmt、diff check 通过。仍不关闭 `plan_invalidated`、
-controller resume、跨进程恢复或完整 P5。
+lib/bin 与改动测试目标严格 Clippy、rustfmt、diff check 通过。独立 `plan_invalidated` 已由
+2026-12-29 切片补齐；仍不关闭 controller resume、跨进程恢复或完整 P5。
 
 ## 2026-12-28 f74d6fb 安装脚本复验
 
@@ -473,8 +494,8 @@ Planning/object_version 3）的捕获与持久化、恢复访问器、篡改/缺
 字段和日志无 plan 时注入快照 plan、未知 plan 字段；lib 另覆盖非法 plan 字段校验。StateStore 过去不重放 plan revision 对
 TaskRun/goal_revisions_used 的影响；2026-12-28 已新增正式 `goal_revision_created` 事实，并重放
 goal revision 预算、heartbeat 和 object_version（见顶部新章节）；随后修订 evidence 立即提交及
-RecoveryInput 的 plan revision/预算对账也已补齐（见顶部最新章节）。独立 `plan_invalidated` 事件、
-controller 恢复和跨进程 resume 仍未完成。
+RecoveryInput 的 plan revision/预算对账也已补齐（见顶部最新章节）。独立 `plan_invalidated` 事件
+已由 2026-12-29 切片补齐；controller 恢复和跨进程 resume 仍未完成。
 
 ## 2026-12-28 Memory promotion decision policy 锚定
 

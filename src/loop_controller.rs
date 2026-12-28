@@ -6680,9 +6680,9 @@ impl ReadOnlyLoopController {
             "goal_revisions_used": budget.goal_revisions_used,
         });
         if self.observation.is_some() && !self.repair_observation {
-            // Internal plan event, formal goal revision fact, and the committed
-            // observation evidence boundary are three separate appends.
-            if let Err(error) = self.event_log.ensure_memory_capacity(3) {
+            // Internal plan event, formal goal/plan revision facts, and the
+            // committed observation evidence boundary are four separate appends.
+            if let Err(error) = self.event_log.ensure_memory_capacity(4) {
                 self.block_reported_token_budget_for_audit();
                 return Err(error.into());
             }
@@ -6711,6 +6711,23 @@ impl ReadOnlyLoopController {
                 self.block_reported_token_budget_for_audit();
                 return Err(error);
             }
+            let invalidation = json!({
+                "schema_version": 1,
+                "invalidated_goal_revision": parent_goal_revision,
+                "plan_id": replacement.plan_revision.plan_id,
+                "invalidated_plan_revision": parent_plan_revision,
+                "replacement_goal_revision": revision.revision,
+                "replacement_plan_revision": replacement.plan_revision.revision,
+            });
+            if let Err(error) = self.append_plan_invalidated(
+                replacement.plan_revision.revision,
+                &internal_stored_id,
+                &occurred_at,
+                invalidation,
+            ) {
+                self.block_reported_token_budget_for_audit();
+                return Err(error);
+            }
             if let Err(error) = self.record_revision_evidence() {
                 self.block_reported_token_budget_for_audit();
                 return Err(error);
@@ -6723,7 +6740,9 @@ impl ReadOnlyLoopController {
             self.budget = budget;
             self.task_run.budget = self.budget.clone();
             self.task_run.heartbeat_at = Some(occurred_at);
-            self.task_run.object_version += 1;
+            // goal_revision_created and plan_invalidated are two lifecycle facts;
+            // the evidence boundary advanced object_version separately above.
+            self.task_run.object_version += 2;
             return Ok(self.plan_execution.insert(replacement));
         }
         self.append_model_event(
@@ -6759,6 +6778,41 @@ impl ReadOnlyLoopController {
             "task_run",
             event_id,
             "goal_revision_created",
+            &self.task_run.task_run_id,
+            &self.loop_run.loop_run_id,
+            payload,
+        )?;
+        event.project_id = Some(self.goal.project_id.clone());
+        event.goal_id = Some(self.goal.goal_id.clone());
+        event.task_id = Some(self.task_run.task_id.clone());
+        event.task_run_id = Some(self.task_run.task_run_id.clone());
+        event.attempt_id = self.task_run.current_attempt_id.clone();
+        event.loop_run_id = Some(self.loop_run.loop_run_id.clone());
+        event.causation_id = Some(causation_id.to_owned());
+        event.occurred_at = occurred_at.to_owned();
+        event.redaction_class = "metadata_only".into();
+        self.event_log.append(event)?;
+        Ok(())
+    }
+
+    fn append_plan_invalidated(
+        &mut self,
+        replacement_plan_revision: u64,
+        causation_id: &str,
+        occurred_at: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), LoopControllerError> {
+        let local = format!(
+            "{}:plan_invalidated:{}",
+            self.loop_run.loop_run_id, replacement_plan_revision
+        );
+        let event_id = self
+            .event_log
+            .controller_id(&self.loop_run.loop_run_id, &local)?;
+        let mut event = EventEnvelope::new(
+            "task_run",
+            event_id,
+            "plan_invalidated",
             &self.task_run.task_run_id,
             &self.loop_run.loop_run_id,
             payload,

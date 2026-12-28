@@ -203,17 +203,40 @@ TaskRun 校验正式 `goal_revision_created` 的 `goal_object_version` 与 `plan
 之间连续 +1（中间计划阶段推进仍由计划投影校验），不跨 TaskRun 共享版本历史，旧日志无正式
 事件时不推断或回填。
 
-生产者仅在写有 task_run_started 的 observation 任务中生成该事件；repair 任务和未记录
-task_run_started 的 controller 暂不生成，保持原行为。当前实现按内部计划事件、正式事实和
-`task_run_evidence` 证据边界三次追加；正式事件或 evidence 追加失败时 controller 不提交
-goal/plan/budget/heartbeat/object_version，但可能留下内部事件及正式事件前缀；写入/同步后返回
-错误的 evidence 也可能已落盘。回归测试要求这些前缀被 RecoveryInput 报告为 InconsistentState。
-成功后正式事件与 evidence 各增加一次
+生产者仅在写有 task_run_started 的 observation 任务中生成正式事件；repair 任务和未记录
+task_run_started 的 controller 暂不生成，保持原行为。当前实现按内部计划事件、
+`goal_revision_created`、`plan_invalidated` 和 `task_run_evidence` 证据边界四次追加并预留 4 条
+容量；任一正式事件或 evidence 追加失败时 controller 不提交
+goal/plan/budget/heartbeat/object_version，但可能留下内部事件及部分正式事件前缀；写入/同步后
+返回错误的 evidence 也可能已落盘。回归测试要求这些前缀被 RecoveryInput 报告为
+InconsistentState。成功后 `goal_revision_created`、`plan_invalidated` 与 evidence 各增加一次
 TaskRun object_version，attempt evidence 边界立即覆盖内部计划事件 ID，下一次 observation
 边界不重复追加。旧日志没有正式事件时 StateStore 不推断或回填修订次数，也不从内部计划事件
 补记预算；当前仍按现有 TaskRun 快照与严格计划投影比较，不实现自动修订迁移。当前不实现
-controller resume、跨进程恢复，也未单独实现独立的 `plan_invalidated` 事件；本事件记录旧
-plan revision 到新 plan revision 的失效关系。
+controller resume 或跨进程恢复。
+
+`plan_invalidated` 记录被替换计划修订失效的正式 task_run 生命周期事实，不替代内部
+`goal_revised_and_plan_replaced` / `plan_execution_*` 计划读模型。事件信封使用
+`aggregate_type=task_run`、`aggregate_id=task_run_id`，绑定 project/goal/task/task_run/
+attempt/loop，`redaction_class=metadata_only`，`correlation_id=loop_run_id`，
+`causation_id` 引用同次内部 `goal_revised_and_plan_replaced` 的 event_id，`occurred_at` 与该次
+`goal_revision_created` 相同。payload 只接受 `schema_version=1` 且字段闭合：
+`invalidated_goal_revision`、`plan_id`、`invalidated_plan_revision`、
+`replacement_goal_revision`、`replacement_plan_revision`；不记录目标或计划正文。旧/新 goal 与
+plan revision 各满足 `invalidated + 1 = replacement`，`plan_id` 非空且与源事件一致。
+StateStore 只接受当前 Running Attempt 上、唯一且按 lifecycle sequence 排序的该事件，并要求：
+存在当前 TaskRun 最近一次已接受的 `goal_revision_created`；本事件 sequence 晚于该源事件且
+project/goal/task/task_run/attempt/loop 与源事件一致，`correlation_id=loop_run_id` 且等于源事件 correlation_id、`occurred_at` 等于源事件 occurred_at、`task_id` 与源事件一致；`causation_id` 指向同 task_run/loop/
+attempt 且 sequence 更早的内部 `goal_revised_and_plan_replaced`；内部 payload 的
+`goal_revision`、`parent_goal_revision`、`plan_id`、`plan_revision`、`parent_plan_revision`
+与 `invalidated_*` / `replacement_*` 字段完全对应；同一旧 plan revision 不得重复失效，
+重复 event_id、乱序、终端/非当前 Attempt、缺失源 `goal_revision_created` 或伪造源计划修订均
+拒绝。成功时作为生命周期事实恰好增加一次 TaskRun object_version，不消耗
+`goal_revisions` 预算，也不独立刷新 heartbeat（生产者复用同次 goal revision 的时间）；没有
+`plan_invalidated` 的旧日志和既有 `goal_revision_created` 记录继续兼容，不从内部计划事件推断
+或回填。StateStore 不强制每个新 goal revision 都出现 `plan_invalidated`，也不强制其紧邻源事件或位于
+`task_run_evidence` 之前，只要求晚于源事件且字段一致；因此无法仅凭 StateStore 区分“旧日志省略”与
+“新历史漏发”。严格计划投影只读取内部计划事件，不把该 task_run 事实当作计划阶段或对象版本来源。
 
 RecoveryInput 在存在 `RecoveryPlanState` 时还要求：
 `goal_revisions_used <= max_goal_revisions`，

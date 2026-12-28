@@ -923,3 +923,465 @@ fn goal_revision_created_requires_budget_and_current_running_attempt() {
         assert!(StateStore::rebuild(&events).is_err());
     }
 }
+
+fn plan_invalidated_payload(goal_payload: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "invalidated_goal_revision": goal_payload["parent_goal_revision"].clone(),
+        "plan_id": goal_payload["plan_id"].clone(),
+        "invalidated_plan_revision": goal_payload["parent_plan_revision"].clone(),
+        "replacement_goal_revision": goal_payload["goal_revision"].clone(),
+        "replacement_plan_revision": goal_payload["plan_revision"].clone(),
+    })
+}
+
+fn plan_invalidated_event(
+    seq: u64,
+    attempt: Option<&str>,
+    payload: serde_json::Value,
+    causation_id: Option<&str>,
+) -> EventEnvelope {
+    let mut event = task_run_event(seq, "plan_invalidated", attempt, payload);
+    event.causation_id = causation_id.map(str::to_owned);
+    event.redaction_class = "metadata_only".into();
+    // Most fixtures use seq 4 for the source goal revision; helpers that use a
+    // different seq override this after construction.
+    event.occurred_at = "2026-01-01T00:00:04Z".into();
+    event
+}
+
+fn revision_with_invalidation(
+    internal_seq: u64,
+    goal_seq: u64,
+    invalidation_seq: u64,
+    attempt: Option<&str>,
+    payload: serde_json::Value,
+) -> (EventEnvelope, EventEnvelope, EventEnvelope) {
+    let internal_id_payload = payload.clone();
+    let (internal, goal) = revision_pair(internal_seq, goal_seq, attempt, payload);
+    let internal_id = internal.event_id.clone();
+    let mut invalidated = plan_invalidated_event(
+        invalidation_seq,
+        attempt,
+        plan_invalidated_payload(&internal_id_payload),
+        Some(&internal_id),
+    );
+    invalidated.occurred_at = goal.occurred_at.clone();
+    (internal, goal, invalidated)
+}
+
+#[test]
+fn plan_invalidated_replays_as_versioned_non_budget_fact_without_heartbeat_change() {
+    let mut events = task_run_prefix(2);
+    let (internal, goal, invalidated) =
+        revision_with_invalidation(3, 4, 5, Some("loop:attempt:1"), goal_revision_payload());
+    let goal_at = goal.occurred_at.clone();
+    events.push(internal);
+    events.push(goal);
+    events.push(invalidated);
+    let state = StateStore::rebuild(&events).unwrap();
+    let run = state.task_run("task-run").unwrap();
+    assert_eq!(run.budget.goal_revisions_used, 1);
+    assert_eq!(run.heartbeat_at.as_deref(), Some(goal_at.as_str()));
+    assert_eq!(run.object_version, 4);
+
+    let (internal, goal, invalidated) = revision_with_invalidation(
+        6,
+        7,
+        8,
+        Some("loop:attempt:1"),
+        advanced_goal_revision_payload(),
+    );
+    let goal_at = goal.occurred_at.clone();
+    events.push(internal);
+    events.push(goal);
+    events.push(invalidated);
+    let state = StateStore::rebuild(&events).unwrap();
+    let run = state.task_run("task-run").unwrap();
+    assert_eq!(run.budget.goal_revisions_used, 2);
+    assert_eq!(run.heartbeat_at.as_deref(), Some(goal_at.as_str()));
+    assert_eq!(run.object_version, 6);
+}
+
+#[test]
+fn plan_invalidated_requires_source_goal_event_unique_and_ordered() {
+    let (internal, goal, invalidated) =
+        revision_with_invalidation(3, 4, 5, Some("loop:attempt:1"), goal_revision_payload());
+    let internal_id = internal.event_id.clone();
+    let mut missing_goal = task_run_prefix(2);
+    missing_goal.push(internal.clone());
+    missing_goal.push(plan_invalidated_event(
+        4,
+        Some("loop:attempt:1"),
+        plan_invalidated_payload(&goal_revision_payload()),
+        Some(&internal_id),
+    ));
+    assert!(StateStore::rebuild(&missing_goal).is_err());
+
+    let mut before_goal = task_run_prefix(2);
+    let internal_before = plan_revision_event(
+        3,
+        Some("loop:attempt:1"),
+        internal_plan_payload(&goal_revision_payload()),
+    );
+    let internal_before_id = internal_before.event_id.clone();
+    let goal_after = goal_revision_event(
+        5,
+        Some("loop:attempt:1"),
+        goal_revision_payload(),
+        Some(&internal_before_id),
+    );
+    let mut invalidation_before = plan_invalidated_event(
+        4,
+        Some("loop:attempt:1"),
+        plan_invalidated_payload(&goal_revision_payload()),
+        Some(&internal_before_id),
+    );
+    invalidation_before.event_id = "plan-invalidated-before-goal".into();
+    invalidation_before.occurred_at = goal_after.occurred_at.clone();
+    before_goal.push(internal_before);
+    before_goal.push(invalidation_before);
+    before_goal.push(goal_after);
+    assert!(StateStore::rebuild(&before_goal).is_err());
+
+    let mut duplicate = task_run_prefix(2);
+    duplicate.push(internal.clone());
+    duplicate.push(goal.clone());
+    duplicate.push(invalidated.clone());
+    let mut replay = invalidated.clone();
+    replay.event_id = "plan-invalidated-replay".into();
+    replay.sequence_no = Some(6);
+    duplicate.push(replay);
+    assert!(StateStore::rebuild(&duplicate).is_err());
+
+    let mut repeated_id = task_run_prefix(2);
+    repeated_id.push(internal.clone());
+    repeated_id.push(goal.clone());
+    repeated_id.push(invalidated.clone());
+    let mut repeated = invalidated;
+    repeated.sequence_no = Some(6);
+    repeated_id.push(repeated);
+    assert!(StateStore::rebuild(&repeated_id).is_err());
+
+    let mut out_of_order = task_run_prefix(2);
+    out_of_order.push(internal);
+    out_of_order.push(goal);
+    let mut repeated = plan_invalidated_event(
+        4,
+        Some("loop:attempt:1"),
+        plan_invalidated_payload(&goal_revision_payload()),
+        Some("plan-event-3"),
+    );
+    repeated.event_id = "plan-invalidated-out-of-order".into();
+    out_of_order.push(repeated);
+    assert!(StateStore::rebuild(&out_of_order).is_err());
+
+    let mut stale = task_run_prefix(3);
+    let (internal, goal, invalidated) =
+        revision_with_invalidation(3, 4, 5, Some("loop:attempt:1"), goal_revision_payload());
+    stale.push(internal.clone());
+    stale.push(goal);
+    stale.push(invalidated);
+    let (internal_second, goal_second, _) = revision_with_invalidation(
+        6,
+        7,
+        8,
+        Some("loop:attempt:1"),
+        advanced_goal_revision_payload(),
+    );
+    stale.push(internal_second);
+    stale.push(goal_second);
+    stale.push(plan_invalidated_event(
+        8,
+        Some("loop:attempt:1"),
+        plan_invalidated_payload(&goal_revision_payload()),
+        Some(&internal.event_id),
+    ));
+    assert!(StateStore::rebuild(&stale).is_err());
+}
+
+#[test]
+fn plan_invalidated_rejects_closed_payload_binding_and_internal_mismatches() {
+    let prefix = task_run_prefix(4);
+    let base_payload = goal_revision_payload();
+    let base = plan_invalidated_payload(&base_payload);
+    let build = |payload: serde_json::Value| {
+        let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), base_payload.clone());
+        let internal_id = internal.event_id.clone();
+        let invalidated =
+            plan_invalidated_event(5, Some("loop:attempt:1"), payload, Some(&internal_id));
+        let mut events = prefix.clone();
+        events.push(internal);
+        events.push(goal);
+        events.push(invalidated);
+        events
+    };
+
+    let mut bad = Vec::new();
+    for (field, value) in [
+        ("schema_version", serde_json::json!(2)),
+        ("invalidated_goal_revision", serde_json::json!(0)),
+        ("invalidated_plan_revision", serde_json::json!(0)),
+        ("replacement_goal_revision", serde_json::json!(4)),
+        ("replacement_plan_revision", serde_json::json!(4)),
+        ("plan_id", serde_json::json!(" ")),
+        ("extra", serde_json::json!(true)),
+        ("invalidated_goal_revision", serde_json::json!("1")),
+    ] {
+        let mut payload = base.clone();
+        payload[field] = value;
+        bad.push(payload);
+    }
+    bad.push(serde_json::json!([]));
+    for payload in bad {
+        assert!(StateStore::rebuild(&build(payload)).is_err());
+    }
+
+    for field in [
+        "schema_version",
+        "invalidated_goal_revision",
+        "plan_id",
+        "invalidated_plan_revision",
+        "replacement_goal_revision",
+        "replacement_plan_revision",
+    ] {
+        let mut payload = base.clone();
+        payload.as_object_mut().unwrap().remove(field);
+        assert!(StateStore::rebuild(&build(payload)).is_err());
+    }
+
+    for (fields, label) in [
+        (
+            vec![
+                ("invalidated_goal_revision", serde_json::json!(2)),
+                ("replacement_goal_revision", serde_json::json!(3)),
+            ],
+            "goal revision",
+        ),
+        (
+            vec![
+                ("invalidated_plan_revision", serde_json::json!(2)),
+                ("replacement_plan_revision", serde_json::json!(3)),
+            ],
+            "plan revision",
+        ),
+        (
+            vec![
+                ("invalidated_goal_revision", serde_json::json!(8)),
+                ("replacement_goal_revision", serde_json::json!(9)),
+            ],
+            "replacement goal revision",
+        ),
+        (
+            vec![
+                ("invalidated_plan_revision", serde_json::json!(8)),
+                ("replacement_plan_revision", serde_json::json!(9)),
+            ],
+            "replacement plan revision",
+        ),
+        (
+            vec![("plan_id", serde_json::json!("other-plan"))],
+            "plan id",
+        ),
+    ] {
+        let mut payload = base.clone();
+        for (field, value) in fields {
+            payload[field] = value;
+        }
+        assert!(
+            StateStore::rebuild(&build(payload)).is_err(),
+            "mismatched {label}"
+        );
+    }
+
+    let mut missing_causation = base.clone();
+    missing_causation["schema_version"] = serde_json::json!(1);
+    let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+    let internal_id = internal.event_id.clone();
+    let mut invalidation =
+        plan_invalidated_event(5, Some("loop:attempt:1"), base.clone(), Some(&internal_id));
+    invalidation.causation_id = None;
+    let mut events = prefix.clone();
+    events.push(internal);
+    events.push(goal);
+    events.push(invalidation);
+    assert!(StateStore::rebuild(&events).is_err());
+
+    let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+    let internal_id = internal.event_id.clone();
+    let mut invalidation =
+        plan_invalidated_event(5, Some("loop:attempt:1"), base.clone(), Some(&internal_id));
+    invalidation.loop_run_id = None;
+    let mut events = prefix.clone();
+    events.push(internal);
+    events.push(goal);
+    events.push(invalidation);
+    assert!(StateStore::rebuild(&events).is_err());
+
+    let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+    let internal_id = internal.event_id.clone();
+    let mut invalidation =
+        plan_invalidated_event(5, Some("loop:attempt:1"), base.clone(), Some(&internal_id));
+    invalidation.redaction_class = "summary".into();
+    let mut events = prefix.clone();
+    events.push(internal);
+    events.push(goal);
+    events.push(invalidation);
+    assert!(StateStore::rebuild(&events).is_err());
+
+    let mut events = prefix.clone();
+    let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+    events.push(internal);
+    events.push(goal);
+    events.push(plan_invalidated_event(
+        5,
+        Some("loop:attempt:1"),
+        base.clone(),
+        Some("missing-plan-event"),
+    ));
+    assert!(StateStore::rebuild(&events).is_err());
+
+    for case in [
+        "aggregate_type",
+        "event_type",
+        "task_run_id",
+        "loop_run_id",
+        "attempt_id",
+        "missing_attempt",
+        "schema_version",
+        "later_sequence",
+    ] {
+        let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+        let mut alt = internal.clone();
+        alt.event_id = "plan-event-alt".into();
+        alt.sequence_no = Some(5);
+        match case {
+            "aggregate_type" => alt.aggregate_type = "task_run".into(),
+            "event_type" => alt.event_type = "other_event".into(),
+            "task_run_id" => alt.task_run_id = Some("other-run".into()),
+            "loop_run_id" => alt.loop_run_id = Some("other-loop".into()),
+            "attempt_id" => alt.attempt_id = Some("other-attempt".into()),
+            "missing_attempt" => alt.attempt_id = None,
+            "schema_version" => alt.schema_version = 2,
+            "later_sequence" => alt.sequence_no = Some(7),
+            _ => unreachable!(),
+        }
+        let invalidated =
+            plan_invalidated_event(6, Some("loop:attempt:1"), base.clone(), Some(&alt.event_id));
+        let mut events = prefix.clone();
+        events.push(internal);
+        events.push(goal);
+        events.push(alt);
+        events.push(invalidated);
+        assert!(StateStore::rebuild(&events).is_err(), "internal {case}");
+    }
+
+    for field in [
+        "goal_revision",
+        "parent_goal_revision",
+        "plan_id",
+        "plan_revision",
+        "parent_plan_revision",
+    ] {
+        let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+        let mut alt = internal.clone();
+        alt.event_id = "plan-event-alt".into();
+        alt.sequence_no = Some(5);
+        alt.payload[field] = if field == "plan_id" {
+            serde_json::json!("other-plan")
+        } else {
+            serde_json::json!(99)
+        };
+        let invalidated =
+            plan_invalidated_event(6, Some("loop:attempt:1"), base.clone(), Some(&alt.event_id));
+        let mut events = prefix.clone();
+        events.push(internal);
+        events.push(goal);
+        events.push(alt);
+        events.push(invalidated);
+        assert!(
+            StateStore::rebuild(&events).is_err(),
+            "internal field {field}"
+        );
+    }
+
+    let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+    let internal_id = internal.event_id.clone();
+    let mut invalidation =
+        plan_invalidated_event(5, Some("loop:attempt:1"), base.clone(), Some(&internal_id));
+    invalidation.project_id = Some("other-project".into());
+    let mut events = prefix.clone();
+    events.push(internal);
+    events.push(goal.clone());
+    events.push(invalidation);
+    assert!(StateStore::rebuild(&events).is_err());
+
+    let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+    let internal_id = internal.event_id.clone();
+    let mut invalidation =
+        plan_invalidated_event(5, Some("loop:attempt:1"), base.clone(), Some(&internal_id));
+    invalidation.task_id = Some("other-task".into());
+    let mut events = prefix.clone();
+    events.push(internal);
+    events.push(goal.clone());
+    events.push(invalidation);
+    assert!(StateStore::rebuild(&events).is_err());
+
+    let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+    let internal_id = internal.event_id.clone();
+    let mut invalidation =
+        plan_invalidated_event(5, Some("loop:attempt:1"), base, Some(&internal_id));
+    invalidation.attempt_id = Some("other-attempt".into());
+    let mut events = prefix.clone();
+    events.push(internal);
+    events.push(goal);
+    events.push(invalidation);
+    assert!(StateStore::rebuild(&events).is_err());
+
+    for case in ["correlation", "occurred_at"] {
+        let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+        let internal_id = internal.event_id.clone();
+        let mut invalidation = plan_invalidated_event(
+            5,
+            Some("loop:attempt:1"),
+            plan_invalidated_payload(&goal_revision_payload()),
+            Some(&internal_id),
+        );
+        if case == "correlation" {
+            invalidation.correlation_id = "other-correlation".into();
+        } else {
+            invalidation.occurred_at = "2026-01-01T00:00:06Z".into();
+        }
+        let mut events = prefix.clone();
+        events.push(internal);
+        events.push(goal);
+        events.push(invalidation);
+        assert!(
+            StateStore::rebuild(&events).is_err(),
+            "accepted invalid plan invalidation {case}"
+        );
+    }
+
+    let mut events = task_run_prefix(2);
+    let (internal, goal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+    events.push(internal);
+    events.push(goal);
+    events.push(task_run_event(
+        5,
+        "attempt_finished",
+        Some("loop:attempt:1"),
+        serde_json::json!({
+            "status": "failed",
+            "verification_status": "failed",
+            "artifact_refs": [],
+            "evidence_refs": [],
+        }),
+    ));
+    events.push(plan_invalidated_event(
+        6,
+        Some("loop:attempt:1"),
+        plan_invalidated_payload(&goal_revision_payload()),
+        Some("plan-event-3"),
+    ));
+    assert!(StateStore::rebuild(&events).is_err());
+}

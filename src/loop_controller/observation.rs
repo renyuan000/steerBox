@@ -870,6 +870,12 @@ mod tests {
             .iter()
             .find(|event| event.event_type == "goal_revised_and_plan_replaced")
             .unwrap();
+        let invalidated = events
+            .iter()
+            .filter(|event| event.event_type == "plan_invalidated")
+            .collect::<Vec<_>>();
+        assert_eq!(invalidated.len(), 1);
+        let invalidated = invalidated[0];
         assert_eq!(created.aggregate_type, "task_run");
         assert_eq!(created.aggregate_id, "task");
         assert_eq!(created.project_id.as_deref(), Some("project"));
@@ -899,20 +905,48 @@ mod tests {
                 "plan_object_version": 3,
             })
         );
+        assert_eq!(invalidated.aggregate_type, "task_run");
+        assert_eq!(invalidated.aggregate_id, "task");
+        assert_eq!(invalidated.project_id.as_deref(), Some("project"));
+        assert_eq!(invalidated.goal_id.as_deref(), Some("goal"));
+        assert_eq!(invalidated.task_id.as_deref(), Some("task"));
+        assert_eq!(invalidated.task_run_id.as_deref(), Some("task"));
+        assert_eq!(invalidated.attempt_id.as_deref(), Some("loop:attempt:1"));
+        assert_eq!(invalidated.loop_run_id.as_deref(), Some("loop"));
+        assert_eq!(invalidated.correlation_id, "loop");
+        assert_eq!(invalidated.event_id, "loop:plan_invalidated:2");
+        assert_eq!(
+            invalidated.causation_id.as_deref(),
+            Some(internal.event_id.as_str())
+        );
+        assert_eq!(invalidated.occurred_at, created.occurred_at);
+        assert_eq!(invalidated.redaction_class, "metadata_only");
+        assert_eq!(
+            invalidated.payload,
+            json!({
+                "schema_version": 1,
+                "invalidated_goal_revision": 1,
+                "plan_id": "plan",
+                "invalidated_plan_revision": 1,
+                "replacement_goal_revision": 2,
+                "replacement_plan_revision": 2,
+            })
+        );
         let run = c.task_run();
         assert_eq!(run.budget.goal_revisions_used, 1);
         assert_eq!(
             run.heartbeat_at.as_deref(),
             Some(created.occurred_at.as_str())
         );
-        assert_eq!(run.object_version, before.object_version + 2);
+        assert_eq!(run.object_version, before.object_version + 3);
         let evidence = events
             .iter()
             .filter(|event| event.event_type == "task_run_evidence")
             .collect::<Vec<_>>();
         assert_eq!(evidence.len(), 1);
         assert!(internal.sequence_no < created.sequence_no);
-        assert!(created.sequence_no < evidence[0].sequence_no);
+        assert!(created.sequence_no < invalidated.sequence_no);
+        assert!(invalidated.sequence_no < evidence[0].sequence_no);
         assert_eq!(evidence[0].event_id, "loop:refs:3:task_run_evidence");
         assert_eq!(
             evidence[0].payload["evidence_refs"],
@@ -1012,6 +1046,95 @@ mod tests {
                 .count(),
             0
         );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "plan_invalidated")
+                .count(),
+            0
+        );
+        let paths = RecoveryInputPaths::events_only(&path);
+        let input = c.capture_recovery_input(&paths).unwrap();
+        let report = input.assess(&paths);
+        assert_eq!(report.verdict, RecoveryVerdict::InconsistentState);
+        assert!(!report.resume_authorized);
+    }
+
+    #[test]
+    fn observation_revision_plan_invalidated_append_failure_keeps_state_and_blocks_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut c = start_with_goal_revisions(&path, 1);
+        c.task_run.reported_token_budget =
+            Some(crate::reported_token_budget::ReportedTokenBudget::new(1000));
+        c.begin_plan_execution(PlanRevision::initial("plan", "goal", 1))
+            .unwrap();
+        c.advance_plan_execution(PlanExecutionStage::Executing)
+            .unwrap();
+        let mut log = EventLog::open(&path).unwrap();
+        let mut placeholder = EventEnvelope::new(
+            "loop_run",
+            "loop:plan_invalidated:2",
+            "placeholder",
+            "loop",
+            "loop",
+            json!({}),
+        )
+        .unwrap();
+        placeholder.loop_run_id = Some("loop".into());
+        log.append(placeholder).unwrap();
+        drop(log);
+        let goal = c.goal.clone();
+        let goal_revision = c.goal_revision.clone();
+        let plan = c.plan_execution.clone();
+        let controller_budget = c.budget.clone();
+        let task_budget = c.task_run.budget.clone();
+        let heartbeat = c.task_run.heartbeat_at.clone();
+        let object_version = c.task_run.object_version;
+        assert!(matches!(
+            c.revise_plan_objective(1, 2, "inspect revised"),
+            Err(LoopControllerError::EventLog(_))
+        ));
+        assert_eq!(c.goal, goal);
+        assert_eq!(c.goal_revision, goal_revision);
+        assert_eq!(c.plan_execution, plan);
+        assert_eq!(c.budget, controller_budget);
+        assert_eq!(c.task_run.budget, task_budget);
+        assert_eq!(c.task_run.heartbeat_at, heartbeat);
+        assert_eq!(c.task_run.object_version, object_version);
+        assert!(c
+            .task_run
+            .reported_token_budget()
+            .unwrap()
+            .blocked()
+            .is_some());
+        let events = EventLog::open(&path).unwrap().read_all().unwrap();
+        let internal = events
+            .iter()
+            .filter(|event| event.event_type == "goal_revised_and_plan_replaced")
+            .collect::<Vec<_>>();
+        assert_eq!(internal.len(), 1);
+        assert!(c
+            .task_run()
+            .attempts
+            .first()
+            .unwrap()
+            .evidence_refs
+            .contains(&internal[0].event_id));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "goal_revision_created")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "plan_invalidated")
+                .count(),
+            0
+        );
         let paths = RecoveryInputPaths::events_only(&path);
         let input = c.capture_recovery_input(&paths).unwrap();
         let report = input.assess(&paths);
@@ -1086,6 +1209,13 @@ mod tests {
         assert_eq!(
             events
                 .iter()
+                .filter(|event| event.event_type == "plan_invalidated")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
                 .filter(|event| event.event_type == "task_run_evidence")
                 .count(),
             0
@@ -1120,6 +1250,13 @@ mod tests {
             events
                 .iter()
                 .filter(|event| event.event_type == "goal_revision_created")
+                .count(),
+            0
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "plan_invalidated")
                 .count(),
             0
         );
