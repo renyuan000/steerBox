@@ -13,10 +13,11 @@ the second failed event history is preserved under
 `.steerbox/p44-live-same-task/failed-codex-key/`. Even if those failed requests
 are counted, five provider attempts were made, within the six-call ceiling.
 A later offline read-only verification using a clean release binary built from
-commit `233adae9104418955fc4e9a8f3001227028bbb6c` (SHA-256
-`sha256:e94864bd6086840d21b524042ef47f18d4ecd8dc9dcd0581838d59787206e33d`)
-also verified this apply chain and current source bytes; it used no model call
-and before/after hashes of runtime and workspace were identical.
+commit `5b4352a79c741272e3840203e5896e7ed44f94d9` (SHA-256
+`sha256:63deed1ad22ffc81697920cd0a1dd2bdd918960a6edf73cd76665a74e2e13dfd`)
+also verified the apply chain, feedback claim/model-call/evidence boundary and
+current source bytes; it used no model call and before/after hashes of runtime
+and workspace were identical.
 
 ## Scope and profile
 
@@ -85,22 +86,27 @@ and before/after hashes of runtime and workspace were identical.
 
 ## Independent read-only verification
 
-After commit `233adae`, `dev verify-source-in-task` was run against the retained
+After commit `5b4352a`, `dev verify-source-in-task` was run against the retained
 runtime backup and current workspace with the original proposal selector and
 `--apply-result`. It returned `status=verified`, `bytes_verified=true`,
 `tests_run=false`, `root_task_status=succeeded`, apply loop
-`task-propose-source-apply-2`, apply Attempt `task-propose:attempt:2`, approval
-`sha256:a2d2d26c...`, verification event `step-1:bytes_verified` at sequence 41,
-and `source_binding=verified_model_proposal`. The verifier recomputed the apply
+`task-propose-source-apply-2`, apply Attempt `task-propose:attempt:2`, feedback
+Attempt `task-propose:attempt:3`, feedback loop
+`task-propose-source-feedback-3`, approval `sha256:a2d2d26c...`, verification
+event `step-1:bytes_verified` at sequence 41, and
+`source_binding=verified_model_proposal`. The verifier recomputed the apply
 approval digest, independently re-derived the proposal source, checked the
-unique apply chain/policy/step/approval evidence and current workspace bytes.
-Runtime and workspace file hashes were identical before and after; no approval
-was consumed and no model was called. Evidence:
+unique apply chain/policy/step/approval evidence, current workspace bytes, and
+the feedback phase: source_feedback claim, unique feedback Attempt/model call,
+complete_loop/no-action, step/loop/attempt evidence and root success. Runtime and
+workspace file hashes were identical before and after; no approval was consumed
+and no model was called. Evidence:
 `.steerbox/p44-live-same-task/evidence/verify-in-task.json`,
 `verify-runtime-before.sha256`, `verify-runtime-after.sha256`,
 `verify-workspace-before.sha256`, `verify-workspace-after.sha256` and
-`verify-binary.sha256`. This verifies the apply chain, not the later feedback
-model call/claim/evidence; that remains a separate boundary.
+`verify-binary.sha256`. The verifier validates the durable event chain; it does
+not recompute `prompt_hash` from rendered prompt bytes, prove the real model
+identity or reconcile billing.
 
 ## What this establishes
 
@@ -112,8 +118,8 @@ model call and completed. It demonstrates actual initialization, third-party
 relay configuration, install/use of the clean binary, real model calls and the
 proposal → review → apply → feedback state machine without a separate TaskRun.
 
-It does **not** establish the feedback model call/claim as independently
-verified by the same-root verifier, a second source proposal, production
+It does **not** establish prompt-byte/hash integrity, real provider identity or
+billing for the feedback call, a second source proposal, production
 continuation/resume, functional tests (`tests_run=false`),
 a real human approval, general source/Bash development, cross-provider fallback,
 Messages/Responses native tools or SSE, billing reconciliation, or full P1-P4 /
