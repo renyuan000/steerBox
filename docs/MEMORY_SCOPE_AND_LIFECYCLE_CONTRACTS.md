@@ -406,6 +406,45 @@ task_run、loop 与当前 attempt（有则复制 consumer step）。采用幂等
 错误拒绝，直到存在已验证的本地 recipe 执行记录。该 API 只记录宿主声明，
 不能证明模型实际使用了记忆、不能注入 prompt、不授予权限，也不产生 `memory_effect_evaluated`。
 
+2026-12-28 实现（仅观测子集；仅 count 指标；`compared` 尚未支持）：新增 host-only
+`ReadOnlyLoopController::freeze_project_memory_metric_spec` 与
+`record_project_memory_effect`。前者追加版本化事件 `memory_effect_metric_spec_frozen`，payload
+包含 `metric_spec_id`、`metric_spec_version`、`metric_spec_digest`（绑定规约内容的 sha256）、
+`unit`（固定 `count`）、`direction`（`higher_is_better`/`lower_is_better`）、`threshold`、
+`window`（`anchor=latest_adoption`、`start_offset_seconds`、`end_offset_seconds`）、
+`outcome_event_type`（固定 allowlist）与 `min_observations`；同一项目内
+`(metric_spec_id, metric_spec_version)` 不可变，同内容重放返回既有序列，同版本异内容或跨运行
+冲突拒绝。`metric_spec_ref` 为 `<metric_spec_id>@v<version>`，规约必须先于参与的每个
+`memory_adopted` 事件。后者重新校验每个采用事件的检索链、consumer 与 adopt policy allow，
+要求全部采用、规约、outcome 与评估属于同一项目/goal/task_run/loop_run/attempt；按最新采用
+事件时间及声明窗口重新计算完整 outcome 集合，仅接受 allowlist 中已提交的事件类型，
+`outcome_event_refs` 必须与完整集合一致。窗口未闭合、证据不完整或观测数低于
+`min_observations` 时记 `status=inconclusive` 及固定 `reason_code`；完整证据按方向与阈值产出
+`status=observed`、`observed_value` 和 favorable/neutral/harmful 分类。`attribution_scope` 由
+采用数量派生为 `single_adoption` 或 `adoption_group`。幂等键绑定运行身份、采用集合、
+`metric_spec_ref` 与 `baseline_ref`：同键同内容重放，同键异内容拒绝；同一项目内相同
+`evaluation_id` 即使出现在另一 loop/task_run/attempt 也拒绝。`as_of` 是可信宿主提供的业务时间：
+窗口是否闭合、outcome 截止和事件时间均按它判断，API 不读取真实墙钟，也不证明真实时间已经
+过去；宿主必须在窗口实际闭合后才调用。提前评估产生的 `inconclusive/window_not_closed`（或
+其他结果）会永久占用该幂等键，之后同一采用集合/规约/基线不能再产生新的 `observed` 事件；
+需要后续重评时应发布新的规约版本或按合同另开新键。该切片拒绝非空 `baseline_ref` 及 `compared`
+（固定 unsupported 错误），不写基线/采用值/差值，不支持任意单位、任意调用方指标值或 allowlist
+外事件，不新增模型工具、不注入 prompt、不写记忆、不授予权限，也不追加检索/采用/策略事件。
+`local_recipe`、版本替代/再验证、Wiki 与完整效果归因仍未支持。
+
+规约 digest 为 `sha256:` 前缀，规范化为以域行 `steerbox.memory.metric_spec.v1` 开头、按
+`metric_spec_id`、`metric_spec_version`、`unit`、`direction`、`threshold`、
+`window_anchor=latest_adoption`、`window_start_offset_seconds`、`window_end_offset_seconds`、
+`outcome_event_type`、`min_observations` 顺序逐行 `key=value\n` 的字节串；解析时重算并要求
+一致。闭集 outcome
+事件类型为 `model_call_started`、`model_call_completed`、`model_call_failed`、
+`tool_call_completed`、`tool_call_failed`、`model_action_verified`、`model_action_failed`、
+`verification_completed`、`step_completed`、`step_failed`，且必须属于同一
+project/goal/task_run/loop_run/attempt；未带完整运行身份的同类事件不计入完整集合。固定
+`reason_code` 为 `observed`、`window_not_closed`、`outcome_evidence_incomplete`、
+`insufficient_observations`；完整集合计数后会写入 observed_value（包括
+`insufficient_observations`），只有 `observed` 同时携带 classification。
+
 `status` 取 `observed`、`compared` 或 `inconclusive`。只有运行结果时记 `observed`，可报告验证结果、重试次数等实际观测值。`compared` 要求可回放的离线配对对照，绑定同一 fixture、初始状态、工具与策略版本、预算及确定性替身，仅改变被评估经验的采用条件。记录基线值、采用值和差值。多条经验共同变化时 `attribution_scope` 只能指向该组。证据缺失、窗口未闭合或对照同时改变其他条件时记 `inconclusive`，保留原因。对照结论限于该 fixture 条件。
 
 重放按独立事件身份去重。采用幂等键绑定运行身份、消费事件与记忆版本。评估幂等键绑定采用集合、指标规约和对照引用。同键不同内容报冲突。统计分别计数返回、采用、观察和有效对照，按版本保留分母和未决数量。效果证据可用于后续人工复核，适用范围、时效和发布仍走原门禁。
@@ -431,6 +470,7 @@ memory_retrieval_requested
 memory_retrieval_filtered
 memory_retrieval_used
 memory_adopted
+memory_effect_metric_spec_frozen
 memory_effect_evaluated
 memory_promoted
 memory_rejected

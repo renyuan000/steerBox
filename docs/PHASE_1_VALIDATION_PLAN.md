@@ -1,5 +1,25 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 项目记忆观测效果生产者（P6）
+
+新增 host-only 冻结指标规约与观测效果生产者。冻结规约追加
+`memory_effect_metric_spec_frozen`（版本化、sha256 digest、`count` 单位、方向/阈值、相对
+最新采用的窗口、封闭 outcome allowlist、最小观测数）；同项目同 id/version 不可变，同内容
+重放、异内容/跨运行冲突拒绝，且规约必须先于每个被评估采用事件。评估重新校验采用事件的
+检索/consumer/policy 链与完整运行身份，拒绝跨运行 outcome、窗口外/采用前/非 allowlist 事件；
+窗口未闭合、结果集不完整或观测数不足记 `inconclusive` 及固定原因码，完整证据产出
+`observed`、`observed_value` 及 favorable/neutral/harmful，`attribution_scope` 由采用数量
+派生。幂等键绑定运行身份、采用集合、规约与 baseline；同键同内容重放，同键异内容或同
+`evaluation_id` 异键拒绝；非空 `baseline_ref`/`compared` 固定 unsupported。不新增模型工具，
+不注入 prompt，不写记忆、不授权，也不追加检索/采用/策略事件。
+
+`as_of` 由可信宿主提供，API 不读取真实墙钟；窗口闭合按该声明时间判断，提前评估会永久占用
+该幂等键。同一项目内相同 `evaluation_id`（即使另一 loop/task_run/attempt）拒绝。
+验证：`memory_store` 48 passed（新增 8 项）；lib 481 passed/1 ignored、bin 199 passed；
+lib/bin 与 `memory_store` 目标严格 Clippy、rustfmt、diff check 通过。不关闭 `compared`、基线/
+差值、任意单位/任意指标值、allowlist 外事件、跨运行/attempt、`local_recipe`、版本替代/再验证、
+Wiki/recipe 或完整 P6。
+
 ## 2026-12-28 受限 Markdown 显式供应商失败 fallback（P1-P4 切片）
 
 `loop provider-markdown` / `preflight-markdown` 增加单备用模型 `--fallback-model`。合成/本机

@@ -70,10 +70,15 @@ use thiserror::Error;
 
 pub mod empty_sum;
 mod interrupt;
+mod memory_effect;
 mod observation;
 mod project_memory;
 pub mod source_patch;
 mod working_memory;
+pub use memory_effect::{
+    MemoryEffectAttributionScope, MemoryEffectClassification, MemoryMetricDirection,
+    MemoryMetricUnit, MemoryMetricWindow, ProjectMemoryEffectEvaluation, ProjectMemoryMetricSpec,
+};
 pub use project_memory::{MemoryConsumerKind, ProjectMemoryAdoption, ProjectMemoryHit};
 pub use working_memory::{WorkingMemory, WorkingPlan, WorkingStep};
 
@@ -126,6 +131,12 @@ pub enum LoopControllerError {
     ProjectMemoryUnavailable,
     #[error("project memory consumer kind is not supported")]
     ProjectMemoryConsumerUnsupported,
+    #[error("project memory effect evidence is unavailable or inconsistent")]
+    ProjectMemoryEffectUnavailable,
+    #[error("project memory effect metric spec is unsupported or conflicts with a frozen version")]
+    ProjectMemoryEffectSpecUnsupported,
+    #[error("project memory paired effect comparison is not supported")]
+    ProjectMemoryEffectComparisonUnsupported,
     #[error("project wiki query scope does not match current loop")]
     ProjectWikiScopeMismatch,
     #[error("project wiki query is invalid or unavailable")]

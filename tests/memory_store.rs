@@ -1,14 +1,15 @@
 use std::fs;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use steerbox::approval_contract::{
     ApprovalDecision, ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStore,
 };
 use steerbox::domain::{EventEnvelope, GoalContract, LoopBudget};
 use steerbox::event_log::EventLog;
 use steerbox::loop_controller::{
-    LoopControllerError, MemoryConsumerKind, ProjectMemoryAdoption, ProjectMemoryHit,
-    ReadOnlyLoopController,
+    LoopControllerError, MemoryConsumerKind, MemoryMetricDirection, MemoryMetricUnit,
+    MemoryMetricWindow, ProjectMemoryAdoption, ProjectMemoryEffectEvaluation, ProjectMemoryHit,
+    ProjectMemoryMetricSpec, ReadOnlyLoopController,
 };
 use steerbox::memory::{
     MemoryCandidate, MemoryCandidateState, MemoryConfidence, MemoryProvenance, MemoryQuery,
@@ -261,6 +262,32 @@ impl PromotionFixture {
         .unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn append_scoped_event(
+        &self,
+        loop_id: &str,
+        task_id: &str,
+        attempt: &str,
+        event_id: &str,
+        event_type: &str,
+        payload: serde_json::Value,
+        occurred_at: DateTime<Utc>,
+    ) -> u64 {
+        let mut event =
+            EventEnvelope::new("loop_run", event_id, event_type, loop_id, loop_id, payload)
+                .unwrap();
+        event.project_id = Some(self.goal.project_id.clone());
+        event.goal_id = Some("adopt-goal".into());
+        event.task_run_id = Some(task_id.into());
+        event.attempt_id = Some(attempt.into());
+        event.loop_run_id = Some(loop_id.into());
+        event.occurred_at = occurred_at.to_rfc3339();
+        EventLog::open(self.log.path())
+            .unwrap()
+            .append(event)
+            .unwrap()
+    }
+
     fn append_model_request(&self, loop_id: &str, task_id: &str, attempt: &str, event_id: &str) {
         let mut consumer = EventEnvelope::new(
             "loop_run",
@@ -295,6 +322,163 @@ impl PromotionFixture {
             .unwrap()
             .iter()
             .any(|e| e.event_type == "memory_promoted"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn metric_spec<'a>(
+    metric_spec_id: &'a str,
+    metric_spec_version: u32,
+    direction: MemoryMetricDirection,
+    threshold: u64,
+    outcome_event_type: &'a str,
+    min_observations: u64,
+    start_offset_seconds: u64,
+    end_offset_seconds: u64,
+) -> ProjectMemoryMetricSpec<'a> {
+    ProjectMemoryMetricSpec {
+        metric_spec_id,
+        metric_spec_version,
+        unit: MemoryMetricUnit::Count,
+        direction,
+        threshold,
+        window: MemoryMetricWindow {
+            start_offset_seconds,
+            end_offset_seconds,
+        },
+        outcome_event_type,
+        min_observations,
+    }
+}
+
+fn metric_spec_ref(metric_spec_id: &str, version: u32) -> String {
+    format!("{metric_spec_id}@v{version}")
+}
+
+struct EffectFixture {
+    f: PromotionFixture,
+    controller: ReadOnlyLoopController,
+    path: std::path::PathBuf,
+    environment: MemoryApplicability,
+    loop_id: String,
+    task_id: String,
+    attempt: String,
+    anchor: DateTime<Utc>,
+}
+
+impl EffectFixture {
+    fn new(loop_id: &str, task_id: &str, specs: &[ProjectMemoryMetricSpec<'_>]) -> Self {
+        let mut f = PromotionFixture::promoted();
+        f.activate().unwrap();
+        let path = f.dir.path().join("approvals.jsonl");
+        let environment = applicability(&f.goal.project_id, "v1");
+        let mut controller = f.reader_controller(
+            loop_id,
+            task_id,
+            &[PROJECT_MEMORY_RETRIEVAL_TOOL, PROJECT_MEMORY_ADOPTION_TOOL],
+        );
+        let attempt = controller.current_attempt_id().unwrap().to_owned();
+        for spec in specs {
+            controller.freeze_project_memory_metric_spec(spec).unwrap();
+        }
+        controller
+            .retrieve_project_memory(
+                &f.store,
+                &f.goal,
+                &path,
+                "promotion",
+                &environment,
+                "retrieval-1",
+            )
+            .unwrap()
+            .unwrap();
+        f.append_model_request(loop_id, task_id, &attempt, "consumer-1");
+        let adoption = ProjectMemoryAdoption {
+            adoption_id: "adoption-1",
+            retrieval_id: "retrieval-1",
+            consumer_event_ref: "consumer-1",
+            consumer_kind: MemoryConsumerKind::ModelInput,
+        };
+        controller
+            .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &adoption)
+            .unwrap();
+        let events = EventLog::read_existing(f.log.path()).unwrap();
+        let anchor = events
+            .iter()
+            .find(|event| {
+                event.event_type == "memory_adopted" && event.payload["adoption_id"] == "adoption-1"
+            })
+            .unwrap()
+            .occurred_at
+            .parse::<DateTime<Utc>>()
+            .unwrap();
+        Self {
+            f,
+            controller,
+            path,
+            environment,
+            loop_id: loop_id.to_owned(),
+            task_id: task_id.to_owned(),
+            attempt,
+            anchor,
+        }
+    }
+
+    fn add_adoption(&mut self, adoption_id: &str, consumer_id: &str) {
+        self.f
+            .append_model_request(&self.loop_id, &self.task_id, &self.attempt, consumer_id);
+        let adoption = ProjectMemoryAdoption {
+            adoption_id,
+            retrieval_id: "retrieval-1",
+            consumer_event_ref: consumer_id,
+            consumer_kind: MemoryConsumerKind::ModelInput,
+        };
+        self.controller
+            .record_project_memory_adoption(
+                &self.f.store,
+                &self.f.goal,
+                &self.path,
+                &self.environment,
+                &adoption,
+            )
+            .unwrap();
+    }
+
+    fn add_outcome(&self, event_id: &str, event_type: &str, offset_seconds: i64) -> String {
+        self.f.append_scoped_event(
+            &self.loop_id,
+            &self.task_id,
+            &self.attempt,
+            event_id,
+            event_type,
+            serde_json::json!({"status":"passed"}),
+            self.anchor + Duration::seconds(offset_seconds),
+        );
+        event_id.to_owned()
+    }
+
+    fn evaluate(
+        &mut self,
+        evaluation_id: &str,
+        adoption_ids: &[&str],
+        outcome_event_refs: &[&str],
+        metric_spec_ref: &str,
+        baseline_ref: Option<&str>,
+        as_of: DateTime<Utc>,
+    ) -> Result<u64, LoopControllerError> {
+        let evaluation = ProjectMemoryEffectEvaluation {
+            evaluation_id,
+            adoption_ids,
+            outcome_event_refs,
+            metric_spec_ref,
+            baseline_ref,
+            as_of,
+        };
+        self.controller.record_project_memory_effect(&evaluation)
+    }
+
+    fn events(&self) -> Vec<EventEnvelope> {
+        EventLog::read_existing(self.f.log.path()).unwrap()
     }
 }
 
@@ -1729,4 +1913,898 @@ fn publication_rejects_candidate_file_without_final_newline_and_keeps_approval()
         approvals
     );
     assert_eq!(fs::read(path).unwrap(), candidate);
+}
+
+#[test]
+fn memory_effect_metric_spec_freeze_is_versioned_idempotent_and_rejects_conflicts() {
+    let f = PromotionFixture::promoted();
+    let mut controller = f.reader_controller("spec-loop", "spec-task", &[]);
+    let spec = metric_spec(
+        "verification-failures",
+        1,
+        MemoryMetricDirection::LowerIsBetter,
+        1,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    );
+    let sequence = controller.freeze_project_memory_metric_spec(&spec).unwrap();
+    let events = EventLog::read_existing(f.log.path()).unwrap();
+    let frozen = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(frozen.event_type, "memory_effect_metric_spec_frozen");
+    assert_eq!(frozen.aggregate_type, "loop_run");
+    assert_eq!(frozen.aggregate_id, "spec-loop");
+    assert_eq!(
+        frozen.project_id.as_deref(),
+        Some(f.goal.project_id.as_str())
+    );
+    assert_eq!(frozen.goal_id.as_deref(), Some("adopt-goal"));
+    assert_eq!(frozen.task_run_id.as_deref(), Some("spec-task"));
+    assert_eq!(frozen.loop_run_id.as_deref(), Some("spec-loop"));
+    assert!(frozen.attempt_id.is_some());
+    assert_eq!(frozen.payload["metric_spec_id"], "verification-failures");
+    assert_eq!(frozen.payload["metric_spec_version"], 1);
+    assert_eq!(frozen.payload["unit"], "count");
+    assert_eq!(frozen.payload["direction"], "lower_is_better");
+    assert_eq!(frozen.payload["threshold"], 1);
+    assert_eq!(frozen.payload["window"]["anchor"], "latest_adoption");
+    assert_eq!(frozen.payload["window"]["start_offset_seconds"], 0);
+    assert_eq!(frozen.payload["window"]["end_offset_seconds"], 3600);
+    assert_eq!(
+        frozen.payload["outcome_event_type"],
+        "verification_completed"
+    );
+    assert_eq!(frozen.payload["min_observations"], 1);
+    let digest = frozen.payload["metric_spec_digest"].as_str().unwrap();
+    assert!(digest.starts_with("sha256:"));
+    assert_eq!(digest.len(), 71);
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("private fixture claim"));
+
+    let count = events.len();
+    let replay = controller.freeze_project_memory_metric_spec(&spec).unwrap();
+    assert_eq!(replay, sequence);
+    assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), count);
+
+    let changed = metric_spec(
+        "verification-failures",
+        1,
+        MemoryMetricDirection::LowerIsBetter,
+        2,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    );
+    assert!(matches!(
+        controller.freeze_project_memory_metric_spec(&changed),
+        Err(LoopControllerError::ProjectMemoryEffectSpecUnsupported)
+    ));
+    assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), count);
+
+    let second = metric_spec(
+        "verification-failures",
+        2,
+        MemoryMetricDirection::LowerIsBetter,
+        1,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    );
+    let second_sequence = controller
+        .freeze_project_memory_metric_spec(&second)
+        .unwrap();
+    assert!(second_sequence > sequence);
+    let second_events = EventLog::read_existing(f.log.path()).unwrap();
+    let frozen_second = second_events
+        .iter()
+        .find(|event| event.sequence_no == Some(second_sequence))
+        .unwrap();
+    assert_ne!(
+        frozen_second.payload["metric_spec_digest"],
+        frozen.payload["metric_spec_digest"]
+    );
+
+    let mut other = f.reader_controller("spec-loop-2", "spec-task-2", &[]);
+    assert!(matches!(
+        other.freeze_project_memory_metric_spec(&spec),
+        Err(LoopControllerError::ProjectMemoryEffectSpecUnsupported)
+    ));
+    assert!(!EventLog::read_existing(f.log.path())
+        .unwrap()
+        .iter()
+        .any(|event| matches!(
+            event.event_type.as_str(),
+            "memory_adopted" | "memory_retrieval_used" | "memory_effect_evaluated"
+        )));
+}
+
+#[test]
+fn observed_memory_effect_preserves_favorable_neutral_and_harmful() {
+    let specs = [
+        metric_spec(
+            "effect-class",
+            1,
+            MemoryMetricDirection::LowerIsBetter,
+            2,
+            "verification_completed",
+            1,
+            0,
+            3600,
+        ),
+        metric_spec(
+            "effect-class",
+            2,
+            MemoryMetricDirection::LowerIsBetter,
+            1,
+            "verification_completed",
+            1,
+            0,
+            3600,
+        ),
+        metric_spec(
+            "effect-class",
+            3,
+            MemoryMetricDirection::LowerIsBetter,
+            0,
+            "verification_completed",
+            1,
+            0,
+            3600,
+        ),
+    ];
+    let mut fixture = EffectFixture::new("effect-class-loop", "effect-class-task", &specs);
+    let outcome = fixture.add_outcome("effect-outcome", "verification_completed", 60);
+    let as_of = fixture.anchor + Duration::seconds(3601);
+    let before = fixture.events();
+    let retrieval_count = before
+        .iter()
+        .filter(|event| event.event_type.starts_with("memory_retrieval_"))
+        .count();
+    let adoption_count = before
+        .iter()
+        .filter(|event| event.event_type == "memory_adopted")
+        .count();
+    for (version, expected) in [(1, "favorable"), (2, "neutral"), (3, "harmful")] {
+        let spec_ref = metric_spec_ref("effect-class", version);
+        let sequence = fixture
+            .evaluate(
+                &format!("effect-class-{version}"),
+                &["adoption-1"],
+                &[outcome.as_str()],
+                &spec_ref,
+                None,
+                as_of,
+            )
+            .unwrap();
+        let events = fixture.events();
+        let event = events
+            .iter()
+            .find(|event| event.sequence_no == Some(sequence))
+            .unwrap();
+        assert_eq!(event.event_type, "memory_effect_evaluated");
+        assert_eq!(event.aggregate_type, "loop_run");
+        assert_eq!(event.aggregate_id, "effect-class-loop");
+        assert_eq!(
+            event.project_id.as_deref(),
+            Some(fixture.f.goal.project_id.as_str())
+        );
+        assert_eq!(event.goal_id.as_deref(), Some("adopt-goal"));
+        assert_eq!(event.task_run_id.as_deref(), Some("effect-class-task"));
+        assert_eq!(event.loop_run_id.as_deref(), Some("effect-class-loop"));
+        assert_eq!(event.attempt_id.as_deref(), Some(fixture.attempt.as_str()));
+        assert_eq!(
+            event.payload["evaluation_id"],
+            format!("effect-class-{version}")
+        );
+        assert_eq!(
+            event.payload["adoption_ids"],
+            serde_json::json!(["adoption-1"])
+        );
+        assert_eq!(
+            event.payload["outcome_event_refs"],
+            serde_json::json!(["effect-outcome"])
+        );
+        assert_eq!(event.payload["metric_spec_ref"], spec_ref);
+        assert_eq!(event.payload["attribution_scope"], "single_adoption");
+        assert_eq!(event.payload["status"], "observed");
+        assert_eq!(event.payload["reason_code"], "observed");
+        assert_eq!(event.payload["observed_value"], 1);
+        assert_eq!(event.payload["classification"], expected);
+        assert!(event.payload.get("baseline_ref").is_none());
+        assert_eq!(event.occurred_at, as_of.to_rfc3339());
+        assert!(!serde_json::to_string(&events)
+            .unwrap()
+            .contains("private fixture claim"));
+    }
+    let after = fixture.events();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| event.event_type.starts_with("memory_retrieval_"))
+            .count(),
+        retrieval_count
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| event.event_type == "memory_adopted")
+            .count(),
+        adoption_count
+    );
+}
+
+#[test]
+fn memory_effect_inconclusive_covers_open_window_incomplete_and_insufficient_evidence() {
+    let specs = [
+        metric_spec(
+            "effect-open",
+            1,
+            MemoryMetricDirection::LowerIsBetter,
+            1,
+            "verification_completed",
+            1,
+            0,
+            3600,
+        ),
+        metric_spec(
+            "effect-incomplete",
+            1,
+            MemoryMetricDirection::LowerIsBetter,
+            1,
+            "verification_completed",
+            1,
+            0,
+            3600,
+        ),
+        metric_spec(
+            "effect-insufficient",
+            1,
+            MemoryMetricDirection::LowerIsBetter,
+            1,
+            "verification_completed",
+            3,
+            0,
+            3600,
+        ),
+        metric_spec(
+            "effect-zero",
+            1,
+            MemoryMetricDirection::LowerIsBetter,
+            0,
+            "verification_completed",
+            0,
+            0,
+            30,
+        ),
+    ];
+    let mut fixture = EffectFixture::new(
+        "effect-inconclusive-loop",
+        "effect-inconclusive-task",
+        &specs,
+    );
+    let first = fixture.add_outcome("effect-outcome-1", "verification_completed", 60);
+    let second = fixture.add_outcome("effect-outcome-2", "verification_completed", 120);
+    let open_as_of = fixture.anchor + Duration::seconds(200);
+    let closed_as_of = fixture.anchor + Duration::seconds(3601);
+    let open_sequence = fixture
+        .evaluate(
+            "effect-open-eval",
+            &["adoption-1"],
+            &[first.as_str(), second.as_str()],
+            &metric_spec_ref("effect-open", 1),
+            None,
+            open_as_of,
+        )
+        .unwrap();
+    let events = fixture.events();
+    let open_event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(open_sequence))
+        .unwrap();
+    assert_eq!(open_event.payload["status"], "inconclusive");
+    assert_eq!(open_event.payload["reason_code"], "window_not_closed");
+    assert!(open_event.payload.get("observed_value").is_none());
+    assert!(open_event.payload.get("classification").is_none());
+    let count = fixture.events().len();
+    assert!(matches!(
+        fixture.evaluate(
+            "effect-open-retry",
+            &["adoption-1"],
+            &[first.as_str(), second.as_str()],
+            &metric_spec_ref("effect-open", 1),
+            None,
+            closed_as_of,
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert_eq!(fixture.events().len(), count);
+
+    let incomplete_sequence = fixture
+        .evaluate(
+            "effect-incomplete-eval",
+            &["adoption-1"],
+            &[first.as_str()],
+            &metric_spec_ref("effect-incomplete", 1),
+            None,
+            closed_as_of,
+        )
+        .unwrap();
+    let events = fixture.events();
+    let incomplete_event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(incomplete_sequence))
+        .unwrap();
+    assert_eq!(incomplete_event.payload["status"], "inconclusive");
+    assert_eq!(
+        incomplete_event.payload["reason_code"],
+        "outcome_evidence_incomplete"
+    );
+    assert!(incomplete_event.payload.get("observed_value").is_none());
+    assert!(incomplete_event.payload.get("classification").is_none());
+
+    let insufficient_sequence = fixture
+        .evaluate(
+            "effect-insufficient-eval",
+            &["adoption-1"],
+            &[first.as_str(), second.as_str()],
+            &metric_spec_ref("effect-insufficient", 1),
+            None,
+            closed_as_of,
+        )
+        .unwrap();
+    let events = fixture.events();
+    let insufficient_event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(insufficient_sequence))
+        .unwrap();
+    assert_eq!(insufficient_event.payload["status"], "inconclusive");
+    assert_eq!(
+        insufficient_event.payload["reason_code"],
+        "insufficient_observations"
+    );
+    assert_eq!(insufficient_event.payload["observed_value"], 2);
+    assert!(insufficient_event.payload.get("classification").is_none());
+
+    let zero_sequence = fixture
+        .evaluate(
+            "effect-zero-eval",
+            &["adoption-1"],
+            &[],
+            &metric_spec_ref("effect-zero", 1),
+            None,
+            fixture.anchor + Duration::seconds(31),
+        )
+        .unwrap();
+    let events = fixture.events();
+    let zero_event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(zero_sequence))
+        .unwrap();
+    assert_eq!(zero_event.payload["status"], "observed");
+    assert_eq!(zero_event.payload["reason_code"], "observed");
+    assert_eq!(zero_event.payload["observed_value"], 0);
+    assert_eq!(zero_event.payload["classification"], "neutral");
+    assert_eq!(
+        zero_event.payload["outcome_event_refs"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn memory_effect_enforces_window_boundaries_and_run_identity() {
+    let specs = [metric_spec(
+        "effect-boundary",
+        1,
+        MemoryMetricDirection::LowerIsBetter,
+        2,
+        "verification_completed",
+        1,
+        100,
+        200,
+    )];
+    let mut fixture = EffectFixture::new("effect-boundary-loop", "effect-boundary-task", &specs);
+    let start = fixture.add_outcome("effect-start", "verification_completed", 100);
+    let end = fixture.add_outcome("effect-end", "verification_completed", 200);
+    let before = fixture.add_outcome("effect-before", "verification_completed", 99);
+    let after = fixture.add_outcome("effect-after", "verification_completed", 201);
+    fixture.f.append_scoped_event(
+        "other-effect-loop",
+        "effect-boundary-task",
+        &fixture.attempt,
+        "effect-other-run",
+        "verification_completed",
+        serde_json::json!({"status":"passed"}),
+        fixture.anchor + Duration::seconds(150),
+    );
+    let spec_ref = metric_spec_ref("effect-boundary", 1);
+    let as_of = fixture.anchor + Duration::seconds(200);
+    let sequence = fixture
+        .evaluate(
+            "effect-boundary-eval",
+            &["adoption-1"],
+            &[start.as_str(), end.as_str()],
+            &spec_ref,
+            None,
+            as_of,
+        )
+        .unwrap();
+    let events = fixture.events();
+    let event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(event.payload["status"], "observed");
+    assert_eq!(event.payload["observed_value"], 2);
+    let count = events.len();
+    for (evaluation_id, outcome_ref) in [
+        ("effect-before-eval", before.as_str()),
+        ("effect-after-eval", after.as_str()),
+        ("effect-other-run-eval", "effect-other-run"),
+        ("effect-consumer-eval", "consumer-1"),
+    ] {
+        assert!(
+            matches!(
+                fixture.evaluate(
+                    evaluation_id,
+                    &["adoption-1"],
+                    &[outcome_ref],
+                    &spec_ref,
+                    None,
+                    as_of,
+                ),
+                Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+            ),
+            "{evaluation_id}"
+        );
+    }
+    assert_eq!(fixture.events().len(), count);
+}
+
+#[test]
+fn memory_effect_rejects_baseline_and_idempotency_conflicts() {
+    let specs = [
+        metric_spec(
+            "effect-idem",
+            1,
+            MemoryMetricDirection::LowerIsBetter,
+            1,
+            "verification_completed",
+            1,
+            0,
+            3600,
+        ),
+        metric_spec(
+            "effect-idem",
+            2,
+            MemoryMetricDirection::LowerIsBetter,
+            1,
+            "verification_completed",
+            1,
+            0,
+            3600,
+        ),
+    ];
+    let mut fixture = EffectFixture::new("effect-idem-loop", "effect-idem-task", &specs);
+    let outcome = fixture.add_outcome("effect-idem-outcome", "verification_completed", 60);
+    let spec_ref = metric_spec_ref("effect-idem", 1);
+    let as_of = fixture.anchor + Duration::seconds(3601);
+    let sequence = fixture
+        .evaluate(
+            "effect-idem-1",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &spec_ref,
+            None,
+            as_of,
+        )
+        .unwrap();
+    let count = fixture.events().len();
+    assert!(matches!(
+        fixture.evaluate(
+            "effect-baseline",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &spec_ref,
+            Some("baseline-1"),
+            as_of,
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectComparisonUnsupported)
+    ));
+    assert_eq!(fixture.events().len(), count);
+
+    let replay = fixture
+        .evaluate(
+            "effect-idem-1",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &spec_ref,
+            None,
+            as_of,
+        )
+        .unwrap();
+    assert_eq!(replay, sequence);
+    assert_eq!(fixture.events().len(), count);
+
+    assert!(matches!(
+        fixture.evaluate(
+            "effect-idem-2",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &spec_ref,
+            None,
+            as_of,
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert!(matches!(
+        fixture.evaluate(
+            "effect-idem-1",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &metric_spec_ref("effect-idem", 2),
+            None,
+            as_of,
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert!(matches!(
+        fixture.evaluate(
+            "effect-idem-3",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &spec_ref,
+            None,
+            fixture.anchor + Duration::seconds(100),
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert_eq!(fixture.events().len(), count);
+
+    fixture.f.append_scoped_event(
+        "effect-idem-foreign-loop",
+        "effect-idem-task",
+        &fixture.attempt,
+        "effect-foreign",
+        "memory_effect_evaluated",
+        serde_json::json!({"evaluation_id":"effect-foreign"}),
+        Utc::now(),
+    );
+    let foreign_count = fixture.events().len();
+    assert!(matches!(
+        fixture.evaluate(
+            "effect-foreign",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &metric_spec_ref("effect-idem", 2),
+            None,
+            as_of,
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert_eq!(fixture.events().len(), foreign_count);
+}
+
+#[test]
+fn memory_effect_group_attribution_has_no_memory_or_retrieval_side_effects() {
+    let specs = [metric_spec(
+        "effect-group",
+        1,
+        MemoryMetricDirection::LowerIsBetter,
+        1,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    )];
+    let mut fixture = EffectFixture::new("effect-group-loop", "effect-group-task", &specs);
+    fixture.add_adoption("adoption-2", "consumer-2");
+    let outcome = fixture.add_outcome("effect-group-outcome", "verification_completed", 60);
+    let spec_ref = metric_spec_ref("effect-group", 1);
+    let events_before = fixture.events();
+    let retrieval_count = events_before
+        .iter()
+        .filter(|event| event.event_type.starts_with("memory_retrieval_"))
+        .count();
+    let adoption_count = events_before
+        .iter()
+        .filter(|event| event.event_type == "memory_adopted")
+        .count();
+    let policy_count = events_before
+        .iter()
+        .filter(|event| event.event_type == "policy_decision")
+        .count();
+    let memory_bytes = fs::read(fixture.f.dir.path().join("memory.jsonl")).unwrap();
+    let sequence = fixture
+        .evaluate(
+            "effect-group-eval",
+            &["adoption-2", "adoption-1"],
+            &[outcome.as_str()],
+            &spec_ref,
+            None,
+            fixture.anchor + Duration::seconds(3601),
+        )
+        .unwrap();
+    let events = fixture.events();
+    let event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(event.payload["status"], "observed");
+    assert_eq!(event.payload["attribution_scope"], "adoption_group");
+    assert_eq!(
+        event.payload["adoption_ids"],
+        serde_json::json!(["adoption-1", "adoption-2"])
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type.starts_with("memory_retrieval_"))
+            .count(),
+        retrieval_count
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "memory_adopted")
+            .count(),
+        adoption_count
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "policy_decision")
+            .count(),
+        policy_count
+    );
+    assert_eq!(
+        fs::read(fixture.f.dir.path().join("memory.jsonl")).unwrap(),
+        memory_bytes
+    );
+}
+
+#[test]
+fn memory_effect_requires_spec_before_adoption_and_valid_evidence() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    let path = f.dir.path().join("approvals.jsonl");
+    let environment = applicability(&f.goal.project_id, "v1");
+    let mut controller = f.reader_controller(
+        "late-spec-loop",
+        "late-spec-task",
+        &[PROJECT_MEMORY_RETRIEVAL_TOOL, PROJECT_MEMORY_ADOPTION_TOOL],
+    );
+    let attempt = controller.current_attempt_id().unwrap().to_owned();
+    controller
+        .retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &path,
+            "promotion",
+            &environment,
+            "retrieval-late",
+        )
+        .unwrap()
+        .unwrap();
+    f.append_model_request(
+        "late-spec-loop",
+        "late-spec-task",
+        &attempt,
+        "consumer-late",
+    );
+    let adoption = ProjectMemoryAdoption {
+        adoption_id: "adoption-late",
+        retrieval_id: "retrieval-late",
+        consumer_event_ref: "consumer-late",
+        consumer_kind: MemoryConsumerKind::ModelInput,
+    };
+    controller
+        .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &adoption)
+        .unwrap();
+    let spec = metric_spec(
+        "late-spec",
+        1,
+        MemoryMetricDirection::LowerIsBetter,
+        1,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    );
+    controller.freeze_project_memory_metric_spec(&spec).unwrap();
+    let events = EventLog::read_existing(f.log.path()).unwrap();
+    let anchor = events
+        .iter()
+        .find(|event| {
+            event.event_type == "memory_adopted" && event.payload["adoption_id"] == "adoption-late"
+        })
+        .unwrap()
+        .occurred_at
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    f.append_scoped_event(
+        "late-spec-loop",
+        "late-spec-task",
+        &attempt,
+        "late-outcome",
+        "verification_completed",
+        serde_json::json!({"status":"passed"}),
+        anchor + Duration::seconds(60),
+    );
+    let adoption_ids = ["adoption-late"];
+    let outcome_refs = ["late-outcome"];
+    let evaluation = ProjectMemoryEffectEvaluation {
+        evaluation_id: "late-eval",
+        adoption_ids: &adoption_ids,
+        outcome_event_refs: &outcome_refs,
+        metric_spec_ref: "late-spec@v1",
+        baseline_ref: None,
+        as_of: anchor + Duration::seconds(3601),
+    };
+    assert!(matches!(
+        controller.record_project_memory_effect(&evaluation),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert!(!EventLog::read_existing(f.log.path())
+        .unwrap()
+        .iter()
+        .any(|event| event.event_type == "memory_effect_evaluated"));
+
+    let specs = [metric_spec(
+        "effect-missing",
+        1,
+        MemoryMetricDirection::LowerIsBetter,
+        1,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    )];
+    let mut fixture = EffectFixture::new("missing-effect-loop", "missing-effect-task", &specs);
+    let outcome = fixture.add_outcome("missing-effect-outcome", "verification_completed", 60);
+    let as_of = fixture.anchor + Duration::seconds(3601);
+    assert!(matches!(
+        fixture.evaluate(
+            "missing-spec-eval",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            "absent-spec@v1",
+            None,
+            as_of,
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert!(matches!(
+        fixture.evaluate(
+            "missing-outcome-eval",
+            &["adoption-1"],
+            &["absent-outcome"],
+            &metric_spec_ref("effect-missing", 1),
+            None,
+            as_of,
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert!(matches!(
+        fixture.evaluate(
+            "missing-adoption-eval",
+            &["absent-adoption"],
+            &[outcome.as_str()],
+            &metric_spec_ref("effect-missing", 1),
+            None,
+            as_of,
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert!(!fixture
+        .events()
+        .iter()
+        .any(|event| event.event_type == "memory_effect_evaluated"));
+}
+
+#[test]
+fn memory_effect_rejects_a_tampered_metric_spec_digest() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    let path = f.dir.path().join("approvals.jsonl");
+    let environment = applicability(&f.goal.project_id, "v1");
+    let mut controller = f.reader_controller(
+        "tampered-spec-loop",
+        "tampered-spec-task",
+        &[PROJECT_MEMORY_RETRIEVAL_TOOL, PROJECT_MEMORY_ADOPTION_TOOL],
+    );
+    let attempt = controller.current_attempt_id().unwrap().to_owned();
+    f.append_scoped_event(
+        "tampered-spec-loop",
+        "tampered-spec-task",
+        &attempt,
+        "tampered-spec-event",
+        "memory_effect_metric_spec_frozen",
+        serde_json::json!({
+            "metric_spec_id": "tampered-spec",
+            "metric_spec_version": 1,
+            "metric_spec_digest": format!("sha256:{}", "0".repeat(64)),
+            "unit": "count",
+            "direction": "lower_is_better",
+            "threshold": 1,
+            "window": {
+                "anchor": "latest_adoption",
+                "start_offset_seconds": 0,
+                "end_offset_seconds": 3600,
+            },
+            "outcome_event_type": "verification_completed",
+            "min_observations": 1,
+        }),
+        Utc::now(),
+    );
+    controller
+        .retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &path,
+            "promotion",
+            &environment,
+            "retrieval-tampered",
+        )
+        .unwrap()
+        .unwrap();
+    f.append_model_request(
+        "tampered-spec-loop",
+        "tampered-spec-task",
+        &attempt,
+        "consumer-tampered",
+    );
+    let adoption = ProjectMemoryAdoption {
+        adoption_id: "adoption-tampered",
+        retrieval_id: "retrieval-tampered",
+        consumer_event_ref: "consumer-tampered",
+        consumer_kind: MemoryConsumerKind::ModelInput,
+    };
+    controller
+        .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &adoption)
+        .unwrap();
+    let events = EventLog::read_existing(f.log.path()).unwrap();
+    let anchor = events
+        .iter()
+        .find(|event| {
+            event.event_type == "memory_adopted"
+                && event.payload["adoption_id"] == "adoption-tampered"
+        })
+        .unwrap()
+        .occurred_at
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    f.append_scoped_event(
+        "tampered-spec-loop",
+        "tampered-spec-task",
+        &attempt,
+        "tampered-outcome",
+        "verification_completed",
+        serde_json::json!({"status":"passed"}),
+        anchor + Duration::seconds(60),
+    );
+    let adoption_ids = ["adoption-tampered"];
+    let outcome_refs = ["tampered-outcome"];
+    let evaluation = ProjectMemoryEffectEvaluation {
+        evaluation_id: "tampered-eval",
+        adoption_ids: &adoption_ids,
+        outcome_event_refs: &outcome_refs,
+        metric_spec_ref: "tampered-spec@v1",
+        baseline_ref: None,
+        as_of: anchor + Duration::seconds(3601),
+    };
+    assert!(matches!(
+        controller.record_project_memory_effect(&evaluation),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert!(!EventLog::read_existing(f.log.path())
+        .unwrap()
+        .iter()
+        .any(|event| event.event_type == "memory_effect_evaluated"));
 }
