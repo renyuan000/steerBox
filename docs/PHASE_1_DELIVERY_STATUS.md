@@ -11,13 +11,15 @@ loop/attempt evidence、唯一 Consumed/Once 审批记录及当前工作区字�
 `tests_run=false`、same-root IDs、approval/source-set/workspace 摘要、verification 事件/序列与
 `source_binding`。现有 live 证据链（root `task-propose`，proposal→apply→feedback，3 Attempt/3 Loop）
 在恢复的 runtime backup 上离线独立复验成功，输出已保存到
-`.steerbox/p44-live-same-task/evidence/verify-in-task.json`；未调用付费模型。
+`.steerbox/p44-live-same-task/evidence/verify-in-task.json`；使用提交 `233adae` 干净 release
+二进制（SHA-256 `e94864bd...`）复验，runtime/workspace 前后文件哈希一致。未调用付费模型。
 
 验证（隔离 `/tmp`+tmpfs `/temp`）：`source_patch_apply_cli` 84 passed（含 root Running 与 feedback 后
 Succeeded 正例、CLI 复验、无写入及 selector/auth/approval/capability/result/bytes/origin/claim/
 verification/policy/step/extra loop/missing approval 负例），`source_proposal_preflight_cli` 14 passed，
 bin 206 passed，lib 483 passed/1 ignored；changed targets 严格 Clippy、rustfmt、diff check 通过。
-独立复验不包含 live 模型调用或审批消费；第二次源码提案与生产续跑仍未实现。
+独立复验验证的是 apply 链与当前字节，不包含 feedback model call/claim 的逐项复验、live 模型调用或
+审批消费；第二次源码提案与生产续跑仍未实现。
 
 ## 2026-12-28 同 TaskRun 源码提案→apply→feedback 首次真实 LLM 验收
 
