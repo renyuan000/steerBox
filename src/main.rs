@@ -2397,7 +2397,7 @@ fn print_usage() {
     eprintln!("  steerbox dev verify-source <config.json> <run-key> <absolute-workspace> [--source <relative-path> <before_sha256>]...");
     eprintln!("  steerbox dev review-source-set-in-task <config.json> <root-task-run-id> <parent-attempt-id> <absolute-workspace> --proposal-source <loop> <task> <attempt> <proposal-dir> <authorization> (--source <relative-path> <sha256:64lowerhex>)... < response.json");
     eprintln!("  steerbox dev apply-source-set-in-task <config.json> <root-task-run-id> <parent-attempt-id> <absolute-workspace> --approve-once <approval_sha256> --proposal-source <loop> <task> <attempt> <proposal-dir> <authorization> (--source <relative-path> <sha256:64lowerhex>)... < response.json");
-    eprintln!("    Same-root apply requires a retained Running TaskRun whose current Attempt is the WaitingHuman proposal Attempt; the child Attempt leaves the root Running. Feedback is not implemented yet.");
+    eprintln!("    Same-root apply requires a retained Running TaskRun whose current Attempt is the WaitingHuman proposal Attempt; the child Attempt leaves the root Running and can be followed by the tool-free feedback command.");
     let empty_sum_args =
         "[--baseline|--reproduce] <config.json> <publication-key|reproduction-key> <absolute-workspace>";
     eprintln!("  steerbox dev preflight-empty-sum {empty_sum_args}");

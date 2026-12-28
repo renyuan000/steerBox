@@ -32,6 +32,12 @@ bin 206 passed；lib 483 passed/1 ignored（含 token budget match/mismatch/exha
 SourceFeedback synthetic identity tests）；changed targets 严格 Clippy、rustfmt、diff check 通过。
 未调用付费模型。
 
+安装验证：在提交 `daa9c1a` 上于隔离 `/tmp` + tmpfs `/temp` 执行
+`bash scripts/verify_local_install.sh --committed`，退出码 0，最终输出
+`local_install=passed`；从该提交 git archive 离线构建并安装二进制，覆盖初始化/防覆盖、模板与
+relay profile 预检、禁用凭据失败、三协议回环与安装版证据查询。日志位于
+`.steerbox/p44-install-verify.log`。该验证未调用真实模型，不覆盖 live same-root feedback。
+
 ## 2026-12-28 同 TaskRun 源码 apply 子 Attempt（同任务反馈切片 2）
 
 新增 `review_scoped_in_task`、`apply_scoped_in_task` 与 CLI
