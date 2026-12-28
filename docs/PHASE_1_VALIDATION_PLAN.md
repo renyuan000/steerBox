@@ -1,5 +1,21 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 同 TaskRun 源码反馈首次真实 LLM 验收
+
+干净提交 `0cf85745...` 的二进制在隔离合成工作区通过第三方 `relay` /
+`deepseek-v4.1-flash-1017` 完成：init/config validate/check-credential →
+provider-source-proposal --retain-task once（2 次成功）→ review/apply-source-set-in-task
+（apply + byte verification）→ preflight/provider-source-feedback（1 次成功，complete_loop/no action）。
+root TaskRun `task-propose` 1 个 task_run_started、1 个 task_run_succeeded，3 个 Attempts
+（proposal waiting_human / apply succeeded passed / feedback succeeded not_run）与 3 个 Completed Loop。
+3 次成功模型调用 input 3156/output 872/reasoning 460/reported 4028，feedback 无工具、无源码正文。
+授权上限 6 次；此前 2 次错误模型组凭据尝试在 provider invocation 失败（无成功模型调用；第二个失败
+runtime 保留，第一个未保留），即使计入仍不超过上限。凭据值未记录，扫描未发现泄露。详细证据见
+[LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md](LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md)。
+结论：同 TaskRun 提案→apply→feedback 的真实 LLM 单文件合成任务路径打通；独立 same-root verify、
+第二次提案、生产续跑、功能测试、真实人工审批、通用源码/Bash、fallback/账单与完整 P1-P4/Phase 1
+仍未验收。
+
 ## 2026-12-28 同 TaskRun 无工具模型反馈子 Attempt（同任务反馈切片 3）
 
 `preflight-source-feedback` / `provider-source-feedback` 使用闭合 apply result 元数据，在 retained
