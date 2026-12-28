@@ -39,6 +39,12 @@ pub struct RunWriter {
 }
 
 impl RunWriter {
+    /// Metadata for the locked history file, used to bind a pinned read to the
+    /// writer's file identity.
+    pub(crate) fn metadata(&self) -> Result<std::fs::Metadata, EventLogError> {
+        self.lock.file().metadata().map_err(EventLogError::from)
+    }
+
     /// Wrap a history file whose exclusive lock has already been acquired by
     /// this process. The caller remains responsible for keeping it alive.
     pub(crate) fn from_locked_file(file: File) -> Self {

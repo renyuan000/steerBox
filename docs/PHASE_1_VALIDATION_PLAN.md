@@ -1,5 +1,17 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 项目来源撤销生产者（P6）
+
+`MemoryStore::revoke_project_memory_source` 追加显式 `memory_source_revoked`：源事件需在本
+项目唯一存在、不是撤销事件、`as_of` 不早于源时间；已有匹配撤销或重复调用 Replay，缺失/跨
+项目/过早 fail-closed。事件 metadata-only、项目绑定、aggregate/payload/causation 均指向源，
+不消费审批、不写记忆或 wiki 文件、不授权。既有 memory/wiki 读取把引用该源的证据视为失效，
+历史重建保留；不实现来源内容变化自动检测或 revalidation。
+验证：`memory_store` 49 passed（含新增源撤销回归）；lib 481 passed/1 ignored、bin 199
+passed；lib/bin 与 `memory_store` 目标严格 Clippy、rustfmt、diff check 通过。不关闭
+`compared`/完整 memory effect、local_recipe 采用、版本替代/再验证、来源变化自动检测、
+Wiki/recipe 或完整 P6。
+
 ## 2026-12-28 项目记忆观测效果生产者（P6）
 
 新增 host-only 冻结指标规约与观测效果生产者。冻结规约追加

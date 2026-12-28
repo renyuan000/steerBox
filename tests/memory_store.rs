@@ -1804,6 +1804,82 @@ fn revoked_verification_hides_active_memory_but_preserves_history() {
 }
 
 #[test]
+fn host_source_revocation_hides_memory_but_preserves_history() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    assert!(f.retrieve("before", "v1", false).unwrap().is_some());
+    let history = || {
+        f.store
+            .reconstruct_project_memory(
+                "promotion",
+                &f.goal,
+                &EventLog::open(f.log.path()).unwrap(),
+                &f.dir.path().join("approvals.jsonl"),
+            )
+            .unwrap()
+    };
+    let original = history();
+    let mut log = EventLog::open(f.log.path()).unwrap();
+    let before = log.read_all().unwrap().len();
+    assert!(f
+        .store
+        .revoke_project_memory_source(&f.goal.project_id, "missing-source", &mut log, Utc::now(),)
+        .is_err());
+    assert_eq!(log.read_all().unwrap().len(), before);
+    assert!(f
+        .store
+        .revoke_project_memory_source("other-project", "event:one", &mut log, Utc::now(),)
+        .is_err());
+    assert_eq!(log.read_all().unwrap().len(), before);
+    assert!(f
+        .store
+        .revoke_project_memory_source(
+            &f.goal.project_id,
+            "event:one",
+            &mut log,
+            "2000-01-01T00:00:00Z".parse().unwrap(),
+        )
+        .is_err());
+    assert_eq!(log.read_all().unwrap().len(), before);
+
+    let sequence = f
+        .store
+        .revoke_project_memory_source(&f.goal.project_id, "event:one", &mut log, Utc::now())
+        .unwrap();
+    let events = log.read_all().unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(event.event_type, "memory_source_revoked");
+    assert_eq!(event.aggregate_type, "memory_source");
+    assert_eq!(event.aggregate_id, "event:one");
+    assert_eq!(
+        event.project_id.as_deref(),
+        Some(f.goal.project_id.as_str())
+    );
+    assert_eq!(event.causation_id.as_deref(), Some("event:one"));
+    assert_eq!(
+        event.payload,
+        serde_json::json!({"source_event_id":"event:one"})
+    );
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("private fixture claim"));
+    let count = log.read_all().unwrap().len();
+    assert!(matches!(
+        f.store
+            .revoke_project_memory_source(&f.goal.project_id, "event:one", &mut log, Utc::now(),),
+        Err(MemoryPromotionError::Replay)
+    ));
+    assert_eq!(log.read_all().unwrap().len(), count);
+    let reconstructed = history();
+    assert_eq!(reconstructed.publication, original.publication);
+    assert_eq!(reconstructed.candidate, original.candidate);
+    assert!(f.retrieve("after", "v1", false).unwrap().is_none());
+}
+
+#[test]
 fn foreign_verification_revocation_does_not_hide_the_same_source_id() {
     let mut f = PromotionFixture::new_with_validation(true);
     f.approve(ApprovalScope::Once);

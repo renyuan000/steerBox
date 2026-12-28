@@ -252,6 +252,19 @@ activation；expire 还要求记录有 `expires_at` 且 `as_of >= expires_at`，
 读取仍只读，不因时间经过自动追加过期事件；失效后检索隐藏该记忆，但接受历史仍可由
 `reconstruct_project_memory` 回放。重复、未激活、错误项目/目标和过期边界前调用 fail-closed。
 
+### 来源撤销生产者（host-only）
+
+`MemoryStore::revoke_project_memory_source(project_id, source_event_id, log, as_of)` 是
+2026-12-28 加入的显式宿主入口。它只读取已封存项目事件日志并追加一条 metadata-only
+`memory_source_revoked`：事件项目绑定 `project_id`，`aggregate_type=memory_source`、
+`aggregate_id`/`payload.source_event_id`/`causation_id` 均为源事件 ID，`occurred_at` 取可信
+`as_of`、`recorded_at` 保留实际写入时间；不消费审批、不修改记忆文件、不授予采用或执行权限。
+源事件必须在本项目日志中唯一存在、不是 `verification_revoked`/`memory_source_revoked`，且
+`as_of` 不早于源事件时间；缺失、跨项目、过早、已有匹配撤销或重复调用均 fail-closed/Replay。
+既有记忆和 wiki 消费端会在后续读取时把引用该源的证据视为 `source_revoked`，隐藏活动版本但
+保留可重建历史。该入口是显式宿主撤销，不检测来源内容变化、不自动触发 revalidation，也不
+替代新版本发布或删除流程。
+
 ### CrossProjectLink
 
 ```text
@@ -477,6 +490,7 @@ memory_rejected
 memory_superseded
 memory_expired
 memory_revoked
+memory_source_revoked
 cross_project_link_created
 cross_project_link_revoked
 wiki_page_candidate_created
