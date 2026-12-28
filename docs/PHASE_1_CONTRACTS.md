@@ -281,6 +281,13 @@ observation；反馈路径必须在该次授权的源码清单中，且 `after_s
 不证明模型身份，不绑定为同一 TaskRun/Attempt 的自动续跑；每次后续提案仍须新的来源预检、费用授权和人工审查，
 写入仍须独立批准。同一 TaskRun/Attempt 的完整源码反馈闭环仍待实现。
 
+有界源码提案新增显式 `--retain-task once` 基础切片：授权摘要绑定保留策略、继续执行预算
+（`max_attempts=3`、`max_steps=limit+2`、`max_model_calls=limit+1`、`max_tool_calls=2*limit+1`）
+及按 canonical/device/inode 计算的 `workspace_ref`，并在预检结果中暴露。成功时 proposal Loop 完成、
+当前 Attempt 以 `waiting_human`/`verification not_run` 结束，但 root TaskRun 保持 `Running`，
+不写 `task_run_succeeded` 或 `task_run_waiting`。该模式是后续 same-TaskRun apply/feedback 的基础，
+当前尚无生产续跑入口，不授予 apply、反馈或自动审批权限；默认模式仍在完成后关闭 TaskRun/Attempt。
+
 源码发布在启动、审批、写入和完成边界检查恢复输入容量。事件预留包含完整写入后同步失败的尾部，
 命令安全边界检查与消费同一批 pending 快照，新到命令保留待处理。容量不足时拒绝继续，
 已开始运行或已消费审批的事实仍须保留。该检查不构成跨文件、跨独立写入者的原子容量预留。
@@ -422,9 +429,17 @@ evidence_refs
 Attempt 结束后不能重新变成运行中。需要继续执行时创建新 Attempt，并通过 `parent_attempt_id` 保留关系。
 
 **生命周期投影 v1**：聚合为 `task_run`，信封必须有 `task_id`、`task_run_id`，
-`aggregate_id = task_run_id`。同一 run 的 Portfolio、Project、Goal 绑定保持一致。
-旧 v1 记录可以省略 `loop_run_id`；同一 run 显式提供的 Loop ID 必须相同，
-且与已出现的 Loop 的 TaskRun 绑定双向一致。仅有任务启动事件的中断前缀仍可重建。
+`aggregate_id = task_run_id`。同一 run 的 Portfolio、Project、Goal 绑定保持一致；
+同一 TaskRun 下的 Loop 必须匹配该 TaskRun origin 的 Project/Goal/Portfolio
+（P13 专用修复发布循环保留合同规定的独立 Goal ID，但仍受 Project、Portfolio 与专用
+保留 Loop 规则约束）。旧 v1 记录可以省略 `loop_run_id`；同一 Loop ID 的显式 TaskRun
+绑定必须双向一致，且一个 Loop ID 不能同时绑定到不同 TaskRun。一个 Running TaskRun
+可以依次拥有多个 LoopRun：同一时刻最多一个非终态 Loop；后续 Loop 只能在前序 Loop
+均已终态、TaskRun 仍为 Running、且当前 Attempt 已终态或在前一 Loop 之后已启动新的
+child Attempt 时开始；同一 Running Attempt 不能在 `loop_completed` 与
+`attempt_finished` 之间开始第二个 Loop。显式携带 `attempt_id` 的 `loop_started` 在 TaskRun
+已启动时必须等于当前 Attempt；旧式发布历史中 TaskRun 尚未启动前出现的 loop 事件仍保留兼容。
+仅有任务启动事件的中断前缀仍可重建。
 使用 UTC `occurred_at` 还原时间，按日志顺序重放；每条生命周期事件将 run 版本推进一次，
 创建为 1。以下是 StateStore 接受的事件，不表示所有控制器已统一发出它们。
 

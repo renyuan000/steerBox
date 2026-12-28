@@ -16,7 +16,7 @@ use std::{
 use steerbox::{
     approval_contract::{ApprovalScope, ApprovalStatus, ApprovalStore},
     audit_store::CheckpointStore,
-    domain::EventEnvelope,
+    domain::{AttemptStatus, EventEnvelope, TaskRunStatus},
     event_log::EventLog,
     loop_controller::source_patch::SourceFeedback,
     model_call_store::ModelCallStore,
@@ -25,7 +25,9 @@ use steerbox::{
         BoundedReadOnlyProviderRunOutcome, BoundedReadOnlyRunConfig, ForegroundProviderRun,
         ProviderRunError, ProviderRunRequest,
     },
-    recovery_input::proposal::{ProposalDestination, ProposalSourceSelector},
+    recovery_input::proposal::{
+        verify_completed_proposal, ProposalDestination, ProposalSourceSelector,
+    },
     runtime_config::{RuntimeConfig, OPENAI_COMPATIBLE_CHAT_PROTOCOL, OPENAI_RESPONSES_PROTOCOL},
     state_store::StateStore,
     stream_reporter::StreamReporter,
@@ -2058,6 +2060,7 @@ fn completed_chat_proposal(
         OPENAI_COMPATIBLE_CHAT_PROTOCOL,
         raw,
         Some((&private, authorization)),
+        false,
     )
     .unwrap();
     assert_eq!(outcome.source_proposal_decision(), Some(raw));
@@ -2232,6 +2235,7 @@ fn run_source_proposal(
     protocol: &str,
     proposal: &str,
     private_destination: Option<(&Path, &str)>,
+    handoff: bool,
 ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
     struct Script<'a> {
         root: &'a Path,
@@ -2347,6 +2351,11 @@ fn run_source_proposal(
     } else {
         prepared
     };
+    let prepared = if handoff {
+        prepared.with_task_handoff().unwrap()
+    } else {
+        prepared
+    };
     let result = prepared.run_with_transport(
         Script {
             root,
@@ -2384,11 +2393,63 @@ fn run_source_proposal(
 }
 
 #[test]
+fn retained_task_proposal_still_verifies_its_source_binding() {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let raw = source_decision(REPLACEMENT);
+    let (_private_root, private) = private_proposal_directory(&fixture);
+    let authorization = "synthetic-source-proposal-authorization";
+    let outcome = run_source_proposal(
+        &fixture,
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+        &raw,
+        Some((&private, authorization)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(outcome.source_proposal_decision(), Some(raw.as_str()));
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let selector = proposal_selector(&events, &private, authorization);
+    let verified = verify_completed_proposal(
+        &fixture.config.events_path(),
+        &fixture.config.project_ref,
+        &selector,
+    )
+    .unwrap();
+    assert_eq!(
+        verified.task_run_id, selector.task_run_id,
+        "proposal source remains bound to its completed loop"
+    );
+    assert_eq!(verified.attempt_id, selector.attempt_id);
+    assert_eq!(
+        verified.decision_sha256,
+        format!("sha256:{:x}", Sha256::digest(raw.as_bytes()))
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "task_run_succeeded"));
+    let state = StateStore::rebuild(&events).unwrap();
+    let run = state.task_run("task-propose").unwrap();
+    assert_eq!(run.status, TaskRunStatus::Running);
+    assert_eq!(run.attempts.len(), 1);
+    assert_eq!(run.attempts[0].status, AttemptStatus::WaitingHuman);
+    assert_eq!(run.attempts[0].verification_status, "not_run");
+    assert_eq!(
+        state.loop_run("loop-propose").unwrap().status,
+        steerbox::domain::LoopStatus::Completed
+    );
+}
+
+#[test]
 fn responses_proposal_returns_raw_decision_after_verified_read() {
     let fixture = Fixture::new();
     seed_units(fixture.workspace.path());
     let raw = source_decision(REPLACEMENT);
-    let outcome = run_source_proposal(&fixture, OPENAI_RESPONSES_PROTOCOL, &raw, None).unwrap();
+    let outcome =
+        run_source_proposal(&fixture, OPENAI_RESPONSES_PROTOCOL, &raw, None, false).unwrap();
     assert_eq!(outcome.source_proposal_decision(), Some(raw.as_str()));
     assert_eq!(outcome.budget().model_calls_used, 2);
     assert_eq!(outcome.budget().tool_calls_used, 2);
@@ -2418,7 +2479,7 @@ fn responses_proposal_rejects_raw_duplicate_key_and_preserves_usage() {
         serde_json::from_str::<Value>(&raw).unwrap(),
         serde_json::from_str::<Value>(&valid).unwrap()
     );
-    let result = run_source_proposal(&fixture, OPENAI_RESPONSES_PROTOCOL, &raw, None);
+    let result = run_source_proposal(&fixture, OPENAI_RESPONSES_PROTOCOL, &raw, None, false);
     assert!(result.is_err());
     let store = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
     let calls = store.read_all().unwrap();
@@ -2447,6 +2508,7 @@ fn verified_chat_proposal_requires_separate_approval_to_publish() {
         OPENAI_COMPATIBLE_CHAT_PROTOCOL,
         &raw,
         Some((&private, authorization)),
+        false,
     )
     .unwrap();
     assert_eq!(outcome.budget().model_calls_used, 2);

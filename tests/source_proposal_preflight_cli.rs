@@ -275,6 +275,82 @@ fn offline_preflight_is_repeatable_and_execution_requires_explicit_approval() {
 }
 
 #[test]
+fn retain_task_flag_changes_authorization_scope_and_reports_handoff() {
+    let f = Fixture::new();
+    let args = f.args();
+    let base = f.ready(&args);
+    let mut retained = args.clone();
+    retained.extend(["--retain-task".into(), "once".into()]);
+    let approval = f.ready(&retained);
+    assert_ne!(base, approval);
+    let out = f.invoke(PREFLIGHT, &retained);
+    assert!(out.status.success());
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["task_handoff"], json!(true));
+    assert_eq!(summary["workspace_write_authorized"], json!(false));
+    assert_eq!(summary["authorization_sha256"], json!(approval));
+    assert_eq!(
+        summary["workspace_ref"],
+        json!(workspace_root(&f.workspace()))
+    );
+    assert_eq!(summary["task_handoff_budget"]["max_attempts"], json!(3));
+    assert_eq!(summary["task_handoff_budget"]["max_steps"], json!(4));
+    assert_eq!(summary["task_handoff_budget"]["max_model_calls"], json!(3));
+    assert_eq!(summary["task_handoff_budget"]["max_tool_calls"], json!(5));
+
+    let mut duplicate = retained.clone();
+    duplicate.extend(["--retain-task".into(), "once".into()]);
+    assert_eq!(
+        f.reject(PREFLIGHT, &duplicate),
+        "steerbox: source proposal scope refused"
+    );
+    let mut bad = args.clone();
+    bad.extend(["--retain-task".into(), "always".into()]);
+    assert_eq!(
+        f.reject(PREFLIGHT, &bad),
+        "steerbox: source proposal scope refused"
+    );
+    let mut old = retained.clone();
+    old.extend(["--authorize-proposal".into(), base]);
+    assert_eq!(
+        f.reject(EXECUTE, &old),
+        "steerbox: matching source proposal authorization required"
+    );
+}
+
+#[test]
+fn retain_task_digest_binds_workspace_identity() {
+    let f = Fixture::new();
+    let args = f.args();
+    let mut retained = args.clone();
+    retained.extend(["--retain-task".into(), "once".into()]);
+    let first = f.ready(&retained);
+    let before = workspace_root(&f.workspace());
+
+    // Recreate the workspace at the same path with a different inode.
+    let workspace = f.workspace();
+    let saved = f.root.path().join("workspace-old");
+    fs::rename(&workspace, &saved).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(workspace.join("src")).unwrap();
+    fs::set_permissions(workspace.join("src"), fs::Permissions::from_mode(0o700)).unwrap();
+    let source = workspace.join(FILE);
+    fs::write(&source, SOURCE).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    let after = workspace_root(&workspace);
+    assert_ne!(before, after);
+
+    let second = f.ready(&retained);
+    assert_ne!(first, second);
+    let out = f.invoke(PREFLIGHT, &retained);
+    assert!(out.status.success());
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["workspace_ref"], json!(after));
+    assert_eq!(summary["authorization_sha256"], json!(second));
+}
+
+#[test]
 fn after_verification_feedback_changes_the_authorization_scope_without_history() {
     let f = Fixture::new();
     let args = f.args();

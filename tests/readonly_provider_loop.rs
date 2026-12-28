@@ -980,6 +980,20 @@ fn source_digest(text: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
 }
 
+fn workspace_root(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let canonical = fs::canonicalize(path).unwrap();
+    let meta = fs::metadata(&canonical).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(b"steerbox:workspace:v1\0");
+    hasher.update(meta.dev().to_be_bytes());
+    hasher.update(meta.ino().to_be_bytes());
+    hasher.update(canonical.as_os_str().as_bytes());
+    format!("sha256:{:x}", hasher.finalize())
+}
+
 fn prepare_sum_source_readonly(
     fixture: &Fixture,
     provider: &str,
@@ -1492,6 +1506,10 @@ fn source_proposal_returns_only_the_private_decision_after_verified_read_on_both
         assert_eq!(outcome.source_proposal_decision(), Some(raw.as_str()));
         assert_eq!(outcome.budget().model_calls_used, 2);
         assert_eq!(outcome.budget().tool_calls_used, 2);
+        let completed = StateStore::rebuild(&fixture.events().read_all().unwrap()).unwrap();
+        let completed_task = completed.task_run("task").unwrap();
+        assert_eq!(completed_task.status, TaskRunStatus::Succeeded);
+        assert_eq!(completed_task.attempts[0].status, AttemptStatus::Succeeded);
         let budget = outcome.reported_token_budget().unwrap();
         assert_eq!(budget.known_total_tokens(), 10);
         assert_eq!(script.calls.get(), 2);
@@ -1512,6 +1530,80 @@ fn source_proposal_returns_only_the_private_decision_after_verified_read_on_both
             ],
         );
         assert_private_sum_run(&fixture, &format!("{outcome:?}"), 1);
+    }
+}
+
+#[test]
+fn source_proposal_task_handoff_leaves_root_running_with_waiting_human_attempt() {
+    for provider in ["openai-compatible", "anthropic"] {
+        let fixture = Fixture::new();
+        let (prepared, mut script) = prepare_sum_source(&fixture, provider, 3, true);
+        script.responses[1] = sum_proposal(SUM_TARGET);
+        let raw = script.responses[1].to_string();
+        let prepared = prepared.with_task_handoff().unwrap();
+        let outcome = execute_prepared(&fixture, provider, &script, prepared).unwrap();
+        assert_eq!(outcome.loop_status, LoopStatus::Completed, "{provider}");
+        assert_eq!(
+            outcome.source_proposal_decision(),
+            Some(raw.as_str()),
+            "{provider}"
+        );
+        assert_eq!(outcome.budget().model_calls_used, 2, "{provider}");
+        assert_eq!(outcome.budget().tool_calls_used, 2, "{provider}");
+        assert_eq!(outcome.budget().max_attempts, 3, "{provider}");
+        assert_eq!(outcome.budget().max_model_calls, 4, "{provider}");
+        assert_eq!(outcome.budget().max_steps, 5, "{provider}");
+        assert_eq!(outcome.budget().max_tool_calls, 7, "{provider}");
+        let events = fixture.events().read_all().unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.event_type == "loop_completed"));
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "task_run_succeeded"));
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "task_run_waiting"));
+        let position = |kind: &str| {
+            events
+                .iter()
+                .position(|event| event.event_type == kind)
+                .unwrap()
+        };
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "attempt_finished")
+                .count(),
+            1
+        );
+        assert!(position("loop_completed") < position("attempt_finished"));
+        for (index, event) in events.iter().enumerate() {
+            if event.event_type == "task_run_model_settled" {
+                assert!(index < position("attempt_finished"));
+            }
+        }
+        let state = StateStore::rebuild(&events).unwrap();
+        let run = state.task_run("task").unwrap();
+        assert_eq!(run.status, TaskRunStatus::Running);
+        assert_eq!(run.finished_at, None);
+        assert_eq!(run.current_attempt_id.as_deref(), Some("loop:attempt:1"));
+        assert_eq!(run.attempts.len(), 1);
+        let attempt = run.attempt("loop:attempt:1").unwrap();
+        assert_eq!(attempt.status, AttemptStatus::WaitingHuman);
+        assert_eq!(attempt.verification_status, "not_run");
+        assert!(attempt.finished_at.is_some());
+        let workspace_ref = run.workspace_ref.as_deref().expect("workspace ref");
+        assert_eq!(workspace_ref, workspace_root(&fixture.workspace));
+        assert_eq!(
+            state.loop_run("loop").unwrap().status,
+            LoopStatus::Completed
+        );
+        let query = ExecutionQuery::from_events(&events).unwrap();
+        assert_eq!(query.list().len(), 1);
+        let snapshot = query.surface_snapshot("loop").unwrap();
+        assert_eq!(snapshot.execution.status, LoopStatus::Completed);
+        assert_eq!(snapshot.execution.task_run_id, "task");
     }
 }
 

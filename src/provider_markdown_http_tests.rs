@@ -1636,10 +1636,9 @@ fn real_http_markdown_feedback_rejects_unreconciled_success_history() {
     }
 
     let mut foreign = original.clone();
-    for event in foreign
-        .iter_mut()
-        .filter(|e| e.aggregate_type == "task_run" && e.attempt_id.is_some())
-    {
+    for event in foreign.iter_mut().filter(|e| {
+        e.attempt_id.is_some() && (e.aggregate_type == "task_run" || e.event_type == "loop_started")
+    }) {
         event.attempt_id = Some("foreign-attempt".into());
     }
     check("foreign lifecycle attempt", &foreign);
@@ -5558,7 +5557,11 @@ mod post_write_repair {
         {
             row.project_id = Some("other-project".into());
         }
-        assert_parent_rejected(&fixture, foreign);
+        assert!(matches!(
+            StateStore::rebuild(&foreign),
+            Err(steerbox::state_store::StateStoreError::InvalidField { field, .. })
+                if field == "project_id"
+        ));
 
         let finish = events
             .iter_mut()

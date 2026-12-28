@@ -574,9 +574,17 @@ impl<'a> WorkspaceEditActionRuntime<'a> {
 type CompletionCheck<'a> = dyn Fn() -> Result<(), ModelAdapterError> + 'a;
 
 #[derive(Clone, Copy, Default)]
+pub(crate) enum CompletionDisposition {
+    #[default]
+    CompleteTask,
+    HoldForReview,
+}
+
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ReadOnlyCompletion<'a> {
     pub stage: Option<&'a dyn Fn() -> Result<StagedDecision, ModelAdapterError>>,
     pub check: Option<&'a CompletionCheck<'a>>,
+    pub disposition: CompletionDisposition,
 }
 
 #[derive(serde::Serialize)]
@@ -1985,6 +1993,61 @@ impl ReadOnlyLoopController {
         self.complete_with_command_check(check, |_, _| Ok(()))
     }
 
+    fn complete_with_check_disposition(
+        &mut self,
+        check: &CompletionCheck<'_>,
+        disposition: CompletionDisposition,
+    ) -> Result<LoopRun, LoopControllerError> {
+        match disposition {
+            CompletionDisposition::CompleteTask => self.complete_with_check(check),
+            CompletionDisposition::HoldForReview => self.complete_holding_task_with_check(check),
+        }
+    }
+
+    fn complete_holding_task_with_check(
+        &mut self,
+        check: &CompletionCheck<'_>,
+    ) -> Result<LoopRun, LoopControllerError> {
+        self.prepare_action_with_command_check(None, |_, _| Ok(()))?;
+        if let Some(plan) = &self.plan_execution {
+            if plan.stage != PlanExecutionStage::Completed {
+                return Err(LoopControllerError::PlanNotCompleted(plan.stage));
+            }
+        }
+        // Pending commands and their progress callbacks must precede the final check.
+        check()?;
+        let attempt_id = self
+            .current_attempt_id()
+            .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?
+            .to_owned();
+        let evidence_refs = self
+            .task_run
+            .attempt(&attempt_id)
+            .map(|attempt| attempt.evidence_refs.clone())
+            .unwrap_or_default();
+        // The attempt ends for human review, but the root TaskRun remains running
+        // so a later explicitly authorized phase can start a child Attempt.
+        self.task_run.finish_attempt(
+            &attempt_id,
+            AttemptStatus::WaitingHuman,
+            "not_run",
+            Vec::new(),
+            evidence_refs,
+        )?;
+        self.loop_run.complete();
+        append_loop_event(
+            &mut self.event_log,
+            &self.goal,
+            &self.loop_run,
+            "loop_completed",
+            &format!("{}:completed", self.loop_run.loop_run_id),
+            json!({"status": "completed"}),
+            self.task_run.current_attempt_id.clone(),
+        )?;
+        self.report_held_terminal(ProgressStatus::Completed, "loop completed")?;
+        Ok(self.loop_run.clone())
+    }
+
     fn complete_with_command_check(
         &mut self,
         check: &CompletionCheck<'_>,
@@ -2059,6 +2122,39 @@ impl ReadOnlyLoopController {
         );
         if settle_after_report {
             if let Err(close_error) = self.record_observation_result(failure_id) {
+                return Err(match report {
+                    Ok(()) => close_error,
+                    Err(original_error) => LoopControllerError::ObservationAndCloseFailed {
+                        original_error: Box::new(original_error),
+                        close_error: Box::new(close_error),
+                    },
+                });
+            }
+        }
+        report
+    }
+
+    // Hold completion records the attempt terminal state but never a TaskRun
+    // terminal event. Token settlement ordering matches report_terminal.
+    fn report_held_terminal(
+        &mut self,
+        status: ProgressStatus,
+        summary: &str,
+    ) -> Result<(), LoopControllerError> {
+        let settle_after_report =
+            self.observation.is_some() && self.task_run.reported_token_budget.is_some();
+        if self.observation.is_some() && !settle_after_report {
+            self.record_observation_hold()?;
+        }
+        let report = self.report_progress(
+            ProgressSubject::Loop,
+            self.loop_run.loop_run_id.clone(),
+            status,
+            Some(summary),
+            None,
+        );
+        if settle_after_report {
+            if let Err(close_error) = self.record_observation_hold() {
                 return Err(match report {
                     Ok(()) => close_error,
                     Err(original_error) => LoopControllerError::ObservationAndCloseFailed {
@@ -4165,7 +4261,10 @@ impl ReadOnlyLoopController {
         )?;
         if complete_loop && decision == ModelDecision::CompleteLoop {
             if let Some(ResolvedModelActionRuntime::ReadOnly(_, hooks)) = action_runtime {
-                self.complete_with_check(hooks.check.unwrap_or(&|| Ok(())))?;
+                self.complete_with_check_disposition(
+                    hooks.check.unwrap_or(&|| Ok(())),
+                    hooks.disposition,
+                )?;
             } else {
                 self.complete()?;
             }

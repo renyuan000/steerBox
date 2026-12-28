@@ -56,8 +56,8 @@ mod recovery;
 mod routed;
 pub use markdown_paths::MarkdownRuntimePathCheck;
 pub use readonly::{
-    BoundedReadOnlyProviderRun, BoundedReadOnlyProviderRunOutcome, BoundedReadOnlyRunConfig,
-    ReadOnlyRuntimePathCheck,
+    source_proposal_handoff_budget, BoundedReadOnlyProviderRun, BoundedReadOnlyProviderRunOutcome,
+    BoundedReadOnlyRunConfig, ReadOnlyRuntimePathCheck,
 };
 pub use recovery::ForegroundRecoveryProviderRun;
 pub use routed::ForegroundRoutedProviderRun;

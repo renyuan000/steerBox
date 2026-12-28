@@ -8,7 +8,7 @@ use crate::reported_token_budget::{
     ReportedTokenBudget, ReportedTokenBudgetError, ReportedTokenUsage,
 };
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +182,8 @@ struct AttemptFinished {
 #[derive(Default)]
 pub(super) struct Replay<'a> {
     origins: BTreeMap<&'a str, &'a EventEnvelope>,
+    // LoopRun -> first task lifecycle event bound to it. A TaskRun may own
+    // multiple sequential loops; see check_loops for the lineage checks.
     loop_bindings: BTreeMap<&'a str, &'a EventEnvelope>,
     repair_history: BTreeMap<&'a str, Vec<&'a EventEnvelope>>,
     claimed_runs: BTreeMap<&'a str, &'a EventEnvelope>,
@@ -323,7 +325,7 @@ impl<'a> Replay<'a> {
         let at = utc(&event.occurred_at)?;
         if event.event_type != "loop_started"
             || settlement.event_type != "task_run_model_settled"
-            || self.loop_bindings.contains_key(id)
+            || self.has_loop_for_task(id)
             || sequence <= self.last_sequence?
             || at < utc(&settlement.recorded_at)?
             || at > utc(&event.recorded_at)?
@@ -356,7 +358,11 @@ impl<'a> Replay<'a> {
         run.budget = next;
         run.heartbeat_at = Some(event.occurred_at.clone());
         run.object_version += 1;
-        self.loop_bindings.insert(id, event);
+        let loop_id = event.loop_run_id.as_deref()?;
+        if self.loop_bindings.contains_key(loop_id) {
+            return None;
+        }
+        self.loop_bindings.insert(loop_id, event);
         self.publication_progress.clear();
         self.publication_progress.reserve_exact(9);
         self.publication_progress.push(event);
@@ -569,6 +575,12 @@ impl<'a> Replay<'a> {
         Some(RepairVerified { sequence, evidence })
     }
 
+    fn has_loop_for_task(&self, task: &str) -> bool {
+        self.loop_bindings
+            .values()
+            .any(|event| event.task_run_id.as_deref() == Some(task))
+    }
+
     pub(super) fn check_loops(
         &self,
         loops: &BTreeMap<String, super::LoopState>,
@@ -583,30 +595,126 @@ impl<'a> Replay<'a> {
             }
             Ok(())
         };
-        // An interrupted prefix may contain the task start but no Loop yet.
-        for (task, event) in &self.loop_bindings {
-            let id = event.loop_run_id.as_deref().expect("explicit binding");
-            check_reserved(id, task)?;
-            if let Some(actual) = loops.get(id) {
+        let loop_error = |task: &str, reason: &str| {
+            let event = self.origins.get(task).copied().or_else(|| {
+                self.loop_bindings
+                    .values()
+                    .copied()
+                    .find(|event| event.task_run_id.as_deref() == Some(task))
+            });
+            match event {
+                Some(event) => invalid_field(event, "loop_run_id", reason),
+                None => StateStoreError::InvalidField {
+                    event_id: String::new(),
+                    field: "loop_run_id".into(),
+                    reason: reason.into(),
+                },
+            }
+        };
+        // A loop ID must bind to exactly one TaskRun. The binding may come from
+        // a task lifecycle event or from the validated P13 publication start.
+        for (loop_id, event) in &self.loop_bindings {
+            let task = event.task_run_id.as_deref().expect("explicit binding");
+            check_reserved(loop_id, task)?;
+            if let Some(actual) = loops.get(*loop_id) {
                 check_identity(event, "task_run_id", &actual.task_run_id, task)?;
+            }
+        }
+        // Collect every loop associated with each TaskRun from explicit task
+        // lifecycle bindings and from actual loop starts.
+        let mut task_loops: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (loop_id, event) in &self.loop_bindings {
+            if let Some(task) = event.task_run_id.as_deref() {
+                task_loops.entry(task).or_default().insert(*loop_id);
             }
         }
         for actual in loops.values() {
             let task = actual.task_run_id.as_str();
             check_reserved(&actual.loop_run_id, task)?;
-            let binding = self.loop_bindings.get(task);
-            if let Some(event) = self.claimed_runs.get(task) {
-                if !binding.is_some_and(|start| start.event_type == "loop_started") {
+            if let Some(binding) = self.loop_bindings.get(actual.loop_run_id.as_str()) {
+                check_identity(binding, "task_run_id", &actual.task_run_id, task)?;
+            }
+            if let Some(origin) = self.origins.get(task).copied() {
+                if let (Some(origin_project), Some(loop_project)) =
+                    (origin.project_id.as_deref(), actual.project_id.as_deref())
+                {
+                    if origin_project != loop_project {
+                        return Err(invalid_field(
+                            origin,
+                            "project_id",
+                            "loop project differs from task run",
+                        ));
+                    }
+                }
+                if let (Some(origin_portfolio), Some(loop_portfolio)) = (
+                    origin.portfolio_id.as_deref(),
+                    actual.portfolio_id.as_deref(),
+                ) {
+                    if origin_portfolio != loop_portfolio {
+                        return Err(invalid_field(
+                            origin,
+                            "portfolio_id",
+                            "loop portfolio differs from task run",
+                        ));
+                    }
+                }
+                // P13's dedicated repair publication loop has its own
+                // contractually fixed goal ID; all ordinary loops must match
+                // the TaskRun origin goal.
+                let p13_reserved_goal = self.claimed_runs.get(task).is_some_and(|_| {
+                    actual.loop_run_id == format!("{task}-repair")
+                        && actual.goal_id == format!("goal-{}", actual.loop_run_id)
+                });
+                if let Some(origin_goal) = origin.goal_id.as_deref() {
+                    if actual.goal_id != origin_goal && !p13_reserved_goal {
+                        return Err(invalid_field(
+                            origin,
+                            "goal_id",
+                            "loop goal differs from task run",
+                        ));
+                    }
+                }
+            }
+            task_loops
+                .entry(task)
+                .or_default()
+                .insert(actual.loop_run_id.as_str());
+        }
+        for (task, loop_ids) in task_loops {
+            if let Some(claim) = self.claimed_runs.get(task) {
+                let reserved = format!("{task}-repair");
+                let started = self.loop_bindings.get(reserved.as_str());
+                if loop_ids.len() != 1
+                    || !loop_ids.contains(reserved.as_str())
+                    || !started.is_some_and(|event| event.event_type == "loop_started")
+                {
                     return Err(invalid_field(
-                        event,
+                        claim,
                         "repair_claim",
                         "unexpected loop binding",
                     ));
                 }
             }
-            if let Some(event) = binding {
-                let id = event.loop_run_id.as_deref().expect("explicit binding");
-                check_identity(event, "loop_run_id", &actual.loop_run_id, id)?;
+            if loop_ids.len() > 1 {
+                // Sequential loops are supported. Multiple loop bindings without
+                // matching loop starts (legacy conflict) or more than one active
+                // loop are rejected. Active-loop concurrency is also rejected at
+                // start time; this check keeps rebuilt history fail-closed.
+                let mut active = 0;
+                for loop_id in &loop_ids {
+                    let Some(actual) = loops.get(*loop_id) else {
+                        return Err(loop_error(task, "conflicting loop binding"));
+                    };
+                    if matches!(
+                        actual.status,
+                        super::LoopStatus::Running | super::LoopStatus::Paused
+                    ) {
+                        active += 1;
+                    }
+                }
+                if active > 1 {
+                    return Err(loop_error(task, "multiple active loops for task run"));
+                }
             }
         }
         Ok(())
@@ -749,11 +857,19 @@ impl<'a> Replay<'a> {
         if RepairClaim::is_root(id) {
             self.repair_history.entry(id).or_default().push(event);
         }
-        // Older v1 events may omit the loop; explicit bindings must agree.
+        // Older v1 events may omit the loop; each explicit loop binding must
+        // name one TaskRun. A TaskRun may appear under multiple loops only when
+        // those loops are validated as sequential in check_loops.
         if let Some(binding) = event.loop_run_id.as_deref() {
-            let first = self.loop_bindings.entry(id).or_insert(event);
-            if first.loop_run_id.as_deref() != Some(binding) {
-                return Err(invalid("conflicting loop binding"));
+            match self.loop_bindings.entry(binding) {
+                Entry::Occupied(entry) => {
+                    if entry.get().task_run_id.as_deref() != Some(id) {
+                        return Err(invalid("conflicting loop binding"));
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(event);
+                }
             }
         }
         if kind == "task_run_started" {
@@ -895,7 +1011,7 @@ impl<'a> Replay<'a> {
                 if parent.attempt_id != start.parent_attempt_id
                     || parent.attempt_id != run.current_attempt_id
                     || !ordered
-                    || self.loop_bindings.contains_key(id)
+                    || self.has_loop_for_task(id)
                     || self.ordinary_repair_aliases.contains(id)
                     || self
                         .pending_calls

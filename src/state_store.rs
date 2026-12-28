@@ -1,5 +1,7 @@
 use crate::audit_store::AuditParent;
-use crate::domain::{EventEnvelope, GoalContract, LoopStatus, LoopStepStatus, TaskRun};
+use crate::domain::{
+    EventEnvelope, GoalContract, LoopStatus, LoopStepStatus, TaskRun, TaskRunStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -90,6 +92,12 @@ pub struct LoopState {
     pub loop_run_id: String,
     pub goal_id: String,
     pub task_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portfolio_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_attempt_id: Option<String>,
     pub status: LoopStatus,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manual_takeover: bool,
@@ -302,6 +310,19 @@ impl StateStore {
         let loop_id = loop_id(event)?;
         let goal_id = required_string(event, "goal_id", event.goal_id.as_deref())?;
         let task_run_id = required_string(event, "task_run_id", event.task_run_id.as_deref())?;
+        if let Some(attempt_id) = event.attempt_id.as_deref() {
+            // Some legacy/operator publication histories start a loop before the
+            // task lifecycle row; only a started TaskRun has a current Attempt to
+            // compare. Once started, the loop must name that current Attempt.
+            if let Some(run) = self.task_runs.get(&task_run_id) {
+                if run.current_attempt_id.as_deref() != Some(attempt_id) {
+                    return Err(StateStoreError::InvalidTransition {
+                        event_id: event.event_id.clone(),
+                        reason: "loop_started attempt is not current".into(),
+                    });
+                }
+            }
+        }
         if let Some(existing) = self.loops.get(&loop_id) {
             check_identity(event, "goal_id", &existing.goal_id, &goal_id)?;
             check_identity(event, "task_run_id", &existing.task_run_id, &task_run_id)?;
@@ -310,12 +331,74 @@ impl StateStore {
                 reason: "loop_started was recorded more than once".into(),
             });
         }
+        let prior_loops: Vec<_> = self
+            .loops
+            .values()
+            .filter(|loop_state| loop_state.task_run_id == task_run_id)
+            .collect();
+        if !prior_loops.is_empty() {
+            // A second (or later) loop requires an existing Running TaskRun and
+            // all earlier loops terminal. Single-loop legacy histories keep
+            // their existing behavior.
+            if self.task_runs.get(&task_run_id).map(|task| task.status)
+                != Some(TaskRunStatus::Running)
+            {
+                return Err(StateStoreError::InvalidTransition {
+                    event_id: event.event_id.clone(),
+                    reason: "sequential loop requires a running TaskRun".into(),
+                });
+            }
+            if prior_loops.iter().any(|loop_state| {
+                matches!(loop_state.status, LoopStatus::Running | LoopStatus::Paused)
+            }) {
+                return Err(StateStoreError::InvalidTransition {
+                    event_id: event.event_id.clone(),
+                    reason: "another loop is active for task run".into(),
+                });
+            }
+            // loop_completed before attempt_finished is an interrupted prefix.
+            // A later loop may start only after the current Attempt is terminal
+            // or after a new child Attempt has started since the prior loop.
+            let run = self.task_runs.get(&task_run_id).ok_or_else(|| {
+                StateStoreError::InvalidTransition {
+                    event_id: event.event_id.clone(),
+                    reason: "sequential loop requires attempt lineage".into(),
+                }
+            })?;
+            let current_attempt_id = run.current_attempt_id.as_deref().ok_or_else(|| {
+                StateStoreError::InvalidTransition {
+                    event_id: event.event_id.clone(),
+                    reason: "sequential loop requires current Attempt".into(),
+                }
+            })?;
+            let current_attempt = run.attempt(current_attempt_id).ok_or_else(|| {
+                StateStoreError::InvalidTransition {
+                    event_id: event.event_id.clone(),
+                    reason: "sequential loop current Attempt is missing".into(),
+                }
+            })?;
+            let same_attempt = prior_loops.iter().any(|loop_state| {
+                loop_state
+                    .start_attempt_id
+                    .as_deref()
+                    .is_none_or(|prior| prior == current_attempt_id)
+            });
+            if same_attempt && !current_attempt.status.is_terminal() {
+                return Err(StateStoreError::InvalidTransition {
+                    event_id: event.event_id.clone(),
+                    reason: "sequential loop requires a terminal or new Attempt".into(),
+                });
+            }
+        }
         self.loops.insert(
             loop_id.clone(),
             LoopState {
                 loop_run_id: loop_id,
                 goal_id,
                 task_run_id,
+                project_id: event.project_id.clone(),
+                portfolio_id: event.portfolio_id.clone(),
+                start_attempt_id: event.attempt_id.clone(),
                 status: LoopStatus::Running,
                 manual_takeover: false,
                 current_step_id: None,

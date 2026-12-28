@@ -2,7 +2,8 @@ use super::*;
 use crate::domain::RiskLevel;
 use crate::http_transport::HttpAnthropicTransport;
 use crate::loop_controller::{
-    ModelActionRuntime, ReadOnlyCompletion, ResolvedModelLoopOutcome, StagedDecision,
+    CompletionDisposition, ModelActionRuntime, ReadOnlyCompletion, ResolvedModelLoopOutcome,
+    StagedDecision,
 };
 use crate::model_contracts::ModelActionEnvelope;
 use crate::recovery_input::proposal::ProposalDestination;
@@ -30,6 +31,7 @@ pub struct BoundedReadOnlyProviderRun {
     source_hashes: Option<Vec<String>>,
     proposal_versions: Option<BTreeMap<String, String>>,
     destination: Option<Arc<ProposalDestination>>,
+    task_handoff: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +121,24 @@ struct WorkspaceIdentity {
     inode: u64,
 }
 
+impl WorkspaceIdentity {
+    fn root_hash(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            Some(crate::workspace_read::workspace_root_hash(
+                &self.canonical,
+                self.device,
+                self.inode,
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            None
+        }
+    }
+}
+
 /// Frozen filesystem scope for rechecking destinations after the prepared run
 /// is consumed. Checks create no files or directories and inspect the current
 /// filesystem; they are not an immutable permit or protection from OS races.
@@ -143,6 +163,12 @@ impl ReadOnlyRuntimePathCheck {
             self.projection.as_deref(),
         )
     }
+}
+
+/// Budget reserved for a source proposal whose root TaskRun is retained for a
+/// later reviewed apply and feedback phase. These limits are fixed at task start.
+pub fn source_proposal_handoff_budget(limit: u32) -> LoopBudget {
+    LoopBudget::new(limit + 2, 2 * limit + 1, limit + 1, 3, 0, limit + 2, 2, 1)
 }
 
 // Called after validate_run bounds the iteration count to 1..=16.
@@ -179,6 +205,7 @@ impl ForegroundProviderRun {
             source_hashes: None,
             proposal_versions: None,
             destination: None,
+            task_handoff: false,
         })
     }
 
@@ -257,6 +284,7 @@ impl ForegroundProviderRun {
             source_hashes: Some(sha256),
             proposal_versions,
             destination: None,
+            task_handoff: false,
         })
     }
 }
@@ -274,10 +302,27 @@ impl BoundedReadOnlyProviderRun {
         Ok(self)
     }
 
+    /// Leave the root TaskRun Running with the proposal Attempt waiting for
+    /// human review instead of completing the TaskRun. Only source proposals
+    /// retain a TaskRun for a later reviewed phase.
+    pub fn with_task_handoff(mut self) -> Result<Self, ProviderRunError> {
+        if self.proposal_versions.is_none() {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        self.task_handoff = true;
+        Ok(self)
+    }
+
     /// Binds the rendered instructions and context, not timestamps or credential values.
     pub fn proposal_prompt_hash(&self) -> Option<&str> {
         self.proposal_versions.as_ref()?;
         Some(&self.inner.prompt.metadata().rendered_messages_hash)
+    }
+
+    /// Canonical workspace identity hash recorded in task_run_started when a
+    /// proposal retains its root TaskRun for later reviewed phases.
+    pub fn workspace_ref(&self) -> Option<String> {
+        self.workspace_identity.root_hash()
     }
 
     pub fn validate_runtime_paths(
@@ -404,16 +449,44 @@ impl BoundedReadOnlyProviderRun {
         };
         goal.allowed_models = vec![request.model_id.clone()];
         let limit = self.run.max_iterations;
-        let budget = LoopBudget::new(limit, 2 * limit, limit, 1, 0, limit + 1, 2, 1);
-        let mut controller = ReadOnlyLoopController::start_provider_observation(
-            events,
-            goal,
-            request.loop_run_id.clone(),
-            &self.inner.prompt,
-            self.inner.reported_token_limit,
-            budget.clone(),
-            sink,
-        )?
+        let budget = if self.task_handoff {
+            // Reserve the reviewed apply and feedback phases in the first
+            // authorization. Budget limits cannot be expanded after start.
+            source_proposal_handoff_budget(limit)
+        } else {
+            LoopBudget::new(limit, 2 * limit, limit, 1, 0, limit + 1, 2, 1)
+        };
+        let workspace_ref = if self.task_handoff {
+            Some(
+                self.workspace_identity
+                    .root_hash()
+                    .ok_or(ProviderRunError::InvalidRequest)?,
+            )
+        } else {
+            None
+        };
+        let mut controller = if self.task_handoff {
+            ReadOnlyLoopController::start_provider_observation_with_workspace(
+                events,
+                goal,
+                request.loop_run_id.clone(),
+                &self.inner.prompt,
+                self.inner.reported_token_limit,
+                budget.clone(),
+                workspace_ref.as_deref(),
+                sink,
+            )?
+        } else {
+            ReadOnlyLoopController::start_provider_observation(
+                events,
+                goal,
+                request.loop_run_id.clone(),
+                &self.inner.prompt,
+                self.inner.reported_token_limit,
+                budget.clone(),
+                sink,
+            )?
+        }
         .with_model_call_store(calls)
         .with_command_inbox(inbox)
         .with_tool_call_store(tools);
@@ -495,6 +568,11 @@ impl BoundedReadOnlyProviderRun {
                         }
                         Ok(())
                     }),
+                    disposition: if self.task_handoff {
+                        CompletionDisposition::HoldForReview
+                    } else {
+                        CompletionDisposition::CompleteTask
+                    },
                 },
             )?;
             Ok(BoundedReadOnlyProviderRunOutcome {

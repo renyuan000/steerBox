@@ -1365,6 +1365,47 @@ fn repair_publication_excludes_duplicate_starts_and_competing_loop_bindings() {
 }
 
 #[test]
+fn repair_publication_rejects_reserved_loop_bound_to_another_task_before_overwrite() {
+    let (project, debit, _) = repair_settlement(false);
+    append_valid_repair_settlement(&project, debit);
+    let mut rows = EventLog::read_existing(project.config.events_path()).unwrap();
+    let mut start = repair_publication_start(&rows, &reference("candidate"));
+    let loop_id = start.loop_run_id.clone().unwrap();
+
+    // Another TaskRun explicitly claims the reserved loop ID before the P13
+    // publication start. The publisher must reject instead of overwriting the
+    // loop binding and hiding the cross-task conflict.
+    let mut other = EventEnvelope::new(
+        "task_run",
+        "other-task-start",
+        "task_run_started",
+        "other-task",
+        "other-correlation",
+        json!({
+            "budget": steerbox::domain::LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1),
+            "workspace_ref": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }),
+    )
+    .unwrap();
+    other.sequence_no = Some(11);
+    other.project_id = Some(project.config.project_ref.clone());
+    other.goal_id = Some("other-goal".into());
+    other.task_id = Some("other-task".into());
+    other.task_run_id = Some("other-task".into());
+    other.loop_run_id = Some(loop_id);
+    other.occurred_at = "2026-01-01T00:00:03Z".into();
+    other.recorded_at = other.occurred_at.clone();
+    start.sequence_no = Some(12);
+    rows.push(other);
+    rows.push(start);
+    assert!(matches!(
+        StateStore::rebuild(&rows),
+        Err(steerbox::state_store::StateStoreError::InvalidField { field, .. })
+            if field == "repair_publication"
+    ));
+}
+
+#[test]
 fn publication_loop_never_owns_a_second_model_call() {
     let (project, debit, _) = repair_settlement(false);
     append_valid_repair_settlement(&project, debit);

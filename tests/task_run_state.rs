@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
-use steerbox::domain::{AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, TaskRunStatus};
+use steerbox::domain::{
+    AttemptReason, AttemptStatus, EventEnvelope, LoopBudget, LoopStatus, TaskRunStatus,
+};
 use steerbox::event_log::EventLog;
 use steerbox::reported_token_budget::ReportedTokenBudgetError;
 use steerbox::state_store::StateStore;
@@ -14,6 +16,37 @@ fn event(seq: u64, kind: &str, attempt: Option<&str>, payload: Value) -> EventEn
     e.task_id = Some("task".into());
     e.task_run_id = Some("run".into());
     e.attempt_id = attempt.map(String::from);
+    e
+}
+
+fn loop_event(seq: u64, kind: &str, loop_id: &str, task_run_id: &str) -> EventEnvelope {
+    loop_event_attempt(seq, kind, loop_id, task_run_id, None)
+}
+
+fn loop_event_attempt(
+    seq: u64,
+    kind: &str,
+    loop_id: &str,
+    task_run_id: &str,
+    attempt_id: Option<&str>,
+) -> EventEnvelope {
+    let mut e = EventEnvelope::new(
+        "loop_run",
+        format!("loop-{seq}"),
+        kind,
+        loop_id,
+        loop_id,
+        json!({"status":"running","goal_id":"goal","task_run_id":task_run_id}),
+    )
+    .unwrap();
+    e.sequence_no = Some(seq);
+    e.portfolio_id = Some("portfolio".into());
+    e.project_id = Some("project".into());
+    e.goal_id = Some("goal".into());
+    e.task_id = Some("task".into());
+    e.task_run_id = Some(task_run_id.into());
+    e.attempt_id = attempt_id.map(str::to_owned);
+    e.loop_run_id = Some(loop_id.into());
     e
 }
 
@@ -1106,6 +1139,270 @@ fn explicit_loop_bindings_must_agree_even_when_legacy_events_omit_them() {
         prefix[index].loop_run_id = None;
         StateStore::rebuild(&prefix).unwrap();
     }
+}
+
+#[test]
+fn sequential_loops_accept_terminal_or_new_child_attempt() {
+    let mut base = history();
+    base.truncate(2);
+
+    // The prior Attempt is terminal before the second loop starts.
+    let mut terminal = base.clone();
+    terminal.push(loop_event_attempt(
+        3,
+        "loop_started",
+        "loop-1",
+        "run",
+        Some("a"),
+    ));
+    terminal.push(loop_event_attempt(
+        4,
+        "loop_completed",
+        "loop-1",
+        "run",
+        Some("a"),
+    ));
+    terminal.push(event(
+        5,
+        "attempt_finished",
+        Some("a"),
+        json!({
+            "status":"waiting_human", "verification_status":"not_run",
+            "artifact_refs":[], "evidence_refs":[]
+        }),
+    ));
+    terminal.push(loop_event_attempt(
+        6,
+        "loop_started",
+        "loop-2",
+        "run",
+        Some("a"),
+    ));
+    let state = StateStore::rebuild(&terminal).unwrap();
+    assert_eq!(state.loops().count(), 2);
+    assert_eq!(
+        state.loop_run("loop-1").unwrap().status,
+        LoopStatus::Completed
+    );
+    assert_eq!(
+        state.loop_run("loop-2").unwrap().status,
+        LoopStatus::Running
+    );
+    assert_eq!(
+        state.task_run("run").unwrap().status,
+        TaskRunStatus::Running
+    );
+
+    // A new child Attempt started after the prior loop is also sufficient.
+    let mut child = base.clone();
+    child.push(loop_event_attempt(
+        3,
+        "loop_started",
+        "loop-1",
+        "run",
+        Some("a"),
+    ));
+    child.push(loop_event_attempt(
+        4,
+        "loop_completed",
+        "loop-1",
+        "run",
+        Some("a"),
+    ));
+    child.push(event(
+        5,
+        "attempt_finished",
+        Some("a"),
+        json!({
+            "status":"waiting_human", "verification_status":"not_run",
+            "artifact_refs":[], "evidence_refs":[]
+        }),
+    ));
+    child.push(event(
+        6,
+        "attempt_started",
+        Some("b"),
+        json!({
+            "reason":"retry", "parent_attempt_id":"a",
+            "route_decision_id":"route", "resolved_prompt_pack_id":"pack"
+        }),
+    ));
+    child.push(loop_event_attempt(
+        7,
+        "loop_started",
+        "loop-2",
+        "run",
+        Some("b"),
+    ));
+    let state = StateStore::rebuild(&child).unwrap();
+    assert_eq!(state.loops().count(), 2);
+    assert_eq!(
+        state.task_run("run").unwrap().current_attempt_id.as_deref(),
+        Some("b")
+    );
+}
+
+#[test]
+fn sequential_loops_reject_same_running_attempt_and_conflicting_bindings() {
+    let mut base = history();
+    base.truncate(2);
+    base.push(loop_event_attempt(
+        3,
+        "loop_started",
+        "loop-1",
+        "run",
+        Some("a"),
+    ));
+    base.push(loop_event_attempt(
+        4,
+        "loop_completed",
+        "loop-1",
+        "run",
+        Some("a"),
+    ));
+
+    // loop_completed before attempt_finished is an interrupted prefix: the same
+    // Running Attempt cannot own a second loop.
+    let mut same_attempt = base.clone();
+    same_attempt.push(loop_event_attempt(
+        5,
+        "loop_started",
+        "loop-2",
+        "run",
+        Some("a"),
+    ));
+    assert!(matches!(
+        StateStore::rebuild(&same_attempt),
+        Err(steerbox::state_store::StateStoreError::InvalidTransition { .. })
+    ));
+
+    // An active loop still rejects a concurrent second loop.
+    let mut concurrent = base[..3].to_vec();
+    concurrent.push(loop_event_attempt(
+        4,
+        "loop_started",
+        "loop-2",
+        "run",
+        Some("a"),
+    ));
+    assert!(matches!(
+        StateStore::rebuild(&concurrent),
+        Err(steerbox::state_store::StateStoreError::InvalidTransition { .. })
+    ));
+
+    let mut reused = base.clone();
+    reused.push(loop_event_attempt(
+        5,
+        "loop_started",
+        "loop-1",
+        "run",
+        Some("a"),
+    ));
+    assert!(StateStore::rebuild(&reused).is_err());
+
+    // A task lifecycle event cannot bind the same loop ID to another TaskRun.
+    let mut cross_task = base;
+    let mut other = EventEnvelope::new(
+        "task_run",
+        "other-start",
+        "task_run_started",
+        "other",
+        "corr",
+        json!({
+            "budget": LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1),
+            "workspace_ref": "workspace"
+        }),
+    )
+    .unwrap();
+    other.sequence_no = Some(5);
+    other.project_id = Some("project".into());
+    other.goal_id = Some("goal".into());
+    other.task_id = Some("task".into());
+    other.task_run_id = Some("other".into());
+    other.loop_run_id = Some("loop-1".into());
+    cross_task.push(other);
+    assert!(StateStore::rebuild(&cross_task).is_err());
+}
+
+#[test]
+fn loop_started_attempt_must_be_the_current_attempt() {
+    // TaskRun has current attempt b (a failed earlier). A loop claiming the old
+    // attempt a is rejected; one claiming b is accepted.
+    let mut stale = history();
+    stale.truncate(5);
+    stale.push(loop_event_attempt(
+        6,
+        "loop_started",
+        "loop-stale",
+        "run",
+        Some("a"),
+    ));
+    assert!(matches!(
+        StateStore::rebuild(&stale),
+        Err(steerbox::state_store::StateStoreError::InvalidTransition { .. })
+    ));
+
+    let mut current = history();
+    current.truncate(5);
+    current.push(loop_event_attempt(
+        6,
+        "loop_started",
+        "loop-current",
+        "run",
+        Some("b"),
+    ));
+    assert!(StateStore::rebuild(&current).is_ok());
+}
+
+#[test]
+fn loop_origin_scope_must_match_task_run_project_goal_and_portfolio() {
+    let mut base = history();
+    base.truncate(2);
+
+    let matching = loop_event_attempt(3, "loop_started", "loop-1", "run", Some("a"));
+    let mut rows = base.clone();
+    rows.push(matching);
+    assert!(StateStore::rebuild(&rows).is_ok());
+
+    for (field, value) in [
+        ("project_id", "other-project"),
+        ("goal_id", "other-goal"),
+        ("portfolio_id", "other-portfolio"),
+    ] {
+        let mut loop_start = loop_event_attempt(3, "loop_started", "loop-1", "run", Some("a"));
+        match field {
+            "project_id" => loop_start.project_id = Some(value.into()),
+            "goal_id" => loop_start.goal_id = Some(value.into()),
+            "portfolio_id" => loop_start.portfolio_id = Some(value.into()),
+            _ => unreachable!(),
+        }
+        let mut rows = base.clone();
+        rows.push(loop_start);
+        assert!(
+            StateStore::rebuild(&rows).is_err(),
+            "loop {field} must match TaskRun origin"
+        );
+    }
+}
+
+#[test]
+fn second_loop_rejects_a_completed_task_run_but_preserves_single_loop_legacy() {
+    // The existing fixture ends a TaskRun successfully and then adds one loop.
+    // A first legacy loop remains valid; a second loop requires a Running TaskRun.
+    let mut rows = history();
+    rows.push(loop_event(8, "loop_started", "loop-1", "run"));
+    assert!(StateStore::rebuild(&rows).is_ok());
+    rows.push(loop_event(9, "loop_started", "loop-1", "run"));
+    assert!(StateStore::rebuild(&rows).is_err());
+
+    let mut two = history();
+    two.push(loop_event(8, "loop_started", "loop-1", "run"));
+    two.push(loop_event(9, "loop_completed", "loop-1", "run"));
+    two.push(loop_event(10, "loop_started", "loop-2", "run"));
+    assert!(matches!(
+        StateStore::rebuild(&two),
+        Err(steerbox::state_store::StateStoreError::InvalidTransition { .. })
+    ));
 }
 
 #[test]

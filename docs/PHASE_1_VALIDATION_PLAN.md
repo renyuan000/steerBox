@@ -1,5 +1,19 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 源码提案 held TaskRun 交接基础（P1-P4 同任务反馈前置）
+
+`--retain-task once` 将 source proposal 的 TaskRun 保留为 Running、Attempt 收尾为
+`waiting_human`/verification `not_run`，proposal Loop 完成但不写任务终态；授权摘要和预检绑定
+`workspace_ref` 与预留继续预算；执行输出从 StateStore 重建校验。StateStore 支持顺序 Loop
+lineage：单活跃 Loop、前序终态、当前 Attempt 终态或 child Attempt、loop_started 显式 Attempt
+匹配当前 Attempt、Loop 与 TaskRun origin 的 Project/Goal/Portfolio 一致、P13 保留 loop 规则
+保留；合同已更新。该切片不包含 held TaskRun 下 apply/feedback、审批消费、源码写入、自动续跑
+或恢复，因此 same-TaskRun 源码反馈仍未关闭。
+验证：`task_run_state` 41、`state_store` 17、`readonly_provider_loop` 46、
+`source_proposal_preflight_cli` 14、`source_patch_apply_cli` 79、`recovery_report_cli` 70、
+lib 481 passed/1 ignored、bin 200；changed targets 严格 Clippy、rustfmt、diff check 通过。
+未调用真实收费模型；不关闭通用源码/Bash、live 跨供应商、P5 恢复或完整 P1–P4/Phase 1。
+
 ## 2026-12-28 最终交叉回归与剩余门禁
 
 新增交叉回归：已有匹配 `verification_revoked` 时 memory source revocation 返回 Replay，

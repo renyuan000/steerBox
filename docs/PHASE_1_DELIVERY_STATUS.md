@@ -1,5 +1,29 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 源码提案 held TaskRun 交接基础（P1-P4 同任务反馈前置）
+
+新增 opt-in `--retain-task once`（`preflight-source-proposal` / `provider-source-proposal`）：
+授权摘要绑定保留策略、预留继续预算和 canonical/dev/inode `workspace_ref`，预检暴露这些值；
+成功提案后 proposal Loop 终态、当前 Attempt 以 `waiting_human`/verification `not_run` 收尾，
+root TaskRun 保持 `Running`，不写 `task_run_succeeded`/`task_run_waiting`。执行输出从重建
+StateStore 读取 TaskRun/Attempt 状态，默认模式仍结束 TaskRun/Attempt。
+
+StateStore 的 sequential-loop lineage 现支持一个 Running TaskRun 依次拥有多个 LoopRun：
+同一时刻最多一个非终态 Loop；前序 Loop 全部终态；当前 Attempt 已终态或已有新 child Attempt；
+显式 loop 事件 Attempt 必须为当前 Attempt（TaskRun 已启动时）；Loop 的 Project/Goal/Portfolio
+必须匹配 TaskRun origin（P13 专用修复发布循环按合同保留独立 Goal，受其他 scope/保留规则约束）；
+单 Loop 兼容与 P13 保留 loop 绑定冲突检查保留。StateStore 合同已同步更新。
+
+该切片是 same-TaskRun 源码反馈的基础，**尚未实现**同一 held TaskRun 下的 apply/verify 子
+Attempt、模型反馈调用或生产续跑入口；不消费审批、不写源码、不自动审批，不改变
+recovery `resume_authorized`。默认行为不变。
+
+验证（隔离 `/tmp`+tmpfs `/temp`）：`task_run_state` 41 passed、`state_store` 17、
+`readonly_provider_loop` 46、`source_proposal_preflight_cli` 14、`source_patch_apply_cli` 79、
+`recovery_report_cli` 70、lib 481 passed/1 ignored、bin 200 passed；changed targets 严格
+Clippy、rustfmt、diff check 通过。未发起付费模型调用。仍不关闭同一 TaskRun apply/feedback、
+通用源码/Bash、live 跨供应商、P5 恢复或完整 P1–P4/Phase 1。
+
 ## 2026-12-28 最终交叉回归与剩余门禁
 
 本轮不新增生产功能，补齐最近 P6 失效链路的交叉回归：
@@ -1689,7 +1713,7 @@ steerbox recovery rebuild-state "$config" --apply
 |---|---|---|
 | 1 供应商 | [单一第三方 Chat 观察和只读工具](LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md)、[2026-12-28 真实 Markdown 与在途取消](LIVE_P14_REVALIDATION_2026_12_28.md)、[追加源码提案](LIVE_SOURCE_PROPOSAL_2026_12_28.md)、[clean HEAD 取消与 Responses/Messages 探测](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md)、[Messages 复验](LIVE_MESSAGES_RETEST_2026_12_28.md)；clean HEAD 取消已关闭，Responses 与 Messages 受限纯观察 live 成功 | Messages 原生工具/SSE/续接、Responses 原生工具/SSE/续接、受控网络/认证/超时失败矩阵；真实跨供应商 fallback |
 | 2 路由和审计 | `2026-12-28` 干净 HEAD Chat Markdown 与源码提案真实调用记录 prompt pack、route、usage、verification；[纯观察 CLI 显式备用链](PROVIDER_OBSERVATION_CLI.md#显式备用模型)、三协议离线两跳、请求绑定、共享预算、Attempt 父链与阶段审计故障收尾；Markdown 显式单备用 provider-failure fallback 合成/本机跨协议回归 | 真实中转跨供应商 live 切换、通用/自动或多候选写任务路由、跨进程累计预算和成本/缓存验收 |
-| 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)及 2026-12-28 干净 HEAD 真实 Chat 写入/验证；2026-12-28 源码提案 2 次 live 调用及隔离审查/apply/字节验证（`tests_run=false`）；单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归 | 同一 TaskRun/Attempt 源码反馈闭环、通用源码/文件写入和 Bash、写后修正跨进程故障验收、双调用真实服务验收及通用/跨进程真实任务的产物复验 |
+| 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)及 2026-12-28 干净 HEAD 真实 Chat 写入/验证；2026-12-28 源码提案 2 次 live 调用及隔离审查/apply/字节验证（`tests_run=false`）；单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归；源码提案 `--retain-task` held TaskRun/Attempt 与顺序 Loop lineage 基础（离线） | 同一 TaskRun/Attempt 源码 apply/feedback 闭环、生产续跑入口、通用源码/文件写入和 Bash、写后修正跨进程故障验收、双调用真实服务验收及通用/跨进程真实任务的产物复验 |
 | 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账；2026-12-28 clean HEAD Markdown 与在途取消成功，Responses 与 Messages 受限纯观察 live 成功；只读 `status` 快照；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径；Markdown 显式单备用 fallback 的 CLI/preflight 接线（合成） | 远程安装、通用受限 Agent 的成功/失败/取消端到端复盘、同一 TaskRun 源码闭环、常驻控制与 streaming、Messages 原生工具/SSE、Responses 原生工具/SSE、live 跨供应商 fallback 与账单、status 到常驻 live 控制面的接线 |
 | 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒；2026-12-28 正式 `goal_revision_created`、立即 `task_run_evidence` 边界、RecoveryInput plan revision/预算对账及正式 goal revision object version 单调性校验 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预；`plan_invalidated`、controller resume 与跨进程恢复仍缺 |
 | 6 项目知识 | 候选、审核、授权发布、接受证据重建、显式 revoke/expire、来源撤销、Wiki 页面撤销生产、model_input 采用审计及 observed-only memory effect（count） | 运行期记忆、compared/完整效果归因、local_recipe 采用、版本替代、来源变化自动检测/再验证、已验证的本地 recipe、受信 Wiki 来源/发布/检索 |

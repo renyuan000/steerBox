@@ -52,7 +52,7 @@ impl ReadOnlyLoopController {
             return Err(LoopControllerError::RunIdentityConflict);
         }
         let budget = LoopBudget::new(1, 0, 0, 1, 0, 1, 1, 1);
-        Self::start_observation(log, goal, loop_id, run_id, None, budget, None)
+        Self::start_observation(log, goal, loop_id, run_id, None, budget, None, None)
     }
 
     /// Provider runner has already locked and checked both history stores.
@@ -66,8 +66,42 @@ impl ReadOnlyLoopController {
         sink: impl ProgressSink + 'static,
     ) -> Result<Self, LoopControllerError> {
         let task = pack.metadata().task_id.clone();
-        Self::start_observation(log, goal, loop_id, task, Some((pack, limit)), budget, None)?
-            .begin_reporting(sink)
+        Self::start_observation(
+            log,
+            goal,
+            loop_id,
+            task,
+            Some((pack, limit)),
+            budget,
+            None,
+            None,
+        )?
+        .begin_reporting(sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_provider_observation_with_workspace(
+        log: EventLog,
+        goal: GoalContract,
+        loop_id: String,
+        pack: &ResolvedPromptPack,
+        limit: Option<u64>,
+        budget: LoopBudget,
+        workspace_ref: Option<&str>,
+        sink: impl ProgressSink + 'static,
+    ) -> Result<Self, LoopControllerError> {
+        let task = pack.metadata().task_id.clone();
+        Self::start_observation(
+            log,
+            goal,
+            loop_id,
+            task,
+            Some((pack, limit)),
+            budget,
+            None,
+            workspace_ref,
+        )?
+        .begin_reporting(sink)
     }
 
     pub(crate) fn start_repair_observation(
@@ -87,10 +121,12 @@ impl ReadOnlyLoopController {
             Some((pack, None)),
             budget,
             Some(repair),
+            None,
         )?
         .begin_reporting(sink)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_observation(
         mut log: EventLog,
         goal: GoalContract,
@@ -99,9 +135,14 @@ impl ReadOnlyLoopController {
         provider: Option<(&ResolvedPromptPack, Option<u64>)>,
         budget: LoopBudget,
         repair: Option<&RepairBudget>,
+        workspace_ref: Option<&str>,
     ) -> Result<Self, LoopControllerError> {
         let mut task = TaskRun::new(&run_id, &run_id, budget)?;
         let mut initial = json!({"budget": task.budget});
+        if let Some(workspace_ref) = workspace_ref {
+            task.workspace_ref = Some(workspace_ref.to_owned());
+            initial["workspace_ref"] = json!(workspace_ref);
+        }
         task.start_attempt(format!("{loop_id}:attempt:1"), AttemptReason::Initial, None)?;
         let attempt = &mut task.attempts[0];
         let mut started = json!({"reason": attempt.reason});
@@ -415,6 +456,19 @@ impl ReadOnlyLoopController {
         Ok(child)
     }
 
+    pub(super) fn record_observation_hold(&mut self) -> Result<(), LoopControllerError> {
+        self.record_observation_accounting()?;
+        let task = &mut self.task_run;
+        let mut history = ObservationHistory::new(
+            &mut self.event_log,
+            &self.goal,
+            &self.loop_run.loop_run_id,
+            task,
+        );
+        // The attempt is already terminal; no TaskRun terminal event is written.
+        history.finish_attempt()
+    }
+
     pub(super) fn record_observation_result(
         &mut self,
         failure_id: Option<String>,
@@ -684,6 +738,7 @@ mod tests {
             "task".into(),
             None,
             LoopBudget::new(1, 0, 0, 1, max_goal_revisions, 1, 1, 1),
+            None,
             None,
         )
         .unwrap()
