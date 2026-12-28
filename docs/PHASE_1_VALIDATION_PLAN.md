@@ -1,5 +1,21 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 真实源码提案与隔离 apply/verify
+
+用户追加授权最多 3 次真实调用；一次干净 HEAD `5f9f196` 的
+`provider-source-proposal` 使用 2 次并成功，1 次授权未用。Chat relay 模型先读取合成
+`src/greeting.rs` 再提出 `"Hello"`→`"Hi"` 的唯一补丁；模型用量输入 2591/输出 493/
+reasoning 178/上报合计 3084，无失败；提案前后工作区未变。代理作为隔离合成工作区的可信
+operator 离线审查并批准后，独立 loop/task 的 `apply-source-set` 返回 `applied` /
+`verified_model_proposal` / `verification_result.status=passed`；带完整 source manifest 的
+`verify-source` 返回 `verified`、`bytes_verified=true`、`tests_run=false`、验证序号 41；
+`--after-verification --require-verification-history once` 预检返回 `history_checked=true`。
+证据见 [LIVE_SOURCE_PROPOSAL_2026_12_28.md](LIVE_SOURCE_PROPOSAL_2026_12_28.md)。
+
+这建立了真实模型源码提案及独立 operator 审查/apply/字节验证和反馈 provenance 链；不建立
+同一 TaskRun/Attempt 反馈闭环，不运行功能测试，不证明通用源码/Bash、Responses/Messages
+live、真实 fallback 或账单。剩余 1 次授权调用未使用，未再调用收费模型。
+
 ## 2026-12-28 只读统一状态快照
 
 新增 `steerbox status <config.json> [--loop <loop_run_id>]` 和 `runtime_status` 模块。输出
@@ -310,8 +326,10 @@ cargo test --bin steerbox provider_readonly_cli              # 17 passed
 反馈单元测试覆盖正常 observation、闭合键集、无源码正文、未知字段、空/越界/控制字符路径、
 非法或相等摘要、错误状态、`tests_run=true`、验证序号为零、所有必填字段缺失、非 `updated`
 `state_projection` 拒绝。预检测试验证反馈改变来源授权摘要、陈旧 after 摘要、非授权路径、坏 JSON、
-超限文件和缺失文件被拒绝，旧授权不能用于带反馈的执行且状态不变。完整同 TaskRun/Attempt 的模型源码反馈闭环、后续自动
-测试与真实模型源码任务仍未实现或验收；本记录不代表 P1-P4 联合验收完成。
+超限文件和缺失文件被拒绝，旧授权不能用于带反馈的执行且状态不变。2026-12-28 的干净 HEAD
+源码提案 live 及独立 operator 审查/apply/字节验证见 [LIVE_SOURCE_PROPOSAL_2026_12_28.md](LIVE_SOURCE_PROPOSAL_2026_12_28.md)；
+同一 TaskRun/Attempt 的模型源码反馈闭环、自动功能测试与通用源码任务仍未实现或验收；本记录不代表
+P1-P4 联合验收完成。
 
 ## 2026-12-28 恢复检查重复事件身份拒绝
 

@@ -1,8 +1,11 @@
 # Live P1-P4 revalidation on 2026-12-28
 
 Status: current-session live evidence. This does not complete P1-P4 joint
-acceptance. The user explicitly authorized at most three paid model calls for
-this session; exactly three calls were used.
+acceptance. This record covers the first authorization of at most three paid
+model calls; all three were used. A later, separate three-call authorization is
+recorded in [LIVE_SOURCE_PROPOSAL_2026_12_28.md](LIVE_SOURCE_PROPOSAL_2026_12_28.md);
+it used two and left one unused. Cumulatively, six calls were authorized, five
+used, and one unused.
 
 ## Source and binary provenance
 
@@ -100,7 +103,10 @@ model-call coverage is one call each.
 - Responses and Anthropic Messages live service validation.
 - Real cross-provider fallback and live retry/failure paths.
 - Actual relay billing reconciliation.
-- A real model-driven source proposal, generic source/Bash development task, or
-  a same-TaskRun/Attempt source feedback loop.
+- A generic source/Bash development task or a same-TaskRun/Attempt source
+  feedback loop. A real model-driven source proposal followed by isolated
+  operator review, apply and byte verification is recorded separately in
+  [LIVE_SOURCE_PROPOSAL_2026_12_28.md](LIVE_SOURCE_PROPOSAL_2026_12_28.md);
+  it does not close the same-run or functional-test gaps.
 - A clean-HEAD binary live in-flight cancel result; the cancel call above used
   the worktree binary with the additive approval-clock module.
