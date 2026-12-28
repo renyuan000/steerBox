@@ -486,6 +486,32 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
+        (Some("execution"), Some("recipe-candidate")) => {
+            const INVALID: &str = "invalid recipe candidate arguments";
+            let config_path = args.next().ok_or(INVALID)?;
+            let goal_id = args.next().ok_or(INVALID)?;
+            let task_id = args.next().ok_or(INVALID)?;
+            let loop_run_id = args.next().ok_or(INVALID)?;
+            let task_run_id = args.next().ok_or(INVALID)?;
+            let source_event_id = args.next().ok_or(INVALID)?;
+            if args.next().is_some() {
+                return Err(INVALID.into());
+            }
+            let config = RuntimeConfig::load_bounded(config_path)
+                .map_err(|_| "invalid recipe candidate configuration")?;
+            let candidate = steerbox::recipe_candidate::project_recipe_candidate(
+                &config.events_path(),
+                steerbox::recipe_candidate::RecipeCandidateScope {
+                    project_id: &config.project_ref,
+                    goal_id: &goal_id,
+                    task_id: &task_id,
+                    task_run_id: &task_run_id,
+                    loop_run_id: &loop_run_id,
+                },
+                &source_event_id,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&candidate)?);
+        }
         (Some("execution"), Some("summary")) => {
             let path = args.next().ok_or("missing config path")?;
             let loop_run_id = args.next().ok_or("missing loop_run_id")?;
@@ -2248,6 +2274,7 @@ fn print_usage() {
     eprintln!("  steerbox execution list <config.json>");
     eprintln!("  steerbox execution show <config.json> <loop_run_id>");
     eprintln!("  steerbox execution summary <config.json> <loop_run_id> <task_run_id>");
+    eprintln!("  steerbox execution recipe-candidate <config.json> <goal_id> <task_id> <loop_run_id> <task_run_id> <source_event_id>");
     eprintln!(
         "  steerbox execution reflection <config.json> <goal_id> <loop_run_id> <task_run_id>"
     );

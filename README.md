@@ -750,6 +750,19 @@ config=/temp/steerbox/my-first-project/config.json
 宿主在本地拼接，不发送原文。模型请求可能计费，不能把这两个选项加到离线预检中。
 执行期间须保证只有一个写入者；写后整文件链接验证失败不会回滚。
 
+### 查询失败工具的 recipe candidate
+
+对已经持久化的只读工具失败，可在控制器退出后离线查询低置信度待审 recipe candidate：
+
+```bash
+steerbox execution recipe-candidate "$config" goal-1 task-1 loop-1 run-1 "$failure_event_id"
+```
+
+项目标识取自配置的 `project_ref`；goal、task、loop、task_run 和失败事件必须属于该项目。输出是
+metadata-only JSON，不包含工具参数、输出或错误正文；命令不写事件、状态或配置，也不注册、执行、
+晋升或授权 recipe。旧记录缺少 task 身份、失败事件不存在或 scope 不一致时固定拒绝。查询沿用
+`/temp/steerbox/<project>` 的 runtime `data_root` 约定。
+
 ## English
 
 Practice Harness Engineering through four professional agent directions in a safe, steered environment: software development, continuous operations, security assessment and vulnerability research, and security operations.

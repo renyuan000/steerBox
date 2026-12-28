@@ -1,5 +1,15 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 失败工具 recipe candidate 只读 CLI
+
+新增 `steerbox execution recipe-candidate <config.json> <goal_id> <task_id> <loop_run_id> <task_run_id> <source_event_id>`。
+从配置 `project_ref` 构造 scope，调用现有密封历史投影，输出 metadata-only pending_review
+`RecipeCandidate` JSON；不复制工具参数、输出、错误正文或源码。CLI 仅读取配置与完整事件日志，
+不写事件/状态/配置，不注册、执行或晋升 recipe；参数非法、scope 不匹配、缺失 source event、
+旧记录缺少 task 身份和损坏日志均固定失败。新增 CLI 回归覆盖成功字段、事件文件/目录不变、无路径
+或原文泄露、缺失事件、scope 不匹配和多余参数。`recipe_candidate` 测试由 23 增至 25 项通过。该
+入口不关闭 verified local recipe、registry、版本/回滚或 promotion 缺口。
+
 ## 2026-12-28 源码提案预检凭据可用性
 
 `preflight-source-proposal` 新增 opt-in `--check-credential once`。预检在 profile/endpoint/
@@ -149,7 +159,7 @@ identity 或恢复限制。
 next-request 兼容判断。成功事件伪造成失败调用的 ID 仍被拒绝。
 
 ```bash
-cargo test --test recipe_candidate   # 23 passed
+cargo test --test recipe_candidate   # 25 passed
 cargo test --test loop_controller    # 72 passed
 ```
 

@@ -1,5 +1,18 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 失败工具 recipe candidate 只读 CLI
+
+新增顶层只读命令：
+`steerbox execution recipe-candidate <config.json> <goal_id> <task_id> <loop_run_id> <task_run_id> <source_event_id>`。
+项目 ID 取配置的 `project_ref`，调用现有 `recipe_candidate::project_recipe_candidate`，输出
+metadata-only 的低置信度 `pending_review` candidate JSON；不包含工具参数、stdout/stderr、错误正文
+或源码。命令不写事件、状态或配置，不注册/执行/晋升 recipe，不授予任何授权；查询错误使用固定
+`RecipeCandidateError` 文案，参数/配置错误使用 CLI 固定文案，多余参数、空/非法 scope、缺失
+source event 和配置错误均 fail-closed。配置读取采用有界入口。
+测试覆盖成功查询、metadata-only 字段、事件文件不变、目录不新增文件、无路径/原文泄露、缺失事件、
+scope 不匹配与多余参数。验证：`recipe_candidate` 25 项通过（新增 2 项 CLI 回归）；该切片不建立
+verified local recipe、registry、版本/回滚或 promotion。
+
 ## 2026-12-28 源码提案预检可选凭据可用性检查
 
 `preflight-source-proposal` 新增 opt-in `--check-credential once`：在 profile、endpoint 和
@@ -173,7 +186,7 @@ tool-call store 中同一调用的 identity 相同，字段不含参数、stdout
 这是未来 `ToolUseErrorEvent → LessonCandidate → verified local recipe` 的前置事实，不代表 recipe
 已验证、已提升或已授权；不新增事件类型、recipe registry、版本/回滚或 promotion 行为。recovery
 对带显式 `tool_call_id` 的成功事件会执行既有 identity 一致性检查，旧日志缺字段仍兼容。
-`recipe_candidate` 23 项、`loop_controller` 72 项通过。
+`recipe_candidate` 25 项、`loop_controller` 72 项通过。
 
 ## 2026-12-28 私有恢复快照的计划元数据
 
@@ -1955,7 +1968,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 
 已有：
 
-- [tool_registry.rs](../src/tool_registry.rs) 已保留 `recipe_ref`；controller 的失败事件内嵌 LessonCandidate，其 source_event_ids 精确引用实际持久化失败事件，已有回归。成功 `tool_call_completed` 事件现在携带与请求/失败一致的 `step_id`/`tool_call_id`；`recipe_candidate` 在显式 ID 存在时按调用 identity 区分后续独立成功，并保留旧日志无字段的兼容路径。
+- [tool_registry.rs](../src/tool_registry.rs) 已保留 `recipe_ref`；controller 的失败事件内嵌 LessonCandidate，其 source_event_ids 精确引用实际持久化失败事件，已有回归。成功 `tool_call_completed` 事件现在携带与请求/失败一致的 `step_id`/`tool_call_id`；`recipe_candidate` 在显式 ID 存在时按调用 identity 区分后续独立成功，并保留旧日志无字段的兼容路径。新增只读 CLI `steerbox execution recipe-candidate` 查询已持久化失败的 pending_review 候选；无写入、无注册、无晋升。
 - [MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md](MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md)、[RAG_WIKI_KNOWLEDGE_COMPILATION.md](RAG_WIKI_KNOWLEDGE_COMPILATION.md) 已规定 scope、来源、生命周期、promotion 和派生知识边界；设计存在不等于运行时已实现。
 - `MemoryCandidate`/`MemoryCatalog` 的来源、confidence/lifecycle 和 scope 查询、`MemoryStore` JSONL 及锁内 `read_catalog()` 已有测试。controller 显式检索要求当前 project 与指定 goal/task 匹配，并记录 requested/filtered/used；used 仅表示返回 metadata，事件不复制摘要/source payload，Paused/terminal 或审计错误不返回结果，不自动注入 prompt、promotion 或授权。
 - `record_memory_promotion_decision` 已收紧 promotion 决策审计：只允许 project target，且 policy ref 必须唯一指向当前运行中工具为 `promote_project_memory` 的真实同作用域 policy decision；accept/supersede 要求 allow 或 require_human_approval。事件仍为 metadata-only、`materialized=false`，不消费审批、不创建 MemoryRecord。

@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path, path::PathBuf, process::Command};
 use steerbox::{
     domain::{EventEnvelope, FailureCategory, GoalContract, LoopBudget, TaskRun},
     event_log::EventLog,
@@ -19,10 +19,16 @@ fn scope() -> RecipeCandidateScope<'static> {
     }
 }
 
-fn controller(path: &Path, loop_id: &str, task: &str, run: &str) -> ReadOnlyLoopController {
+fn controller_for_project(
+    path: &Path,
+    project: &str,
+    loop_id: &str,
+    task: &str,
+    run: &str,
+) -> ReadOnlyLoopController {
     let mut goal = GoalContract::new(
         "goal-1",
-        "project-1",
+        project,
         "inspect repository",
         vec![".".into()],
         vec![],
@@ -36,6 +42,10 @@ fn controller(path: &Path, loop_id: &str, task: &str, run: &str) -> ReadOnlyLoop
         TaskRun::new(run, task, LoopBudget::new(2, 20, 20, 2, 4, 4, 4, 4)).unwrap(),
     )
     .unwrap()
+}
+
+fn controller(path: &Path, loop_id: &str, task: &str, run: &str) -> ReadOnlyLoopController {
+    controller_for_project(path, "project-1", loop_id, task, run)
 }
 
 fn fail_tool(controller: &mut ReadOnlyLoopController, missing: &Path, registry: &ToolRegistry) {
@@ -785,4 +795,156 @@ fn projection_preserves_reflection_failure_event_compatibility() {
     controller
         .recipe_candidate_for_failure(&failure_events[3].event_id)
         .unwrap();
+}
+
+fn tree(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut entries = BTreeMap::new();
+    if path.is_dir() {
+        entries.insert(path.to_path_buf(), Vec::new());
+        for entry in fs::read_dir(path).unwrap() {
+            entries.extend(tree(&entry.unwrap().path()));
+        }
+    } else {
+        entries.insert(path.to_path_buf(), fs::read(path).unwrap());
+    }
+    entries
+}
+
+fn cli_fixture() -> (tempfile::TempDir, String, Vec<EventEnvelope>, PathBuf) {
+    fs::create_dir_all("/temp/steerbox").unwrap();
+    let directory = tempfile::Builder::new()
+        .prefix("recipe-cli-")
+        .tempdir_in("/temp/steerbox")
+        .unwrap();
+    let project = directory
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let data = directory.path().to_path_buf();
+    let events_path = data.join(".steerbox").join("events.jsonl");
+    fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+    let mut controller =
+        controller_for_project(&events_path, &project, "loop-1", "task-1", "run-1");
+    fail_tool(
+        &mut controller,
+        &directory.path().join("missing"),
+        &ToolRegistry::baseline().unwrap(),
+    );
+    let events = EventLog::open(&events_path).unwrap().read_all().unwrap();
+    drop(controller);
+    let config_path = data.join("config.json");
+    let config = serde_json::json!({
+        "schema_version": 1,
+        "project_ref": project,
+        "data_root": data,
+        "model_profiles": [{
+            "model_id": "synthetic-model",
+            "provider": "openai",
+            "endpoint_protocol": "openai-compatible-chat",
+            "endpoint": "https://synthetic.invalid/v1",
+            "auth_ref": "env:STEERBOX_SYNTHETIC_RECIPE",
+            "capabilities": ["text"]
+        }]
+    });
+    fs::write(&config_path, config.to_string()).unwrap();
+    (directory, project, events, config_path)
+}
+
+fn run_recipe_cli(config: &Path, event_key: &str, extra: bool) -> std::process::Output {
+    let mut args = vec![
+        "execution".to_owned(),
+        "recipe-candidate".to_owned(),
+        config.display().to_string(),
+        "goal-1".to_owned(),
+        "task-1".to_owned(),
+        "loop-1".to_owned(),
+        "run-1".to_owned(),
+        event_key.to_owned(),
+    ];
+    if extra {
+        args.push("unexpected".to_owned());
+    }
+    Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cli_projects_metadata_only_candidate_without_mutation() {
+    let (directory, project, events, config_path) = cli_fixture();
+    let before = tree(directory.path());
+    let out = run_recipe_cli(&config_path, &events[3].event_id, false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    let candidate: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(candidate["schema_version"], 1);
+    assert!(candidate["candidate_id"]
+        .as_str()
+        .unwrap()
+        .ends_with(":recipe"));
+    assert_eq!(candidate["project_id"], project);
+    assert_eq!(candidate["goal_id"], "goal-1");
+    assert_eq!(candidate["task_id"], "task-1");
+    assert_eq!(candidate["task_run_id"], "run-1");
+    assert_eq!(candidate["loop_run_id"], "loop-1");
+    assert_eq!(candidate["attempt_id"], "loop-1:attempt:1");
+    assert_eq!(candidate["step_id"], "step-1");
+    assert_eq!(candidate["tool_id"], "git_status");
+    assert_eq!(candidate["recipe_ref"], "git-status-readonly");
+    assert_eq!(candidate["failure_category"], "permission");
+    assert_eq!(candidate["source_event"]["event_id"], events[3].event_id);
+    assert_eq!(candidate["request_event"]["event_id"], events[2].event_id);
+    assert_eq!(tree(directory.path()), before);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains(directory.path().to_str().unwrap()));
+    assert!(!text.contains("missing"));
+}
+
+#[test]
+fn cli_recipe_candidate_rejects_bad_scope_input_and_does_not_write() {
+    let (directory, _project, events, config_path) = cli_fixture();
+    let before = tree(directory.path());
+    let missing = run_recipe_cli(&config_path, "missing-source-event", false);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&missing.stderr),
+        "steerbox: source event not found\n"
+    );
+    let extra = run_recipe_cli(&config_path, &events[3].event_id, true);
+    assert_eq!(extra.status.code(), Some(1));
+    assert!(extra.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&extra.stderr),
+        "steerbox: invalid recipe candidate arguments\n"
+    );
+    let scope_mismatch = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .args([
+            "execution",
+            "recipe-candidate",
+            config_path.to_str().unwrap(),
+            "other-goal",
+            "task-1",
+            "loop-1",
+            "run-1",
+            events[3].event_id.as_str(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(scope_mismatch.status.code(), Some(1));
+    assert!(scope_mismatch.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&scope_mismatch.stderr),
+        "steerbox: tool evidence is outside the requested scope\n"
+    );
+    assert_eq!(tree(directory.path()), before);
+    assert!(!String::from_utf8_lossy(&missing.stderr).contains(directory.path().to_str().unwrap()));
 }
