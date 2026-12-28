@@ -340,6 +340,19 @@ RAG 负责检索证据，Wiki 负责把多个 `EvidencePack` 编译成可导航�
 - 低风险项目页可以自动发布，高风险页面、policy/skill/routing 依据和跨项目关系只生成 candidate 或要求审批；
 - Wiki 是 `MemoryRecord` 的可读投影，不等于 memory、event 或 source corpus。
 
+### 显式页面撤销生产者（host-only，2026-12-28）
+
+`wiki::revoke_project_wiki_page(publication, log, as_of)` 是可信宿主入口：调用者提供完整的
+项目 `WikiPublication`，实现要求 `lifecycle_state=Published` 并校验 page/revision/packs
+一致性、project scope 和 `as_of >= page.updated_at`，随后在有界、与 writer 锁文件身份绑定的
+项目日志快照上追加 metadata-only `wiki_page_revoked`。事件绑定 `project_id`、
+`aggregate_type=wiki_page`、`aggregate_id=wiki_page_id`，payload 仅含 page/revision/
+object_version/reason；事件 ID 以 project+page 派生（按项目隔离），重复撤销同一项目/页面
+（页面级，不按 revision 区分）返回既有序列而不追加。它不读取或写入受信发布目录、不消费审批、不修改页面或修订
+文件、不发布 revision、不执行默认 wiki-first 检索或自动 revalidation；仅使现有查询在下一次
+读取时把该页视为 `page_revoked` 并记录 stale 审计。host 仍负责提供经过授权的发布快照；
+该 API 只记录宿主声明，不证明页面或修订存在于权威发布存储。
+
 ## 六、Promotion Gate
 
 ### Run -> Project

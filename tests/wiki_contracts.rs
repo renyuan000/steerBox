@@ -384,7 +384,10 @@ mod query {
     use steerbox::memory::MemoryQuery;
     use steerbox::recovery_input::{RecoveryInputPaths, RecoveryVerdict};
     use steerbox::tool_registry::PROJECT_WIKI_RETRIEVAL_TOOL;
-    use steerbox::wiki::{query_project_wiki, WikiPublication, WikiReadHost, WikiSourceState};
+    use steerbox::wiki::{
+        query_project_wiki, revoke_project_wiki_page, WikiPublication, WikiReadHost,
+        WikiSourceState,
+    };
 
     const TOPIC: &str = "build-check";
 
@@ -833,5 +836,142 @@ mod query {
         let input = controller.capture_recovery_input(&paths).unwrap();
         let assessment = input.assess(&paths);
         assert_ne!(assessment.verdict, RecoveryVerdict::InconsistentState);
+    }
+
+    #[test]
+    fn explicit_wiki_page_revocation_hides_the_page_and_keeps_history() {
+        let (_dir, mut log, host) = fixture();
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let sequence = revoke_project_wiki_page(&host.pages[0], &mut log, as_of).unwrap();
+        let events = log.read_all().unwrap();
+        let revoked = events
+            .iter()
+            .find(|event| event.sequence_no == Some(sequence))
+            .unwrap();
+        assert_eq!(revoked.event_type, "wiki_page_revoked");
+        assert_eq!(revoked.aggregate_type, "wiki_page");
+        assert_eq!(revoked.aggregate_id, "page-1");
+        assert_eq!(revoked.project_id.as_deref(), Some("project-a"));
+        assert_eq!(revoked.payload["wiki_page_id"], "page-1");
+        assert_eq!(revoked.payload["revision_id"], "revision-1");
+        assert_eq!(revoked.payload["object_version"], 1);
+        assert_eq!(revoked.payload["reason"], "host_revoked");
+        assert_eq!(revoked.occurred_at, as_of.to_rfc3339());
+        let count = events.len();
+        let replay = revoke_project_wiki_page(&host.pages[0], &mut log, as_of).unwrap();
+        assert_eq!(replay, sequence);
+        assert_eq!(log.read_all().unwrap().len(), count);
+
+        assert!(query_project_wiki(&host, &mut log, TOPIC)
+            .unwrap()
+            .is_none());
+        let events = log.read_all().unwrap();
+        let stale = events
+            .iter()
+            .find(|event| event.event_type == "wiki_page_staled")
+            .expect("revoked page produces a stale audit event");
+        assert_eq!(stale.payload["reason"], "page_revoked");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "wiki_page_revoked")
+                .count(),
+            1
+        );
+
+        let (_dir, mut before_log, host) = fixture();
+        let before = "2026-12-18T10:01:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        assert!(revoke_project_wiki_page(&host.pages[0], &mut before_log, before).is_err());
+        assert!(before_log.read_all().unwrap().is_empty());
+
+        let (mut page, revision, packs) = published();
+        page.wiki_page_id = "bad/id".into();
+        let invalid = WikiPublication {
+            page,
+            revision,
+            packs,
+        };
+        let (_dir, mut invalid_log, _) = fixture();
+        assert!(revoke_project_wiki_page(&invalid, &mut invalid_log, as_of).is_err());
+        assert!(invalid_log.read_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wiki_page_revocation_requires_a_published_page() {
+        for state in [
+            WikiLifecycle::Draft,
+            WikiLifecycle::Stale,
+            WikiLifecycle::Revoked,
+        ] {
+            let (mut page, mut revision, packs) = published();
+            page.lifecycle_state = state;
+            if state == WikiLifecycle::Draft {
+                revision.publish_decision = WikiDecision::Pending;
+                revision.verification_status = WikiVerification::Pending;
+            }
+            let publication = WikiPublication {
+                page,
+                revision,
+                packs,
+            };
+            let (_dir, mut log, _) = fixture();
+            let as_of = "2026-12-18T10:03:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap();
+            assert!(revoke_project_wiki_page(&publication, &mut log, as_of).is_err());
+            assert!(log.read_all().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn wiki_page_revocation_ids_are_scoped_by_project() {
+        let (_dir, mut log, host) = fixture();
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let first = revoke_project_wiki_page(&host.pages[0], &mut log, as_of).unwrap();
+
+        let (mut page, mut revision, mut packs) = published();
+        page.project_id = "project-b".into();
+        revision.project_id = "project-b".into();
+        for pack in &mut packs {
+            pack.project_id = "project-b".into();
+        }
+        revision.evidence_digests = packs
+            .iter()
+            .map(|pack| (pack.evidence_pack_id.clone(), pack.fingerprint().unwrap()))
+            .collect();
+        let other = WikiPublication {
+            page,
+            revision,
+            packs,
+        };
+        let second = revoke_project_wiki_page(&other, &mut log, as_of).unwrap();
+        assert_ne!(first, second);
+        let events = log.read_all().unwrap();
+        let revoked: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "wiki_page_revoked")
+            .collect();
+        assert_eq!(revoked.len(), 2);
+        assert!(revoked
+            .iter()
+            .any(|event| event.project_id.as_deref() == Some("project-a")));
+        assert!(revoked
+            .iter()
+            .any(|event| event.project_id.as_deref() == Some("project-b")));
+        assert_ne!(revoked[0].event_id, revoked[1].event_id);
+        assert_eq!(
+            revoke_project_wiki_page(&host.pages[0], &mut log, as_of).unwrap(),
+            first
+        );
+        assert_eq!(
+            revoke_project_wiki_page(&other, &mut log, as_of).unwrap(),
+            second
+        );
     }
 }

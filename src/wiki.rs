@@ -1,8 +1,12 @@
 //! Project snapshots and trusted-host queries. Validating citations neither authenticates the
 //! supplied evidence nor authorizes publication, retrieval or model use.
+use crate::audit_store::AuditParent;
+use crate::domain::EventEnvelope;
+use crate::event_log::EventLog;
 use crate::memory_record::{MemoryRecordConfidence, MemoryRecordScope};
+use crate::recovery_inspector::{metadata_changed, sealed_events_allow_empty};
 use crate::redaction::Redactor;
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -364,4 +368,95 @@ fn validate_claims(
         return Err(Invalid);
     }
     Ok(())
+}
+
+/// Host-only explicit revocation of a host-supplied published project page.
+/// The page and its exact revision/packs are validated before append; no
+/// publication store, approval consumption, or automatic revalidation is
+/// implied. Repeating the same project/page revocation returns the existing
+/// sequence without appending another event.
+pub fn revoke_project_wiki_page(
+    publication: &WikiPublication,
+    log: &mut EventLog,
+    as_of: DateTime<Utc>,
+) -> Result<u64, WikiError> {
+    let page = &publication.page;
+    if page.scope != MemoryRecordScope::Project
+        || page.lifecycle_state != WikiLifecycle::Published
+        || page
+            .validate(&publication.revision, &publication.packs)
+            .is_err()
+    {
+        return Err(Invalid);
+    }
+    let page_updated = time(&page.updated_at)?.with_timezone(&Utc);
+    if as_of < page_updated {
+        return Err(Invalid);
+    }
+    let writer = log.try_scoped_writer().map_err(|_| Invalid)?;
+    log.ensure_memory_capacity(1).map_err(|_| Invalid)?;
+    let writer_meta = writer.metadata().map_err(|_| Invalid)?;
+    let mut file = AuditParent::open(log.path(), false)
+        .map_err(|_| Invalid)?
+        .ok_or(Invalid)?
+        .open_read()
+        .map_err(|_| Invalid)?
+        .ok_or(Invalid)?;
+    let read_before = file.metadata().map_err(|_| Invalid)?;
+    if metadata_changed(&writer_meta, &read_before) {
+        return Err(Invalid);
+    }
+    let events = sealed_events_allow_empty(&mut file).ok_or(Invalid)?;
+    if !log.matches_snapshot(events.len()) {
+        return Err(Invalid);
+    }
+    let mut existing = None;
+    for event in &events {
+        if event.event_type == "wiki_page_revoked"
+            && event.project_id.as_deref() == Some(page.project_id.as_str())
+            && event.aggregate_id == page.wiki_page_id
+            && existing.replace(event).is_some()
+        {
+            return Err(Invalid);
+        }
+    }
+    if let Some(event) = existing {
+        return event.sequence_no.ok_or(Invalid);
+    }
+    let event_id = format!(
+        "wiki:revoked:{:x}",
+        Sha256::digest(format!("{}\0{}", page.project_id, page.wiki_page_id))
+    );
+    if events.iter().any(|event| event.event_id == event_id) {
+        return Err(Invalid);
+    }
+    let mut event = EventEnvelope::new(
+        "wiki_page",
+        event_id,
+        "wiki_page_revoked",
+        &page.wiki_page_id,
+        &page.wiki_page_id,
+        serde_json::json!({
+            "wiki_page_id": page.wiki_page_id,
+            "revision_id": publication.revision.revision_id,
+            "object_version": page.object_version,
+            "reason": "host_revoked",
+        }),
+    )
+    .map_err(|_| Invalid)?;
+    event.project_id = Some(page.project_id.clone());
+    event.occurred_at = as_of.to_rfc3339();
+    let read_after = file.metadata().map_err(|_| Invalid)?;
+    let path_file = AuditParent::open(log.path(), false)
+        .map_err(|_| Invalid)?
+        .ok_or(Invalid)?
+        .open_read()
+        .map_err(|_| Invalid)?
+        .ok_or(Invalid)?;
+    let path_meta = path_file.metadata().map_err(|_| Invalid)?;
+    if metadata_changed(&writer_meta, &read_after) || metadata_changed(&writer_meta, &path_meta) {
+        return Err(Invalid);
+    }
+    log.append_with_writer(event, &writer)
+        .map_err(|_| WikiError::AuditWriteUncertain)
 }

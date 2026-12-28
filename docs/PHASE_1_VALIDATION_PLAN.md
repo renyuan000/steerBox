@@ -1,5 +1,18 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 项目 Wiki 页面显式撤销生产者（P6）
+
+`wiki::revoke_project_wiki_page` 接受宿主提供的完整项目 `WikiPublication`，要求
+`lifecycle_state=Published` 并验证 page/revision/packs 与 project scope、`as_of >=
+updated_at`，以 writer 文件身份绑定的有界日志读取为基线，追加 metadata-only
+`wiki_page_revoked`（page/project、revision/object_version/reason；event ID 以 project+page
+派生），同一项目/页面重复调用返回既有序列且不追加（页面级）。不消费审批、不修改
+发布文件、不发布 revision、不建立默认 wiki-first；现有 query 在下一次读取时隐藏该页并记录
+`page_revoked` stale 审计，历史保留。仍不关闭 release 存储/快照、revision 发布、自动
+revalidation、低风险自动发布或完整 P6。
+验证：`wiki_contracts` 29 passed、lib 481 passed/1 ignored、bin 199 passed；lib/bin 与
+`wiki_contracts` 目标严格 Clippy、rustfmt、diff check 通过。
+
 ## 2026-12-28 项目来源撤销生产者（P6）
 
 `MemoryStore::revoke_project_memory_source` 追加显式 `memory_source_revoked`：源事件需在本
