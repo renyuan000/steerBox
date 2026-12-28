@@ -182,6 +182,33 @@ loop_completed
 loop_failed
 ~~~
 
+`goal_revision_created` 是当前版本记录 goal/plan 修订预算的正式 task_run 事实；它不替代内部
+`goal_revised_and_plan_replaced` / `plan_execution_*` 计划读模型，也不能由内部计划事件推断。
+事件信封必须使用 `aggregate_type=task_run`、`aggregate_id=task_run_id`，绑定 project/goal/task/
+task_run/attempt/loop，`redaction_class=metadata_only`，并在 `causation_id` 引用同次内部
+`goal_revised_and_plan_replaced` 事件的 event_id。payload `schema_version` 只接受 1，字段闭合：
+`goal_revision`、`parent_goal_revision`、`goal_object_version`、`plan_id`、`plan_revision`、
+`parent_plan_revision`、`plan_object_version`；不记录目标或计划正文。第一次修订从初始
+goal revision 1 产生 2（parent=1），之后每次 parent 等于上一次 revision 且 revision 严格加一；
+plan revision 第一次必须为 2（parent=1），之后 parent=revision-1 且 `plan_id` 不变。
+StateStore 只接受当前 Running Attempt 上的该事件：校验 schema、goal/plan parent 链、`plan_id`
+连续、预算 `max_goal_revisions`；要求 `loop_run_id` 非空、`causation_id` 指向已经出现且
+sequence 更早的同 task_run/loop/attempt 内部计划事件，并要求内部 payload 中
+`goal_revision`、`parent_goal_revision`、`goal_object_version`、`plan_id`、`plan_revision`、
+`parent_plan_revision`、`object_version` 与正式事件对应字段完全一致。成功时恰好增加一次
+`goal_revisions_used`，将 heartbeat 设为事件 `occurred_at`，并在生命周期收尾增加一次 TaskRun
+object_version。内部计划投影、plan object version 和 RecoveryState 仍由各自读模型核对；本切片
+不新增 plan object version 的单调性历史校验，只绑定非零值和与内部计划事件的一致性。
+
+生产者仅在写有 task_run_started 的 observation 任务中生成该事件；repair 任务和未记录
+task_run_started 的 controller 暂不生成，保持原行为。两次追加不是原子事务：正式事件追加失败
+时 controller 不提交 goal/plan/budget/heartbeat/object_version，但可能留下内部计划事件及
+attempt evidence 前缀；回归测试要求该前缀被 RecoveryInput 报告为 InconsistentState。旧日志
+没有正式事件时 StateStore 不推断或回填修订次数，也不从内部计划事件补记预算；当前切片仍按
+现有 TaskRun 快照与严格计划投影比较，不实现自动修订迁移。当前切片不实现 controller resume、
+跨进程恢复，也未单独实现独立的 `plan_invalidated` 事件；本事件记录旧 plan revision 到新
+plan revision 的失效关系。
+
 受控 Markdown 编辑在动作结构与步骤身份校验后、策略评估及审批消费前写入
 `goal_alignment_checked`。信封绑定当前任务、运行、Attempt 和步骤；payload 含
 `step_id`、`decision`、`reason`、`human_intervention_required`、`missing_stage_goal`、

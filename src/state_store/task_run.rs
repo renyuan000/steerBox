@@ -149,6 +149,19 @@ struct RunEvidence {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GoalRevisionCreated {
+    schema_version: u32,
+    goal_revision: u64,
+    parent_goal_revision: u64,
+    goal_object_version: u64,
+    plan_id: String,
+    plan_revision: u64,
+    parent_plan_revision: u64,
+    plan_object_version: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AttemptStarted {
     reason: AttemptReason,
     parent_attempt_id: Option<String>,
@@ -186,6 +199,10 @@ pub(super) struct Replay<'a> {
     pending_calls: BTreeMap<&'a str, BTreeMap<&'a str, &'a str>>,
     // A tool step is charged once for the lifetime of its task run.
     tool_call_steps: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    goal_revisions: BTreeMap<&'a str, u64>,
+    plan_revisions: BTreeMap<&'a str, u64>,
+    plan_ids: BTreeMap<&'a str, String>,
+    plan_revision_events: BTreeMap<&'a str, &'a EventEnvelope>,
     seen: BTreeSet<&'a str>,
     last_sequence: Option<u64>,
 }
@@ -208,6 +225,7 @@ pub(crate) fn is_lifecycle_event(event: &EventEnvelope) -> bool {
         | "task_run_audit_blocked"
         | "task_run_evidence"
         | "task_run_cancelled"
+        | "goal_revision_created"
         | "attempt_started"
         | "task_run_succeeded"
         | "task_run_failed"
@@ -688,6 +706,22 @@ impl<'a> Replay<'a> {
                 .repair_call(runs, event)
                 .ok_or_else(|| invalid_field(event, "repair_call", "invalid repair invocation"));
         }
+        if event.event_type == "goal_revised_and_plan_replaced"
+            && event.aggregate_type == "loop_run"
+            && !event.event_id.trim().is_empty()
+            && !event.aggregate_id.trim().is_empty()
+            && event.loop_run_id.as_deref() == Some(event.aggregate_id.as_str())
+            && [
+                event.task_run_id.as_deref(),
+                event.loop_run_id.as_deref(),
+                event.attempt_id.as_deref(),
+            ]
+            .into_iter()
+            .all(|value| value.is_some_and(|id| !id.trim().is_empty()))
+        {
+            self.plan_revision_events
+                .insert(event.event_id.as_str(), event);
+        }
         if !is_lifecycle_event(event) {
             return Ok(());
         }
@@ -1123,6 +1157,122 @@ impl<'a> Replay<'a> {
                     .map_err(|_| invalid("tool call budget exhausted"))?;
                 steps.insert(tool.step_id);
                 run.heartbeat_at = Some(event.occurred_at.clone());
+            }
+            ("goal_revision_created", AttemptStatus::Running) => {
+                let created = GoalRevisionCreated::deserialize(&event.payload)
+                    .map_err(|_| invalid("invalid goal revision payload"))?;
+                if created.schema_version != 1
+                    || created.plan_id.trim().is_empty()
+                    || created.goal_revision < 2
+                    || created.plan_revision < 2
+                    || created.goal_object_version == 0
+                    || created.plan_object_version == 0
+                    || created.parent_goal_revision.checked_add(1) != Some(created.goal_revision)
+                    || created.parent_plan_revision.checked_add(1) != Some(created.plan_revision)
+                {
+                    return Err(invalid("invalid goal revision payload"));
+                }
+                let Some(loop_run_id) = event
+                    .loop_run_id
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                else {
+                    return Err(invalid("missing goal revision loop"));
+                };
+                if event.redaction_class != "metadata_only" {
+                    return Err(invalid("goal revision must be metadata_only"));
+                }
+                let causation_id = event
+                    .causation_id
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| invalid("missing goal revision causation"))?;
+                let internal = self
+                    .plan_revision_events
+                    .get(causation_id)
+                    .copied()
+                    .ok_or_else(|| invalid("missing goal revision plan event"))?;
+                let sequence = event
+                    .sequence_no
+                    .ok_or_else(|| invalid("unsequenced goal revision"))?;
+                let internal_sequence = internal
+                    .sequence_no
+                    .ok_or_else(|| invalid("unsequenced plan revision event"))?;
+                if internal_sequence >= sequence
+                    || internal.event_type != "goal_revised_and_plan_replaced"
+                    || internal.aggregate_type != "loop_run"
+                    || internal.schema_version != 1
+                    || internal.aggregate_id != loop_run_id
+                    || internal.task_run_id.as_deref() != event.task_run_id.as_deref()
+                    || internal.loop_run_id.as_deref() != Some(loop_run_id)
+                    || internal.attempt_id.is_none()
+                    || internal.attempt_id != event.attempt_id
+                {
+                    return Err(invalid("invalid goal revision plan event"));
+                }
+                let internal_payload = internal
+                    .payload
+                    .as_object()
+                    .ok_or_else(|| invalid("invalid plan revision payload"))?;
+                let payload_matches = internal_payload
+                    .get("goal_revision")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(created.goal_revision)
+                    && internal_payload
+                        .get("parent_goal_revision")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(created.parent_goal_revision)
+                    && internal_payload
+                        .get("goal_object_version")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(created.goal_object_version)
+                    && internal_payload
+                        .get("plan_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(created.plan_id.as_str())
+                    && internal_payload
+                        .get("plan_revision")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(created.plan_revision)
+                    && internal_payload
+                        .get("parent_plan_revision")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(created.parent_plan_revision)
+                    && internal_payload
+                        .get("object_version")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(created.plan_object_version);
+                if !payload_matches {
+                    return Err(invalid("goal revision plan payload mismatch"));
+                }
+                match self.goal_revisions.get(id).copied() {
+                    None if created.parent_goal_revision != 1 => {
+                        return Err(invalid("invalid goal revision lineage"));
+                    }
+                    Some(previous) if created.parent_goal_revision != previous => {
+                        return Err(invalid("invalid goal revision lineage"));
+                    }
+                    _ => {}
+                }
+                let expected_plan_parent = self.plan_revisions.get(id).copied().unwrap_or(1);
+                if created.parent_plan_revision != expected_plan_parent {
+                    return Err(invalid("invalid plan revision lineage"));
+                }
+                if self
+                    .plan_ids
+                    .get(id)
+                    .is_some_and(|previous| previous != &created.plan_id)
+                {
+                    return Err(invalid("invalid plan revision lineage"));
+                }
+                let mut next = run.budget.clone();
+                next.consume_goal_revision()
+                    .map_err(|_| invalid("goal revision budget exhausted"))?;
+                run.budget = next;
+                run.heartbeat_at = Some(event.occurred_at.clone());
+                self.goal_revisions.insert(id, created.goal_revision);
+                self.plan_revisions.insert(id, created.plan_revision);
+                self.plan_ids.insert(id, created.plan_id);
             }
             _ if !payload.is_empty() => return Err(invalid("expected empty lifecycle payload")),
             ("task_run_verification_failure_consumed", AttemptStatus::Running) => {

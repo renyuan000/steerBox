@@ -1,5 +1,25 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 正式 goal_revision_created 与 StateStore 重放
+
+新增正式 task_run `goal_revision_created` 事件，仅非 repair observation controller 在
+`revise_plan_objective` 中产生；内部 `goal_revised_and_plan_replaced` 仍为计划读模型。StateStore
+按当前 Running Attempt、goal/plan revision 链（首次 2/parent=1，之后 +1，plan_id 不变）、预算、
+metadata_only、causation 指向内部事件、内部 payload 字段一致等条件重放，恰好消费一次预算并更新
+heartbeat 与 object_version。正式事件追加失败保留内部事件/evidence 前缀，RecoveryInput 报告
+InconsistentState 且 resume_authorized=false。合同见 [PHASE_1_CONTRACTS.md](PHASE_1_CONTRACTS.md)。
+
+验证：`cargo test --lib -- --test-threads=1` 478 passed / 1 ignored（隔离可写 `/temp`）；定向
+`state_store` 15、`task_run_state` 36、`recovery_input` 60、`loop_controller` 72、
+`model_call_controller_audit` 139、`plan_revision_projection` 9、`working_memory` 8、
+`task_attempt_lineage` 5 通过；`cargo fmt --check`、严格 Clippy 通过。后台全量 `cargo test` 在
+隔离 `TMPDIR=/temp` 环境中因既有 P13 `empty_sum_model_source_cli` approval-clock/candidate 用例
+`unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay` 的 `created_in_future` 失败而未绿
+（`.steerbox/goal-revision-empty-sum-test.log`、`.steerbox/goal-revision-empty-sum-retry.log`），
+不归属本次 goal revision 差分，也不据此宣称全量回归通过。该切片不实现 controller resume、跨进程
+恢复、独立 `plan_invalidated` 事件或 object version 单调性历史校验；旧日志无正式事件时不推断/
+回填，observation 的 attempt evidence_refs 仍按既有边界提交。
+
 ## 2026-12-28 真实中转 Markdown 与在途取消复验
 
 用户授权最多 3 次真实调用，实际使用 3 次。干净 HEAD `218beec` 归档构建的 release 二进制
@@ -84,10 +104,11 @@ cargo test --test recovery_input   # 60 passed
 
 新增回归覆盖实际 controller 计划（启动、Executing、目标修订后 plan revision 2/goal revision 2/
 Planning/object_version 3）的捕获与持久化、恢复访问器、篡改/缺失 plan 的对账失败、旧记录无 plan
-字段和日志无 plan 时注入快照 plan、未知 plan 字段；lib 另覆盖非法 plan 字段校验。StateStore 仍
-不重放 plan revision 对 TaskRun/goal_revisions_used 的影响；带 task_run_started 的观察路径在目标
-修订后可能仍需额外对账。正式修订事件合同、StateStore 计划重放、controller 恢复和跨进程
-resume 仍未完成。
+字段和日志无 plan 时注入快照 plan、未知 plan 字段；lib 另覆盖非法 plan 字段校验。StateStore 过去不重放 plan revision 对
+TaskRun/goal_revisions_used 的影响；2026-12-28 已新增正式 `goal_revision_created` 事实，并重放
+goal revision 预算、heartbeat 和 object_version（见顶部新章节），但观察路径的
+attempt evidence_refs 仍按既有 observation 边界提交，需在目标修订后到边界才会全量同步；独立
+`plan_invalidated` 事件、controller 恢复和跨进程 resume 仍未完成。
 
 ## 2026-12-28 Memory promotion decision policy 锚定
 

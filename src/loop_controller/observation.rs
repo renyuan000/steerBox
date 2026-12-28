@@ -137,6 +137,7 @@ impl ReadOnlyLoopController {
         history.append("attempt_started", &task.attempts[0].started_at, started)?;
         let mut controller = Self::start_with_task_run(log, goal, loop_id, task)?;
         controller.observation = Some(Recording::Active);
+        controller.repair_observation = repair.is_some();
         Ok(controller)
     }
 
@@ -621,6 +622,199 @@ mod tests {
         assert_eq!(
             state.task_run("task").unwrap().status,
             TaskRunStatus::Running
+        );
+    }
+
+    fn start_with_goal_revisions(path: &Path, max_goal_revisions: u32) -> ReadOnlyLoopController {
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        ReadOnlyLoopController::start_observation(
+            EventLog::open(path).unwrap(),
+            GoalContract::new("goal", "project", "inspect", vec![], vec![], vec![]),
+            "loop".into(),
+            "task".into(),
+            None,
+            LoopBudget::new(1, 0, 0, 1, max_goal_revisions, 1, 1, 1),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn observation_revision_emits_formal_goal_revision_created_event_and_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut c = start_with_goal_revisions(&path, 1);
+        c.begin_plan_execution(PlanRevision::initial("plan", "goal", 1))
+            .unwrap();
+        c.advance_plan_execution(PlanExecutionStage::Executing)
+            .unwrap();
+        let before = c.task_run().clone();
+        let revised = c.revise_plan_objective(1, 2, "inspect revised").unwrap();
+        assert_eq!(revised.plan_revision.revision, 2);
+        assert_eq!(revised.plan_revision.parent_revision, Some(1));
+        assert_eq!(revised.plan_revision.goal_revision, 2);
+        assert_eq!(revised.object_version, 3);
+        let events = EventLog::open(&path).unwrap().read_all().unwrap();
+        let formal = events
+            .iter()
+            .filter(|event| event.event_type == "goal_revision_created")
+            .collect::<Vec<_>>();
+        assert_eq!(formal.len(), 1);
+        let created = formal[0];
+        let internal = events
+            .iter()
+            .find(|event| event.event_type == "goal_revised_and_plan_replaced")
+            .unwrap();
+        assert_eq!(created.aggregate_type, "task_run");
+        assert_eq!(created.aggregate_id, "task");
+        assert_eq!(created.project_id.as_deref(), Some("project"));
+        assert_eq!(created.goal_id.as_deref(), Some("goal"));
+        assert_eq!(created.task_id.as_deref(), Some("task"));
+        assert_eq!(created.task_run_id.as_deref(), Some("task"));
+        assert_eq!(created.attempt_id.as_deref(), Some("loop:attempt:1"));
+        assert_eq!(created.loop_run_id.as_deref(), Some("loop"));
+        assert_eq!(created.correlation_id, "loop");
+        assert_eq!(created.event_id, "loop:goal_revision_created:2");
+        assert_ne!(created.event_id, internal.event_id);
+        assert_eq!(
+            created.causation_id.as_deref(),
+            Some(internal.event_id.as_str())
+        );
+        assert_eq!(created.redaction_class, "metadata_only");
+        assert_eq!(
+            created.payload,
+            json!({
+                "schema_version": 1,
+                "goal_revision": 2,
+                "parent_goal_revision": 1,
+                "goal_object_version": 2,
+                "plan_id": "plan",
+                "plan_revision": 2,
+                "parent_plan_revision": 1,
+                "plan_object_version": 3,
+            })
+        );
+        let run = c.task_run();
+        assert_eq!(run.budget.goal_revisions_used, 1);
+        assert_eq!(
+            run.heartbeat_at.as_deref(),
+            Some(created.occurred_at.as_str())
+        );
+        assert_eq!(run.object_version, before.object_version + 1);
+        let state = StateStore::rebuild(&events).unwrap();
+        let replayed = state.task_run("task").unwrap();
+        assert_eq!(replayed.budget.goal_revisions_used, 1);
+        assert_eq!(
+            replayed.heartbeat_at.as_deref(),
+            Some(created.occurred_at.as_str())
+        );
+        assert_eq!(replayed.object_version, run.object_version);
+        // The model-event evidence is committed by the existing observation
+        // boundary before the full RecoveryInput snapshot can match.
+        c.record_open_observation().unwrap();
+        check_snapshot(&mut c, &path);
+    }
+
+    #[test]
+    fn observation_revision_formal_append_failure_keeps_state_and_blocks_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut c = start_with_goal_revisions(&path, 1);
+        c.task_run.reported_token_budget =
+            Some(crate::reported_token_budget::ReportedTokenBudget::new(1000));
+        c.begin_plan_execution(PlanRevision::initial("plan", "goal", 1))
+            .unwrap();
+        c.advance_plan_execution(PlanExecutionStage::Executing)
+            .unwrap();
+        let mut log = EventLog::open(&path).unwrap();
+        let mut placeholder = EventEnvelope::new(
+            "loop_run",
+            "loop:goal_revision_created:2",
+            "placeholder",
+            "loop",
+            "loop",
+            json!({}),
+        )
+        .unwrap();
+        placeholder.loop_run_id = Some("loop".into());
+        log.append(placeholder).unwrap();
+        drop(log);
+        let goal = c.goal.clone();
+        let goal_revision = c.goal_revision.clone();
+        let plan = c.plan_execution.clone();
+        let controller_budget = c.budget.clone();
+        let task_budget = c.task_run.budget.clone();
+        let heartbeat = c.task_run.heartbeat_at.clone();
+        let object_version = c.task_run.object_version;
+        assert!(matches!(
+            c.revise_plan_objective(1, 2, "inspect revised"),
+            Err(LoopControllerError::EventLog(_))
+        ));
+        assert_eq!(c.goal, goal);
+        assert_eq!(c.goal_revision, goal_revision);
+        assert_eq!(c.plan_execution, plan);
+        assert_eq!(c.budget, controller_budget);
+        assert_eq!(c.task_run.budget, task_budget);
+        assert_eq!(c.task_run.heartbeat_at, heartbeat);
+        assert_eq!(c.task_run.object_version, object_version);
+        assert!(c
+            .task_run
+            .reported_token_budget()
+            .unwrap()
+            .blocked()
+            .is_some());
+        let events = EventLog::open(&path).unwrap().read_all().unwrap();
+        let internal = events
+            .iter()
+            .filter(|event| event.event_type == "goal_revised_and_plan_replaced")
+            .collect::<Vec<_>>();
+        assert_eq!(internal.len(), 1);
+        assert!(c
+            .task_run()
+            .attempts
+            .first()
+            .unwrap()
+            .evidence_refs
+            .contains(&internal[0].event_id));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "goal_revision_created")
+                .count(),
+            0
+        );
+        let paths = RecoveryInputPaths::events_only(&path);
+        let input = c.capture_recovery_input(&paths).unwrap();
+        let report = input.assess(&paths);
+        assert_eq!(report.verdict, RecoveryVerdict::InconsistentState);
+        assert!(!report.resume_authorized);
+    }
+
+    #[test]
+    fn repair_observation_revision_does_not_emit_goal_revision_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut c = start_with_goal_revisions(&path, 1);
+        c.repair_observation = true;
+        c.begin_plan_execution(PlanRevision::initial("plan", "goal", 1))
+            .unwrap();
+        c.advance_plan_execution(PlanExecutionStage::Executing)
+            .unwrap();
+        c.revise_plan_objective(1, 2, "inspect revised").unwrap();
+        let events = EventLog::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "goal_revised_and_plan_replaced")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "goal_revision_created")
+                .count(),
+            0
         );
     }
 }

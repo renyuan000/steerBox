@@ -361,6 +361,7 @@ pub struct ReadOnlyLoopController {
     loop_run: LoopRun,
     task_run: TaskRun,
     observation: Option<observation::Recording>,
+    repair_observation: bool,
     pending_usage: Option<(usize, String)>,
     budget: LoopBudget,
     event_log: EventLog,
@@ -658,6 +659,7 @@ impl ReadOnlyLoopController {
             loop_run,
             task_run,
             observation: None,
+            repair_observation: false,
             pending_usage: None,
             budget,
             event_log,
@@ -6718,23 +6720,73 @@ impl ReadOnlyLoopController {
             .object_version
             .checked_add(1)
             .ok_or(PlanExecutionError::InvalidPlanRevision)?;
-        self.append_model_event(
-            "goal_revised_and_plan_replaced",
-            &format!(
-                "{}:goal_revision:{}",
-                self.loop_run.loop_run_id, revision.revision
-            ),
-            json!({
+        let parent_goal_revision = revision
+            .parent_revision
+            .ok_or(PlanExecutionError::InvalidPlanRevision)?;
+        let parent_plan_revision = replacement
+            .plan_revision
+            .parent_revision
+            .ok_or(PlanExecutionError::InvalidPlanRevision)?;
+        let internal_event_id = format!(
+            "{}:goal_revision:{}",
+            self.loop_run.loop_run_id, revision.revision
+        );
+        let internal_payload = json!({
+            "goal_revision": revision.revision,
+            "parent_goal_revision": parent_goal_revision,
+            "goal_object_version": goal.object_version,
+            "plan_id": replacement.plan_revision.plan_id,
+            "plan_revision": replacement.plan_revision.revision,
+            "parent_plan_revision": parent_plan_revision,
+            "object_version": replacement.object_version,
+            "stage": replacement.stage,
+            "goal_revisions_used": budget.goal_revisions_used,
+        });
+        if self.observation.is_some() && !self.repair_observation {
+            if let Err(error) = self.event_log.ensure_memory_capacity(2) {
+                self.block_reported_token_budget_for_audit();
+                return Err(error.into());
+            }
+            let (internal_stored_id, _) = self.append_model_event_with_id(
+                "goal_revised_and_plan_replaced",
+                &internal_event_id,
+                internal_payload,
+            )?;
+            let occurred_at = chrono::Utc::now().to_rfc3339();
+            let payload = json!({
+                "schema_version": 1,
                 "goal_revision": revision.revision,
-                "parent_goal_revision": revision.parent_revision,
+                "parent_goal_revision": parent_goal_revision,
                 "goal_object_version": goal.object_version,
                 "plan_id": replacement.plan_revision.plan_id,
                 "plan_revision": replacement.plan_revision.revision,
-                "parent_plan_revision": replacement.plan_revision.parent_revision,
-                "object_version": replacement.object_version,
-                "stage": replacement.stage,
-                "goal_revisions_used": budget.goal_revisions_used,
-            }),
+                "parent_plan_revision": parent_plan_revision,
+                "plan_object_version": replacement.object_version,
+            });
+            if let Err(error) = self.append_goal_revision_created(
+                revision.revision,
+                &internal_stored_id,
+                &occurred_at,
+                payload,
+            ) {
+                self.block_reported_token_budget_for_audit();
+                return Err(error);
+            }
+            self.goal = goal;
+            self.goal_revision = revision;
+            self.last_verification = None;
+            self.plan_binding = Some(binding);
+            self.markdown_plan_hash = None;
+            self.budget = budget;
+            self.task_run.budget = self.budget.clone();
+            self.task_run.heartbeat_at = Some(occurred_at);
+            self.task_run.object_version += 1;
+            return Ok(self.plan_execution.insert(replacement));
+        }
+        self.append_model_event(
+            "goal_revised_and_plan_replaced",
+            &internal_event_id,
+            internal_payload,
         )?;
         self.goal = goal;
         self.goal_revision = revision;
@@ -6744,6 +6796,41 @@ impl ReadOnlyLoopController {
         self.budget = budget;
         self.sync_task_run_budget();
         Ok(self.plan_execution.insert(replacement))
+    }
+
+    fn append_goal_revision_created(
+        &mut self,
+        revision: u64,
+        causation_id: &str,
+        occurred_at: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), LoopControllerError> {
+        let local = format!(
+            "{}:goal_revision_created:{}",
+            self.loop_run.loop_run_id, revision
+        );
+        let event_id = self
+            .event_log
+            .controller_id(&self.loop_run.loop_run_id, &local)?;
+        let mut event = EventEnvelope::new(
+            "task_run",
+            event_id,
+            "goal_revision_created",
+            &self.task_run.task_run_id,
+            &self.loop_run.loop_run_id,
+            payload,
+        )?;
+        event.project_id = Some(self.goal.project_id.clone());
+        event.goal_id = Some(self.goal.goal_id.clone());
+        event.task_id = Some(self.task_run.task_id.clone());
+        event.task_run_id = Some(self.task_run.task_run_id.clone());
+        event.attempt_id = self.task_run.current_attempt_id.clone();
+        event.loop_run_id = Some(self.loop_run.loop_run_id.clone());
+        event.causation_id = Some(causation_id.to_owned());
+        event.occurred_at = occurred_at.to_owned();
+        event.redaction_class = "metadata_only".into();
+        self.event_log.append(event)?;
+        Ok(())
     }
 
     pub fn advance_plan_execution(
