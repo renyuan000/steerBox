@@ -1918,7 +1918,13 @@ fn recovery_plan_metadata_round_trips_and_is_reconciled() {
     controller
         .revise_plan_objective(1, 2, "private revised objective")
         .unwrap();
+    let history = EventLog::read_existing(dir.path().join("events.jsonl")).unwrap();
+    assert!(steerbox::state_store::StateStore::rebuild(&history)
+        .unwrap()
+        .task_run("task-run")
+        .is_none());
     let input = controller.capture_recovery_input(&paths).unwrap();
+    assert_eq!(input.state().task_run().budget.goal_revisions_used, 1);
     let plan = input.state().plan().unwrap();
     assert_eq!(plan.schema_version(), 1);
     assert_eq!(plan.plan_id(), "plan-1");
@@ -1954,6 +1960,15 @@ fn recovery_plan_metadata_round_trips_and_is_reconciled() {
     check_tampered(&|record| record["state"]["plan"]["goal_revision"] = 9.into());
     check_tampered(&|record| record["state"]["plan"]["stage"] = "executing".into());
     check_tampered(&|record| record["state"]["plan"]["object_version"] = 9.into());
+    check_tampered(&|record| {
+        record["state"]["task_run"]["budget"]["goal_revisions_used"] = 0.into()
+    });
+    check_tampered(&|record| {
+        record["state"]["task_run"]["budget"]["goal_revisions_used"] = 2.into()
+    });
+    check_tampered(&|record| {
+        record["state"]["task_run"]["budget"]["max_goal_revisions"] = 0.into()
+    });
 
     fs::write(&saved, &valid_record).unwrap();
     rewrite_record(&saved, |record| {

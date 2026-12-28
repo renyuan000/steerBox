@@ -277,6 +277,7 @@ pub(super) fn scan(
         approvals.as_ref(),
         &mut pending,
     );
+    consistent &= plan_revision_budget_matches(state);
     result.verdict = if !consistent {
         RecoveryVerdict::InconsistentState
     } else if missing {
@@ -1073,6 +1074,20 @@ fn publication_record_matches(
     };
     crate::model_call_store::repair::check_response(&state.goal.project_id, run, start, end, record)
         .is_some()
+}
+
+// Each plan revision consumes one goal revision budget entry. Records without
+// plan metadata remain compatible; this check does not depend on StateStore
+// having a TaskRun projection.
+fn plan_revision_budget_matches(state: &RecoveryState) -> bool {
+    let Some(plan) = &state.plan else {
+        return true;
+    };
+    let budget = &state.task_run.budget;
+    let used = budget.goal_revisions_used;
+    used <= budget.max_goal_revisions
+        && plan.goal_revision.checked_sub(1) == Some(u64::from(used))
+        && plan.plan_revision.checked_sub(1) == Some(u64::from(used))
 }
 
 fn reconcile_budget(

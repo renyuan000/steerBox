@@ -6743,7 +6743,9 @@ impl ReadOnlyLoopController {
             "goal_revisions_used": budget.goal_revisions_used,
         });
         if self.observation.is_some() && !self.repair_observation {
-            if let Err(error) = self.event_log.ensure_memory_capacity(2) {
+            // Internal plan event, formal goal revision fact, and the committed
+            // observation evidence boundary are three separate appends.
+            if let Err(error) = self.event_log.ensure_memory_capacity(3) {
                 self.block_reported_token_budget_for_audit();
                 return Err(error.into());
             }
@@ -6769,6 +6771,10 @@ impl ReadOnlyLoopController {
                 &occurred_at,
                 payload,
             ) {
+                self.block_reported_token_budget_for_audit();
+                return Err(error);
+            }
+            if let Err(error) = self.record_revision_evidence() {
                 self.block_reported_token_budget_for_audit();
                 return Err(error);
             }

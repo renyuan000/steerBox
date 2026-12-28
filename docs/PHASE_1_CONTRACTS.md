@@ -201,13 +201,23 @@ object_version。内部计划投影、plan object version 和 RecoveryState 仍�
 不新增 plan object version 的单调性历史校验，只绑定非零值和与内部计划事件的一致性。
 
 生产者仅在写有 task_run_started 的 observation 任务中生成该事件；repair 任务和未记录
-task_run_started 的 controller 暂不生成，保持原行为。两次追加不是原子事务：正式事件追加失败
-时 controller 不提交 goal/plan/budget/heartbeat/object_version，但可能留下内部计划事件及
-attempt evidence 前缀；回归测试要求该前缀被 RecoveryInput 报告为 InconsistentState。旧日志
-没有正式事件时 StateStore 不推断或回填修订次数，也不从内部计划事件补记预算；当前切片仍按
-现有 TaskRun 快照与严格计划投影比较，不实现自动修订迁移。当前切片不实现 controller resume、
-跨进程恢复，也未单独实现独立的 `plan_invalidated` 事件；本事件记录旧 plan revision 到新
-plan revision 的失效关系。
+task_run_started 的 controller 暂不生成，保持原行为。当前实现按内部计划事件、正式事实和
+`task_run_evidence` 证据边界三次追加；正式事件或 evidence 追加失败时 controller 不提交
+goal/plan/budget/heartbeat/object_version，但可能留下内部事件及正式事件前缀；写入/同步后返回
+错误的 evidence 也可能已落盘。回归测试要求这些前缀被 RecoveryInput 报告为 InconsistentState。
+成功后正式事件与 evidence 各增加一次
+TaskRun object_version，attempt evidence 边界立即覆盖内部计划事件 ID，下一次 observation
+边界不重复追加。旧日志没有正式事件时 StateStore 不推断或回填修订次数，也不从内部计划事件
+补记预算；当前仍按现有 TaskRun 快照与严格计划投影比较，不实现自动修订迁移。当前不实现
+controller resume、跨进程恢复，也未单独实现独立的 `plan_invalidated` 事件；本事件记录旧
+plan revision 到新 plan revision 的失效关系。
+
+RecoveryInput 在存在 `RecoveryPlanState` 时还要求：
+`goal_revisions_used <= max_goal_revisions`，
+`plan.goal_revision - 1 == goal_revisions_used`，且 `plan.plan_revision - 1 == goal_revisions_used`。
+这记录当前唯一生产者 `revise_plan_objective` 的同步递增与每次消耗一次 goal revision 预算的
+不变量；没有 plan 元数据的旧记录继续保持兼容。该只读对账不依赖 StateStore 是否存在 TaskRun
+投影，不改变 `resume_authorized`，但可能把 verdict 变为 `InconsistentState`。
 
 受控 Markdown 编辑在动作结构与步骤身份校验后、策略评估及审批消费前写入
 `goal_alignment_checked`。信封绑定当前任务、运行、Attempt 和步骤；payload 含

@@ -286,6 +286,46 @@ impl ReadOnlyLoopController {
         Ok(())
     }
 
+    /// Commit the attempt evidence boundary immediately after a formal goal
+    /// revision fact. The caller has already appended the internal and formal
+    /// events; this method only advances the existing observation boundary.
+    pub(super) fn record_revision_evidence(&mut self) -> Result<(), LoopControllerError> {
+        let refs = self
+            .task_run
+            .attempts
+            .last()
+            .expect("active attempt")
+            .evidence_refs
+            .clone();
+        let count = refs.len();
+        if !refs.is_empty() {
+            // This is the existing refs-count task_run_evidence identity form;
+            // using it here avoids consuming the generic boundary ID before a
+            // later observation step with tool or model usage.
+            let local = format!(
+                "{}:refs:{count}:task_run_evidence",
+                self.loop_run.loop_run_id
+            );
+            ObservationHistory::new(
+                &mut self.event_log,
+                &self.goal,
+                &self.loop_run.loop_run_id,
+                &self.task_run,
+            )
+            .append_local(
+                &local,
+                "task_run_evidence",
+                &chrono::Utc::now().to_rfc3339(),
+                json!({"evidence_refs": refs}),
+            )?;
+            self.task_run.object_version += 1;
+        }
+        self.observation = Some(Recording::StepCheckpoint {
+            evidence_count: count,
+        });
+        Ok(())
+    }
+
     pub(crate) fn observation_interrupted(&self) -> bool {
         self.observation == Some(Recording::Interrupted)
     }
@@ -487,7 +527,17 @@ impl<'a> ObservationHistory<'a> {
             1 => format!("{}:{kind}", self.loop_id),
             n => format!("{}:attempt:{n}:{kind}", self.loop_id),
         };
-        let id = self.log.controller_id(self.loop_id, &local)?;
+        self.append_local(&local, kind, at, payload)
+    }
+
+    fn append_local(
+        &mut self,
+        local: &str,
+        kind: &str,
+        at: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), LoopControllerError> {
+        let id = self.log.controller_id(self.loop_id, local)?;
         let mut event = EventEnvelope::new(
             "task_run",
             id,
@@ -700,7 +750,23 @@ mod tests {
             run.heartbeat_at.as_deref(),
             Some(created.occurred_at.as_str())
         );
-        assert_eq!(run.object_version, before.object_version + 1);
+        assert_eq!(run.object_version, before.object_version + 2);
+        let evidence = events
+            .iter()
+            .filter(|event| event.event_type == "task_run_evidence")
+            .collect::<Vec<_>>();
+        assert_eq!(evidence.len(), 1);
+        assert!(internal.sequence_no < created.sequence_no);
+        assert!(created.sequence_no < evidence[0].sequence_no);
+        assert_eq!(evidence[0].event_id, "loop:refs:3:task_run_evidence");
+        assert_eq!(
+            evidence[0].payload["evidence_refs"],
+            json!(run.attempts[0].evidence_refs)
+        );
+        assert!(run.attempts[0]
+            .evidence_refs
+            .iter()
+            .any(|reference| reference == &internal.event_id));
         let state = StateStore::rebuild(&events).unwrap();
         let replayed = state.task_run("task").unwrap();
         assert_eq!(replayed.budget.goal_revisions_used, 1);
@@ -709,9 +775,17 @@ mod tests {
             Some(created.occurred_at.as_str())
         );
         assert_eq!(replayed.object_version, run.object_version);
-        // The model-event evidence is committed by the existing observation
-        // boundary before the full RecoveryInput snapshot can match.
+        assert_eq!(
+            replayed.attempts[0].evidence_refs,
+            run.attempts[0].evidence_refs
+        );
+        // The revision commit now includes the task_run_evidence boundary;
+        // a further observation boundary must not duplicate it.
+        let event_count = events.len();
+        check_snapshot(&mut c, &path);
         c.record_open_observation().unwrap();
+        let after = EventLog::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(after.len(), event_count);
         check_snapshot(&mut c, &path);
     }
 
@@ -780,6 +854,84 @@ mod tests {
             events
                 .iter()
                 .filter(|event| event.event_type == "goal_revision_created")
+                .count(),
+            0
+        );
+        let paths = RecoveryInputPaths::events_only(&path);
+        let input = c.capture_recovery_input(&paths).unwrap();
+        let report = input.assess(&paths);
+        assert_eq!(report.verdict, RecoveryVerdict::InconsistentState);
+        assert!(!report.resume_authorized);
+    }
+
+    #[test]
+    fn observation_revision_evidence_append_failure_keeps_state_and_blocks_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut c = start_with_goal_revisions(&path, 1);
+        c.task_run.reported_token_budget =
+            Some(crate::reported_token_budget::ReportedTokenBudget::new(1000));
+        c.begin_plan_execution(PlanRevision::initial("plan", "goal", 1))
+            .unwrap();
+        c.advance_plan_execution(PlanExecutionStage::Executing)
+            .unwrap();
+        let goal = c.goal.clone();
+        let goal_revision = c.goal_revision.clone();
+        let plan = c.plan_execution.clone();
+        let controller_budget = c.budget.clone();
+        let task_budget = c.task_run.budget.clone();
+        let heartbeat = c.task_run.heartbeat_at.clone();
+        let object_version = c.task_run.object_version;
+        let next_evidence_count = c.task_run().attempts[0].evidence_refs.len() + 1;
+        let mut log = EventLog::open(&path).unwrap();
+        let mut placeholder = EventEnvelope::new(
+            "loop_run",
+            format!("loop:refs:{next_evidence_count}:task_run_evidence"),
+            "placeholder",
+            "loop",
+            "loop",
+            json!({}),
+        )
+        .unwrap();
+        placeholder.loop_run_id = Some("loop".into());
+        log.append(placeholder).unwrap();
+        drop(log);
+        assert!(matches!(
+            c.revise_plan_objective(1, 2, "inspect revised"),
+            Err(LoopControllerError::EventLog(_))
+        ));
+        assert_eq!(c.goal, goal);
+        assert_eq!(c.goal_revision, goal_revision);
+        assert_eq!(c.plan_execution, plan);
+        assert_eq!(c.budget, controller_budget);
+        assert_eq!(c.task_run.budget, task_budget);
+        assert_eq!(c.task_run.heartbeat_at, heartbeat);
+        assert_eq!(c.task_run.object_version, object_version);
+        assert!(c
+            .task_run
+            .reported_token_budget()
+            .unwrap()
+            .blocked()
+            .is_some());
+        let events = EventLog::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "goal_revised_and_plan_replaced")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "goal_revision_created")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "task_run_evidence")
                 .count(),
             0
         );

@@ -16,6 +16,28 @@ operator 离线审查并批准后，独立 loop/task 的 `apply-source-set` 返�
 同一 TaskRun/Attempt 反馈闭环，不运行功能测试，不证明通用源码/Bash、Responses/Messages
 live、真实 fallback 或账单。剩余 1 次授权调用未使用，未再调用收费模型。
 
+## 2026-12-28 修订 evidence 边界与计划预算对账
+
+观察型 controller 在 `goal_revision_created` 成功追加后立即提交既有 `task_run_evidence`
+边界，使用 refs-count 事件 ID；成功路径的内部计划事件、正式事实和 evidence 三次追加分别落盘，
+TaskRun object_version 增加两次，下一次 observation 边界不重复写入。evidence 追加失败返回
+EventLog 错误，不提交 controller 的 goal/plan/budget/heartbeat/object_version，并阻断已报告
+token 预算；内部+正式前缀由 RecoveryInput 报告为 InconsistentState。新增单元测试覆盖立即
+快照一致、evidence ID/refs、object_version 与不重复边界，以及冲突前缀失败。
+
+RecoveryInput 在存在 plan 元数据时新增只读对账：`goal_revisions_used <= max_goal_revisions`
+且 goal revision、plan revision 均等于 `goal_revisions_used + 1`；没有 plan 的旧记录保持
+兼容。即使历史没有 `task_run_started`/StateStore TaskRun 投影，篡改预算也会被拒绝。该检查
+不改变 `resume_authorized`，不写事件；不满足时 verdict 为 `InconsistentState`。测试覆盖正向修订与 `goal_revisions_used=0/2`、
+`max_goal_revisions=0` 篡改。
+
+验证（隔离可写 `/temp` + `TMPDIR=/temp`）：`cargo test --lib -- --test-threads=1`
+**480 passed / 1 ignored**；`recovery_input` 60、`loop_controller` 72、
+`model_call_controller_audit` 139、`plan_revision_projection` 9、`state_store` 15、
+`working_memory` 8 通过；改动 Rust 文件 rustfmt 检查和严格 Clippy 通过。不实现
+`plan_invalidated`、controller resume、跨进程恢复或 object version 单调性历史校验；仍未宣称
+全量 `cargo test` 或完整 P5 通过。
+
 ## 2026-12-28 只读统一状态快照
 
 新增 `steerbox status <config.json> [--loop <loop_run_id>]` 和 `runtime_status` 模块。输出
@@ -42,7 +64,8 @@ metadata_only、causation 指向内部事件、内部 payload 字段一致等条
 heartbeat 与 object_version。正式事件追加失败保留内部事件/evidence 前缀，RecoveryInput 报告
 InconsistentState 且 resume_authorized=false。合同见 [PHASE_1_CONTRACTS.md](PHASE_1_CONTRACTS.md)。
 
-验证：`cargo test --lib -- --test-threads=1` 478 passed / 1 ignored（隔离可写 `/temp`）；定向
+验证：`cargo test --lib -- --test-threads=1`（后续 evidence/预算切片后）480 passed / 1 ignored
+（隔离可写 `/temp`）；定向
 `state_store` 15、`task_run_state` 36、`recovery_input` 60、`loop_controller` 72、
 `model_call_controller_audit` 139、`plan_revision_projection` 9、`working_memory` 8、
 `task_attempt_lineage` 5 通过；`cargo fmt --check`、严格 Clippy 通过。后台全量 `cargo test` 在
@@ -51,7 +74,8 @@ InconsistentState 且 resume_authorized=false。合同见 [PHASE_1_CONTRACTS.md]
 （`.steerbox/goal-revision-empty-sum-test.log`、`.steerbox/goal-revision-empty-sum-retry.log`），
 不归属本次 goal revision 差分，也不据此宣称全量回归通过。该切片不实现 controller resume、跨进程
 恢复、独立 `plan_invalidated` 事件或 object version 单调性历史校验；旧日志无正式事件时不推断/
-回填，observation 的 attempt evidence_refs 仍按既有边界提交。
+回填；后续切片已让 observation 的 attempt evidence_refs 立即提交，并增加 RecoveryInput plan
+revision/预算对账。
 
 ## 2026-12-28 真实中转 Markdown 与在途取消复验
 
@@ -139,9 +163,9 @@ cargo test --test recovery_input   # 60 passed
 Planning/object_version 3）的捕获与持久化、恢复访问器、篡改/缺失 plan 的对账失败、旧记录无 plan
 字段和日志无 plan 时注入快照 plan、未知 plan 字段；lib 另覆盖非法 plan 字段校验。StateStore 过去不重放 plan revision 对
 TaskRun/goal_revisions_used 的影响；2026-12-28 已新增正式 `goal_revision_created` 事实，并重放
-goal revision 预算、heartbeat 和 object_version（见顶部新章节），但观察路径的
-attempt evidence_refs 仍按既有 observation 边界提交，需在目标修订后到边界才会全量同步；独立
-`plan_invalidated` 事件、controller 恢复和跨进程 resume 仍未完成。
+goal revision 预算、heartbeat 和 object_version（见顶部新章节）；随后修订 evidence 立即提交及
+RecoveryInput 的 plan revision/预算对账也已补齐（见顶部最新章节）。独立 `plan_invalidated` 事件、
+controller 恢复和跨进程 resume 仍未完成。
 
 ## 2026-12-28 Memory promotion decision policy 锚定
 
