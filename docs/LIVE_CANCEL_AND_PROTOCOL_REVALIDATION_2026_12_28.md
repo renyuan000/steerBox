@@ -1,11 +1,14 @@
 # Clean-HEAD cancel and Responses/Messages live probes on 2026-12-28
 
 Status: current-session live evidence from a third explicit authorization of at
-most three paid model calls. All three calls were used. Cumulatively, nine calls
-have been authorized, eight used, and one unused; the unused call remains
-restricted to the earlier source-proposal batch. No retry, fallback, feedback,
-correction or workspace action was enabled. This record does not complete
-Phase 1 or P1-P4 joint acceptance.
+most three paid model calls. All three calls were used. A later conditional
+two-call Messages retest authorization used one call; see
+[LIVE_MESSAGES_RETEST_2026_12_28.md](LIVE_MESSAGES_RETEST_2026_12_28.md).
+Cumulatively, the authorization ceiling is eleven calls, nine used and two
+unused; the unused calls remain restricted to the earlier source-proposal batch
+and the untriggered conditional retest. No retry, fallback, feedback, correction
+or workspace action was enabled. This record does not complete Phase 1 or P1-P4
+joint acceptance.
 
 ## Source and binary provenance
 
@@ -96,10 +99,14 @@ failure record, not a successful usage row.
   content-block types. The cancel command was accepted by stdin but recorded
   `status=classified`, not applied; no `loop_cancelled` was emitted. The run
   ended `model_call_failed`, `step_failed`, `loop_failed`, `task_run_failed`.
-- Consequence: Anthropic Messages live acceptance remains open. The probe
-  proves the configured Messages endpoint was reachable and returned a response
-  with usage, but the current adapter safely rejected its termination/content
-  structure. This result does not authorize relaxing termination checks.
+- Consequence within this batch: Anthropic Messages live acceptance remained
+  open. The probe proves the configured Messages endpoint was reachable and
+  returned a response with usage, but the current adapter safely rejected its
+  termination/content structure. A later authorized single-call retest
+  succeeded after the reasoning-block support; see
+  [LIVE_MESSAGES_RETEST_2026_12_28.md](LIVE_MESSAGES_RETEST_2026_12_28.md).
+  This result did not authorize relaxing termination checks, and none were
+  relaxed.
 
 ## Evidence and boundaries
 
@@ -113,21 +120,22 @@ failure record, not a successful usage row.
 - Closed or narrowed: clean-HEAD in-flight cancel (closed); Responses
   pure-observation live (one successful call, restricted scope); Messages live
   endpoint reachability (proven) with adapter-level safe rejection (still not
-  accepted).
-- Still open: Anthropic Messages live acceptance, real cross-provider fallback,
-  actual relay billing reconciliation, general source/Bash development,
-  same-TaskRun/Attempt source feedback, and the rest of Phase 1 formal
-  acceptance.
+  accepted in this three-call batch; the later retest succeeded).
+- Still open: Messages native tools/streaming/continuation, real cross-provider
+  fallback, actual relay billing reconciliation, general source/Bash
+  development, same-TaskRun/Attempt source feedback, and the rest of Phase 1
+  formal acceptance.
 
 ## Offline follow-up after this record
 
-No live re-probe was performed after the three-call batch. To make the
+No live re-probe was performed within the three-call batch. To make the
 Messages rejection diagnosable without storing provider prose, the Anthropic
-adapter now retains a safe `finish_reason` classification on generation
-rejection failure records and accepts `thinking`/`redacted_thinking` content
-blocks around exactly one text decision block. Tool/unknown blocks and
-unapproved stop reasons still fail closed. This gives a future authorized
-Messages run enough safe metadata to distinguish an unsupported stop reason
-from an unsupported content-block shape. Messages live acceptance therefore
-remains open; the old live record above remains the authoritative result of the
-three-call batch.
+adapter was extended to retain a safe `finish_reason` classification on
+generation rejection failure records and to accept `thinking`/
+`redacted_thinking` content blocks around exactly one text decision block.
+Tool/unknown blocks and unapproved stop reasons still fail closed. A later
+single-call retest with a new authorization then succeeded on the same profile,
+model and endpoint; see
+[LIVE_MESSAGES_RETEST_2026_12_28.md](LIVE_MESSAGES_RETEST_2026_12_28.md). The
+old failure record above remains the authoritative result of the three-call
+batch; the retest does not retroactively change it.

@@ -8,9 +8,11 @@ run, model retry, fallback, correction or feedback-model call was made;
 offline apply/verify procedure corrections below used no model calls.
 Together with the earlier three-call batch, as of this record the session had
 six authorized calls, five used and one unused. A later three-call batch used
-three more calls; cumulatively the session has nine authorized calls, eight used
-and one unused, with the unused call still restricted to this source-proposal
-batch.
+three more calls, and a final conditional two-call Messages retest
+authorization used one call; cumulatively the authorization ceiling is eleven
+calls, nine used and two unused. The unused calls remain restricted to this
+source-proposal batch (one) and the untriggered conditional Messages retest
+(one).
 
 ## Binary and authorization
 

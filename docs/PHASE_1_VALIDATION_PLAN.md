@@ -1,5 +1,19 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 Messages 受限纯观察 live 复验（新授权上限 2 次，使用 1 次）
+
+在干净构建的 `2e0ec83` release 二进制上，使用同一 `relay` / `deepseek-v4.1-flash-1017` /
+`anthropic-messages` / 根端点配置完成单次纯观察调用（含在途 cancel）。配置/初始化/凭据/
+preflight 通过；`model_call_completed=true`、`finish_reason=end_turn`、无失败记录，输入 306 /
+输出 93 / 延迟 3682ms；cancel 为 `applied`，loop/TaskRun 取消，无 completed/succeeded；
+运行退出 1，探针 success=true。上一轮 `79f287b` 在同一配置以 `UnsafeTermination` 失败；
+旧失败未保留 stop_reason/content block 类型，故 reasoning block 修复的因果归因仍是推断。
+这关闭了此配置的 Messages 受限纯观察 live，不关闭 Messages 原生工具/SSE/续接、真实的跨供应商
+fallback、实际账单、通用源码/Bash 或同一 TaskRun/Attempt 反馈。新授权上限 2 次（第二次仅用于
+首次失败且离线修复后的复验），首次成功，使用 1 次，条件第二次未触发且不可挪用；累计授权
+上限 11 次 / 使用 9 次 / 未用 2 次。证据见
+[LIVE_MESSAGES_RETEST_2026_12_28.md](LIVE_MESSAGES_RETEST_2026_12_28.md)。
+
 ## 2026-12-28 Anthropic 拒绝诊断与 reasoning block 支持（离线）
 
 针对上一轮 Messages 失败，Anthropic adapter 离线支持 `thinking` / `redacted_thinking` block
@@ -10,9 +24,9 @@
 reasoning block 成功、重复 text、未知 image block、无 text/空白 text 拒绝和 safe finish_reason
 回归。验证：`anthropic_adapter` 18、`resolved_provider_model_adapter` 18、
 `model_call_controller_audit` 139、lib 481 passed/1 ignored、bin 194 passed；lib/bin 与改动测试
-目标严格 Clippy、rustfmt、diff check 通过。未新增付费调用，累计仍
-9 次授权/8 次使用/1 次未用；Messages live 复验仍待新的明确授权，本离线切片不能关闭 Messages
-live 或 Phase 1。
+目标严格 Clippy、rustfmt、diff check 通过。该离线切片当时未新增付费调用（当时累计 9 次授权/
+8 次使用/1 次未用）；后续独立的 Messages 复验见上节并已成功，本离线切片本身不替代该 live
+证据。
 
 ## 2026-12-28 clean HEAD 在途取消与 Responses/Messages live 探测（3 次授权已用）
 
@@ -32,7 +46,7 @@ live 或 Phase 1。
    输出 74，但以 `UnsafeTermination` 安全失败；`failure_stage=provider_response`、
    `failure_class=response_unmappable`，stderr 为 `provider termination cannot authorize
    a decision`；未落盘 raw response/stop_reason/content-block 类型，cancel 为 `classified`，
-   loop/TaskRun 失败。Messages live 验收仍开放。
+   loop/TaskRun 失败。当时 Messages live 验收仍开放；后续独立复验成功，见上节。
 
 本轮后累计 9 次授权/8 次使用/1 次未用（剩余 1 次仅限源码提案批次）。实际账单未核对，
 真实跨供应商 fallback、通用源码/Bash、同一 TaskRun/Attempt 源码反馈及完整 Phase 1 仍未
@@ -174,7 +188,8 @@ HEAD 的结果以第三次 Markdown 为准。证据在
 完整记录见 [LIVE_P14_REVALIDATION_2026_12_28.md](LIVE_P14_REVALIDATION_2026_12_28.md)。
 
 三次调用合计输入 1,597/输出 711/reasoning 340/上报 2,308；本地账本未定价，实际中转账单尚未
-核对。Responses/Messages live、真实 fallback、源码任务/反馈闭环与完整 P1-P4 联合验收仍开放。
+核对。在该批次时 Responses/Messages live、真实 fallback、源码任务/反馈闭环与完整 P1-P4
+联合验收仍开放；后续协议探测与 Messages 复验见顶部，真实 fallback 等仍开放。
 
 ## 2026-12-28 源码验证反馈历史 provenance
 

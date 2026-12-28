@@ -6,8 +6,12 @@ model calls; all three were used. A later, separate three-call authorization is
 recorded in [LIVE_SOURCE_PROPOSAL_2026_12_28.md](LIVE_SOURCE_PROPOSAL_2026_12_28.md);
 it used two and left one unused. A further three-call batch is recorded in
 [LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md);
-it used all three calls. Cumulatively, nine calls were authorized, eight used,
-and one unused; the unused call remains restricted to the source-proposal batch.
+it used all three calls. A final conditional two-call Messages retest
+authorization is recorded in
+[LIVE_MESSAGES_RETEST_2026_12_28.md](LIVE_MESSAGES_RETEST_2026_12_28.md); it used
+one call. Cumulatively, the authorization ceiling is eleven calls, nine used,
+and two unused; the unused calls remain restricted to the source-proposal batch
+and the untriggered conditional retest.
 
 ## Source and binary provenance
 
@@ -102,10 +106,10 @@ model-call coverage is one call each.
 
 ## Not yet proven
 
-- Anthropic Messages live acceptance. The later clean-HEAD batch recorded the
-  Messages endpoint as reachable but safely rejected by the adapter; it also
-  records clean-HEAD in-flight cancel and restricted Responses live. See
-  [LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md).
+- Anthropic Messages native tools/streaming/continuation. The later clean-HEAD
+  batch first recorded the Messages endpoint as reachable but safely rejected;
+  a subsequent authorized retest succeeded for restricted pure-observation
+  live. See [LIVE_MESSAGES_RETEST_2026_12_28.md](LIVE_MESSAGES_RETEST_2026_12_28.md).
 - Real cross-provider fallback and live retry paths. A Messages provider
   response failure record exists, but no retry or fallback live path was
   exercised.

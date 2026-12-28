@@ -1,6 +1,6 @@
 # Provider Protocol Matrix
 
-状态：设计基线及受限实现更新（2026-12-28；Chat 与 Responses 已有单一第三方的受限纯观察 live 证据；Messages 已到达 live provider 但被适配器安全拒绝，后续离线解析增强待 live 复验，不代表其它协议或 Phase 1 全部完成）
+状态：设计基线及受限实现更新（2026-12-28；Chat、Responses 与 Messages 均已有单一第三方的受限纯观察 live 证据；Messages 先因响应形状安全失败、后在 reasoning-block 支持后复验成功；不代表其它协议能力或 Phase 1 全部完成）
 
 ## 结论
 
@@ -17,7 +17,7 @@ Anthropic Messages 已作为独立协议接入。协议差异必须由 provider-
 |---|---|---|---|
 | OpenAI Chat Completions 兼容 | `/v1/chat/completions` | 已有 adapter、fake/localhost 测试、bounded Markdown runner；单一第三方纯观察及只读工具 live 闭环通过 | usage 扩展仅在 wire 边界忽略，内部统计契约严格；基础 SSE 仅离线解析验收，HTTP token streaming 未验收 |
 | OpenAI Responses | `/responses`（也可显式配置 `/v1` 或完整地址） | 已实现受限、同步、非流式 adapter；离线注入与 localhost 测试覆盖；2026-12-28 单次纯观察 live 成功（含在途 cancel；无工具/流式） | 独立 input/output/status 解析、`store:false`、固定 `reasoning.effort`；原生工具调用、SSE、续接未实现，不自动降级成 Chat |
-| Anthropic Messages | `/v1/messages` | 已有独立 adapter、fake/injected 覆盖；2026-12-28 单次纯观察 live 到达 provider，但响应被适配器以 `UnsafeTermination` 安全拒绝，live 尚未通过；后续离线解析支持 `thinking`/`redacted_thinking` 与单个 text block，并保留 safe rejection `finish_reason`，仍待 live 复验 | 独立 system、消息块、认证 header、响应解析和错误分类；显式协议允许自定义中转 provider 名称 |
+| Anthropic Messages | `/v1/messages` | 已有独立 adapter、fake/injected 覆盖；2026-12-28 首次纯观察 live 因响应形状以 `UnsafeTermination` 安全失败；后续支持 `thinking`/`redacted_thinking` 与单个 text block 后在干净 HEAD `2e0ec83` 复验成功（`finish_reason=end_turn`，含在途 cancel） | 独立 system、消息块、认证 header、响应解析和错误分类；显式协议允许自定义中转 provider 名称；原生工具/SSE/续接未实现，成功记录未映射 reasoning/reported total |
 | Google Gemini 原生 | `generateContent` / `streamGenerateContent` | 未实现 | 独立 `contents/parts`、工具调用、缓存和安全设置；不能仅依赖 OpenAI 兼容层 |
 | Google Gemini OpenAI 兼容入口 | OpenAI 风格 endpoint | 未单独验收 | 可复用 OpenAI-compatible adapter，但必须做 endpoint/provider capability 声明和 fixture 验证 |
 | AWS Bedrock Converse / InvokeModel | AWS provider APIs | 未实现 | 独立 SigV4/credential boundary、模型族 request schema 和响应映射；不能把云凭据放入 auth_ref 之外 |
@@ -76,15 +76,15 @@ Chat/Responses 与 Messages 的 HTTP 响应体超时现在保留 `Timeout` 分�
   见 `tests/multi_backend_binding.rs`、`tests/config_anthropic_binding.rs` 和
   `tests/config_provider_binding.rs`。本轮仅离线验证，没有新增真实服务调用。
 
-尚未完成的相关能力：Anthropic Messages live 验收、Responses 原生工具/SSE/续接、HTTP
-token streaming、统一原生工具调用、通用 resolved-provider fallback、跨后端自动切换及并行
-多 LLM 调度。自动相邻档位升档
+尚未完成的相关能力：Messages/Responses 原生工具/SSE/续接、HTTP token streaming、统一
+原生工具调用、通用 resolved-provider fallback、跨后端自动切换及并行多 LLM 调度。自动相邻档位升档
 当前仅有 Chat 的显式宿主库入口，不代表其它协议已具备相同能力。CLI 内置凭据解析仍仅有
 显式 opt-in 的环境变量方式；真实 Chat 测试的文件读取辅助程序不是已交付的文件凭据功能。
 Chat/Responses 使用 Bearer，Messages 使用 `x-api-key`；自定义认证头/云签名不在本轮支持范围。
 真实调用证据见 `LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md`、
-`LIVE_P14_REVALIDATION_2026_12_28.md` 和
-`LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md`；不将混合配置测试当成并行调度验收。
+`LIVE_P14_REVALIDATION_2026_12_28.md`、
+`LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md` 和
+`LIVE_MESSAGES_RETEST_2026_12_28.md`；不将混合配置测试当成并行调度验收。
 
 本轮验证（2026-11-25）：全量离线测试 95 个 harness（含空 doctest）/1351 项通过，
 0 失败/跳过；严格 all-targets Clippy、实际 lib/bin 构建、fmt/diff 检查通过。
@@ -481,13 +481,15 @@ steerbox model-call usage "$config" --by-task --reconcile --bills call-bills.jso
 
 ### Phase 1
 
-- 保持已通过的单一第三方 Chat 纯观察/只读工具 live 验收；真实写入及其它后端单独验收。
-- 保持 Anthropic Messages 独立 adapter；当前 fake/injected bounded Markdown 覆盖不等于 live 验收。
+- 保持已通过的单一第三方 Chat 纯观察/只读工具 live 验收，以及 2026-12-28 Responses/Messages
+  受限纯观察 live；真实写入及其它后端单独验收。
+- 保持 Anthropic Messages 独立 adapter；当前 fake/injected bounded Markdown 覆盖不等于 live
+  验收；已有受限纯观察 live，不覆盖原生工具、流式或 Markdown。
 - 保持显式 endpoint protocol 分派；进一步补足逐能力声明和验证，不在运行时用 provider 名称或 URL 猜协议。
 - 增补受限 `openai-responses`：无原生工具、非流式、无续接，复用已有 decision/action、只读与 Markdown controller 门禁；固定 effect 可用，自动 effect upgrade 仍仅限 Chat。
 - 纯观察入口支持显式指定一至两个备用模型，共用总期限；受限 Markdown 断链草案可按授权切换备用模型修正一次。
   这些跨协议路径不是通用自动换模或原生工具会话迁移。暂不实现 Gemini 原生、Bedrock 或 Realtime。
-  Responses live 验收单独记录，不以离线通过代替。
+  Responses/Messages live 验收分别记录，不以离线通过代替。
 
 ### Phase 2
 
