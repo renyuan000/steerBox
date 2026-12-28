@@ -1,5 +1,25 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 同根两 cycle 源码继续（同任务反馈切片 5）
+
+验证 `--retain-task twice` 预留两 cycle 预算并保持 once 摘要/预检不变；feedback `--continue-task once`
+仅允许两 cycle root 的首 cycle，并要求反馈后剩余 attempts/steps/model/tool 预算足够下一 cycle（不足
+时预检与执行 fail-closed）；成功保持 root Running、Attempt 3 `succeeded`/`not_run`；source proposal
+`--continue-task <parent_attempt>` 在同一 root 启动 Attempt 4/新 Loop、无第二 `task_run_started`、
+同原点、唯一 ID/剩余预算，并校验确定性 Attempt/Loop lineage 与 held feedback 的 claim、单模型调用、
+attempt_finished evidence、与 verifier 同步的 forbidden event 集、model call aggregate、apply
+authorized before/after/path/workspace 绑定及 apply Attempt evidence；continuation 预检只读事件历史、不创建 store/lock，报告
+`continuation_history_checked=true`。cycle 2 apply Attempt 5 / feedback Attempt 6 仅使用新循环审批；旧 cycle 已 Consumed 审批可共存但不复用，
+审批占用只按新目标 loop/request 判断；默认最终 feedback 完成 root，链恰好 1 个
+`task_run_started`、1 个 `task_run_succeeded`、6 Attempts/6 Loops。注入 transport 的成功链、cycle/
+步骤/模型/工具预算不足、lineage/claim/evidence 篡改、preflight 快照与 wrong parent/root/loop、旧审批
+复用、未继续第二 cycle 等负例覆盖。`verify_source_in_task` 仍只支持单 cycle，两 cycle root 被
+fail-closed 拒绝，不宣称多 cycle 验证。
+
+验证：`source_patch_apply_cli` 88 passed、`source_proposal_preflight_cli` 15 passed、lib 484
+passed/1 ignored、bin 206 passed；changed targets 严格 Clippy、rustfmt、diff check 通过；无付费模型
+调用。单 cycle live 证据链仍可由只读 verifier 离线复验成功。
+
 ## 2026-12-29 独立 plan_invalidated 正式事件（P5）
 
 新增闭合 metadata-only task_run 生命周期事实 `plan_invalidated`：仅非 repair observation controller 在

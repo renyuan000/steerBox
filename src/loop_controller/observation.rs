@@ -204,6 +204,111 @@ impl ReadOnlyLoopController {
         controller.begin_reporting(sink)
     }
 
+    /// Start a continued source-proposal loop as the next child Attempt under
+    /// an existing Running root. The caller has validated the held feedback
+    /// phase; this appends no task_run_started and no second TaskRun.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_provider_source_continuation_observation(
+        mut log: EventLog,
+        goal: GoalContract,
+        loop_id: String,
+        parent_attempt_id: String,
+        mut task: TaskRun,
+        pack: &ResolvedPromptPack,
+        cumulative_evidence: Vec<String>,
+        claim: serde_json::Value,
+        sink: impl ProgressSink + 'static,
+    ) -> Result<Self, LoopControllerError> {
+        if [
+            &goal.project_id,
+            &goal.goal_id,
+            &loop_id,
+            &parent_attempt_id,
+        ]
+        .iter()
+        .any(|id| id.trim().is_empty())
+            || task.status != TaskRunStatus::Running
+            || task.current_attempt_id.as_deref() != Some(parent_attempt_id.as_str())
+        {
+            return Err(LoopControllerError::InvalidObservationIdentity);
+        }
+        let history = log.read_all()?;
+        let child_no = u32::try_from(
+            task.attempts
+                .len()
+                .checked_add(1)
+                .ok_or(LoopControllerError::InvalidObservationIdentity)?,
+        )
+        .map_err(|_| LoopControllerError::InvalidObservationIdentity)?;
+        let attempt_id = format!("{}:attempt:{child_no}", task.task_run_id);
+        let attempt_started_id = format!(
+            "{}:source-proposal:{child_no}:attempt_started",
+            task.task_run_id
+        );
+        let loop_started_id = format!("{loop_id}:started");
+        if history.iter().any(|event| {
+            event.event_id == attempt_started_id
+                || event.event_id == loop_started_id
+                || event.attempt_id.as_deref() == Some(attempt_id.as_str())
+                || event.loop_run_id.as_deref() == Some(loop_id.as_str())
+        }) {
+            return Err(LoopControllerError::RunIdentityConflict);
+        }
+        task.start_attempt(
+            attempt_id.clone(),
+            AttemptReason::Resume,
+            Some(parent_attempt_id),
+        )?;
+        let attempt = task.attempts.last_mut().expect("current attempt");
+        attempt.route_decision_id = Some(pack.metadata().route_decision_id.clone());
+        attempt.resolved_prompt_pack_id = Some(pack.metadata().prompt_pack_id.clone());
+        attempt.evidence_refs = cumulative_evidence;
+        let mut attempt_event = EventEnvelope::new(
+            "task_run",
+            attempt_started_id,
+            "attempt_started",
+            &task.task_run_id,
+            &loop_id,
+            json!({
+                "reason":"resume",
+                "parent_attempt_id":attempt.parent_attempt_id,
+                "route_decision_id":attempt.route_decision_id,
+                "resolved_prompt_pack_id":attempt.resolved_prompt_pack_id,
+            }),
+        )?;
+        attempt_event.project_id = Some(goal.project_id.clone());
+        attempt_event.goal_id = Some(goal.goal_id.clone());
+        attempt_event.task_id = Some(task.task_id.clone());
+        attempt_event.task_run_id = Some(task.task_run_id.clone());
+        attempt_event.attempt_id = Some(attempt_id.clone());
+        attempt_event.loop_run_id = Some(loop_id.clone());
+        let mut loop_event = EventEnvelope::new(
+            "loop_run",
+            loop_started_id,
+            "loop_started",
+            &loop_id,
+            &loop_id,
+            json!({"status":"running","source_proposal":claim}),
+        )?;
+        loop_event.project_id = Some(goal.project_id.clone());
+        loop_event.goal_id = Some(goal.goal_id.clone());
+        loop_event.task_run_id = Some(task.task_run_id.clone());
+        loop_event.attempt_id = Some(attempt_id);
+        loop_event.loop_run_id = Some(loop_id.clone());
+        let next = history.len() as u64 + 1;
+        attempt_event.sequence_no = Some(next);
+        loop_event.sequence_no = Some(next + 1);
+        crate::state_store::StateStore::replay(history.iter().chain([&attempt_event, &loop_event]))
+            .map_err(|_| LoopControllerError::RunIdentityConflict)?;
+        log.append(attempt_event)?;
+        log.append(loop_event)?;
+        let active = LoopRun::new(loop_id, goal.goal_id.clone(), task.task_run_id.clone());
+        let mut controller = Self::from_started_loop(log, goal, active, task);
+        controller.observation = Some(Recording::Active);
+        controller.repair_observation = false;
+        controller.begin_reporting(sink)
+    }
+
     pub(crate) fn start_repair_observation(
         log: EventLog,
         goal: GoalContract,
@@ -679,6 +784,24 @@ impl<'a> ObservationHistory<'a> {
                 )
             }
             1 => format!("{}:{kind}", self.loop_id),
+            n if self.task.budget.model_calls_used > 1
+                && matches!(
+                    kind,
+                    "task_run_model_step_consumed"
+                        | "task_run_model_settled"
+                        | "task_run_verification_failure_consumed"
+                ) =>
+            {
+                let base = format!("{}:attempt:{n}:{kind}", self.loop_id);
+                if self.log.controller_id(self.loop_id, &base).is_err() {
+                    format!(
+                        "{}:attempt:{n}:call:{}:{kind}",
+                        self.loop_id, self.task.budget.model_calls_used
+                    )
+                } else {
+                    base
+                }
+            }
             n => format!("{}:attempt:{n}:{kind}", self.loop_id),
         };
         self.append_local(&local, kind, at, payload)

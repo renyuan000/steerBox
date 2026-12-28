@@ -56,6 +56,31 @@ impl SourceFeedbackTarget {
                 .map(|loop_state| loop_state.status)
                 == Some(LoopStatus::Completed)
     }
+
+    /// Explicit feedback continuation mode leaves the root Running so a later
+    /// proposal cycle can start Attempt N+1 under the same origin.
+    pub fn continuation_matches(&self, state: &StateStore) -> bool {
+        let Some(task) = state.task_run(&self.root_task_run_id) else {
+            return false;
+        };
+        let Some(attempt) = task.attempt(&self.feedback_attempt_id) else {
+            return false;
+        };
+        task.status == TaskRunStatus::Running
+            && task.current_attempt_id.as_deref() == Some(self.feedback_attempt_id.as_str())
+            && task.attempts.len() == usize::try_from(self.child_attempt_no).unwrap_or(0)
+            && task.verification_status == "not_run"
+            && attempt.status == AttemptStatus::Succeeded
+            && attempt.verification_status == "not_run"
+            && attempt
+                .evidence_refs
+                .iter()
+                .any(|reference| reference == &self.apply_verification_event_id)
+            && state
+                .loop_run(&self.feedback_loop_id)
+                .map(|loop_state| loop_state.status)
+                == Some(LoopStatus::Completed)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -186,6 +211,7 @@ pub struct BoundedSourceFeedbackProviderRun {
     target: SourceFeedbackTarget,
     feedback: SourceFeedback,
     workspace_identity: FeedbackWorkspaceIdentity,
+    continue_task: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -247,6 +273,76 @@ fn check_reported_token_budget(
     }
 }
 
+fn feedback_continuation_budget_matches(
+    task: &crate::domain::TaskRun,
+    target: &SourceFeedbackTarget,
+) -> bool {
+    if target.child_attempt_no != 3
+        || task.attempts.len() != 2
+        || task.budget.max_attempts != 6
+        || task.budget.attempts_used != 2
+    {
+        return false;
+    }
+    let budget = &task.budget;
+    let Some(attempts_after) = budget.attempts_used.checked_add(1) else {
+        return false;
+    };
+    let Some(steps_after) = budget.steps_used.checked_add(1) else {
+        return false;
+    };
+    let Some(model_after) = budget.model_calls_used.checked_add(1) else {
+        return false;
+    };
+    if attempts_after > budget.max_attempts
+        || steps_after > budget.max_steps
+        || model_after > budget.max_model_calls
+        || budget.tool_calls_used > budget.max_tool_calls
+    {
+        return false;
+    }
+    budget.max_attempts - attempts_after >= 3
+        && budget.max_steps - steps_after >= budget.max_steps / 2
+        && budget.max_model_calls - model_after >= budget.max_model_calls / 2
+        && budget.max_tool_calls - budget.tool_calls_used >= budget.max_tool_calls / 2
+}
+
+fn validate_feedback_store_identity(
+    config: &RuntimeConfig,
+    feedback_loop_id: &str,
+    model_call_id: &str,
+) -> Result<(), ProviderRunError> {
+    if ModelCallStore::open(config.model_calls_path())
+        .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
+        .contains_run_identity(feedback_loop_id, model_call_id)
+        .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
+    {
+        return Err(ProviderRunError::DuplicateRunIdentity);
+    }
+    if ToolCallRecordStore::open(config.tool_calls_path())
+        .map_err(|_| ProviderRunError::InvalidRequest)?
+        .contains_run_or_call(feedback_loop_id, feedback_loop_id, None)
+        .map_err(|_| ProviderRunError::InvalidRequest)?
+        || crate::audit_store::CheckpointStore::open(config.checkpoints_path())
+            .latest_for(feedback_loop_id, None)
+            .map_err(|_| ProviderRunError::InvalidRequest)?
+            .is_some()
+        || crate::audit_store::SideEffectLedger::open(config.side_effects_path())
+            .read_all()
+            .map_err(|_| ProviderRunError::InvalidRequest)?
+            .iter()
+            .any(|record| record.loop_run_id == feedback_loop_id)
+        || crate::audit_store::TraceStore::open(config.traces_path())
+            .read_all()
+            .map_err(|_| ProviderRunError::InvalidRequest)?
+            .iter()
+            .any(|record| record.loop_run_id.as_deref() == Some(feedback_loop_id))
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    Ok(())
+}
+
 fn feedback_target_from_events(
     config: &RuntimeConfig,
     events: &[EventEnvelope],
@@ -270,18 +366,27 @@ fn feedback_target_from_events(
         .ok_or(ProviderRunError::InvalidRequest)?;
     if task.status != TaskRunStatus::Running
         || task.workspace_ref.as_deref() != Some(workspace_root)
-        || task.attempts.len() != 2
+        || task.attempts.len() < 2
+        || task.attempts.len() % 3 != 2
         || task.current_attempt_id.as_deref() != Some(feedback.attempt_id.as_str())
     {
         return Err(ProviderRunError::InvalidRequest);
     }
-    let proposal_attempt = &task.attempts[0];
-    let apply_attempt = &task.attempts[1];
+    let proposal_attempt = task
+        .attempts
+        .get(task.attempts.len() - 2)
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    let apply_attempt = task
+        .attempts
+        .last()
+        .ok_or(ProviderRunError::InvalidRequest)?;
     if proposal_attempt.status != AttemptStatus::WaitingHuman
+        || proposal_attempt.verification_status != "not_run"
         || apply_attempt.status != AttemptStatus::Succeeded
         || apply_attempt.verification_status != "passed"
         || apply_attempt.parent_attempt_id.as_deref() != Some(proposal_attempt.attempt_id.as_str())
         || apply_attempt.attempt_id != feedback.attempt_id
+        || apply_attempt.attempt_id != format!("{root_task_run_id}:attempt:{}", task.attempts.len())
     {
         return Err(ProviderRunError::InvalidRequest);
     }
@@ -302,6 +407,20 @@ fn feedback_target_from_events(
     if origin.portfolio_id.is_some() || task.task_id != task_id {
         return Err(ProviderRunError::InvalidRequest);
     }
+    if task.budget.attempts_used
+        != u32::try_from(task.attempts.len()).map_err(|_| ProviderRunError::InvalidRequest)?
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    validate_source_cycle_lineage(
+        &state,
+        events,
+        root_task_run_id,
+        &project_id,
+        &goal_id,
+        &task_id,
+        workspace_root,
+    )?;
     if !feedback.matches_history_in_workspace_for_task(
         events,
         &config.project_ref,
@@ -318,8 +437,34 @@ fn feedback_target_from_events(
         .loops()
         .filter(|loop_state| loop_state.task_run_id == root_task_run_id)
         .collect();
-    if root_loops.len() != 2 {
+    if root_loops.len() != task.attempts.len() {
         return Err(ProviderRunError::InvalidRequest);
+    }
+    for (index, attempt) in task.attempts.iter().enumerate() {
+        let ordinal = index as u32 + 1;
+        let mut matching = root_loops.iter().filter(|loop_state| {
+            loop_state.start_attempt_id.as_deref() == Some(attempt.attempt_id.as_str())
+        });
+        let loop_state = matching.next().ok_or(ProviderRunError::InvalidRequest)?;
+        if matching.next().is_some()
+            || loop_state.status != LoopStatus::Completed
+            || loop_state.task_run_id != root_task_run_id
+            || loop_state.project_id.as_deref() != Some(project_id.as_str())
+            || loop_state.goal_id != goal_id
+            || loop_state.portfolio_id.is_some()
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        if ordinal % 3 == 2
+            && loop_state.loop_run_id != format!("{root_task_run_id}-source-apply-{ordinal}")
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        if ordinal.is_multiple_of(3)
+            && loop_state.loop_run_id != format!("{root_task_run_id}-source-feedback-{ordinal}")
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
     }
     let Some(apply_loop) = root_loops
         .iter()
@@ -328,36 +473,27 @@ fn feedback_target_from_events(
     else {
         return Err(ProviderRunError::InvalidRequest);
     };
-    let proposal_loops: Vec<_> = root_loops
+    let Some(proposal_loop) = root_loops
         .iter()
-        .filter(|loop_state| loop_state.loop_run_id != feedback.loop_run_id)
+        .find(|loop_state| {
+            loop_state.start_attempt_id.as_deref() == Some(proposal_attempt.attempt_id.as_str())
+        })
         .copied()
-        .collect();
-    let [proposal_loop] = proposal_loops.as_slice() else {
+    else {
         return Err(ProviderRunError::InvalidRequest);
     };
-    for (loop_state, start_attempt) in [
-        (*proposal_loop, proposal_attempt),
-        (apply_loop, apply_attempt),
-    ] {
-        if loop_state.status != LoopStatus::Completed
-            || loop_state.task_run_id != root_task_run_id
-            || loop_state.project_id.as_deref() != Some(project_id.as_str())
-            || loop_state.goal_id != goal_id
-            || loop_state.start_attempt_id.as_deref() != Some(start_attempt.attempt_id.as_str())
-        {
-            return Err(ProviderRunError::InvalidRequest);
-        }
-    }
-    let mut root_starts = events.iter().filter(|event| {
-        event.event_type == "loop_started" && event.task_run_id.as_deref() == Some(root_task_run_id)
-    });
-    let starts: Vec<_> = root_starts.by_ref().collect();
-    if starts.len() != 2
-        || !starts
+    let root_starts: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.event_type == "loop_started"
+                && event.task_run_id.as_deref() == Some(root_task_run_id)
+        })
+        .collect();
+    if root_starts.len() != root_loops.len()
+        || !root_starts
             .iter()
             .any(|event| event.loop_run_id.as_deref() == Some(proposal_loop.loop_run_id.as_str()))
-        || !starts
+        || !root_starts
             .iter()
             .any(|event| event.loop_run_id.as_deref() == Some(apply_loop.loop_run_id.as_str()))
     {
@@ -441,34 +577,6 @@ fn feedback_target_from_events(
     }
     let model_call_id = format!("call-{feedback_loop_id}-step-1");
     check_reported_token_budget(task, config, &model_call_id)?;
-    if ModelCallStore::open(config.model_calls_path())
-        .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
-        .contains_run_identity(&feedback_loop_id, &model_call_id)
-        .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
-    {
-        return Err(ProviderRunError::DuplicateRunIdentity);
-    }
-    if ToolCallRecordStore::open(config.tool_calls_path())
-        .map_err(|_| ProviderRunError::InvalidRequest)?
-        .contains_run_or_call(&feedback_loop_id, &feedback_loop_id, None)
-        .map_err(|_| ProviderRunError::InvalidRequest)?
-        || crate::audit_store::CheckpointStore::open(config.checkpoints_path())
-            .latest_for(&feedback_loop_id, None)
-            .map_err(|_| ProviderRunError::InvalidRequest)?
-            .is_some()
-        || crate::audit_store::SideEffectLedger::open(config.side_effects_path())
-            .read_all()
-            .map_err(|_| ProviderRunError::InvalidRequest)?
-            .iter()
-            .any(|record| record.loop_run_id == feedback_loop_id)
-        || crate::audit_store::TraceStore::open(config.traces_path())
-            .read_all()
-            .map_err(|_| ProviderRunError::InvalidRequest)?
-            .iter()
-            .any(|record| record.loop_run_id.as_deref() == Some(feedback_loop_id.as_str()))
-    {
-        return Err(ProviderRunError::InvalidRequest);
-    }
     Ok(SourceFeedbackTarget {
         root_task_run_id: root_task_run_id.to_owned(),
         proposal_attempt_id: proposal_attempt.attempt_id.clone(),
@@ -542,11 +650,28 @@ impl ForegroundProviderRun {
             target,
             feedback,
             workspace_identity: identity,
+            continue_task: false,
         })
     }
 }
 
 impl BoundedSourceFeedbackProviderRun {
+    /// Finish feedback Attempt N as Succeeded/not_run while leaving the root
+    /// TaskRun Running for an explicit next source-proposal cycle.
+    pub fn with_continue_task(mut self) -> Result<Self, ProviderRunError> {
+        let history = EventLog::read_existing(self.config.events_path())
+            .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
+        let state = StateStore::rebuild(&history).map_err(|_| ProviderRunError::InvalidRequest)?;
+        let task = state
+            .task_run(&self.target.root_task_run_id)
+            .ok_or(ProviderRunError::InvalidRequest)?;
+        if !feedback_continuation_budget_matches(task, &self.target) {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        self.continue_task = true;
+        Ok(self)
+    }
+
     pub fn feedback_prompt_hash(&self) -> &str {
         &self.inner.prompt.metadata().rendered_messages_hash
     }
@@ -664,13 +789,17 @@ impl BoundedSourceFeedbackProviderRun {
         if target != self.target {
             return Err(ProviderRunError::DuplicateRunIdentity);
         }
-        let call_id = format!("call-{}-step-1", self.target.feedback_loop_id);
-        if model_calls
-            .contains_run_identity(&self.target.feedback_loop_id, &call_id)
-            .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
-        {
-            return Err(ProviderRunError::DuplicateRunIdentity);
+        if self.continue_task {
+            let state =
+                StateStore::rebuild(&history).map_err(|_| ProviderRunError::InvalidRequest)?;
+            let task = state
+                .task_run(&self.target.root_task_run_id)
+                .ok_or(ProviderRunError::InvalidRequest)?;
+            if !feedback_continuation_budget_matches(task, &self.target) {
+                return Err(ProviderRunError::InvalidRequest);
+            }
         }
+        let _ = model_calls;
         check_repair_reservations(
             events.path(),
             &self.target.feedback_loop_id,
@@ -687,6 +816,8 @@ impl BoundedSourceFeedbackProviderRun {
     ) -> Result<BoundedSourceFeedbackProviderRunOutcome, ProviderRunError> {
         let events = lock_run(events)?;
         self.preflight(&events, &model_calls)?;
+        let call_id = format!("call-{}-step-1", self.target.feedback_loop_id);
+        validate_feedback_store_identity(&self.config, &self.target.feedback_loop_id, &call_id)?;
         let history = events
             .read_all()
             .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
@@ -781,7 +912,11 @@ impl BoundedSourceFeedbackProviderRun {
                     ReadOnlyCompletion {
                         stage: None,
                         check: Some(&check),
-                        disposition: CompletionDisposition::CompleteTask,
+                        disposition: if self.continue_task {
+                            CompletionDisposition::CompleteChildAttempt
+                        } else {
+                            CompletionDisposition::CompleteTask
+                        },
                     },
                 )?;
                 if outcome.decision != ModelDecision::CompleteLoop

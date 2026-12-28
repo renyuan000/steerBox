@@ -319,6 +319,62 @@ fn retain_task_flag_changes_authorization_scope_and_reports_handoff() {
 }
 
 #[test]
+fn retain_task_twice_extends_handoff_budget_and_keeps_once_distinct() {
+    let f = Fixture::new();
+    let args = f.args();
+    let base = f.ready(&args);
+    let mut once = args.clone();
+    once.extend(["--retain-task".into(), "once".into()]);
+    let once_approval = f.ready(&once);
+    let mut twice = args.clone();
+    twice.extend(["--retain-task".into(), "twice".into()]);
+    let twice_approval = f.ready(&twice);
+    assert_ne!(base, once_approval);
+    assert_ne!(once_approval, twice_approval);
+    assert_ne!(base, twice_approval);
+    let out = f.invoke(PREFLIGHT, &twice);
+    assert!(out.status.success());
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["task_handoff"], json!(true));
+    assert_eq!(summary["task_handoff_cycles"], json!(2));
+    assert_eq!(summary["task_handoff_budget"]["max_attempts"], json!(6));
+    assert_eq!(summary["task_handoff_budget"]["max_steps"], json!(8));
+    assert_eq!(summary["task_handoff_budget"]["max_model_calls"], json!(6));
+    assert_eq!(summary["task_handoff_budget"]["max_tool_calls"], json!(10));
+    assert_eq!(
+        summary["task_handoff_budget"]["max_no_progress_steps"],
+        json!(8)
+    );
+    assert_eq!(
+        summary["task_handoff_budget"]["max_same_action_repetitions"],
+        json!(4)
+    );
+    assert_eq!(
+        summary["task_handoff_budget"]["max_consecutive_verification_failures"],
+        json!(2)
+    );
+    assert_eq!(summary["authorization_sha256"], json!(twice_approval));
+    let mut duplicate = twice.clone();
+    duplicate.extend(["--retain-task".into(), "twice".into()]);
+    assert_eq!(
+        f.reject(PREFLIGHT, &duplicate),
+        "steerbox: source proposal scope refused"
+    );
+    let mut mixed = twice.clone();
+    mixed.extend(["--continue-task".into(), "proposal-task:attempt:3".into()]);
+    assert_eq!(
+        f.reject(PREFLIGHT, &mixed),
+        "steerbox: source proposal scope refused"
+    );
+    let mut stale = twice.clone();
+    stale.extend(["--authorize-proposal".into(), once_approval]);
+    assert_eq!(
+        f.reject(EXECUTE, &stale),
+        "steerbox: matching source proposal authorization required"
+    );
+}
+
+#[test]
 fn retain_task_digest_binds_workspace_identity() {
     let f = Fixture::new();
     let args = f.args();

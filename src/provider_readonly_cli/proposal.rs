@@ -11,7 +11,10 @@ use steerbox::http_transport::{
     HttpAnthropicTransport, HttpProviderTransport,
 };
 use steerbox::loop_controller::source_patch::SourceFeedback;
-use steerbox::provider_runner::{source_proposal_handoff_budget, ReadOnlyRuntimePathCheck};
+use steerbox::provider_runner::{
+    source_proposal_handoff_budget_for_cycles, ReadOnlyRuntimePathCheck,
+    SourceProposalContinuationTarget,
+};
 use steerbox::recovery_input::proposal::ProposalDestination;
 use steerbox::runtime_config::ANTHROPIC_MESSAGES_PROTOCOL;
 use steerbox::state_store::StateStore;
@@ -28,7 +31,8 @@ pub(super) struct Options {
     verification: Option<PathBuf>,
     require_history: bool,
     credential_check: bool,
-    retain_task: bool,
+    retain_task: Option<u8>,
+    continue_parent: Option<String>,
 }
 
 impl Options {
@@ -47,7 +51,19 @@ impl Options {
             "--check-credential" if !self.credential_check && value == "once" => {
                 self.credential_check = true
             }
-            "--retain-task" if !self.retain_task && value == "once" => self.retain_task = true,
+            "--retain-task" if self.retain_task.is_none() && value == "once" => {
+                self.retain_task = Some(1)
+            }
+            "--retain-task" if self.retain_task.is_none() && value == "twice" => {
+                self.retain_task = Some(2)
+            }
+            "--continue-task"
+                if self.continue_parent.is_none()
+                    && !value.trim().is_empty()
+                    && !value.starts_with("--") =>
+            {
+                self.continue_parent = Some(value)
+            }
             _ => return Err(REFUSED),
         }
         Ok(())
@@ -66,6 +82,8 @@ struct Plan {
     history_checked: bool,
     credentials_checked: bool,
     task_handoff: bool,
+    task_handoff_cycles: u8,
+    task_continuation: Option<SourceProposalContinuationTarget>,
     task_run_id: String,
     workspace_ref: Option<String>,
     task_handoff_budget: Option<LoopBudget>,
@@ -98,6 +116,9 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
     }
     if options.credential_check && execute {
         return Err(CREDENTIAL_CHECK_PREFLIGHT_ONLY);
+    }
+    if options.retain_task.is_some() && options.continue_parent.is_some() {
+        return Err(REFUSED);
     }
     let directory = options.directory.ok_or(REFUSED)?;
     let provider = args.share_with_provider.ok_or(REFUSED)?;
@@ -172,11 +193,22 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         args.sha256.clone(),
     )
     .map_err(|_| REFUSED)?;
-    let prepared = if options.retain_task {
-        prepared.with_task_handoff().map_err(|_| REFUSED)?
+    let retain_cycles = options.retain_task.unwrap_or(0);
+    let prepared = if retain_cycles > 0 {
+        prepared
+            .with_task_handoff_cycles(retain_cycles)
+            .map_err(|_| REFUSED)?
+    } else if let Some(parent) = options.continue_parent.as_deref() {
+        prepared
+            .with_task_continuation(parent)
+            .map_err(|_| REFUSED)?
     } else {
         prepared
     };
+    let task_continuation = prepared.continuation_target().cloned();
+    if options.continue_parent.is_some() && task_continuation.is_none() {
+        return Err(REFUSED);
+    }
     let paths = prepared
         .validate_runtime_paths(
             &config.events_path(),
@@ -187,14 +219,13 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
     let messages = profile.endpoint_protocol == ANTHROPIC_MESSAGES_PROTOCOL;
     let max_calls = args.run.max_iterations;
     let files = args.run.allowed_paths.len();
-    let workspace_ref = if options.retain_task {
+    let workspace_ref = if retain_cycles > 0 {
         Some(prepared.workspace_ref().ok_or(REFUSED)?)
     } else {
         None
     };
-    let task_handoff_budget = options
-        .retain_task
-        .then(|| source_proposal_handoff_budget(max_calls));
+    let task_handoff_budget = (retain_cycles > 0)
+        .then(|| source_proposal_handoff_budget_for_cycles(max_calls, retain_cycles));
     // Bind normalized profiles (including opaque references), never resolved credentials.
     let mut scope = json!({
         "contract":"source-proposal-v1", "config":config, "credentials":"env",
@@ -212,6 +243,22 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         scope["task_handoff"] = json!("source-feedback-v1");
         scope["task_handoff_budget"] = json!(budget);
         scope["workspace_ref"] = json!(workspace_ref);
+        if retain_cycles > 1 {
+            scope["task_handoff_cycles"] = json!(retain_cycles);
+        }
+    }
+    if let Some(target) = &task_continuation {
+        scope["task_continuation"] = json!({
+            "root_task_run_id":target.root_task_run_id,
+            "parent_attempt_id":target.parent_attempt_id,
+            "proposal_attempt_id":target.proposal_attempt_id,
+            "loop_run_id":target.loop_run_id,
+            "project_id":target.project_id,
+            "goal_id":target.goal_id,
+            "task_id":target.task_id,
+            "workspace_ref":target.workspace_ref,
+            "budget":target.budget,
+        });
     }
     let digest = digest(&serde_json::to_vec(&scope).map_err(|_| REFUSED)?);
     if execute && options.authorization.as_deref() != Some(digest.as_str()) {
@@ -228,7 +275,9 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         messages,
         history_checked,
         credentials_checked,
-        task_handoff: options.retain_task,
+        task_handoff: retain_cycles > 0,
+        task_handoff_cycles: retain_cycles,
+        task_continuation,
         task_run_id: request.task_run_id,
         workspace_ref,
         task_handoff_budget,
@@ -247,6 +296,21 @@ pub(crate) fn preflight(args: impl Iterator<Item = String>) -> Result<String, Bo
         summary["task_handoff"] = json!(true);
         summary["workspace_ref"] = json!(plan.workspace_ref);
         summary["task_handoff_budget"] = json!(plan.task_handoff_budget);
+        if plan.task_handoff_cycles > 1 {
+            summary["task_handoff_cycles"] = json!(plan.task_handoff_cycles);
+        }
+    }
+    if let Some(target) = &plan.task_continuation {
+        summary["workspace_ref"] = json!(target.workspace_ref);
+        summary["continuation_history_checked"] = json!(true);
+        summary["task_continuation"] = json!({
+            "root_task_run_id":target.root_task_run_id,
+            "parent_attempt_id":target.parent_attempt_id,
+            "proposal_attempt_id":target.proposal_attempt_id,
+            "loop_run_id":target.loop_run_id,
+            "workspace_ref":target.workspace_ref,
+            "budget":target.budget,
+        });
     }
     Ok(summary.to_string())
 }
@@ -268,6 +332,8 @@ pub(crate) fn run_with(
         messages,
         digest: authorization,
         task_handoff,
+        task_handoff_cycles,
+        task_continuation,
         task_run_id,
         ..
     } = plan;
@@ -325,7 +391,7 @@ pub(crate) fn run_with(
     paths
         .revalidate()
         .map_err(|_| "proposal scope changed after execution")?;
-    let handoff_state = if task_handoff {
+    let handoff_state = if task_handoff || task_continuation.is_some() {
         let history = EventLog::read_existing(config.events_path()).map_err(|_| {
             "proposal handoff state unavailable; inspect private files before retry"
         })?;
@@ -345,6 +411,14 @@ pub(crate) fn run_with(
             .as_deref()
             .and_then(|id| run.attempt(id))
             .ok_or("proposal handoff state mismatch; inspect private files before retry")?;
+        if task_continuation.as_ref().is_some_and(|target| {
+            run.task_run_id != target.root_task_run_id
+                || attempt.attempt_id != target.proposal_attempt_id
+        }) {
+            return Err(
+                "proposal handoff state mismatch; inspect private files before retry".into(),
+            );
+        }
         if attempt.status != AttemptStatus::WaitingHuman {
             return Err(
                 "proposal handoff state mismatch; inspect private files before retry".into(),
@@ -367,7 +441,17 @@ pub(crate) fn run_with(
         "iterations":outcome.outcome.iterations, "decision_sha256":digest(decision.as_bytes()),
     });
     if let Some((task_run_id, attempt_id, task_status, attempt_status)) = handoff_state {
-        result["task_handoff"] = json!(true);
+        if task_handoff {
+            result["task_handoff"] = json!(true);
+            if task_handoff_cycles > 1 {
+                result["task_handoff_cycles"] = json!(task_handoff_cycles);
+            }
+        }
+        if let Some(target) = &task_continuation {
+            result["task_continuation"] = json!(true);
+            result["parent_attempt_id"] = json!(target.parent_attempt_id);
+            result["proposal_loop_run_id"] = json!(target.loop_run_id);
+        }
         result["task_run_id"] = json!(task_run_id);
         result["task_run_status"] = json!(task_status);
         result["attempt_id"] = json!(attempt_id);

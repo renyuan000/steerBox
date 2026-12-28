@@ -609,7 +609,6 @@ fn in_task_target(
     if approvals.iter().any(|record| {
         record.request.request_id == approval_request_id
             || record.request.session_id == apply_loop_run_id
-            || (record.request.task_run_id == root_task_run_id && record.request.tool_id == TOOL)
     }) {
         return Err(ApplyError::Mismatch);
     }
@@ -1696,9 +1695,6 @@ fn verify_in_task_with_inputs(
         .filter(|record| {
             record.request.request_id == target.approval_request_id
                 || record.request.session_id == target.apply_loop_run_id
-                || (record.request.task_run_id == root_task_run_id
-                    && record.request.tool_id == TOOL
-                    && record.request.project_id == config.project_ref)
         })
         .collect();
     let [grant] = matching_approvals.as_slice() else {

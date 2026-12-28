@@ -61,8 +61,9 @@ pub use feedback::{
 };
 pub use markdown_paths::MarkdownRuntimePathCheck;
 pub use readonly::{
-    source_proposal_handoff_budget, BoundedReadOnlyProviderRun, BoundedReadOnlyProviderRunOutcome,
-    BoundedReadOnlyRunConfig, ReadOnlyRuntimePathCheck,
+    source_proposal_handoff_budget, source_proposal_handoff_budget_for_cycles,
+    BoundedReadOnlyProviderRun, BoundedReadOnlyProviderRunOutcome, BoundedReadOnlyRunConfig,
+    ReadOnlyRuntimePathCheck, SourceProposalContinuationTarget,
 };
 pub use recovery::ForegroundRecoveryProviderRun;
 pub use routed::ForegroundRoutedProviderRun;
@@ -2280,6 +2281,583 @@ fn reject_reused_observation_identity(
 }
 
 /// Check existing repair markers only. This does not reserve an identity.
+fn valid_continuation_hash(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hash| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Validate the deterministic Attempt/Loop ancestry of a single source root.
+/// The initial proposal Attempt is owned by its proposal Loop (`<loop>:attempt:1`);
+/// every later child Attempt uses `<root>:attempt:<ordinal>` and has the
+/// immediately preceding Attempt as its parent.
+fn validate_source_cycle_lineage(
+    state: &crate::state_store::StateStore,
+    events: &[crate::domain::EventEnvelope],
+    root_task_run_id: &str,
+    project_id: &str,
+    goal_id: &str,
+    task_id: &str,
+    workspace_ref: &str,
+) -> Result<(), ProviderRunError> {
+    use crate::domain::{AttemptStatus, LoopStatus};
+
+    let task = state
+        .task_run(root_task_run_id)
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    let count = task.attempts.len();
+    if count == 0 || count > 64 {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let root_loops: Vec<_> = state
+        .loops()
+        .filter(|loop_state| loop_state.task_run_id == root_task_run_id)
+        .collect();
+    if root_loops.len() != count {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    for (index, attempt) in task.attempts.iter().enumerate() {
+        let ordinal = u32::try_from(index + 1).map_err(|_| ProviderRunError::InvalidRequest)?;
+        if attempt.task_run_id != root_task_run_id || attempt.attempt_no != ordinal {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        if ordinal == 1 {
+            if attempt.parent_attempt_id.is_some()
+                || !attempt.attempt_id.ends_with(":attempt:1")
+                || attempt.attempt_id.len() <= ":attempt:1".len()
+            {
+                return Err(ProviderRunError::InvalidRequest);
+            }
+        } else {
+            let expected = format!("{root_task_run_id}:attempt:{ordinal}");
+            let previous = &task.attempts[index - 1];
+            if attempt.attempt_id != expected
+                || attempt.parent_attempt_id.as_deref() != Some(previous.attempt_id.as_str())
+            {
+                return Err(ProviderRunError::InvalidRequest);
+            }
+        }
+        let (status, verification_status) = match ordinal % 3 {
+            1 => (AttemptStatus::WaitingHuman, "not_run"),
+            2 => (AttemptStatus::Succeeded, "passed"),
+            _ => (AttemptStatus::Succeeded, "not_run"),
+        };
+        if attempt.status != status || attempt.verification_status != verification_status {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let mut matching = root_loops.iter().filter(|loop_state| {
+            loop_state.start_attempt_id.as_deref() == Some(attempt.attempt_id.as_str())
+        });
+        let loop_state = matching.next().ok_or(ProviderRunError::InvalidRequest)?;
+        if matching.next().is_some()
+            || loop_state.status != LoopStatus::Completed
+            || loop_state.project_id.as_deref() != Some(project_id)
+            || loop_state.goal_id != goal_id
+            || loop_state.portfolio_id.is_some()
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let loop_id = loop_state.loop_run_id.as_str();
+        if ordinal == 1 {
+            let prefix = attempt
+                .attempt_id
+                .strip_suffix(":attempt:1")
+                .ok_or(ProviderRunError::InvalidRequest)?;
+            if prefix != loop_id {
+                return Err(ProviderRunError::InvalidRequest);
+            }
+        }
+        if ordinal % 3 == 2 && loop_id != format!("{root_task_run_id}-source-apply-{ordinal}") {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        if ordinal % 3 == 0 && loop_id != format!("{root_task_run_id}-source-feedback-{ordinal}") {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let mut starts = events.iter().filter(|event| {
+            event.event_type == "loop_started" && event.loop_run_id.as_deref() == Some(loop_id)
+        });
+        let started = starts.next().ok_or(ProviderRunError::InvalidRequest)?;
+        if starts.next().is_some()
+            || started.project_id.as_deref() != Some(project_id)
+            || started.goal_id.as_deref() != Some(goal_id)
+            || started.task_run_id.as_deref() != Some(root_task_run_id)
+            || started.task_id.as_deref().is_some_and(|id| id != task_id)
+            || started.aggregate_type != "loop_run"
+            || started.aggregate_id != loop_id
+            || started.attempt_id.as_deref() != Some(attempt.attempt_id.as_str())
+            || started.payload["status"].as_str() != Some("running")
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        if ordinal % 3 == 1 && ordinal > 1 {
+            let claim = started
+                .payload
+                .get("source_proposal")
+                .and_then(serde_json::Value::as_object)
+                .ok_or(ProviderRunError::InvalidRequest)?;
+            let parent = &task.attempts[index - 1];
+            if claim.get("schema").and_then(serde_json::Value::as_str)
+                != Some("source-proposal-continue-v1:run:1")
+                || claim
+                    .get("root_task_run_id")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(root_task_run_id)
+                || claim
+                    .get("parent_attempt_id")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(parent.attempt_id.as_str())
+                || claim
+                    .get("proposal_attempt_id")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(attempt.attempt_id.as_str())
+                || claim.get("loop_run_id").and_then(serde_json::Value::as_str) != Some(loop_id)
+                || claim.get("project_id").and_then(serde_json::Value::as_str) != Some(project_id)
+                || claim.get("goal_id").and_then(serde_json::Value::as_str) != Some(goal_id)
+                || claim.get("task_id").and_then(serde_json::Value::as_str) != Some(task_id)
+                || claim
+                    .get("workspace_ref")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(workspace_ref)
+            {
+                return Err(ProviderRunError::InvalidRequest);
+            }
+        }
+        if ordinal % 3 == 0 {
+            let proposal_attempt = &task.attempts[index - 2];
+            let apply_attempt = &task.attempts[index - 1];
+            validate_completed_source_feedback_phase(
+                events,
+                root_task_run_id,
+                project_id,
+                goal_id,
+                task_id,
+                workspace_ref,
+                loop_id,
+                &attempt.attempt_id,
+                &format!("{root_task_run_id}-source-apply-{}", ordinal - 1),
+                &apply_attempt.attempt_id,
+                &proposal_attempt.attempt_id,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_completed_source_feedback_phase(
+    events: &[crate::domain::EventEnvelope],
+    root_task_run_id: &str,
+    project_id: &str,
+    goal_id: &str,
+    task_id: &str,
+    workspace_ref: &str,
+    feedback_loop_id: &str,
+    feedback_attempt_id: &str,
+    apply_loop_id: &str,
+    apply_attempt_id: &str,
+    proposal_attempt_id: &str,
+) -> Result<(), ProviderRunError> {
+    let scope = |event: &crate::domain::EventEnvelope| {
+        event.project_id.as_deref() == Some(project_id)
+            && event.goal_id.as_deref() == Some(goal_id)
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.loop_run_id.as_deref() == Some(feedback_loop_id)
+            && event.attempt_id.as_deref() == Some(feedback_attempt_id)
+            && event.task_id.as_deref().is_none_or(|id| id == task_id)
+    };
+    let mut feedback_starts = events.iter().filter(|event| {
+        event.event_type == "loop_started" && event.loop_run_id.as_deref() == Some(feedback_loop_id)
+    });
+    let feedback_start = feedback_starts
+        .next()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if feedback_starts.next().is_some()
+        || !scope(feedback_start)
+        || feedback_start.aggregate_type != "loop_run"
+        || feedback_start.aggregate_id != feedback_loop_id
+        || feedback_start.payload["status"].as_str() != Some("running")
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let claim = feedback_start
+        .payload
+        .get("source_feedback")
+        .and_then(serde_json::Value::as_object)
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if claim.get("schema").and_then(serde_json::Value::as_str) != Some("source-feedback-v1:run:1")
+        || claim
+            .get("root_task_run_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(root_task_run_id)
+        || claim
+            .get("proposal_attempt_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(proposal_attempt_id)
+        || claim
+            .get("apply_attempt_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(apply_attempt_id)
+        || claim
+            .get("feedback_attempt_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(feedback_attempt_id)
+        || claim
+            .get("feedback_loop_run_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(feedback_loop_id)
+        || claim
+            .get("workspace_ref")
+            .and_then(serde_json::Value::as_str)
+            != Some(workspace_ref)
+        || claim
+            .get("prompt_hash")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|hash| !valid_continuation_hash(hash))
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let feedback: crate::loop_controller::source_patch::SourceFeedback = serde_json::from_value(
+        claim
+            .get("feedback")
+            .cloned()
+            .ok_or(ProviderRunError::InvalidRequest)?,
+    )
+    .map_err(|_| ProviderRunError::InvalidRequest)?;
+    if feedback.schema != "steerbox-source-feedback:1"
+        || feedback.status != "verified"
+        || !feedback.bytes_verified
+        || feedback.tests_run
+        || feedback.task_run_id != root_task_run_id
+        || feedback.attempt_id != apply_attempt_id
+        || feedback.loop_run_id != apply_loop_id
+        || !valid_continuation_hash(&feedback.before_sha256)
+        || !valid_continuation_hash(&feedback.after_sha256)
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let mut verifications = events.iter().filter(|event| {
+        event.event_type == "source_bytes_verified"
+            && event.loop_run_id.as_deref() == Some(apply_loop_id)
+    });
+    let verification = verifications
+        .next()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if verifications.next().is_some()
+        || verification.project_id.as_deref() != Some(project_id)
+        || verification.goal_id.as_deref() != Some(goal_id)
+        || verification.task_run_id.as_deref() != Some(root_task_run_id)
+        || verification
+            .task_id
+            .as_deref()
+            .is_some_and(|id| id != task_id)
+        || verification.attempt_id.as_deref() != Some(apply_attempt_id)
+        || verification.payload["tests_run"] != serde_json::json!(false)
+        || verification.payload["path"].as_str() != Some(feedback.path.as_str())
+        || verification.payload["after_sha256"].as_str() != Some(feedback.after_sha256.as_str())
+        || verification.payload["verification_result"]["status"].as_str() != Some("passed")
+        || feedback.verification_event_id != verification.event_id
+        || Some(feedback.verification_sequence) != verification.sequence_no
+        || verification
+            .payload
+            .get("workspace_root_hash")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|hash| hash != workspace_ref)
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let apply_scope = |event: &crate::domain::EventEnvelope| {
+        event.project_id.as_deref() == Some(project_id)
+            && event.goal_id.as_deref() == Some(goal_id)
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.loop_run_id.as_deref() == Some(apply_loop_id)
+            && event.attempt_id.as_deref() == Some(apply_attempt_id)
+            && event.task_id.as_deref().is_none_or(|id| id == task_id)
+    };
+    let mut authorized_events = events
+        .iter()
+        .filter(|event| event.event_type == "source_patch_authorized" && apply_scope(event));
+    let authorized = authorized_events
+        .next()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if authorized_events.next().is_some()
+        || authorized.payload["before_sha256"].as_str() != Some(feedback.before_sha256.as_str())
+        || authorized.payload["after_sha256"].as_str() != Some(feedback.after_sha256.as_str())
+        || authorized.payload["path"].as_str() != Some(feedback.path.as_str())
+        || authorized.payload["root_task_run_id"].as_str() != Some(root_task_run_id)
+        || authorized.payload["apply_loop_run_id"].as_str() != Some(apply_loop_id)
+        || authorized.payload["child_attempt_id"].as_str() != Some(apply_attempt_id)
+        || authorized.payload["parent_attempt_id"].as_str() != Some(proposal_attempt_id)
+        || authorized.payload["workspace_root_hash"].as_str() != Some(workspace_ref)
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let mut apply_finishes = events.iter().filter(|event| {
+        event.event_type == "attempt_finished"
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.attempt_id.as_deref() == Some(apply_attempt_id)
+    });
+    let apply_finished = apply_finishes
+        .next()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if apply_finishes.next().is_some()
+        || !apply_scope(apply_finished)
+        || apply_finished.aggregate_type != "task_run"
+        || apply_finished.aggregate_id != root_task_run_id
+        || apply_finished.payload["status"].as_str() != Some("succeeded")
+        || apply_finished.payload["verification_status"].as_str() != Some("passed")
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let apply_evidence = apply_finished.payload["evidence_refs"]
+        .as_array()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if !apply_evidence
+        .iter()
+        .any(|reference| reference.as_str() == Some(verification.event_id.as_str()))
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let mut attempt_starts = events.iter().filter(|event| {
+        event.event_type == "attempt_started"
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.attempt_id.as_deref() == Some(feedback_attempt_id)
+    });
+    let attempt_start = attempt_starts
+        .next()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if attempt_starts.next().is_some()
+        || attempt_start.project_id.as_deref() != Some(project_id)
+        || attempt_start.goal_id.as_deref() != Some(goal_id)
+        || attempt_start.task_id.as_deref() != Some(task_id)
+        || attempt_start.loop_run_id.as_deref() != Some(feedback_loop_id)
+        || attempt_start.aggregate_type != "task_run"
+        || attempt_start.aggregate_id != root_task_run_id
+        || attempt_start.payload["reason"].as_str() != Some("resume")
+        || attempt_start.payload["parent_attempt_id"].as_str() != Some(apply_attempt_id)
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let route_decision_id = attempt_start.payload["route_decision_id"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    let resolved_prompt_pack_id = attempt_start.payload["resolved_prompt_pack_id"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    let model_events: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            (event.loop_run_id.as_deref() == Some(feedback_loop_id)
+                || event.attempt_id.as_deref() == Some(feedback_attempt_id))
+                && matches!(
+                    event.event_type.as_str(),
+                    "model_call_started"
+                        | "model_call_completed"
+                        | "model_call_failed"
+                        | "model_call_draft_rejected"
+                        | "model_call_verification_failed"
+                )
+        })
+        .collect();
+    if model_events.len() != 2
+        || model_events
+            .iter()
+            .filter(|event| event.event_type == "model_call_started")
+            .count()
+            != 1
+        || model_events
+            .iter()
+            .filter(|event| event.event_type == "model_call_completed")
+            .count()
+            != 1
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let model_started = model_events
+        .iter()
+        .find(|event| event.event_type == "model_call_started")
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    let model_completed = model_events
+        .iter()
+        .find(|event| event.event_type == "model_call_completed")
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    let model_call_id = format!("call-{feedback_loop_id}-step-1");
+    if !scope(model_started)
+        || !scope(model_completed)
+        || model_started.aggregate_type != "loop_run"
+        || model_started.aggregate_id != feedback_loop_id
+        || model_completed.aggregate_type != "loop_run"
+        || model_completed.aggregate_id != feedback_loop_id
+        || model_started.payload["model_call_id"].as_str() != Some(model_call_id.as_str())
+        || model_completed.payload["model_call_id"].as_str() != Some(model_call_id.as_str())
+        || model_started.payload["model_id"].as_str()
+            != model_completed.payload["model_id"].as_str()
+        || model_started.payload["model_id"]
+            .as_str()
+            .is_none_or(|value| value.trim().is_empty())
+        || model_started.payload["route_decision_id"].as_str() != Some(route_decision_id)
+        || model_completed.payload["route_decision_id"].as_str() != Some(route_decision_id)
+        || model_started.payload["resolved_prompt_pack_id"].as_str()
+            != Some(resolved_prompt_pack_id)
+        || model_completed.payload["resolved_prompt_pack_id"].as_str()
+            != Some(resolved_prompt_pack_id)
+        || model_completed.payload["provider_id"]
+            .as_str()
+            .is_none_or(|value| value.trim().is_empty())
+        || model_completed.payload["endpoint_id"]
+            .as_str()
+            .is_none_or(|value| value.trim().is_empty())
+        || model_completed.payload["decision"].as_str() != Some("complete_loop")
+        || model_completed.payload["summary"]
+            .as_str()
+            .is_none_or(|summary| summary.trim().is_empty())
+        || model_completed
+            .payload
+            .get("action")
+            .is_some_and(|action| !action.is_null())
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    if events.iter().any(|event| {
+        (event.loop_run_id.as_deref() == Some(feedback_loop_id)
+            || event.attempt_id.as_deref() == Some(feedback_attempt_id))
+            && (event.event_type.starts_with("tool_call")
+                || event.event_type.starts_with("model_action")
+                || matches!(
+                    event.event_type.as_str(),
+                    "file_change_recorded"
+                        | "source_patch_authorized"
+                        | "source_patch_started"
+                        | "source_bytes_verified"
+                        | "workspace_recovery_required"
+                        | "goal_alignment_checked"
+                        | "side_effect_recorded"
+                        | "checkpoint_created"
+                        | "verification_started"
+                        | "verification_completed"
+                        | "step_failed"
+                        | "loop_failed"
+                        | "task_run_failed"
+                        | "task_run_cancelled"
+                        | "task_run_waiting"
+                ))
+    }) {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let mut step_starts = events
+        .iter()
+        .filter(|event| event.event_type == "step_started" && scope(event));
+    let step_start = step_starts.next().ok_or(ProviderRunError::InvalidRequest)?;
+    if step_starts.next().is_some()
+        || step_start.step_id.as_deref() != Some("step-1")
+        || step_start.aggregate_type != "loop_step"
+        || step_start.aggregate_id != "step-1"
+        || step_start.payload["phase"].as_str() != Some("model_decision")
+        || step_start.payload["step_no"].as_u64() != Some(1)
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let mut step_completions = events
+        .iter()
+        .filter(|event| event.event_type == "step_completed" && scope(event));
+    let step_completed = step_completions
+        .next()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if step_completions.next().is_some()
+        || step_completed.step_id.as_deref() != Some("step-1")
+        || step_completed.aggregate_type != "loop_step"
+        || step_completed.aggregate_id != "step-1"
+        || step_completed.payload["decision"].as_str() != Some("complete_loop")
+        || step_completed.payload["model_call_id"].as_str() != Some(model_call_id.as_str())
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let mut loop_completions = events
+        .iter()
+        .filter(|event| event.event_type == "loop_completed" && scope(event));
+    let loop_completed = loop_completions
+        .next()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if loop_completions.next().is_some()
+        || loop_completed.aggregate_type != "loop_run"
+        || loop_completed.aggregate_id != feedback_loop_id
+        || loop_completed.payload["status"].as_str() != Some("completed")
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let mut attempt_finishes = events.iter().filter(|event| {
+        event.event_type == "attempt_finished"
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.attempt_id.as_deref() == Some(feedback_attempt_id)
+    });
+    let attempt_finished = attempt_finishes
+        .next()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if attempt_finishes.next().is_some()
+        || attempt_finished.project_id.as_deref() != Some(project_id)
+        || attempt_finished.goal_id.as_deref() != Some(goal_id)
+        || attempt_finished.task_id.as_deref() != Some(task_id)
+        || attempt_finished.loop_run_id.as_deref() != Some(feedback_loop_id)
+        || attempt_finished.aggregate_type != "task_run"
+        || attempt_finished.aggregate_id != root_task_run_id
+        || attempt_finished.payload["status"].as_str() != Some("succeeded")
+        || attempt_finished.payload["verification_status"].as_str() != Some("not_run")
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let evidence = attempt_finished.payload["evidence_refs"]
+        .as_array()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if !evidence
+        .iter()
+        .any(|reference| reference.as_str() == Some(verification.event_id.as_str()))
+        || !evidence
+            .iter()
+            .any(|reference| reference.as_str() == Some(model_completed.event_id.as_str()))
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let seq =
+        |event: &crate::domain::EventEnvelope| event.sequence_no.filter(|sequence| *sequence > 0);
+    let (
+        Some(attempt_start_seq),
+        Some(loop_start_seq),
+        Some(step_start_seq),
+        Some(model_start_seq),
+        Some(model_complete_seq),
+        Some(step_complete_seq),
+        Some(loop_complete_seq),
+        Some(attempt_finished_seq),
+    ) = (
+        seq(attempt_start),
+        seq(feedback_start),
+        seq(step_start),
+        seq(model_started),
+        seq(model_completed),
+        seq(step_completed),
+        seq(loop_completed),
+        seq(attempt_finished),
+    )
+    else {
+        return Err(ProviderRunError::InvalidRequest);
+    };
+    if !(attempt_start_seq < loop_start_seq
+        && loop_start_seq < step_start_seq
+        && step_start_seq < model_start_seq
+        && model_start_seq < model_complete_seq
+        && model_complete_seq < step_complete_seq
+        && step_complete_seq < loop_complete_seq
+        && loop_complete_seq < attempt_finished_seq)
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    Ok(())
+}
+
 pub fn check_repair_reservations(
     events: &std::path::Path,
     loop_id: &str,

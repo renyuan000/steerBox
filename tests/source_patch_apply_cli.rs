@@ -22,8 +22,9 @@ use steerbox::{
     model_call_store::ModelCallStore,
     provider_adapter::{ProviderTransport, TransportError, TransportResponse},
     provider_runner::{
-        BoundedReadOnlyProviderRunOutcome, BoundedReadOnlyRunConfig, ForegroundProviderRun,
-        ProviderRunError, ProviderRunRequest,
+        BoundedReadOnlyProviderRun, BoundedReadOnlyProviderRunOutcome, BoundedReadOnlyRunConfig,
+        BoundedSourceFeedbackProviderRun, ForegroundProviderRun, ProviderRunError,
+        ProviderRunRequest,
     },
     recovery_input::proposal::{
         verify_completed_proposal, ProposalDestination, ProposalSourceSelector,
@@ -46,6 +47,13 @@ const CANDIDATE: &str = "pub fn sum(values: &[i32]) -> i64 {
     total
 }
 ";
+
+const CYCLE2_EXPECTED: &str = "let mut total = 0_i64;\n    for &value in values {";
+const CYCLE2_REPLACEMENT: &str = "let mut total = i64::from(0);\n    for &value in values {";
+
+fn cycle2_candidate() -> String {
+    CANDIDATE.replacen(CYCLE2_EXPECTED, CYCLE2_REPLACEMENT, 1)
+}
 
 fn digest(text: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
@@ -1987,17 +1995,21 @@ const UPDATED_SCALE: &str = "pub const SCALE: u32 = 12;\n";
 const SOURCES: &[(&str, &str)] = &[(TARGET, SOURCE), (UNITS, SCALE)];
 const SET_RUN_KEY: &str = "sum-fix";
 
-fn source_decision(replacement: &str) -> String {
+fn source_decision_with(expected: &str, replacement: &str) -> String {
     json!({
         "decision": "complete_loop", "summary": "fix empty sum",
         "action": {
             "schema_version": 1, "action_id": "fix", "tool_id": "propose_source_patch",
-            "parameters": {"path": TARGET, "expected": EXPECTED, "replacement": replacement},
+            "parameters": {"path": TARGET, "expected": expected, "replacement": replacement},
             "path_scope": {"root": "/workspace", "allowed_paths": [TARGET]},
             "verification": {"verifier_tool_id": "preview_source", "parameters": {"path": TARGET}}
         }
     })
     .to_string()
+}
+
+fn source_decision(replacement: &str) -> String {
+    source_decision_with(EXPECTED, replacement)
 }
 
 fn proposal_source_id(events: &[EventEnvelope]) -> String {
@@ -2015,16 +2027,16 @@ fn proposal_source_id(events: &[EventEnvelope]) -> String {
         .to_owned()
 }
 
-fn proposal_selector(
+fn proposal_selector_for_loop(
     events: &[EventEnvelope],
+    loop_id: &str,
     directory: &Path,
     authorization: &str,
 ) -> ProposalSourceSelector {
     let started = events
         .iter()
         .find(|event| {
-            event.event_type == "loop_started"
-                && event.loop_run_id.as_deref() == Some("loop-propose")
+            event.event_type == "loop_started" && event.loop_run_id.as_deref() == Some(loop_id)
         })
         .unwrap();
     ProposalSourceSelector {
@@ -2034,6 +2046,14 @@ fn proposal_selector(
         directory: directory.to_owned(),
         authorization: authorization.to_owned(),
     }
+}
+
+fn proposal_selector(
+    events: &[EventEnvelope],
+    directory: &Path,
+    authorization: &str,
+) -> ProposalSourceSelector {
+    proposal_selector_for_loop(events, "loop-propose", directory, authorization)
 }
 
 fn private_proposal_directory(fixture: &Fixture) -> (tempfile::TempDir, PathBuf) {
@@ -2070,6 +2090,579 @@ fn completed_chat_proposal(
         .unwrap();
     let selector = proposal_selector(&events, &private, authorization);
     (_private_root, private, selector)
+}
+
+fn tamper_feedback_events(mutated: &mut Vec<EventEnvelope>, mutation: usize) {
+    let feedback_loop = "task-propose-source-feedback-3";
+    let push = |mutated: &mut Vec<EventEnvelope>, event_type: &str, event_id: &str| {
+        let mut extra = mutated
+            .iter()
+            .find(|event| {
+                event.loop_run_id.as_deref() == Some(feedback_loop)
+                    && event.event_type == "step_started"
+            })
+            .unwrap()
+            .clone();
+        let next = mutated
+            .iter()
+            .filter_map(|event| event.sequence_no)
+            .max()
+            .unwrap()
+            + 1;
+        extra.event_type = event_type.into();
+        extra.event_id = event_id.into();
+        extra.sequence_no = Some(next);
+        extra.payload = json!({});
+        mutated.push(extra);
+    };
+    match mutation {
+        0 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "loop_started"
+                        && event.loop_run_id.as_deref() == Some(feedback_loop)
+                })
+                .unwrap()
+                .payload
+                .as_object_mut()
+                .unwrap()
+                .remove("source_feedback");
+        }
+        1 => {
+            let finished = mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "attempt_finished"
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:3")
+                })
+                .unwrap();
+            finished.payload["evidence_refs"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|reference| reference.as_str() != Some("step-1:bytes_verified"));
+        }
+        2 => {
+            mutated.retain(|event| {
+                !(event.event_type == "model_call_completed"
+                    && event.loop_run_id.as_deref() == Some(feedback_loop))
+            });
+        }
+        3 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "attempt_started"
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:2")
+                })
+                .unwrap()
+                .attempt_id = Some("task-propose:attempt:9".into());
+        }
+        4 => push(
+            mutated,
+            "model_action_started",
+            "feedback-model-action-started",
+        ),
+        5 => push(
+            mutated,
+            "model_action_verified",
+            "feedback-model-action-verified",
+        ),
+        6 => push(
+            mutated,
+            "file_change_recorded",
+            "feedback-file-change-recorded",
+        ),
+        7 => {
+            let mut extra = mutated
+                .iter()
+                .find(|event| {
+                    event.event_type == "model_call_started"
+                        && event.loop_run_id.as_deref() == Some(feedback_loop)
+                })
+                .unwrap()
+                .clone();
+            let next = mutated
+                .iter()
+                .filter_map(|event| event.sequence_no)
+                .max()
+                .unwrap()
+                + 1;
+            extra.event_id = "feedback-other-loop-model-started".into();
+            extra.loop_run_id = Some("other-loop".into());
+            extra.aggregate_id = "other-loop".into();
+            extra.sequence_no = Some(next);
+            mutated.push(extra);
+        }
+        8 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "model_call_started"
+                        && event.loop_run_id.as_deref() == Some(feedback_loop)
+                })
+                .unwrap()
+                .loop_run_id = None;
+        }
+        9 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "model_call_started"
+                        && event.loop_run_id.as_deref() == Some(feedback_loop)
+                })
+                .unwrap()
+                .aggregate_type = "task_run".into();
+        }
+        10 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "loop_started"
+                        && event.loop_run_id.as_deref() == Some(feedback_loop)
+                })
+                .unwrap()
+                .payload["source_feedback"]["feedback"]["before_sha256"] = json!(digest(SCALE));
+        }
+        _ => {
+            let finished = mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "attempt_finished"
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:2")
+                })
+                .unwrap();
+            finished.payload["evidence_refs"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|reference| reference.as_str() != Some("step-1:bytes_verified"));
+        }
+    }
+}
+
+fn run_feedback_cycle_with_continue(
+    fixture: &Fixture,
+    receipt: &Value,
+    continue_task: bool,
+) -> steerbox::provider_runner::SourceFeedbackTarget {
+    let feedback = SourceFeedback::from_result(receipt).unwrap();
+    let feedback_config = RuntimeConfig::from_json_str(
+        &json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{
+                "model_id":"fixture-model", "provider":"openai-compatible",
+                "endpoint_protocol":OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"secret-ref:synthetic-feedback",
+                "capabilities":["text"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let target = steerbox::provider_runner::source_feedback_target(
+        &feedback_config,
+        fixture.workspace.path(),
+        "task-propose",
+        &feedback,
+    )
+    .unwrap();
+    let observation = feedback
+        .task_feedback_observation("Caller observation: metadata only")
+        .unwrap();
+    let prepared = ForegroundProviderRun::prepare_source_feedback(
+        &feedback_config,
+        ProviderRunRequest {
+            project_id: target.project_id.clone(),
+            goal_id: target.goal_id.clone(),
+            loop_run_id: target.feedback_loop_id.clone(),
+            task_run_id: target.root_task_run_id.clone(),
+            model_id: "fixture-model".into(),
+            objective: "Assess the verified source change and complete feedback.".into(),
+            observation,
+        },
+        fixture.workspace.path(),
+        feedback,
+    )
+    .unwrap();
+    let prepared = if continue_task {
+        prepared.with_continue_task().unwrap()
+    } else {
+        prepared
+    };
+    struct CompleteScript;
+    impl ProviderTransport for CompleteScript {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert!(!streaming);
+            let content = json!({
+                "decision":"complete_loop",
+                "summary":"Verified source change; no further action."
+            })
+            .to_string();
+            let response = json!({
+                "id":"response-feedback", "model":"fixture-model",
+                "choices":[{"message":{"role":"assistant","content":content},
+                    "finish_reason":"stop"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+            });
+            Ok(TransportResponse::body(200, response.to_string()))
+        }
+    }
+    prepared
+        .run_with_transport(
+            CompleteScript,
+            EventLog::open(fixture.config.events_path()).unwrap(),
+            ModelCallStore::open(fixture.config.model_calls_path()).unwrap(),
+            StreamReporter::new(Vec::new()),
+        )
+        .unwrap();
+    target
+}
+
+fn applied_cycle_fixture(cycles: u8) -> (Fixture, Value) {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let root = fixture.workspace.path();
+    let raw = source_decision(REPLACEMENT);
+    let (private_root, private_dir) = private_proposal_directory(&fixture);
+    let authorization = "synthetic-source-proposal-authorization";
+    let outcome = run_source_proposal_cycle(
+        &fixture,
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+        &raw,
+        SOURCE,
+        "values[0]",
+        "values[0]",
+        Some((&private_dir, authorization)),
+        "loop-propose",
+        cycles,
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.source_proposal_decision(), Some(raw.as_str()));
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let selector = proposal_selector_for_loop(&events, "loop-propose", &private_dir, authorization);
+    let versions = SOURCES
+        .iter()
+        .map(|&(path, contents)| (path.to_owned(), digest(contents)))
+        .collect::<BTreeMap<_, _>>();
+    let review = steerbox::loop_controller::source_patch::review_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector.attempt_id,
+        root,
+        &versions,
+        selector.clone(),
+        raw.as_bytes(),
+    )
+    .unwrap();
+    let approval = review["approval_sha256"].as_str().unwrap();
+    let receipt = steerbox::loop_controller::source_patch::apply_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector.attempt_id,
+        root,
+        &versions,
+        selector.clone(),
+        approval,
+        raw.as_bytes(),
+    )
+    .unwrap();
+    drop(private_root);
+    (fixture, receipt)
+}
+
+fn held_feedback_fixture(cycles: u8, continue_task: bool) -> (Fixture, Value) {
+    let (fixture, receipt) = applied_cycle_fixture(cycles);
+    run_feedback_cycle_with_continue(&fixture, &receipt, continue_task);
+    (fixture, receipt)
+}
+
+fn feedback_continuation_prepare(
+    fixture: &Fixture,
+    receipt: &Value,
+) -> Result<BoundedSourceFeedbackProviderRun, ProviderRunError> {
+    let feedback = SourceFeedback::from_result(receipt).unwrap();
+    let feedback_config = RuntimeConfig::from_json_str(
+        &json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{
+                "model_id":"fixture-model", "provider":"openai-compatible",
+                "endpoint_protocol":OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"secret-ref:synthetic-feedback",
+                "capabilities":["text"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let target = steerbox::provider_runner::source_feedback_target(
+        &feedback_config,
+        fixture.workspace.path(),
+        "task-propose",
+        &feedback,
+    )?;
+    let observation = feedback
+        .task_feedback_observation("Caller observation: metadata only")
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    ForegroundProviderRun::prepare_source_feedback(
+        &feedback_config,
+        ProviderRunRequest {
+            project_id: target.project_id.clone(),
+            goal_id: target.goal_id.clone(),
+            loop_run_id: target.feedback_loop_id.clone(),
+            task_run_id: target.root_task_run_id.clone(),
+            model_id: "fixture-model".into(),
+            objective: "Assess the verified source change and complete feedback.".into(),
+            observation,
+        },
+        fixture.workspace.path(),
+        feedback,
+    )?
+    .with_continue_task()
+}
+
+fn continuation_prepare(
+    fixture: &Fixture,
+    loop_id: &str,
+    task_id: &str,
+    parent_attempt: &str,
+) -> Result<BoundedReadOnlyProviderRun, ProviderRunError> {
+    let config = RuntimeConfig::from_json_str(
+        &json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{"model_id":"fixture-model","provider":"openai-compatible",
+                "endpoint_protocol":OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"secret-ref:synthetic-readonly","capabilities":["text"]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hashes = SOURCES
+        .iter()
+        .map(|&(path, contents)| {
+            let current = if path == TARGET { CANDIDATE } else { contents };
+            digest(current)
+        })
+        .collect();
+    ForegroundProviderRun::prepare_source_proposal(
+        &config,
+        ProviderRunRequest {
+            project_id: config.project_ref.clone(),
+            goal_id: "goal-propose".into(),
+            loop_run_id: loop_id.into(),
+            task_run_id: task_id.into(),
+            model_id: "fixture-model".into(),
+            objective: "Propose a fix for empty input".into(),
+            observation: "Inspect the sum function".into(),
+        },
+        BoundedReadOnlyRunConfig {
+            workspace: fixture.workspace.path().to_owned(),
+            allowed_paths: SOURCES.iter().map(|&(path, _)| path.to_owned()).collect(),
+            max_iterations: 2,
+        },
+        "openai-compatible",
+        hashes,
+    )?
+    .with_task_continuation(parent_attempt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_source_proposal_cycle(
+    fixture: &Fixture,
+    protocol: &str,
+    proposal: &str,
+    current_target: &str,
+    expected_body: &str,
+    hidden_body: &str,
+    private_destination: Option<(&Path, &str)>,
+    loop_id: &str,
+    handoff_cycles: u8,
+    continue_parent: Option<&str>,
+) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
+    struct Script<'a> {
+        root: &'a Path,
+        protocol: &'a str,
+        proposal: &'a str,
+        current_hash: String,
+        expected_body: &'a str,
+        hidden_body: &'a str,
+        turn: Cell<u8>,
+    }
+
+    impl ProviderTransport for Script<'_> {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            body: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert!(!streaming);
+            assert!(!body.contains("pub const SCALE"));
+            let turn = self.turn.get();
+            self.turn.set(turn + 1);
+            let content = match turn {
+                0 => {
+                    assert!(!body.contains(self.hidden_body));
+                    json!({
+                        "decision":"continue_observation", "summary":"Inspect sum",
+                        "action":{
+                            "schema_version":1, "action_id":"inspect-sum", "tool_id":"read_file",
+                            "parameters":{"path":TARGET},
+                            "path_scope":{"root":self.root, "allowed_paths":[TARGET]},
+                            "verification":{"verifier_tool_id":"file_write_verification",
+                                "parameters":{"path":TARGET, "expected_sha256":self.current_hash}}
+                        }
+                    })
+                    .to_string()
+                }
+                1 => {
+                    assert!(body.contains(self.expected_body));
+                    self.proposal.to_owned()
+                }
+                _ => panic!("unexpected extra provider request"),
+            };
+            let response = match self.protocol {
+                OPENAI_COMPATIBLE_CHAT_PROTOCOL => json!({
+                    "id":format!("response-{turn}"), "model":"fixture-model",
+                    "choices":[{"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}
+                }),
+                OPENAI_RESPONSES_PROTOCOL => {
+                    let request: Value = serde_json::from_str(body).unwrap();
+                    assert!(request.get("input").is_some());
+                    assert!(request.get("messages").is_none());
+                    json!({
+                        "object":"response", "id":format!("response-{turn}"),
+                        "model":"fixture-model", "status":"completed",
+                        "output":[{"type":"message","role":"assistant","status":"completed",
+                            "content":[{"type":"output_text","text":content}]}],
+                        "usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}
+                    })
+                }
+                _ => panic!("unexpected protocol"),
+            };
+            Ok(TransportResponse::body(200, response.to_string()))
+        }
+    }
+
+    let root = fixture.workspace.path();
+    let original = snapshot(root);
+    let config = RuntimeConfig::from_json_str(
+        &json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{"model_id":"fixture-model","provider":"openai-compatible",
+                "endpoint_protocol":protocol,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"secret-ref:synthetic-readonly","capabilities":["text"]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hashes = SOURCES
+        .iter()
+        .map(|&(path, text)| {
+            let current = if path == TARGET { current_target } else { text };
+            digest(current)
+        })
+        .collect();
+    let prepared = ForegroundProviderRun::prepare_source_proposal(
+        &config,
+        ProviderRunRequest {
+            project_id: config.project_ref.clone(),
+            goal_id: "goal-propose".into(),
+            loop_run_id: loop_id.into(),
+            task_run_id: "task-propose".into(),
+            model_id: "fixture-model".into(),
+            objective: "Propose a fix for empty input".into(),
+            observation: "Inspect the sum function".into(),
+        },
+        BoundedReadOnlyRunConfig {
+            workspace: root.to_owned(),
+            allowed_paths: SOURCES.iter().map(|&(path, _)| path.to_owned()).collect(),
+            max_iterations: 2,
+        },
+        "openai-compatible",
+        hashes,
+    )
+    .unwrap();
+    let destination = private_destination.map(|(directory, authorization)| {
+        Arc::new(
+            ProposalDestination::prepare(directory, root, &config.data_root)
+                .unwrap()
+                .with_authorization_reference(authorization),
+        )
+    });
+    let prepared = if let Some(destination) = &destination {
+        prepared
+            .with_proposal_destination(Arc::clone(destination))
+            .unwrap()
+    } else {
+        prepared
+    };
+    let prepared = if handoff_cycles > 0 {
+        prepared.with_task_handoff_cycles(handoff_cycles).unwrap()
+    } else if let Some(parent) = continue_parent {
+        prepared.with_task_continuation(parent).unwrap()
+    } else {
+        prepared
+    };
+    let result = prepared.run_with_transport(
+        Script {
+            root,
+            protocol,
+            proposal,
+            current_hash: digest(current_target),
+            expected_body,
+            hidden_body,
+            turn: Cell::new(0),
+        },
+        EventLog::open(config.events_path()).unwrap(),
+        ModelCallStore::open(config.model_calls_path()).unwrap(),
+        StreamReporter::new(Vec::new()),
+    );
+    assert_eq!(snapshot(root), original);
+    let events = EventLog::open(config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let tools: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.event_type == "tool_call_requested"
+                && event.loop_run_id.as_deref() == Some(loop_id)
+        })
+        .map(|event| event.payload["tool_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["read_file", "file_write_verification"]);
+    if let (Some(destination), Ok(outcome)) = (&destination, &result) {
+        destination
+            .publish(outcome.source_proposal_decision().unwrap())
+            .unwrap();
+    }
+    result
 }
 
 fn retained_chat_proposal(
@@ -3119,6 +3712,10 @@ fn retained_proposal_applies_in_task_then_feedback_completes_root() {
         LoopStatus::Completed
     );
     assert_eq!(task.budget.attempts_used, 3);
+    assert_eq!(task.budget.max_attempts, 3);
+    assert_eq!(task.budget.max_steps, 4);
+    assert_eq!(task.budget.max_model_calls, 3);
+    assert_eq!(task.budget.max_tool_calls, 5);
     assert_eq!(task.budget.steps_used, 3);
     assert_eq!(task.budget.model_calls_used, 3);
     let feedback_call = events
@@ -5033,4 +5630,794 @@ mod source_wiki_candidate {
         assert_eq!(record_second(), second);
         assert_eq!(fs::read(&path).unwrap(), history);
     }
+}
+
+#[test]
+fn retained_two_cycle_source_chain_continues_after_held_feedback() {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let root = fixture.workspace.path();
+    let raw1 = source_decision(REPLACEMENT);
+    let (_private_root1, private1) = private_proposal_directory(&fixture);
+    let auth1 = "synthetic-source-proposal-authorization";
+    let outcome1 = run_source_proposal_cycle(
+        &fixture,
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+        &raw1,
+        SOURCE,
+        "values[0]",
+        "values[0]",
+        Some((&private1, auth1)),
+        "loop-propose",
+        2,
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome1.source_proposal_decision(), Some(raw1.as_str()));
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let selector1 = proposal_selector_for_loop(&events, "loop-propose", &private1, auth1);
+    let state = StateStore::rebuild(&events).unwrap();
+    let task = state.task_run("task-propose").unwrap();
+    assert_eq!(task.status, TaskRunStatus::Running);
+    assert_eq!(task.attempts.len(), 1);
+    assert_eq!(task.attempts[0].status, AttemptStatus::WaitingHuman);
+    assert_eq!(task.budget.max_attempts, 6);
+    assert_eq!(task.budget.max_steps, 8);
+    assert_eq!(task.budget.max_model_calls, 6);
+    assert_eq!(task.budget.max_tool_calls, 10);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "task_run_started")
+            .count(),
+        1
+    );
+
+    let versions_before1 = SOURCES
+        .iter()
+        .map(|&(path, contents)| (path.to_owned(), digest(contents)))
+        .collect::<BTreeMap<_, _>>();
+    let review1 = steerbox::loop_controller::source_patch::review_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector1.attempt_id,
+        root,
+        &versions_before1,
+        selector1.clone(),
+        raw1.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(review1["attempt_id"], "task-propose:attempt:2");
+    assert_eq!(review1["loop_run_id"], "task-propose-source-apply-2");
+    let approval1 = review1["approval_sha256"].as_str().unwrap().to_owned();
+    let receipt1 = steerbox::loop_controller::source_patch::apply_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector1.attempt_id,
+        root,
+        &versions_before1,
+        selector1.clone(),
+        &approval1,
+        raw1.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(receipt1["attempt_id"], "task-propose:attempt:2");
+    assert_eq!(receipt1["loop_run_id"], "task-propose-source-apply-2");
+    assert_eq!(receipt1["approval_sha256"], approval1);
+    assert_eq!(fs::read(root.join(TARGET)).unwrap(), CANDIDATE.as_bytes());
+
+    // Preflight exposes the explicit feedback continuation mode and binds it
+    // into a distinct authorization digest.
+    let apply_result_path = fixture.project.path().join("cycle1-apply.json");
+    fs::write(&apply_result_path, serde_json::to_vec(&receipt1).unwrap()).unwrap();
+    let feedback_preflight_config = fixture.project.path().join("cycle-feedback-config.json");
+    fs::write(
+        &feedback_preflight_config,
+        json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{
+                "model_id":"fixture-model", "provider":"openai-compatible",
+                "endpoint_protocol":OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"env:SYNTHETIC_FEEDBACK_TOKEN",
+                "capabilities":["text"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let preflight = |extra: &[&str]| -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .current_dir(fixture.project.path())
+            .args(["loop", "preflight-source-feedback"])
+            .arg(&feedback_preflight_config)
+            .arg("task-propose")
+            .arg(&apply_result_path)
+            .args([
+                "fixture-model",
+                "Assess the verified source change and complete feedback.",
+                "Caller observation: metadata only",
+            ])
+            .arg("--workspace")
+            .arg(root)
+            .args([
+                "--share-source-with",
+                "openai-compatible",
+                "--credential-source",
+                "env",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_no_body(&output.stdout);
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let preflight_project_before = snapshot(fixture.project.path());
+    let preflight_workspace_before = snapshot(root);
+    let default_preflight = preflight(&[]);
+    assert_eq!(default_preflight["continue_task"], false);
+    let continued_preflight = preflight(&["--continue-task", "once"]);
+    assert_eq!(continued_preflight["continue_task"], true);
+    assert_ne!(
+        default_preflight["authorization_sha256"],
+        continued_preflight["authorization_sha256"]
+    );
+    assert_eq!(snapshot(fixture.project.path()), preflight_project_before);
+    assert_eq!(snapshot(root), preflight_workspace_before);
+
+    let target1 = run_feedback_cycle_with_continue(&fixture, &receipt1, true);
+    assert_eq!(target1.apply_attempt_id, "task-propose:attempt:2");
+    assert_eq!(target1.feedback_attempt_id, "task-propose:attempt:3");
+    assert_eq!(target1.feedback_loop_id, "task-propose-source-feedback-3");
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let state = StateStore::rebuild(&events).unwrap();
+    let task = state.task_run("task-propose").unwrap();
+    assert_eq!(task.status, TaskRunStatus::Running);
+    assert_eq!(
+        task.current_attempt_id.as_deref(),
+        Some("task-propose:attempt:3")
+    );
+    assert_eq!(task.attempts.len(), 3);
+    assert_eq!(task.attempts[2].status, AttemptStatus::Succeeded);
+    assert_eq!(task.attempts[2].verification_status, "not_run");
+    assert_eq!(
+        task.attempts[2].parent_attempt_id.as_deref(),
+        Some("task-propose:attempt:2")
+    );
+    assert_eq!(
+        state
+            .loop_run("task-propose-source-feedback-3")
+            .unwrap()
+            .status,
+        LoopStatus::Completed
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "task_run_succeeded"));
+    assert!(target1.continuation_matches(&state));
+    assert!(!target1.completion_matches(&state));
+    let versions_after_cycle1 = SOURCES
+        .iter()
+        .map(|&(path, contents)| {
+            let current = if path == TARGET { CANDIDATE } else { contents };
+            (path.to_owned(), digest(current))
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert!(
+        steerbox::loop_controller::source_patch::verify_source_in_task(
+            fixture.config.config_path().as_path(),
+            "task-propose",
+            root,
+            &versions_after_cycle1,
+            &receipt1,
+            selector1.clone(),
+        )
+        .is_none()
+    );
+
+    let original_feedback_events = fs::read(fixture.config.events_path()).unwrap();
+    for mutation in 0..12 {
+        let mut mutated = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        tamper_feedback_events(&mut mutated, mutation);
+        write_events(&fixture, &mutated);
+        let before_project = snapshot(fixture.project.path());
+        let before_workspace = snapshot(root);
+        assert!(
+            continuation_prepare(
+                &fixture,
+                "loop-propose-2",
+                "task-propose",
+                "task-propose:attempt:3"
+            )
+            .is_err(),
+            "continuation accepted feedback mutation {mutation}"
+        );
+        assert_eq!(snapshot(fixture.project.path()), before_project);
+        assert_eq!(snapshot(root), before_workspace);
+        fs::write(fixture.config.events_path(), &original_feedback_events).unwrap();
+    }
+
+    let raw2 = source_decision_with(CYCLE2_EXPECTED, CYCLE2_REPLACEMENT);
+    let (_private_root2, private2) = private_proposal_directory(&fixture);
+    let auth2 = "synthetic-source-proposal-authorization-2";
+    let proposal_preflight_config = tempfile::tempdir().unwrap();
+    let proposal_preflight_config_path = proposal_preflight_config.path().join("config.json");
+    fs::write(
+        &proposal_preflight_config_path,
+        json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{
+                "model_id":"fixture-model", "provider":"openai-compatible",
+                "endpoint_protocol":OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"env:SYNTHETIC_PROPOSAL_TOKEN",
+                "capabilities":["text"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let proposal_preflight = |parent: &str| {
+        Command::new(env!("CARGO_BIN_EXE_steerbox"))
+            .env_clear()
+            .current_dir(fixture.project.path())
+            .args(["loop", "preflight-source-proposal"])
+            .arg(&proposal_preflight_config_path)
+            .arg(&fixture.config.project_ref)
+            .args([
+                "goal-propose",
+                "loop-propose-2",
+                "task-propose",
+                "fixture-model",
+                "Propose a fix for empty input.",
+                "Inspect the sum function.",
+            ])
+            .arg("--workspace")
+            .arg(root)
+            .args([
+                "--max-iterations",
+                "2",
+                "--share-source-with",
+                "openai-compatible",
+                "--source",
+                TARGET,
+            ])
+            .arg(digest(CANDIDATE))
+            .args(["--source", UNITS])
+            .arg(digest(SCALE))
+            .arg("--proposal-dir")
+            .arg(&private2)
+            .args(["--credential-source", "env", "--continue-task", parent])
+            .output()
+            .unwrap()
+    };
+    let proposal_preflight_project_before = snapshot(fixture.project.path());
+    let proposal_preflight_workspace_before = snapshot(root);
+    let continuation_preflight = proposal_preflight("task-propose:attempt:3");
+    assert!(
+        continuation_preflight.status.success(),
+        "{continuation_preflight:?}"
+    );
+    assert_no_body(&continuation_preflight.stdout);
+    let continuation_summary: Value =
+        serde_json::from_slice(&continuation_preflight.stdout).unwrap();
+    assert_eq!(continuation_summary["status"], "ready");
+    assert_eq!(continuation_summary["history_checked"], false);
+    assert_eq!(continuation_summary["continuation_history_checked"], true);
+    assert_eq!(
+        continuation_summary["task_continuation"]["root_task_run_id"],
+        "task-propose"
+    );
+    assert_eq!(
+        continuation_summary["task_continuation"]["parent_attempt_id"],
+        "task-propose:attempt:3"
+    );
+    assert_eq!(
+        continuation_summary["task_continuation"]["proposal_attempt_id"],
+        "task-propose:attempt:4"
+    );
+    assert_eq!(
+        continuation_summary["task_continuation"]["loop_run_id"],
+        "loop-propose-2"
+    );
+    assert_eq!(
+        continuation_summary["task_continuation"]["budget"]["max_attempts"],
+        6
+    );
+    assert_eq!(
+        continuation_summary["workspace_ref"],
+        continuation_summary["task_continuation"]["workspace_ref"]
+    );
+    assert_eq!(
+        snapshot(fixture.project.path()),
+        proposal_preflight_project_before
+    );
+    assert_eq!(snapshot(root), proposal_preflight_workspace_before);
+    let wrong_parent_preflight = proposal_preflight("task-propose:attempt:2");
+    assert_eq!(wrong_parent_preflight.status.code(), Some(1));
+    assert!(wrong_parent_preflight.stdout.is_empty());
+    assert_eq!(
+        snapshot(fixture.project.path()),
+        proposal_preflight_project_before
+    );
+    assert_eq!(snapshot(root), proposal_preflight_workspace_before);
+    let outcome2 = run_source_proposal_cycle(
+        &fixture,
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+        &raw2,
+        CANDIDATE,
+        "0_i64",
+        "i64::from(0)",
+        Some((&private2, auth2)),
+        "loop-propose-2",
+        0,
+        Some("task-propose:attempt:3"),
+    )
+    .unwrap();
+    assert_eq!(outcome2.source_proposal_decision(), Some(raw2.as_str()));
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let selector2 = proposal_selector_for_loop(&events, "loop-propose-2", &private2, auth2);
+    let state = StateStore::rebuild(&events).unwrap();
+    let task = state.task_run("task-propose").unwrap();
+    assert_eq!(task.status, TaskRunStatus::Running);
+    assert_eq!(
+        task.current_attempt_id.as_deref(),
+        Some("task-propose:attempt:4")
+    );
+    assert_eq!(task.attempts.len(), 4);
+    assert_eq!(task.attempts[3].status, AttemptStatus::WaitingHuman);
+    assert_eq!(task.attempts[3].verification_status, "not_run");
+    assert_eq!(
+        task.attempts[3].parent_attempt_id.as_deref(),
+        Some("task-propose:attempt:3")
+    );
+    assert_eq!(
+        state
+            .loop_run("task-propose-source-feedback-3")
+            .unwrap()
+            .status,
+        LoopStatus::Completed
+    );
+    assert_eq!(
+        state.loop_run("loop-propose-2").unwrap().status,
+        LoopStatus::Completed
+    );
+    assert_eq!(
+        state
+            .loops()
+            .filter(|loop_state| loop_state.task_run_id == "task-propose")
+            .count(),
+        4
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "task_run_started")
+            .count(),
+        1
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "task_run_succeeded"));
+
+    let cycle2 = cycle2_candidate();
+    let versions_before2 = SOURCES
+        .iter()
+        .map(|&(path, contents)| {
+            let current = if path == TARGET { CANDIDATE } else { contents };
+            (path.to_owned(), digest(current))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let review2 = steerbox::loop_controller::source_patch::review_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector2.attempt_id,
+        root,
+        &versions_before2,
+        selector2.clone(),
+        raw2.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(review2["attempt_id"], "task-propose:attempt:5");
+    assert_eq!(review2["loop_run_id"], "task-propose-source-apply-5");
+    assert_eq!(
+        review2["approval_request_id"],
+        "task-propose-source-apply-5:step-1:edit_source:approval"
+    );
+    let approval2 = review2["approval_sha256"].as_str().unwrap().to_owned();
+    let before_reuse_workspace = snapshot(root);
+    let before_reuse_events = snapshot(fixture.project.path());
+    assert!(
+        steerbox::loop_controller::source_patch::apply_scoped_in_task(
+            fixture.config.config_path().as_path(),
+            "task-propose",
+            &selector2.attempt_id,
+            root,
+            &versions_before2,
+            selector2.clone(),
+            &approval1,
+            raw2.as_bytes(),
+        )
+        .is_err()
+    );
+    assert_eq!(snapshot(root), before_reuse_workspace);
+    assert_eq!(snapshot(fixture.project.path()), before_reuse_events);
+    assert_eq!(
+        ApprovalStore::inspect(fixture.config.approvals_path())
+            .unwrap()
+            .len(),
+        1
+    );
+    let receipt2 = steerbox::loop_controller::source_patch::apply_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector2.attempt_id,
+        root,
+        &versions_before2,
+        selector2.clone(),
+        &approval2,
+        raw2.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(receipt2["attempt_id"], "task-propose:attempt:5");
+    assert_eq!(receipt2["loop_run_id"], "task-propose-source-apply-5");
+    assert_eq!(receipt2["approval_sha256"], approval2);
+    assert_eq!(fs::read(root.join(TARGET)).unwrap(), cycle2.as_bytes());
+    let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+    assert_eq!(approvals.len(), 2);
+    assert!(approvals
+        .iter()
+        .all(|record| record.status == ApprovalStatus::Consumed));
+    assert_ne!(
+        approvals[0].request.session_id,
+        approvals[1].request.session_id
+    );
+    assert_eq!(
+        approvals[0].request.session_id,
+        "task-propose-source-apply-2"
+    );
+    assert_eq!(
+        approvals[1].request.session_id,
+        "task-propose-source-apply-5"
+    );
+
+    assert!(feedback_continuation_prepare(&fixture, &receipt2).is_err());
+    let feedback2_config = RuntimeConfig::from_json_str(
+        &json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{
+                "model_id":"fixture-model", "provider":"openai-compatible",
+                "endpoint_protocol":OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"secret-ref:synthetic-feedback",
+                "capabilities":["text"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let feedback2 = SourceFeedback::from_result(&receipt2).unwrap();
+    let original_cycle2_events = fs::read(fixture.config.events_path()).unwrap();
+    for mutation in 0..12 {
+        let mut mutated = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        match mutation {
+            0 => {
+                mutated
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "attempt_started"
+                            && event.attempt_id.as_deref() == Some("task-propose:attempt:4")
+                    })
+                    .unwrap()
+                    .payload["parent_attempt_id"] = json!("task-propose:attempt:2");
+            }
+            1 => {
+                for event in &mut mutated {
+                    if event.attempt_id.as_deref() == Some("task-propose:attempt:4") {
+                        event.attempt_id = Some("task-propose:attempt:9".into());
+                    }
+                }
+            }
+            2 => {
+                mutated
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "attempt_started"
+                            && event.attempt_id.as_deref() == Some("task-propose:attempt:2")
+                    })
+                    .unwrap()
+                    .payload["parent_attempt_id"] = json!("loop-propose:attempt:9");
+            }
+            3 => tamper_feedback_events(&mut mutated, 0),
+            _ => tamper_feedback_events(&mut mutated, mutation),
+        }
+        write_events(&fixture, &mutated);
+        let before_project = snapshot(fixture.project.path());
+        let before_workspace = snapshot(root);
+        assert!(
+            steerbox::provider_runner::source_feedback_target(
+                &feedback2_config,
+                root,
+                "task-propose",
+                &feedback2,
+            )
+            .is_err(),
+            "feedback target accepted lineage mutation {mutation}"
+        );
+        assert_eq!(snapshot(fixture.project.path()), before_project);
+        assert_eq!(snapshot(root), before_workspace);
+        fs::write(fixture.config.events_path(), &original_cycle2_events).unwrap();
+    }
+    let target2 = run_feedback_cycle_with_continue(&fixture, &receipt2, false);
+    assert_eq!(target2.apply_attempt_id, "task-propose:attempt:5");
+    assert_eq!(target2.feedback_attempt_id, "task-propose:attempt:6");
+    assert_eq!(target2.feedback_loop_id, "task-propose-source-feedback-6");
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let state = StateStore::rebuild(&events).unwrap();
+    let task = state.task_run("task-propose").unwrap();
+    assert_eq!(task.status, TaskRunStatus::Succeeded);
+    assert_eq!(
+        task.current_attempt_id.as_deref(),
+        Some("task-propose:attempt:6")
+    );
+    assert_eq!(task.attempts.len(), 6);
+    assert_eq!(task.attempts[5].status, AttemptStatus::Succeeded);
+    assert_eq!(task.attempts[5].verification_status, "not_run");
+    assert_eq!(
+        task.attempts[5].parent_attempt_id.as_deref(),
+        Some("task-propose:attempt:5")
+    );
+    assert_eq!(
+        state
+            .loop_run("task-propose-source-feedback-6")
+            .unwrap()
+            .status,
+        LoopStatus::Completed
+    );
+    assert_eq!(
+        state
+            .loops()
+            .filter(|loop_state| loop_state.task_run_id == "task-propose")
+            .count(),
+        6
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "task_run_started")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "task_run_succeeded")
+            .count(),
+        1
+    );
+    let terminal = events
+        .iter()
+        .find(|event| event.event_type == "task_run_succeeded")
+        .unwrap();
+    assert_eq!(
+        terminal.attempt_id.as_deref(),
+        Some("task-propose:attempt:6")
+    );
+    assert_eq!(task.budget.attempts_used, 6);
+    assert!(task.budget.steps_used <= task.budget.max_steps);
+    assert!(task.budget.model_calls_used <= task.budget.max_model_calls);
+    assert!(task.budget.tool_calls_used <= task.budget.max_tool_calls);
+    let verification2 = events
+        .iter()
+        .find(|event| {
+            event.event_type == "source_bytes_verified"
+                && event.loop_run_id.as_deref() == Some("task-propose-source-apply-5")
+        })
+        .unwrap();
+    assert!(task
+        .evidence_refs
+        .iter()
+        .any(|reference| reference == &verification2.event_id));
+    assert!(target2.completion_matches(&state));
+    assert!(!target2.continuation_matches(&state));
+    let current_versions2 = SOURCES
+        .iter()
+        .map(|&(path, contents)| {
+            let current = if path == TARGET {
+                cycle2.as_str()
+            } else {
+                contents
+            };
+            (path.to_owned(), digest(current))
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert!(
+        steerbox::loop_controller::source_patch::verify_source_in_task(
+            fixture.config.config_path().as_path(),
+            "task-propose",
+            root,
+            &current_versions2,
+            &receipt2,
+            selector2.clone(),
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn source_continuation_rejects_wrong_parent_root_loop_and_budget() {
+    let (fixture, _) = held_feedback_fixture(2, true);
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let state = StateStore::rebuild(&events).unwrap();
+    let task = state.task_run("task-propose").unwrap();
+    assert_eq!(task.status, TaskRunStatus::Running);
+    assert_eq!(task.attempts.len(), 3);
+    assert_eq!(task.budget.max_attempts, 6);
+    assert!(continuation_prepare(
+        &fixture,
+        "loop-propose-2",
+        "task-propose",
+        "task-propose:attempt:2"
+    )
+    .is_err());
+    assert!(continuation_prepare(
+        &fixture,
+        "loop-propose-2",
+        "other-task",
+        "task-propose:attempt:3"
+    )
+    .is_err());
+    assert!(continuation_prepare(
+        &fixture,
+        "loop-propose",
+        "task-propose",
+        "task-propose:attempt:3"
+    )
+    .is_err());
+    assert!(continuation_prepare(
+        &fixture,
+        "loop-propose-2",
+        "task-propose",
+        "task-propose:attempt:3"
+    )
+    .is_ok());
+    assert!(
+        continuation_prepare(&fixture, "step-1", "task-propose", "task-propose:attempt:3").is_err()
+    );
+    assert!(
+        continuation_prepare(&fixture, "step-4", "task-propose", "task-propose:attempt:3").is_err()
+    );
+
+    let (fixture_no_continue, _) = held_feedback_fixture(2, false);
+    let events = EventLog::open(fixture_no_continue.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let state = StateStore::rebuild(&events).unwrap();
+    assert_eq!(
+        state.task_run("task-propose").unwrap().status,
+        TaskRunStatus::Succeeded
+    );
+    assert!(continuation_prepare(
+        &fixture_no_continue,
+        "loop-propose-2",
+        "task-propose",
+        "task-propose:attempt:3"
+    )
+    .is_err());
+}
+
+#[test]
+fn feedback_continue_requires_two_cycle_root_and_reserved_remaining_budget() {
+    let (fixture, receipt) = applied_cycle_fixture(1);
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let state = StateStore::rebuild(&events).unwrap();
+    let task = state.task_run("task-propose").unwrap();
+    assert_eq!(task.status, TaskRunStatus::Running);
+    assert_eq!(task.attempts.len(), 2);
+    assert_eq!(task.budget.max_attempts, 3);
+    let before_project = snapshot(fixture.project.path());
+    let before_workspace = snapshot(fixture.workspace.path());
+    assert!(feedback_continuation_prepare(&fixture, &receipt).is_err());
+    assert_eq!(snapshot(fixture.project.path()), before_project);
+    assert_eq!(snapshot(fixture.workspace.path()), before_workspace);
+
+    let (valid_fixture, valid_receipt) = applied_cycle_fixture(2);
+    assert!(feedback_continuation_prepare(&valid_fixture, &valid_receipt).is_ok());
+
+    for (field, value) in [
+        ("max_steps", json!(4)),
+        ("max_model_calls", json!(4)),
+        ("max_tool_calls", json!(2)),
+    ] {
+        let (fixture, receipt) = applied_cycle_fixture(2);
+        let mut events = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let started = events
+            .iter_mut()
+            .find(|event| event.event_type == "task_run_started")
+            .unwrap();
+        started.payload["budget"][field] = value;
+        write_events(&fixture, &events);
+        let before_project = snapshot(fixture.project.path());
+        let before_workspace = snapshot(fixture.workspace.path());
+        assert!(
+            feedback_continuation_prepare(&fixture, &receipt).is_err(),
+            "accepted insufficient {field}"
+        );
+        assert_eq!(snapshot(fixture.project.path()), before_project);
+        assert_eq!(snapshot(fixture.workspace.path()), before_workspace);
+    }
+
+    let (fixture, receipt) = applied_cycle_fixture(2);
+    let prepared = feedback_continuation_prepare(&fixture, &receipt).unwrap();
+    let mut events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    events
+        .iter_mut()
+        .find(|event| event.event_type == "task_run_started")
+        .unwrap()
+        .payload["budget"]["max_steps"] = json!(4);
+    write_events(&fixture, &events);
+    struct MustNotRun;
+    impl ProviderTransport for MustNotRun {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: Duration,
+            _: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            panic!("insufficient continuation budget reached provider");
+        }
+    }
+    let before_project = snapshot(fixture.project.path());
+    let before_workspace = snapshot(fixture.workspace.path());
+    assert!(prepared
+        .run_with_transport(
+            MustNotRun,
+            EventLog::open(fixture.config.events_path()).unwrap(),
+            ModelCallStore::open(fixture.config.model_calls_path()).unwrap(),
+            StreamReporter::new(Vec::new()),
+        )
+        .is_err());
+    assert_eq!(snapshot(fixture.project.path()), before_project);
+    assert_eq!(snapshot(fixture.workspace.path()), before_workspace);
 }

@@ -105,8 +105,12 @@ scope=("$config" "$project" goal-sum loop-sum-1 task-sum-1 "$model"
 steerbox loop preflight-source-proposal "${scope[@]}"
 ```
 
-默认预检不联网、不解析凭据、不检查历史；显式加 `--require-verification-history once`（须配合
-`--after-verification`）时，按合同核对同一配置 EventLog 中的 source verification provenance。追加
+默认/`--retain-task once` 预检不联网、不解析凭据、不读取事件历史；显式加
+`--require-verification-history once`（须配合 `--after-verification`）时，按合同核对同一配置
+EventLog 中的 source verification provenance。`--retain-task twice` 为同一 root 预留两个 cycle 的
+固定预算并在预检中暴露 `task_handoff_cycles=2`。`--continue-task <parent_attempt>` 会只读检查已有
+root 的 EventLog/状态（不打开 stores 或创建 lock 文件），在预检中暴露 `task_continuation` 与
+`continuation_history_checked=true`，且把该历史和目标纳入授权摘要。追加
 `--check-credential once` 可在预检时只解析所选 profile 的 `env:NAME` 引用并确认环境变量可用，成功
 输出 `credentials_checked=true`；它不构造 transport、不联网、不验证凭据值或余额，也不进入
 `authorization_sha256`（现有 resolver 仍会拒绝空值或含控制字符的值），运行入口不接受该

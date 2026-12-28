@@ -5,12 +5,14 @@
 ```text
 初始化项目 -> 配置第三方中转 -> 真实模型 source proposal
 -> operator review/apply -> 字节验证 -> tool-free model feedback
--> 独立只读 verify
+->（可选）feedback 继续模式 + 第二次 source proposal / apply / feedback
+-> 独立只读 verify（当前只验证单 cycle）
 ```
 
-它仍不是通用 Agent：不提供 Bash/任意文件写入、不会自动运行功能测试、不会自动批准写入、
-不会在同一 TaskRun 内发起第二次源码提案。每一步都要显式提供授权/审批。真实模型调用会产生费用，
-只有获得明确费用授权并设置 `reported_token_limit`/调用上限后才执行。
+它仍不是通用 Agent：不提供 Bash/任意文件写入、不会自动运行功能测试、不会自动批准写入。
+每一步都要显式提供授权/审批。两 cycle 链必须从一个 `--retain-task twice` 的 root 开始，
+并通过显式 feedback 继续模式与 proposal 继续模式推进；默认 feedback 仍会完成 root。真实模型调用会产生
+费用，只有获得明确费用授权并设置 `reported_token_limit`/调用上限后才执行。
 
 ## 1. 准备
 
@@ -69,7 +71,10 @@ export STEERBOX_TEST_API_KEY='...'
 
 选择唯一的源文件和其当前摘要（下面的摘要值来自合成示例，实际使用时替换为你的文件摘要）。
 `--retain-task once` 让 proposal Attempt 结束时 root TaskRun 保持 Running，供后续 apply/feedback
-使用；`--proposal-dir` 必须是绝对路径的 0700 空目录：
+使用；`--retain-task twice` 保留同一个 root 并预留两个完整 cycle 的固定预算（6 Attempts、
+2*(limit+2) Steps、2*(limit+1) Model calls、2*(2*limit+1) Tool calls，其余上限按 cycle 翻倍）。
+`once` 的授权摘要/预检形状保持原样；`twice` 在预检中额外给出 `task_handoff_cycles=2` 和扩大后的
+`task_handoff_budget`。`--proposal-dir` 必须是绝对路径的 0700 空目录：
 
 ```bash
 mkdir -p "$PROPOSAL_DIR"
@@ -154,10 +159,58 @@ export FEEDBACK_AUTH=$(jq -r .authorization_sha256 feedback-preflight.json)
 `succeeded`/`verification=not_run`；apply 的验证证据仍在累计 evidence 中。feedback 本身不运行
 功能测试，不伪造 verification passed。失败或 action/provider/cancel 不会写任务成功，也不会自动重试。
 
+### 4.1 只继续 feedback，不完成 root（用于第二 cycle）
+
+在预检和执行命令上同时追加 `--continue-task once`。预检输出始终暴露 `continue_task`，且
+`continue_task=true` 会进入授权摘要。该模式把 Attempt 3 收尾为
+`succeeded`/`verification=not_run`、feedback Loop 标记 Completed，但 root TaskRun 保持 Running，
+不写 `task_run_succeeded`。默认（不带该 flag）仍完成 root；不要混用默认执行和继续授权摘要。
+
+```bash
+"$BIN" loop preflight-source-feedback "$CONFIG" "$TASK" "$PWD/apply.json" "$MODEL" \
+  "$FEEDBACK_OBJECTIVE" "$FEEDBACK_OBSERVATION" --workspace "$WORKSPACE" \
+  --share-source-with "$PROVIDER" --credential-source env --continue-task once \
+  > feedback-continue-preflight.json
+export FEEDBACK_CONTINUE_AUTH=$(jq -r .authorization_sha256 feedback-continue-preflight.json)
+"$BIN" loop provider-source-feedback "$CONFIG" "$TASK" "$PWD/apply.json" "$MODEL" \
+  "$FEEDBACK_OBJECTIVE" "$FEEDBACK_OBSERVATION" --workspace "$WORKSPACE" \
+  --share-source-with "$PROVIDER" --credential-source env --continue-task once \
+  --authorize-feedback "$FEEDBACK_CONTINUE_AUTH" > feedback-continue-run.json
+```
+
+### 4.2 第二 cycle source proposal 继续
+
+feedback 继续模式之后，root 仍为 Running、当前 Attempt 3 已 Succeeded/not_run。第二 proposal 必须
+显式传入 `--continue-task <parent_attempt>`（这里是 `$TASK:attempt:3`），并使用新的 Loop ID 和
+新的 0700 空 proposal 目录；不能与 `--retain-task` 同时使用。它不会追加第二个
+`task_run_started`，而是创建 Attempt 4 及新 proposal Loop，校验同一 project/goal/task 原点和剩余
+budget，成功时仍把 Attempt 4 保持 `waiting_human`。continuation 预检只读事件/状态历史，不打开
+stores/locks，并在输出中给出 `continuation_history_checked=true`；预检暴露 `task_continuation` 对象
+（root/parent/proposal Attempt/loop/workspace_ref/budget），并写入授权摘要。feedback 的
+`--continue-task once` 只允许两 cycle root 的首 cycle，且反馈后剩余 attempts/steps/model/tool 预算
+必须足以容纳下一完整 cycle。当前提供的 source 摘要必须是第二 cycle 开始前工作区的当前字节摘要。
+
+```bash
+export LOOP2=loop-propose-2
+export PROPOSAL_DIR2=/absolute/private/proposal-dir2
+# 预检与执行均追加： --continue-task "$TASK:attempt:3"
+# 预检输出包含 task_continuation，且授权摘要绑定 parent/Attempt 4/loop/budget。
+# 随后按第 2/3 节对新 proposal 做 review/apply；apply 将创建 Attempt 5 / Loop
+# "$TASK-source-apply-5"；审批占用只按新目标 loop/request 判断，cycle 1 已 Consumed 审批可共存，
+# 但新 loop/request 的复用、重复或未知审批拒绝；不按 root/tool 拒绝其他历史审批。
+```
+
+第二 cycle 的 apply 被批准后，按第 4 节默认 feedback（不加 `--continue-task`）完成 root：feedback
+为 Attempt 6 / Loop `$TASK-source-feedback-6`，最终恰好一个 `task_run_started`、一个
+`task_run_succeeded`、6 个 Attempt 和 6 个 Loop。cycle 1 的 feedback 继续模式若未执行，第二 cycle
+proposal 会被拒绝；`once` 预算或非 Running root 也无法继续。
+
 ## 5. 独立只读复验
 
 apply 回执可由同一个 root TaskRun 的独立 verifier 复核。`--source` 为当前工作区摘要（apply 后应为
 `after_sha256`）；对有源码集的流程传入全部当前源文件摘要。它不写状态、不消费审批、不调用模型。
+当前 verifier 只验证单 cycle 的闭合 apply/feedback 链；两 cycle root（Attempt 5/6、Loop 5/6）会被
+fail-closed 拒绝，不会被部分宣称验证成功。
 
 ```bash
 export AFTER=$(jq -r .after_sha256 apply.json)
@@ -177,6 +230,7 @@ export AFTER=$(jq -r .after_sha256 apply.json)
 - 当前源码反馈是 metadata-only，不替代对当前字节的人工/工具复核；`verify-source-in-task` 在
   root 已 feedback 完成时同时复核 apply 链、当前字节及 feedback 的 claim/model-call/evidence 事件边界；
   它不重放真实 provider 响应、不重新计算 prompt_hash，也不证明真实模型身份/计费。
-- 当前不支持同一 root TaskRun 的第二次 source proposal、生产续跑、通用 Bash/文件工具、功能测试执行、
-  嵌套审批或自动恢复；这些工作仍需新的显式授权和后续实现。
+- 两 cycle 仅支持显式的 feedback 继续模式 + proposal 继续模式；默认 feedback 仍完成 root。当前不支持
+  生产自动续跑、通用 Bash/文件工具、功能测试执行、嵌套审批或自动恢复；这些工作仍需新的显式授权和后续实现。
+  单 cycle 独立 verifier 已覆盖 apply/feedback 证据，但尚不验证两 cycle root。
 - 已知 live 证据：[LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md](LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md)。

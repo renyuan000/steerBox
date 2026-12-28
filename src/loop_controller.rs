@@ -578,6 +578,7 @@ pub(crate) enum CompletionDisposition {
     #[default]
     CompleteTask,
     HoldForReview,
+    CompleteChildAttempt,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2001,6 +2002,9 @@ impl ReadOnlyLoopController {
         match disposition {
             CompletionDisposition::CompleteTask => self.complete_with_check(check),
             CompletionDisposition::HoldForReview => self.complete_holding_task_with_check(check),
+            CompletionDisposition::CompleteChildAttempt => {
+                self.complete_child_attempt_with_check(check)
+            }
         }
     }
 
@@ -2030,6 +2034,50 @@ impl ReadOnlyLoopController {
         self.task_run.finish_attempt(
             &attempt_id,
             AttemptStatus::WaitingHuman,
+            "not_run",
+            Vec::new(),
+            evidence_refs,
+        )?;
+        self.loop_run.complete();
+        append_loop_event(
+            &mut self.event_log,
+            &self.goal,
+            &self.loop_run,
+            "loop_completed",
+            &format!("{}:completed", self.loop_run.loop_run_id),
+            json!({"status": "completed"}),
+            self.task_run.current_attempt_id.clone(),
+        )?;
+        self.report_held_terminal(ProgressStatus::Completed, "loop completed")?;
+        Ok(self.loop_run.clone())
+    }
+
+    fn complete_child_attempt_with_check(
+        &mut self,
+        check: &CompletionCheck<'_>,
+    ) -> Result<LoopRun, LoopControllerError> {
+        self.prepare_action_with_command_check(None, |_, _| Ok(()))?;
+        if let Some(plan) = &self.plan_execution {
+            if plan.stage != PlanExecutionStage::Completed {
+                return Err(LoopControllerError::PlanNotCompleted(plan.stage));
+            }
+        }
+        // Pending commands and their progress callbacks must precede the final check.
+        check()?;
+        let attempt_id = self
+            .current_attempt_id()
+            .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?
+            .to_owned();
+        let evidence_refs = self
+            .task_run
+            .attempt(&attempt_id)
+            .map(|attempt| attempt.evidence_refs.clone())
+            .unwrap_or_default();
+        // A held child Attempt can succeed without a root terminal event; the
+        // root stays Running so an explicit continuation can start Attempt N+1.
+        self.task_run.finish_attempt(
+            &attempt_id,
+            AttemptStatus::Succeeded,
             "not_run",
             Vec::new(),
             evidence_refs,

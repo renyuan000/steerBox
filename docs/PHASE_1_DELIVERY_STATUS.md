@@ -1,5 +1,33 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 同根两 cycle 源码继续（同任务反馈切片 5）
+
+`--retain-task twice` 为同一 root 预留两 cycle 固定预算（6 Attempts、`2*(limit+2)` Steps、
+`2*(limit+1)` Model calls、`2*(2*limit+1)` Tool calls、按 cycle 翻倍的其余上限）；`once` 行为、授权
+摘要与预检形状保持原样。feedback 新增 `--continue-task once`，仅允许两 cycle root（max_attempts=6）
+且首 cycle（反馈前 2 Attempts）并在反馈后保留可容纳完整下一 cycle 的预算，否则预检与执行均拒绝；
+成功将 Attempt 3 收尾为 `succeeded`/`not_run`、root 保持 Running 且不写 `task_run_succeeded`；默认
+feedback 仍完成 root，预检暴露 `continue_task` 且模式进入授权摘要。source proposal 新增
+`--continue-task <parent_attempt>`，在 held feedback 之后以同一 Running root 启动 Attempt 4 与新
+proposal Loop，无第二个 `task_run_started`，校验同原点、确定性 Attempt/Loop lineage、held feedback
+的 claim/单模型调用/attempt_finished evidence、verifier 同步的 forbidden event 集、model call aggregate、
+apply authorized before/after/path/workspace 绑定与 apply Attempt evidence、唯一 ID/剩余预算，成功保持
+Attempt 4 `waiting_human`；
+continuation 预检只读事件历史、不打开 stores/locks，预检/摘要绑定 `task_continuation`
+（root/parent/Attempt/loop/workspace_ref/budget）并报告 `continuation_history_checked=true`。feedback
+目标验证完整确定性 Attempt/Loop 祖先链，泛化到 apply Attempt 5 / feedback Attempt 6 及最终
+feedback；apply 审批占用只按新目标 Loop/request 判断，前一 cycle 已 Consumed 审批可共存，新
+Loop/request 的复用/重复/未知审批仍拒绝（不按 root/tool 拒绝其他历史审批）。旧 once 单 cycle 链路
+保持通过。`verify_source_in_task` 未泛化到两 cycle：它仍只验证单 cycle，遇到两 cycle root
+fail-closed 拒绝，文档/帮助明确不宣称多 cycle 验证。
+
+验证（隔离 `/tmp`+tmpfs `/temp`）：`source_patch_apply_cli` 88 passed（含注入 transport 的完整
+proposal1→apply1→feedback1 继续→proposal2→apply2→feedback2 链、CLI/preflight 模式与摘要、
+continuation 预检只读快照、feedback 继续的两次 cycle/步骤/模型/工具预算不足负例、lineage/claim/
+evidence 篡改拒绝、wrong parent/root/loop/预算不足/旧审批复用/未继续第二 cycle/单 cycle 约束与两
+cycle verifier fail-closed 负例），`source_proposal_preflight_cli` 15 passed，lib 484 passed/1
+ignored，bin 206 passed；changed targets 严格 Clippy、rustfmt、diff check 通过。未调用付费模型。
+
 ## 2026-12-29 独立 plan_invalidated 正式事件（P5）
 
 新增正式 `plan_invalidated` task_run 生命周期事实，记录被替换计划旧 goal/plan revision 的失效关系：

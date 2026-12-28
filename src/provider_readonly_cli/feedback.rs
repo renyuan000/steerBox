@@ -51,6 +51,7 @@ struct Options {
     provider: Option<String>,
     credentials: Option<CliCredentialResolver>,
     credential_check: bool,
+    continue_task: bool,
 }
 
 struct Arguments {
@@ -64,6 +65,7 @@ struct Arguments {
     provider: String,
     credentials: CliCredentialResolver,
     credential_check: bool,
+    continue_task: bool,
     authorization: Option<String>,
 }
 
@@ -80,6 +82,7 @@ struct Plan {
     workspace_ref: String,
     messages: bool,
     credentials_checked: bool,
+    continue_task: bool,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -126,6 +129,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Arguments, &'static str> 
             "--check-credential" if !options.credential_check && value == "once" => {
                 options.credential_check = true;
             }
+            "--continue-task" if !options.continue_task && value == "once" => {
+                options.continue_task = true;
+            }
             "--authorize-feedback" if options.authorization.is_none() => {
                 options.authorization = Some(value);
             }
@@ -143,6 +149,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Arguments, &'static str> 
         provider: options.provider.ok_or(REFUSED)?,
         credentials: options.credentials.ok_or(AUTHORIZATION)?,
         credential_check: options.credential_check,
+        continue_task: options.continue_task,
         authorization: options.authorization,
     })
 }
@@ -337,6 +344,11 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         feedback.clone(),
     )
     .map_err(|_| REFUSED)?;
+    let prepared = if args.continue_task {
+        prepared.with_continue_task().map_err(|_| REFUSED)?
+    } else {
+        prepared
+    };
     if prepared.target() != &target {
         return Err(REFUSED);
     }
@@ -377,6 +389,10 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         "prompt":prompt_hash,
         "max_calls":1,
     });
+    let mut scope = scope;
+    if args.continue_task {
+        scope["continue_task"] = json!("once");
+    }
     let digest = digest(&serde_json::to_vec(&scope).map_err(|_| REFUSED)?);
     if execute && args.authorization.as_deref() != Some(digest.as_str()) {
         return Err(AUTHORIZATION);
@@ -394,6 +410,7 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         workspace_ref,
         messages,
         credentials_checked,
+        continue_task: args.continue_task,
     })
 }
 
@@ -411,6 +428,7 @@ pub(crate) fn preflight(args: impl Iterator<Item = String>) -> Result<String, Bo
         "workspace_ref":plan.workspace_ref,
         "apply_result_sha256":plan.apply_result_sha256,
         "prompt_hash":plan.prompt_hash,
+        "continue_task":plan.continue_task,
         "source_binding":"metadata_only",
         "credentials_checked":plan.credentials_checked,
         "network_used":false,
@@ -490,11 +508,16 @@ pub(crate) fn run_with(
     let attempt = task
         .attempt(&target.feedback_attempt_id)
         .ok_or("feedback state mismatch after execution")?;
-    if !target.completion_matches(&state) {
+    if if plan.continue_task {
+        !target.continuation_matches(&state)
+    } else {
+        !target.completion_matches(&state)
+    } {
         return Err("feedback state mismatch after execution".into());
     }
     let result = json!({
         "status":"feedback_completed",
+        "continue_task":plan.continue_task,
         "decision":outcome.outcome.decision,
         "iterations":outcome.outcome.iterations,
         "task_run_id":target.root_task_run_id,

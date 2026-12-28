@@ -407,6 +407,32 @@ claim 记录 rendered prompt hash，没有第二个 durable prompt artifact 可�
 `status=verified`、`bytes_verified=true`、`tests_run=false`、IDs、审批摘要、验证事件/序列、source
 set/workspace root 与 `source_binding`。
 
+同根两 cycle 源码继续（同任务反馈切片 5）将保留任务扩展为 `--retain-task once|twice`：`once`
+保持原行为、授权摘要和预检形状；`twice` 为同一 root 预留 6 Attempts、`2*(limit+2)` Steps、
+`2*(limit+1)` Model calls、`2*(2*limit+1)` Tool calls 及按 cycle 翻倍的其余上限，在授权范围和预检中
+显式绑定 `task_handoff_cycles=2` 与扩大后的预算。feedback CLI 增加 `--continue-task once`：预检始终
+暴露 `continue_task`，继续模式进入授权摘要；执行把 feedback Attempt 以 `succeeded`/`not_run` 收尾并
+保持 root Running，不写 `task_run_succeeded`，默认模式仍完成 root。随后 source-proposal CLI 可用
+`--continue-task <parent_attempt>`（不得与 `--retain-task` 同用）在同一 Running root 下启动下一个
+child Attempt 与新的 proposal Loop，不写第二个 `task_run_started`，校验 held feedback（claim、单一
+model call、attempt_finished evidence）、同一 project/goal/task 原点、确定性 Attempt/Loop lineage、
+唯一 Loop/Attempt/event/model/tool/audit 标识及剩余预算；held feedback 的共享校验与 verifier 同步，
+拒绝 feedback 域 `tool_call*`/`model_action*`/`file_change_recorded`/`source_patch_*`/
+`source_bytes_verified`/`workspace_recovery_required`/`goal_alignment_checked`/`side_effect_recorded`/
+`checkpoint_created`/`verification_*`/`step_failed`/`loop_failed`/`task_run_failed`/`task_run_cancelled`/
+`task_run_waiting`，按 feedback Loop 或 feedback Attempt 归集唯一 model call 并要求 aggregate
+`loop_run`，将 claim 的 before/after/path/workspace 绑定 apply `source_patch_authorized`，并要求
+apply Attempt 的 evidence 含 verification event；continuation 预检只读事件/状态历史，
+store/lock 身份检查延后到加锁执行，预检/授权绑定 `task_continuation`（root/parent/proposal
+Attempt/loop/workspace_ref/budget）并报告 `continuation_history_checked=true`，成功时 proposal Attempt
+仍为 `waiting_human`。apply 审批占用只按新目标 Loop/request 判断：前一 cycle 已 Consumed 审批可共存，
+新 Loop/request 的复用/重复/未知审批仍拒绝；不按 root/tool 拒绝其他历史审批。feedback 目标与
+completion matching 泛化到 apply Attempt 5 / feedback Attempt 6 及最终 feedback，并验证确定性
+Attempt/Loop ancestry；feedback `--continue-task once` 仅允许两 cycle root 且当前为首 cycle，并要求
+feedback 后剩余预算可容纳完整下一 cycle，否则预检与执行均拒绝。完整两 cycle 链恰好 1 个
+`task_run_started`、1 个最终 `task_run_succeeded`、6 Attempts/6 Loops。`verify_source_in_task` 仍只
+验证单 cycle 链，未宣称验证两 cycle root；两 cycle root 会被 fail-closed 拒绝（不部分宣称验证成功）。
+
 源码发布在启动、审批、写入和完成边界检查恢复输入容量。事件预留包含完整写入后同步失败的尾部，
 命令安全边界检查与消费同一批 pending 快照，新到命令保留待处理。容量不足时拒绝继续，
 已开始运行或已消费审批的事实仍须保留。该检查不构成跨文件、跨独立写入者的原子容量预留。

@@ -130,7 +130,8 @@ fn parse_scope(
             | "--after-verification"
             | "--require-verification-history"
             | "--check-credential"
-            | "--retain-task" => {
+            | "--retain-task"
+            | "--continue-task" => {
                 proposal.as_deref_mut().ok_or(INVALID)?.set(&flag, value)?;
             }
             _ => return Err(INVALID),

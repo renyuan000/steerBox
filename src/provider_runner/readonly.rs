@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::RiskLevel;
+use crate::domain::{AttemptStatus, EventEnvelope, RiskLevel, TaskRunStatus};
 use crate::http_transport::HttpAnthropicTransport;
 use crate::loop_controller::{
     CompletionDisposition, ModelActionRuntime, ReadOnlyCompletion, ResolvedModelLoopOutcome,
@@ -7,6 +7,7 @@ use crate::loop_controller::{
 };
 use crate::model_contracts::ModelActionEnvelope;
 use crate::recovery_input::proposal::ProposalDestination;
+use crate::state_store::StateStore;
 use crate::task_features::{BlastRadius, ProfessionalDomain, TaskFeatures};
 use crate::tool_executor::source_patch;
 use crate::user_command_inbox::UserCommandInbox;
@@ -31,7 +32,9 @@ pub struct BoundedReadOnlyProviderRun {
     source_hashes: Option<Vec<String>>,
     proposal_versions: Option<BTreeMap<String, String>>,
     destination: Option<Arc<ProposalDestination>>,
-    task_handoff: bool,
+    config: RuntimeConfig,
+    task_handoff_cycles: u8,
+    task_continuation: Option<SourceProposalContinuationTarget>,
 }
 
 #[derive(Clone, Copy)]
@@ -139,6 +142,285 @@ impl WorkspaceIdentity {
     }
 }
 
+/// Validated existing root and next child Attempt for a source-proposal
+/// continuation after a held tool-free feedback Attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceProposalContinuationTarget {
+    pub root_task_run_id: String,
+    pub parent_attempt_id: String,
+    pub proposal_attempt_id: String,
+    pub loop_run_id: String,
+    pub child_attempt_no: u32,
+    pub project_id: String,
+    pub goal_id: String,
+    pub task_id: String,
+    pub workspace_ref: String,
+    pub budget: LoopBudget,
+}
+
+fn source_proposal_continuation_target_from_events(
+    config: &RuntimeConfig,
+    workspace_ref: &str,
+    request: &ProviderRunRequest,
+    parent_attempt_id: &str,
+    max_iterations: u32,
+    events: &[EventEnvelope],
+) -> Result<SourceProposalContinuationTarget, ProviderRunError> {
+    if request.task_run_id.trim().is_empty()
+        || request.loop_run_id.trim().is_empty()
+        || parent_attempt_id.trim().is_empty()
+        || parent_attempt_id.starts_with("--")
+        || request.loop_run_id.starts_with("--")
+        || !(1..=16).contains(&max_iterations)
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let state = StateStore::rebuild(events).map_err(|_| ProviderRunError::InvalidRequest)?;
+    let task = state
+        .task_run(&request.task_run_id)
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if task.status != TaskRunStatus::Running || task.workspace_ref.as_deref() != Some(workspace_ref)
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let mut origins = events.iter().filter(|event| {
+        event.event_type == "task_run_started"
+            && event.task_run_id.as_deref() == Some(request.task_run_id.as_str())
+    });
+    let origin = origins.next().ok_or(ProviderRunError::InvalidRequest)?;
+    if origins.next().is_some()
+        || origin.project_id.as_deref() != Some(config.project_ref.as_str())
+        || request.project_id != config.project_ref
+        || origin.goal_id.as_deref() != Some(request.goal_id.as_str())
+        || origin.task_id.as_deref() != Some(task.task_id.as_str())
+        || origin.task_run_id.as_deref() != Some(request.task_run_id.as_str())
+        || origin.portfolio_id.is_some()
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    validate_source_cycle_lineage(
+        &state,
+        events,
+        &request.task_run_id,
+        &config.project_ref,
+        &request.goal_id,
+        &task.task_id,
+        workspace_ref,
+    )?;
+    if task.attempts.len() < 3
+        || task.attempts.len() % 3 != 0
+        || u32::try_from(task.attempts.len()).map_err(|_| ProviderRunError::InvalidRequest)? > 64
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let parent_no =
+        u32::try_from(task.attempts.len()).map_err(|_| ProviderRunError::InvalidRequest)?;
+    let parent = task
+        .attempts
+        .last()
+        .ok_or(ProviderRunError::InvalidRequest)?;
+    if task.current_attempt_id.as_deref() != Some(parent_attempt_id)
+        || parent.attempt_id != parent_attempt_id
+        || parent.attempt_id != format!("{}:attempt:{parent_no}", request.task_run_id)
+        || parent.status != AttemptStatus::Succeeded
+        || parent.verification_status != "not_run"
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    for (index, attempt) in task.attempts.iter().enumerate() {
+        let ordinal = index as u32 + 1;
+        match ordinal % 3 {
+            1 => {
+                if attempt.status != AttemptStatus::WaitingHuman
+                    || attempt.verification_status != "not_run"
+                {
+                    return Err(ProviderRunError::InvalidRequest);
+                }
+            }
+            2 => {
+                let proposal = task
+                    .attempts
+                    .get(
+                        index
+                            .checked_sub(1)
+                            .ok_or(ProviderRunError::InvalidRequest)?,
+                    )
+                    .ok_or(ProviderRunError::InvalidRequest)?;
+                if attempt.status != AttemptStatus::Succeeded
+                    || attempt.verification_status != "passed"
+                    || attempt.parent_attempt_id.as_deref() != Some(proposal.attempt_id.as_str())
+                {
+                    return Err(ProviderRunError::InvalidRequest);
+                }
+            }
+            _ => {
+                let apply = task
+                    .attempts
+                    .get(
+                        index
+                            .checked_sub(1)
+                            .ok_or(ProviderRunError::InvalidRequest)?,
+                    )
+                    .ok_or(ProviderRunError::InvalidRequest)?;
+                if attempt.status != AttemptStatus::Succeeded
+                    || attempt.verification_status != "not_run"
+                    || attempt.parent_attempt_id.as_deref() != Some(apply.attempt_id.as_str())
+                {
+                    return Err(ProviderRunError::InvalidRequest);
+                }
+            }
+        }
+    }
+    let budget = task.budget.clone();
+    if budget.attempts_used != parent_no
+        || budget
+            .attempts_used
+            .checked_add(3)
+            .is_none_or(|value| value > budget.max_attempts)
+        || budget
+            .steps_used
+            .checked_add(max_iterations + 2)
+            .is_none_or(|value| value > budget.max_steps)
+        || budget
+            .model_calls_used
+            .checked_add(max_iterations + 1)
+            .is_none_or(|value| value > budget.max_model_calls)
+        || budget
+            .tool_calls_used
+            .checked_add(2 * max_iterations + 1)
+            .is_none_or(|value| value > budget.max_tool_calls)
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    let root_loops: Vec<_> = state
+        .loops()
+        .filter(|loop_state| loop_state.task_run_id == request.task_run_id)
+        .collect();
+    if root_loops.len() != task.attempts.len() {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    for (index, attempt) in task.attempts.iter().enumerate() {
+        let ordinal = index as u32 + 1;
+        let mut matching = root_loops.iter().filter(|loop_state| {
+            loop_state.start_attempt_id.as_deref() == Some(attempt.attempt_id.as_str())
+        });
+        let loop_state = matching.next().ok_or(ProviderRunError::InvalidRequest)?;
+        if matching.next().is_some()
+            || loop_state.status != LoopStatus::Completed
+            || loop_state.task_run_id != request.task_run_id
+            || loop_state.project_id.as_deref() != Some(config.project_ref.as_str())
+            || loop_state.goal_id != request.goal_id
+            || loop_state.portfolio_id.is_some()
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        if ordinal % 3 == 2
+            && loop_state.loop_run_id != format!("{}-source-apply-{ordinal}", request.task_run_id)
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        if ordinal.is_multiple_of(3)
+            && loop_state.loop_run_id
+                != format!("{}-source-feedback-{ordinal}", request.task_run_id)
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+    }
+    let next_attempt_no = parent_no + 1;
+    let proposal_attempt_id = format!("{}:attempt:{next_attempt_no}", request.task_run_id);
+    let loop_id = &request.loop_run_id;
+    let model_call_id = format!("call-{loop_id}-step-{next_attempt_no}");
+    let attempt_event_id = format!(
+        "{}:source-proposal:{next_attempt_no}:attempt_started",
+        request.task_run_id
+    );
+    let loop_event_id = format!("{loop_id}:started");
+    let initial_steps: Vec<_> = (1..=max_iterations)
+        .map(|number| crate::loop_controller::resolved_loop_step_id("step-1", number))
+        .collect();
+    let continuation_steps: Vec<_> = (1..=max_iterations)
+        .map(|number| {
+            crate::loop_controller::resolved_loop_step_id(
+                &format!("step-{next_attempt_no}"),
+                number,
+            )
+        })
+        .collect();
+    if initial_steps.iter().any(|step| step == loop_id)
+        || continuation_steps.iter().any(|step| step == loop_id)
+    {
+        return Err(ProviderRunError::InvalidRequest);
+    }
+    if state.loop_run(loop_id).is_some()
+        || state.task_run(&request.task_run_id).is_some_and(|task| {
+            task.attempt(&proposal_attempt_id).is_some()
+                || task.budget.attempts_used >= task.budget.max_attempts
+        })
+        || events.iter().any(|event| {
+            event.loop_run_id.as_deref() == Some(loop_id.as_str())
+                || (event.aggregate_type == "loop_run" && event.aggregate_id == loop_id.as_str())
+                || event.attempt_id.as_deref() == Some(proposal_attempt_id.as_str())
+                || event.event_id == attempt_event_id
+                || event.event_id == loop_event_id
+                || event.payload["model_call_id"].as_str() == Some(model_call_id.as_str())
+        })
+    {
+        return Err(ProviderRunError::DuplicateRunIdentity);
+    }
+    match (task.reported_token_budget(), config.reported_token_limit) {
+        (None, None) => {}
+        (Some(budget), Some(limit)) if budget.limit() == limit => budget
+            .check_send(&model_call_id)
+            .map_err(|_| ProviderRunError::InvalidRequest)?,
+        _ => return Err(ProviderRunError::InvalidRequest),
+    }
+    Ok(SourceProposalContinuationTarget {
+        root_task_run_id: request.task_run_id.clone(),
+        parent_attempt_id: parent_attempt_id.to_owned(),
+        proposal_attempt_id,
+        loop_run_id: loop_id.clone(),
+        child_attempt_no: next_attempt_no,
+        project_id: request.project_id.clone(),
+        goal_id: request.goal_id.clone(),
+        task_id: task.task_id.clone(),
+        workspace_ref: workspace_ref.to_owned(),
+        budget,
+    })
+}
+
+fn validate_source_continuation_stores(
+    config: &RuntimeConfig,
+    loop_id: &str,
+    model_call_id: &str,
+) -> Result<(), ProviderRunError> {
+    if ModelCallStore::open(config.model_calls_path())
+        .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
+        .contains_run_identity(loop_id, model_call_id)
+        .map_err(|_| ProviderRunError::RunHistoryUnavailable)?
+        || ToolCallRecordStore::open(config.tool_calls_path())
+            .map_err(|_| ProviderRunError::InvalidRequest)?
+            .contains_run_or_call(loop_id, loop_id, None)
+            .map_err(|_| ProviderRunError::InvalidRequest)?
+        || crate::audit_store::CheckpointStore::open(config.checkpoints_path())
+            .latest_for(loop_id, None)
+            .map_err(|_| ProviderRunError::InvalidRequest)?
+            .is_some()
+        || crate::audit_store::SideEffectLedger::open(config.side_effects_path())
+            .read_all()
+            .map_err(|_| ProviderRunError::InvalidRequest)?
+            .iter()
+            .any(|record| record.loop_run_id == loop_id)
+        || crate::audit_store::TraceStore::open(config.traces_path())
+            .read_all()
+            .map_err(|_| ProviderRunError::InvalidRequest)?
+            .iter()
+            .any(|record| record.loop_run_id.as_deref() == Some(loop_id))
+    {
+        return Err(ProviderRunError::DuplicateRunIdentity);
+    }
+    Ok(())
+}
+
 /// Frozen filesystem scope for rechecking destinations after the prepared run
 /// is consumed. Checks create no files or directories and inspect the current
 /// filesystem; they are not an immutable permit or protection from OS races.
@@ -168,7 +450,24 @@ impl ReadOnlyRuntimePathCheck {
 /// Budget reserved for a source proposal whose root TaskRun is retained for a
 /// later reviewed apply and feedback phase. These limits are fixed at task start.
 pub fn source_proposal_handoff_budget(limit: u32) -> LoopBudget {
-    LoopBudget::new(limit + 2, 2 * limit + 1, limit + 1, 3, 0, limit + 2, 2, 1)
+    source_proposal_handoff_budget_for_cycles(limit, 1)
+}
+
+/// Reserve one fixed handoff budget for every retained source cycle. A cycle
+/// consists of one proposal Attempt, one reviewed apply child Attempt and one
+/// tool-free feedback child Attempt.
+pub fn source_proposal_handoff_budget_for_cycles(limit: u32, cycles: u8) -> LoopBudget {
+    let cycles = u32::from(cycles.max(1));
+    LoopBudget::new(
+        cycles * (limit + 2),
+        cycles * (2 * limit + 1),
+        cycles * (limit + 1),
+        3 * cycles,
+        0,
+        cycles * (limit + 2),
+        2 * cycles,
+        cycles,
+    )
 }
 
 // Called after validate_run bounds the iteration count to 1..=16.
@@ -205,7 +504,9 @@ impl ForegroundProviderRun {
             source_hashes: None,
             proposal_versions: None,
             destination: None,
-            task_handoff: false,
+            config: config.clone(),
+            task_handoff_cycles: 0,
+            task_continuation: None,
         })
     }
 
@@ -284,7 +585,9 @@ impl ForegroundProviderRun {
             source_hashes: Some(sha256),
             proposal_versions,
             destination: None,
-            task_handoff: false,
+            config: config.clone(),
+            task_handoff_cycles: 0,
+            task_continuation: None,
         })
     }
 }
@@ -305,12 +608,59 @@ impl BoundedReadOnlyProviderRun {
     /// Leave the root TaskRun Running with the proposal Attempt waiting for
     /// human review instead of completing the TaskRun. Only source proposals
     /// retain a TaskRun for a later reviewed phase.
-    pub fn with_task_handoff(mut self) -> Result<Self, ProviderRunError> {
-        if self.proposal_versions.is_none() {
+    pub fn with_task_handoff(self) -> Result<Self, ProviderRunError> {
+        self.with_task_handoff_cycles(1)
+    }
+
+    /// Retain one root TaskRun and reserve the fixed budget for one or two
+    /// proposal/apply/feedback cycles.
+    pub fn with_task_handoff_cycles(mut self, cycles: u8) -> Result<Self, ProviderRunError> {
+        if self.proposal_versions.is_none() || !(1..=2).contains(&cycles) {
             return Err(ProviderRunError::InvalidRequest);
         }
-        self.task_handoff = true;
+        self.task_handoff_cycles = cycles;
         Ok(self)
+    }
+
+    /// Continue source proposal work under an existing Running root after a
+    /// held tool-free feedback child Attempt. This uses the existing root
+    /// budget and never writes a second task_run_started.
+    pub fn with_task_continuation(
+        mut self,
+        parent_attempt_id: impl Into<String>,
+    ) -> Result<Self, ProviderRunError> {
+        if self.proposal_versions.is_none() || self.task_handoff_cycles > 0 {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let parent_attempt_id = parent_attempt_id.into();
+        let workspace_ref = self
+            .workspace_identity
+            .root_hash()
+            .ok_or(ProviderRunError::InvalidRequest)?;
+        let history = EventLog::read_existing(self.config.events_path())
+            .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
+        let target = source_proposal_continuation_target_from_events(
+            &self.config,
+            &workspace_ref,
+            &self.inner.request,
+            &parent_attempt_id,
+            self.run.max_iterations,
+            &history,
+        )?;
+        self.steps = (1..=self.run.max_iterations)
+            .map(|number| {
+                crate::loop_controller::resolved_loop_step_id(
+                    &format!("step-{}", target.child_attempt_no),
+                    number,
+                )
+            })
+            .collect();
+        self.task_continuation = Some(target);
+        Ok(self)
+    }
+
+    pub fn continuation_target(&self) -> Option<&SourceProposalContinuationTarget> {
+        self.task_continuation.as_ref()
     }
 
     /// Binds the rendered instructions and context, not timestamps or credential values.
@@ -415,7 +765,29 @@ impl BoundedReadOnlyProviderRun {
 
     fn preflight(&self, events: &EventLog, calls: &ModelCallStore) -> Result<(), ProviderRunError> {
         self.validate_runtime_paths(events.path(), &calls.storage_paths()[0], None)?;
-        reject_reused_observation_identity(events, calls, &self.inner.request, &self.steps)
+        if let Some(expected) = &self.task_continuation {
+            let workspace_ref = self
+                .workspace_identity
+                .root_hash()
+                .ok_or(ProviderRunError::InvalidRequest)?;
+            let history = events
+                .read_all()
+                .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
+            let target = source_proposal_continuation_target_from_events(
+                &self.config,
+                &workspace_ref,
+                &self.inner.request,
+                &expected.parent_attempt_id,
+                self.run.max_iterations,
+                &history,
+            )?;
+            if &target != expected {
+                return Err(ProviderRunError::InvalidRequest);
+            }
+            Ok(())
+        } else {
+            reject_reused_observation_identity(events, calls, &self.inner.request, &self.steps)
+        }
     }
 
     fn execute<A: ResolvedModelAdapter, S: ProgressSink + 'static>(
@@ -427,6 +799,13 @@ impl BoundedReadOnlyProviderRun {
     ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
         let events = lock_run(events)?;
         self.preflight(&events, &calls)?;
+        if let Some(target) = &self.task_continuation {
+            let call_id = format!(
+                "call-{}-step-{}",
+                target.loop_run_id, target.child_attempt_no
+            );
+            validate_source_continuation_stores(&self.config, &target.loop_run_id, &call_id)?;
+        }
         let tools = ToolCallRecordStore::open(tool_call_store_path(events.path()))?;
         let inbox = UserCommandInbox::open(events.path().with_file_name("commands.jsonl"));
         let request = &self.inner.request;
@@ -449,14 +828,20 @@ impl BoundedReadOnlyProviderRun {
         };
         goal.allowed_models = vec![request.model_id.clone()];
         let limit = self.run.max_iterations;
-        let budget = if self.task_handoff {
+        let handoff = self.task_handoff_cycles > 0;
+        let continuation = self.task_continuation.clone();
+        let budget = if let Some(target) = &continuation {
+            target.budget.clone()
+        } else if handoff {
             // Reserve the reviewed apply and feedback phases in the first
             // authorization. Budget limits cannot be expanded after start.
-            source_proposal_handoff_budget(limit)
+            source_proposal_handoff_budget_for_cycles(limit, self.task_handoff_cycles)
         } else {
             LoopBudget::new(limit, 2 * limit, limit, 1, 0, limit + 1, 2, 1)
         };
-        let workspace_ref = if self.task_handoff {
+        let workspace_ref = if let Some(target) = &continuation {
+            Some(target.workspace_ref.clone())
+        } else if handoff {
             Some(
                 self.workspace_identity
                     .root_hash()
@@ -465,7 +850,48 @@ impl BoundedReadOnlyProviderRun {
         } else {
             None
         };
-        let mut controller = if self.task_handoff {
+        let mut controller = if let Some(target) = &continuation {
+            let history = events
+                .read_all()
+                .map_err(|_| ProviderRunError::RunHistoryUnavailable)?;
+            let state =
+                StateStore::rebuild(&history).map_err(|_| ProviderRunError::InvalidRequest)?;
+            let task = state
+                .task_run(&target.root_task_run_id)
+                .cloned()
+                .ok_or(ProviderRunError::InvalidRequest)?;
+            let mut cumulative = Vec::new();
+            for attempt in &task.attempts {
+                for reference in &attempt.evidence_refs {
+                    if !cumulative.contains(reference) {
+                        cumulative.push(reference.clone());
+                    }
+                }
+            }
+            let claim = json!({
+                "schema":"source-proposal-continue-v1:run:1",
+                "root_task_run_id":target.root_task_run_id,
+                "parent_attempt_id":target.parent_attempt_id,
+                "proposal_attempt_id":target.proposal_attempt_id,
+                "loop_run_id":target.loop_run_id,
+                "project_id":target.project_id,
+                "goal_id":target.goal_id,
+                "task_id":target.task_id,
+                "workspace_ref":target.workspace_ref,
+                "budget":target.budget,
+            });
+            ReadOnlyLoopController::start_provider_source_continuation_observation(
+                events,
+                goal,
+                target.loop_run_id.clone(),
+                target.parent_attempt_id.clone(),
+                task,
+                &self.inner.prompt,
+                cumulative,
+                claim,
+                sink,
+            )?
+        } else if handoff {
             ReadOnlyLoopController::start_provider_observation_with_workspace(
                 events,
                 goal,
@@ -568,7 +994,7 @@ impl BoundedReadOnlyProviderRun {
                         }
                         Ok(())
                     }),
-                    disposition: if self.task_handoff {
+                    disposition: if handoff || continuation.is_some() {
                         CompletionDisposition::HoldForReview
                     } else {
                         CompletionDisposition::CompleteTask
