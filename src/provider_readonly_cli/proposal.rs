@@ -6,7 +6,8 @@ use std::io::Read;
 use std::sync::Arc;
 use steerbox::event_log::EventLog;
 use steerbox::http_transport::{
-    valid_environment_reference, CredentialResolver, HttpAnthropicTransport, HttpProviderTransport,
+    valid_environment_reference, CredentialResolver, EnvironmentCredentialResolver,
+    HttpAnthropicTransport, HttpProviderTransport,
 };
 use steerbox::loop_controller::source_patch::SourceFeedback;
 use steerbox::provider_runner::ReadOnlyRuntimePathCheck;
@@ -15,6 +16,8 @@ use steerbox::runtime_config::ANTHROPIC_MESSAGES_PROTOCOL;
 
 const REFUSED: &str = "source proposal scope refused";
 const AUTHORIZATION: &str = "matching source proposal authorization required";
+const CREDENTIAL_UNAVAILABLE: &str = "source proposal credential unavailable";
+const CREDENTIAL_CHECK_PREFLIGHT_ONLY: &str = "credential check is preflight-only";
 
 #[derive(Default)]
 pub(super) struct Options {
@@ -22,6 +25,7 @@ pub(super) struct Options {
     authorization: Option<String>,
     verification: Option<PathBuf>,
     require_history: bool,
+    credential_check: bool,
 }
 
 impl Options {
@@ -36,6 +40,9 @@ impl Options {
             }
             "--require-verification-history" if !self.require_history && value == "once" => {
                 self.require_history = true
+            }
+            "--check-credential" if !self.credential_check && value == "once" => {
+                self.credential_check = true
             }
             _ => return Err(REFUSED),
         }
@@ -53,6 +60,7 @@ struct Plan {
     files: usize,
     messages: bool,
     history_checked: bool,
+    credentials_checked: bool,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -79,6 +87,9 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         || !matches!(args.credentials, CliCredentialResolver::Environment)
     {
         return Err(AUTHORIZATION);
+    }
+    if options.credential_check && execute {
+        return Err(CREDENTIAL_CHECK_PREFLIGHT_ONLY);
     }
     let directory = options.directory.ok_or(REFUSED)?;
     let provider = args.share_with_provider.ok_or(REFUSED)?;
@@ -130,6 +141,14 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
     {
         return Err(REFUSED);
     }
+    let mut credentials_checked = false;
+    if options.credential_check {
+        let reference = profile.auth_ref.as_deref().ok_or(CREDENTIAL_UNAVAILABLE)?;
+        EnvironmentCredentialResolver
+            .resolve(reference)
+            .map_err(|_| CREDENTIAL_UNAVAILABLE)?;
+        credentials_checked = true;
+    }
     let destination =
         ProposalDestination::prepare(&directory, &args.run.workspace, &config.data_root)
             .map_err(|_| REFUSED)?;
@@ -178,6 +197,7 @@ fn prepare(args: impl Iterator<Item = String>, execute: bool) -> Result<Plan, &'
         files,
         messages,
         history_checked,
+        credentials_checked,
     })
 }
 
@@ -186,7 +206,7 @@ pub(crate) fn preflight(args: impl Iterator<Item = String>) -> Result<String, Bo
     Ok(json!({
         "status":"ready", "authorization_sha256":plan.digest, "max_calls":plan.max_calls,
         "source_files":plan.files, "reported_token_limit":plan.config.reported_token_limit,
-        "credentials_checked":false, "history_checked":plan.history_checked, "network_used":false,
+        "credentials_checked":plan.credentials_checked, "history_checked":plan.history_checked, "network_used":false,
         "workspace_write_authorized":false,
     })
     .to_string())

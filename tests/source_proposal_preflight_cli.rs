@@ -155,13 +155,17 @@ impl Fixture {
     }
 
     fn invoke(&self, mode: &str, args: &[String]) -> Output {
+        self.invoke_with_auth(mode, args, mode == EXECUTE)
+    }
+
+    fn invoke_with_auth(&self, mode: &str, args: &[String], with_auth: bool) -> Output {
         let before = self.state();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_steerbox"));
         cmd.env_clear()
             .current_dir(self.root.path())
             .args(["loop", mode])
             .args(args);
-        if mode == EXECUTE {
+        if with_auth {
             // A missing environment variable must not mask a bypassed gate.
             cmd.env(AUTH, "synthetic-local-only");
             cmd.env(OTHER_AUTH, "synthetic-local-only-alternate");
@@ -611,4 +615,61 @@ fn output_requires_a_private_external_directory_and_absent_fixed_target() {
     fs::set_permissions(f.output(), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(f.output().join("proposal.json"), "private-existing").unwrap();
     reject(&args);
+}
+
+#[test]
+fn credential_availability_check_is_opt_in_offline_and_preflight_only() {
+    let f = Fixture::new();
+    let args = f.args();
+    let base_out = f.invoke(PREFLIGHT, &args);
+    assert!(base_out.status.success());
+    assert!(base_out.stderr.is_empty());
+    let base: Value = serde_json::from_slice(&base_out.stdout).unwrap();
+    assert_eq!(base["credentials_checked"], false);
+    let approval = base["authorization_sha256"].as_str().unwrap().to_owned();
+
+    let mut checked_args = args.clone();
+    checked_args.extend(["--check-credential".into(), "once".into()]);
+    assert_eq!(
+        f.reject(PREFLIGHT, &checked_args),
+        "steerbox: source proposal credential unavailable"
+    );
+
+    let out = f.invoke_with_auth(PREFLIGHT, &checked_args, true);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["status"], "ready");
+    assert_eq!(summary["credentials_checked"], true);
+    assert_eq!(summary["authorization_sha256"], approval);
+
+    for extras in [
+        vec!["--check-credential".to_owned()],
+        vec!["--check-credential".into(), "twice".into()],
+        vec![
+            "--check-credential".into(),
+            "once".into(),
+            "--check-credential".into(),
+            "once".into(),
+        ],
+    ] {
+        let mut invalid = args.clone();
+        invalid.extend(extras);
+        assert_eq!(
+            f.reject(PREFLIGHT, &invalid),
+            "steerbox: source proposal scope refused"
+        );
+    }
+
+    let mut execute_with_check = args;
+    execute_with_check.extend([
+        "--authorize-proposal".into(),
+        approval,
+        "--check-credential".into(),
+        "once".into(),
+    ]);
+    assert_eq!(
+        f.reject(EXECUTE, &execute_with_check),
+        "steerbox: credential check is preflight-only"
+    );
 }

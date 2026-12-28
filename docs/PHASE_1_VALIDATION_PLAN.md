@@ -1,5 +1,17 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 源码提案预检凭据可用性
+
+`preflight-source-proposal` 新增 opt-in `--check-credential once`。预检在 profile/endpoint/
+`env:NAME` 形态校验后调用 `EnvironmentCredentialResolver` 只检查本机环境变量是否可用；成功
+输出 `credentials_checked=true`，失败固定 `steerbox: source proposal credential unavailable`；
+不构造 transport、不联网、不验证远端凭据真实性/余额（仅 env 引用与本地值可用性，空值/控制字符
+仍被拒绝）、不进入 `authorization_sha256`。默认仍为
+`credentials_checked=false`；运行入口拒绝该 flag；非法值、重复 flag 和预检外使用固定拒绝。
+`source_proposal_preflight_cli` 现为 12 项通过（新增无 flag、缺环境变量、有环境变量、摘要不变、
+非法/重复、运行拒绝及无网络/无写入断言）；`provider_readonly_cli` 17 项、`source_proposal_cli`
+5 项通过。该检查不代表凭据真实性、余额、transport 或 P1-P4 live 验收。
+
 ## 2026-12-28 真实源码提案与隔离 apply/verify
 
 用户追加授权最多 3 次真实调用；一次干净 HEAD `5f9f196` 的
@@ -106,7 +118,7 @@ ID/序号/project/loop/task_run/attempt/path/after 摘要/`tests_run=false`/`too
 
 ```bash
 cargo test --lib source_patch::source_feedback_tests   # 3 passed
-cargo test --test source_proposal_preflight_cli         # 11 passed
+cargo test --test source_proposal_preflight_cli         # 12 passed
 ```
 
 新增单元/命令行/真实 apply-source 回归覆盖合法 provenance 链、项目/摘要/工具/结果/序号/attempt
@@ -343,7 +355,7 @@ provenance。不解析凭据、不写历史、不联网、不批准写入、不�
 ```bash
 cargo test --lib source_patch::source_feedback_tests          # 3 passed
 cargo test --test source_patch_apply_cli                     # 78 passed
-cargo test --test source_proposal_preflight_cli              # 11 passed
+cargo test --test source_proposal_preflight_cli              # 12 passed
 cargo test --bin steerbox provider_readonly_cli              # 17 passed
 ```
 

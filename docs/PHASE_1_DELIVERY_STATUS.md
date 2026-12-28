@@ -1,5 +1,18 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 源码提案预检可选凭据可用性检查
+
+`preflight-source-proposal` 新增 opt-in `--check-credential once`：在 profile、endpoint 和
+`env:NAME` 引用形态校验之后，使用现有 `EnvironmentCredentialResolver` 只读取本机环境变量并
+确认该引用可用；成功时预检输出 `credentials_checked=true`。不构造 transport、不联网、不验证
+远端凭据真实性或余额（仅检查 env 引用和本地值可用性，空值/控制字符仍被拒绝），flag 不进入 `authorization_sha256`，默认预检仍为 `credentials_checked=false`；
+`provider-source-proposal` 运行入口拒绝该 flag。缺失/不合规环境变量返回固定
+`steerbox: source proposal credential unavailable`，不回显变量名或值；非法值、重复 flag 和非
+预检使用固定拒绝。测试覆盖无 flag 原行为、缺少环境变量、存在环境变量、授权摘要不变、非法/
+重复 flag、运行入口拒绝、无网络连接、无文件修改和凭据正文未出现在输出。验证：
+`source_proposal_preflight_cli` 12 项、`provider_readonly_cli` 17 项、`source_proposal_cli` 5 项通过。
+该检查只是本地可用性预检，不是凭据真实性、余额、transport、history 或完整 P1-P4 验收。
+
 ## 2026-12-28 修订 evidence 边界与计划预算对账
 
 观察型 controller 在正式 `goal_revision_created` 后立即追加既有 `task_run_evidence` 边界，使用
@@ -1903,7 +1916,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 
 剩余：
 
-- 现有受限 CLI 中 `loop provider`／`loop provider-readonly` 已有历史 live，`provider-markdown` 有 2026-12-28 live，`provider-source-proposal` 有 2026-12-28 live 提案并完成独立 operator 审查/apply/字节验证；`examples/relay-profile.json` 是合成示例且 live 使用另一份 relay profile；仍缺能自主选择只读、受控编辑、源码提案等路径的通用受限 Agent 入口及同一 TaskRun/Attempt 源码反馈闭环。现有预检明确不检查 credentials/transport/history，凭据由独立 `config check-credential` 检查；若正式门槛要求预检本身核对 credential 引用，该边界仍未实现。
+- 现有受限 CLI 中 `loop provider`／`loop provider-readonly` 已有历史 live，`provider-markdown` 有 2026-12-28 live，`provider-source-proposal` 有 2026-12-28 live 提案并完成独立 operator 审查/apply/字节验证；`examples/relay-profile.json` 是合成示例且 live 使用另一份 relay profile；仍缺能自主选择只读、受控编辑、源码提案等路径的通用受限 Agent 入口及同一 TaskRun/Attempt 源码反馈闭环。源码提案预检默认不检查 credentials/transport/history；可选 `--check-credential once` 只在本机检查 `env:NAME` 可用性，不验证值/余额、不进入授权摘要；凭据值检查仍由独立 `config check-credential` 负责，transport/live 验证仍未实现。
 - 一次性运行已提供 execution 查询、inbox/cancel、安全边界状态和只读统一 `status` 快照，并有一次 live cancel 证据；常驻进程内的实时状态/取消、待安全边界与副作用不确定状态的持续查询、status 到 live worker 的接线及接口返回值仍待完成；取消不能被误报为立即完成或清零预算。
 - 接通内部工具／模型阶段的即时反馈；当前 provider `stream()` 取得完整正文后解析事件，不应称为网络增量 streaming。响应灵敏度通过实测记录反馈和取消延迟，不虚构已达到的性能值。
 - 干净 HEAD 受控 Markdown 成功、工作树纯观察在途取消、历史失败记录，以及源码提案 + 独立 operator 审查/apply/字节验证（合成工作区、`tests_run=false`）已覆盖一个受控开发任务切片；下一步是同一 TaskRun/Attempt 源码反馈闭环及通用源码/Bash 任务（含编译/测试授权和失败/取消）的可复盘 E2E。

@@ -106,9 +106,13 @@ steerbox loop preflight-source-proposal "${scope[@]}"
 ```
 
 默认预检不联网、不解析凭据、不检查历史；显式加 `--require-verification-history once`（须配合
-`--after-verification`）时，按合同核对同一配置 EventLog 中的 source verification provenance。确认
-外发范围和费用后，单独将本次 `authorization_sha256` 赋给
-`approval`。以下命令**会调用供应商，可能收费**，示例最多两次请求，不切换模型、不自动重试：
+`--after-verification`）时，按合同核对同一配置 EventLog 中的 source verification provenance。追加
+`--check-credential once` 可在预检时只解析所选 profile 的 `env:NAME` 引用并确认环境变量可用，成功
+输出 `credentials_checked=true`；它不构造 transport、不联网、不验证凭据值或余额，也不进入
+`authorization_sha256`（现有 resolver 仍会拒绝空值或含控制字符的值），运行入口不接受该
+选项。确认外发范围和费用后，单独将本次
+`authorization_sha256` 赋给 `approval`。以下命令**会调用供应商，可能收费**，示例最多两次请求，
+不切换模型、不自动重试：
 
 ```bash
 steerbox loop provider-source-proposal "${scope[@]}" --authorize-proposal "$approval"
