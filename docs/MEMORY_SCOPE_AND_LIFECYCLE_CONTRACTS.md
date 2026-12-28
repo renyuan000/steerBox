@@ -239,6 +239,19 @@ Phase 1 的 `MemoryPromotion` 是 `schema_version=1` 的已实现类型；局部
 validation_refs 的事件存在性、不产生目标 MemoryRecord。typed decision 与项目发布 API 仍须独立
 验证完整审批和持久化。
 
+### 显式失效生产者（host-only）
+
+`MemoryStore::revoke_project_memory` 与 `MemoryStore::expire_project_memory` 是 2026-12-28
+加入的显式宿主入口：接收原始 goal、项目 EventLog、审批日志路径和可信 UTC `as_of`。两者都
+要求同项目已激活、未被撤销/过期/替代的记录，并核对 activation 事件、`as_of` 不早于发布与
+activation；expire 还要求记录有 `expires_at` 且 `as_of >= expires_at`，revoke 拒绝在 `as_of`
+时已到达 `expires_at` 的记录（`fresh_until` 产生的 stale 不阻止显式撤销）。成功时追加既有
+`memory_revoked` 或 `memory_expired` 事件，payload 仅 `{memory_id, object_version:1}`，绑定
+项目并以 activation 为 causation；`occurred_at` 取可信 `as_of`，`recorded_at` 保留实际写入
+时间。不消费审批、不写正文、不新增版本，也不产生采用或效果事件。
+读取仍只读，不因时间经过自动追加过期事件；失效后检索隐藏该记忆，但接受历史仍可由
+`reconstruct_project_memory` 回放。重复、未激活、错误项目/目标和过期边界前调用 fail-closed。
+
 ### CrossProjectLink
 
 ```text

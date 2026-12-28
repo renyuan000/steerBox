@@ -1,5 +1,18 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 项目记忆显式失效生产者（P6）
+
+`MemoryStore::revoke_project_memory` 与 `expire_project_memory` 作为 host-only API 追加
+既有 `memory_revoked` / `memory_expired` 事件。它们要求激活且未失效的记录、正确的项目作用域、
+`as_of` 不早于 publication/activation；expiry 还要求 `expires_at` 存在且时间到达边界；revoke
+拒绝已在 `as_of` 到达 `expires_at` 的记录（stale 可撤销）。事件 payload 仅包含 `memory_id` 与
+`object_version:1`，`occurred_at` 取可信 `as_of`、`recorded_at` 为实际写入时间；不消费审批、
+不写入正文、不自动触发；读取不产生失效事件。测试覆盖撤销后检索隐藏、历史重建保留、重复撤销/过期、未激活、错误项目、时间
+早于 activation、expiry 边界前拒绝/边界成功/无期限拒绝，以及事件无原文泄露。
+验证：`memory_store` 37 passed、lib 481 passed/1 ignored、bin 194 passed；lib/bin 与
+`memory_store` 目标严格 Clippy、rustfmt、diff check 通过。仍不关闭 memory adoption/effect、
+版本替代、来源变化自动失效、Wiki/recipe 或完整 P6。
+
 ## 2026-12-28 正式 goal revision object version 单调性校验（P5）
 
 StateStore 按 TaskRun 校验正式 `goal_revision_created` 的版本历史：首条正式修订的

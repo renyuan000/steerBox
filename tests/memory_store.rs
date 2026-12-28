@@ -55,6 +55,14 @@ impl PromotionFixture {
     }
 
     fn new_with_validation(validated: bool) -> Self {
+        Self::new_with_validation_and_expiry(validated, validated.then_some(Duration::hours(2)))
+    }
+
+    fn new_without_expiry() -> Self {
+        Self::new_with_validation_and_expiry(true, None)
+    }
+
+    fn new_with_validation_and_expiry(validated: bool, expires_after: Option<Duration>) -> Self {
         let dir = test_directory();
         let store = MemoryStore::open(dir.path().join("memory.jsonl"));
         let mut log = EventLog::open(dir.path().join("events.jsonl")).unwrap();
@@ -69,7 +77,7 @@ impl PromotionFixture {
                     &item,
                     &applicability(&item.project_id, "v1"),
                     now + Duration::hours(1),
-                    Some(now + Duration::hours(2)),
+                    expires_after.map(|after| now + after),
                 )
                 .unwrap();
         } else {
@@ -426,6 +434,171 @@ fn revoked_memory_disappears_on_the_next_controller() {
         .append(revoke)
         .unwrap();
     assert!(f.retrieve("after-revoke", "v1", false).unwrap().is_none());
+}
+
+#[test]
+fn host_revocation_records_metadata_and_hides_active_memory() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    let active = f.retrieve("before-revoke", "v1", false).unwrap().unwrap();
+    let expires = active
+        .expires_at
+        .as_deref()
+        .unwrap()
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    assert!(!EventLog::read_existing(f.log.path())
+        .unwrap()
+        .iter()
+        .any(|event| matches!(
+            event.event_type.as_str(),
+            "memory_revoked" | "memory_expired"
+        )));
+    let mut log = EventLog::open(f.log.path()).unwrap();
+    let path = f.dir.path().join("approvals.jsonl");
+    let before = log.read_all().unwrap().len();
+    let mut wrong = f.goal.clone();
+    wrong.project_id = "other-project".into();
+    assert!(f
+        .store
+        .revoke_project_memory("promotion", &wrong, &mut log, &path, Utc::now())
+        .is_err());
+    assert_eq!(log.read_all().unwrap().len(), before);
+    assert!(f
+        .store
+        .revoke_project_memory(
+            "promotion",
+            &f.goal,
+            &mut log,
+            &path,
+            "2000-01-01T00:00:00Z".parse().unwrap(),
+        )
+        .is_err());
+    assert_eq!(log.read_all().unwrap().len(), before);
+    assert!(f
+        .store
+        .revoke_project_memory("promotion", &f.goal, &mut log, &path, expires)
+        .is_err());
+    assert_eq!(log.read_all().unwrap().len(), before);
+
+    let sequence = f
+        .store
+        .revoke_project_memory("promotion", &f.goal, &mut log, &path, Utc::now())
+        .unwrap();
+    let events = log.read_all().unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(event.event_type, "memory_revoked");
+    assert_eq!(event.aggregate_type, "memory_record");
+    assert_eq!(event.aggregate_id, "promotion");
+    assert_eq!(
+        event.project_id.as_deref(),
+        Some(f.goal.project_id.as_str())
+    );
+    assert_eq!(
+        event.payload,
+        serde_json::json!({"memory_id":"promotion", "object_version":1})
+    );
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("private fixture claim"));
+    assert!(f
+        .store
+        .reconstruct_project_memory("promotion", &f.goal, &log, &path)
+        .is_ok());
+    assert!(matches!(
+        f.store
+            .revoke_project_memory("promotion", &f.goal, &mut log, &path, Utc::now()),
+        Err(MemoryPromotionError::Replay)
+    ));
+    assert!(f.retrieve("after-revoke", "v1", false).unwrap().is_none());
+
+    let inactive = PromotionFixture::promoted();
+    let mut inactive_log = EventLog::open(inactive.log.path()).unwrap();
+    let inactive_before = inactive_log.read_all().unwrap().len();
+    assert!(inactive
+        .store
+        .revoke_project_memory(
+            "promotion",
+            &inactive.goal,
+            &mut inactive_log,
+            &inactive.dir.path().join("approvals.jsonl"),
+            Utc::now(),
+        )
+        .is_err());
+    assert_eq!(inactive_log.read_all().unwrap().len(), inactive_before);
+}
+
+#[test]
+fn host_expiry_requires_deadline_and_respects_the_boundary() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    let active = f.retrieve("before-expire", "v1", false).unwrap().unwrap();
+    let expires = active
+        .expires_at
+        .as_deref()
+        .unwrap()
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    let mut log = EventLog::open(f.log.path()).unwrap();
+    let path = f.dir.path().join("approvals.jsonl");
+    let before = log.read_all().unwrap().len();
+    assert!(f
+        .store
+        .expire_project_memory(
+            "promotion",
+            &f.goal,
+            &mut log,
+            &path,
+            expires - Duration::nanoseconds(1),
+        )
+        .is_err());
+    assert_eq!(log.read_all().unwrap().len(), before);
+    let sequence = f
+        .store
+        .expire_project_memory("promotion", &f.goal, &mut log, &path, expires)
+        .unwrap();
+    let events = log.read_all().unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(event.event_type, "memory_expired");
+    assert_eq!(event.occurred_at, expires.to_rfc3339());
+    assert!(event.recorded_at.parse::<chrono::DateTime<Utc>>().unwrap() < expires);
+    assert_eq!(
+        event.payload,
+        serde_json::json!({"memory_id":"promotion", "object_version":1})
+    );
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("private fixture claim"));
+    assert!(matches!(
+        f.store
+            .expire_project_memory("promotion", &f.goal, &mut log, &path, expires),
+        Err(MemoryPromotionError::Replay)
+    ));
+    assert!(f.retrieve("after-expire", "v1", false).unwrap().is_none());
+
+    let mut without_deadline = PromotionFixture::new_without_expiry();
+    without_deadline.approve(ApprovalScope::Once);
+    without_deadline.promote().unwrap();
+    without_deadline.activate().unwrap();
+    let mut log = EventLog::open(without_deadline.log.path()).unwrap();
+    let before = log.read_all().unwrap().len();
+    assert!(without_deadline
+        .store
+        .expire_project_memory(
+            "promotion",
+            &without_deadline.goal,
+            &mut log,
+            &without_deadline.dir.path().join("approvals.jsonl"),
+            Utc::now() + Duration::hours(3),
+        )
+        .is_err());
+    assert_eq!(log.read_all().unwrap().len(), before);
 }
 
 #[test]
