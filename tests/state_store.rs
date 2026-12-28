@@ -379,6 +379,46 @@ fn plan_revision_event(
     event
 }
 
+fn retarget_task_events(
+    events: &[EventEnvelope],
+    run: &str,
+    loop_id: &str,
+    attempt: &str,
+    start_sequence: u64,
+    id_prefix: &str,
+) -> Vec<EventEnvelope> {
+    let remap: Vec<_> = events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| (event.event_id.clone(), format!("{id_prefix}-{index}")))
+        .collect();
+    events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| {
+            let mut copy = event.clone();
+            copy.event_id = remap[index].1.clone();
+            copy.causation_id = event.causation_id.as_ref().and_then(|old| {
+                remap
+                    .iter()
+                    .find(|(old_id, _)| old_id == old)
+                    .map(|(_, new_id)| new_id.clone())
+            });
+            copy.sequence_no = Some(start_sequence + index as u64);
+            copy.aggregate_id = if event.aggregate_type == "task_run" {
+                run.into()
+            } else {
+                loop_id.into()
+            };
+            copy.correlation_id = loop_id.into();
+            copy.task_run_id = Some(run.into());
+            copy.loop_run_id = Some(loop_id.into());
+            copy.attempt_id = event.attempt_id.as_ref().map(|_| attempt.into());
+            copy
+        })
+        .collect()
+}
+
 fn task_run_prefix(max_goal_revisions: u32) -> Vec<EventEnvelope> {
     let budget = LoopBudget::new(10, 5, 4, 2, max_goal_revisions, 2, 2, 2);
     vec![
@@ -487,6 +527,88 @@ fn goal_revision_created_replays_budget_heartbeat_and_object_version_once() {
     assert_eq!(run.budget.goal_revisions_used, 2);
     assert_eq!(run.heartbeat_at.as_deref(), Some(second_at.as_str()));
     assert_eq!(run.object_version, 4);
+}
+
+#[test]
+fn goal_revision_created_requires_strictly_increasing_object_versions() {
+    let prefix = task_run_prefix(4);
+    let first = goal_revision_payload();
+    let (internal, formal) = revision_pair(3, 4, Some("loop:attempt:1"), first.clone());
+    let mut events = prefix.clone();
+    events.push(internal);
+    events.push(formal);
+    assert!(StateStore::rebuild(&events).is_ok());
+
+    for field in ["goal_object_version", "plan_object_version"] {
+        let mut payload = first.clone();
+        payload[field] = serde_json::json!(1);
+        let (internal, formal) = revision_pair(3, 4, Some("loop:attempt:1"), payload);
+        let mut events = prefix.clone();
+        events.push(internal);
+        events.push(formal);
+        assert!(
+            StateStore::rebuild(&events).is_err(),
+            "first revision {field}=1"
+        );
+    }
+
+    for field in ["goal_object_version", "plan_object_version"] {
+        let (internal, formal) = revision_pair(3, 4, Some("loop:attempt:1"), first.clone());
+        let mut events = prefix.clone();
+        events.push(internal);
+        events.push(formal);
+        let mut second = advanced_goal_revision_payload();
+        second[field] = first[field].clone();
+        let (internal, formal) = revision_pair(5, 6, Some("loop:attempt:1"), second);
+        events.push(internal);
+        events.push(formal);
+        assert!(
+            StateStore::rebuild(&events).is_err(),
+            "second revision {field} did not increase"
+        );
+    }
+
+    let (internal, formal) = revision_pair(3, 4, Some("loop:attempt:1"), first);
+    let mut events = prefix;
+    events.push(internal);
+    events.push(formal);
+    let mut second = advanced_goal_revision_payload();
+    second["goal_object_version"] = serde_json::json!(5);
+    second["plan_object_version"] = serde_json::json!(7);
+    let (internal, formal) = revision_pair(5, 6, Some("loop:attempt:1"), second);
+    events.push(internal);
+    events.push(formal);
+    let state = StateStore::rebuild(&events).unwrap();
+    let run = state.task_run("task-run").unwrap();
+    assert_eq!(run.budget.goal_revisions_used, 2);
+}
+
+#[test]
+fn goal_revision_object_versions_are_scoped_per_task_run() {
+    let mut high = goal_revision_payload();
+    high["goal_object_version"] = serde_json::json!(10);
+    high["plan_object_version"] = serde_json::json!(10);
+    let mut events = task_run_prefix(4);
+    let (internal, formal) = revision_pair(3, 4, Some("loop:attempt:1"), high);
+    events.push(internal);
+    events.push(formal);
+
+    let mut second_events = task_run_prefix(2);
+    let (internal, formal) = revision_pair(3, 4, Some("loop:attempt:1"), goal_revision_payload());
+    second_events.push(internal);
+    second_events.push(formal);
+    events.extend(retarget_task_events(
+        &second_events,
+        "task-run-2",
+        "loop-2",
+        "loop-2:attempt:1",
+        5,
+        "task-run-2",
+    ));
+    let state = StateStore::rebuild(&events).unwrap();
+    for run in ["task-run", "task-run-2"] {
+        assert_eq!(state.task_run(run).unwrap().budget.goal_revisions_used, 1);
+    }
 }
 
 #[test]

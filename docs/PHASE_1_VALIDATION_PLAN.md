@@ -1,5 +1,16 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 正式 goal revision object version 单调性校验（P5）
+
+StateStore 按 TaskRun 校验正式 `goal_revision_created` 的版本历史：首条正式修订的
+`goal_object_version` 与 `plan_object_version` 都必须大于 1，之后每条的这两个字段都必须严格
+大于上一条正式修订；不要求正式修订间连续 +1（计划阶段推进由计划投影单独校验），不共享跨
+TaskRun 历史，也不从旧日志推断或回填。新增测试覆盖首条版本 1 拒绝、后续不递增拒绝、版本跳跃
+接受和两个 TaskRun 的隔离。验证：`state_store` 17、`task_run_state` 36、
+`plan_revision_projection` 9、`recovery_input` 60、lib 481 passed/1 ignored、bin 194 passed；
+lib/bin 与改动测试目标严格 Clippy、rustfmt、diff check 通过。仍不关闭 `plan_invalidated`、
+controller resume、跨进程恢复或完整 P5。
+
 ## 2026-12-28 当前 HEAD 安装脚本复验（f74d6fb）
 
 隔离 `/tmp` 与 `/temp` 下运行 `bash scripts/verify_local_install.sh --committed`；安装源为
@@ -141,8 +152,9 @@ RecoveryInput 在存在 plan 元数据时新增只读对账：`goal_revisions_us
 **480 passed / 1 ignored**；`recovery_input` 60、`loop_controller` 72、
 `model_call_controller_audit` 139、`plan_revision_projection` 9、`state_store` 15、
 `working_memory` 8 通过；改动 Rust 文件 rustfmt 检查和严格 Clippy 通过。不实现
-`plan_invalidated`、controller resume、跨进程恢复或 object version 单调性历史校验；仍未宣称
-全量 `cargo test` 或完整 P5 通过。
+当时仍缺 `plan_invalidated`、controller resume、跨进程恢复或 object version 单调性历史校验；
+后续已补充正式 goal revision object version 单调性，见顶部；仍未宣称全量 `cargo test` 或
+完整 P5 通过。
 
 ## 2026-12-28 只读统一状态快照
 
@@ -179,9 +191,10 @@ InconsistentState 且 resume_authorized=false。合同见 [PHASE_1_CONTRACTS.md]
 `unexpected_probe_stderr_is_incomplete_without_a_verdict_or_replay` 的 `created_in_future` 失败而未绿
 （`.steerbox/goal-revision-empty-sum-test.log`、`.steerbox/goal-revision-empty-sum-retry.log`），
 不归属本次 goal revision 差分，也不据此宣称全量回归通过。该切片不实现 controller resume、跨进程
-恢复、独立 `plan_invalidated` 事件或 object version 单调性历史校验；旧日志无正式事件时不推断/
-回填；后续切片已让 observation 的 attempt evidence_refs 立即提交，并增加 RecoveryInput plan
-revision/预算对账。
+当时缺 controller resume、跨进程恢复、独立 `plan_invalidated` 事件或 object version 单调性
+历史校验；后续已补正式 goal revision object version 单调性（见顶部），并已让 observation 的
+attempt evidence_refs 立即提交且增加 RecoveryInput plan revision/预算对账；旧日志无正式事件时
+不推断/回填。
 
 ## 2026-12-28 真实中转 Markdown 与在途取消复验
 

@@ -197,8 +197,11 @@ sequence 更早的同 task_run/loop/attempt 内部计划事件，并要求内部
 `goal_revision`、`parent_goal_revision`、`goal_object_version`、`plan_id`、`plan_revision`、
 `parent_plan_revision`、`object_version` 与正式事件对应字段完全一致。成功时恰好增加一次
 `goal_revisions_used`，将 heartbeat 设为事件 `occurred_at`，并在生命周期收尾增加一次 TaskRun
-object_version。内部计划投影、plan object version 和 RecoveryState 仍由各自读模型核对；本切片
-不新增 plan object version 的单调性历史校验，只绑定非零值和与内部计划事件的一致性。
+object_version。内部计划投影、plan object version 和 RecoveryState 仍由各自读模型核对。StateStore 还按
+TaskRun 校验正式 `goal_revision_created` 的 `goal_object_version` 与 `plan_object_version`：
+首条正式修订两者都必须大于 1，之后两者都必须严格大于上一条已接受的正式修订；不要求正式修订
+之间连续 +1（中间计划阶段推进仍由计划投影校验），不跨 TaskRun 共享版本历史，旧日志无正式
+事件时不推断或回填。
 
 生产者仅在写有 task_run_started 的 observation 任务中生成该事件；repair 任务和未记录
 task_run_started 的 controller 暂不生成，保持原行为。当前实现按内部计划事件、正式事实和

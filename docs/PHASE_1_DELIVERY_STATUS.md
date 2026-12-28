@@ -1,5 +1,19 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 正式 goal revision object version 单调性校验（P5）
+
+StateStore 重放现按 TaskRun 记录已被接受的正式 `goal_revision_created` 的
+`goal_object_version` 和 `plan_object_version`：首条正式修订要求两者均大于 1；后续正式修订
+要求两者均严格大于上一条正式修订。不要求两条正式事件之间连续 +1，因为中间计划阶段推进可以
+增加 plan object version，精确阶段序列仍由 `plan_revision_projection` 校验；不跨 TaskRun
+共享版本历史，不改变事件 payload 或公开事件，旧日志无正式事件时不推断或回填。该切片在合同
+要求的对象版本单调性校验上补齐正式事件历史，不包含 `plan_invalidated`、controller resume、
+跨进程恢复或完整 P5。
+
+测试：`state_store` 17 passed（新增首条 1、非递增拒绝、版本跳跃接受和跨 TaskRun 隔离）；
+`task_run_state` 36、`plan_revision_projection` 9、`recovery_input` 60、lib 481 passed/
+1 ignored、bin 194 passed；lib/bin 与改动测试目标严格 Clippy、rustfmt、diff check 通过。
+
 ## 2026-12-28 当前 HEAD 安装脚本复验（f74d6fb）
 
 在隔离 `/tmp` 与 `/temp` 的 mount namespace 中运行 `bash scripts/verify_local_install.sh --committed`，
@@ -147,8 +161,9 @@ goal/plan/budget/heartbeat/object_version 并阻断已报告 token 预算，恢�
 **480 passed / 1 ignored**；`recovery_input` 60、`loop_controller` 72、
 `model_call_controller_audit` 139、`plan_revision_projection` 9、`state_store` 15、
 `working_memory` 8 通过；改动 Rust 文件 rustfmt 与严格 Clippy 通过。仍未实现
-`plan_invalidated`、controller resume、跨进程恢复或 object version 单调性历史校验；全量
-`cargo test` 的既有 P13 时钟相关失败未被本切片修正，完整 P5 仍未通过。
+当时仍缺 `plan_invalidated`、controller resume、跨进程恢复或 object version 单调性历史校验；
+后续已补充正式 goal revision object version 单调性，见顶部；全量 `cargo test` 的既有 P13
+时钟相关失败未被本切片修正，完整 P5 仍未通过。
 
 ## 2026-12-28 真实中转 Markdown 与在途取消复验（3 次授权已用）
 
@@ -233,9 +248,10 @@ StateStore 将该事件纳入 task_run 生命周期：要求当前 Running Attem
 `goal_revised_and_plan_replaced` 的 task_run/loop/attempt、更早 sequence、aggregate/type/schema
 及所有对应 payload 字段。成功后恰好消费一次 `max_goal_revisions` 预算，heartbeat 取事件
 `occurred_at`，TaskRun object_version 恰好 +1。缺失正式事件的旧日志不补记或推断；本切片未新增
-goal/plan object version 的单调性历史校验，未实现独立 `plan_invalidated` 事件、controller resume
-或跨进程恢复；observation 的 attempt evidence_refs 已由后续切片立即提交，RecoveryInput 也已
-核对 plan revision 与 goal revision 预算。
+当时未新增 goal/plan object version 的单调性历史校验，也未实现独立 `plan_invalidated` 事件、
+controller resume 或跨进程恢复；后续已补正式 object version 单调性，见顶部；observation 的
+attempt evidence_refs 已由后续切片立即提交，RecoveryInput 也已核对 plan revision 与 goal
+revision 预算。
 
 验证：`cargo test --lib -- --test-threads=1`（可写 `/temp` 的隔离 mount namespace 中，后续
 evidence/预算切片后）480 passed / 1 ignored；`state_store` 15、`task_run_state` 36、
@@ -1522,7 +1538,7 @@ steerbox recovery rebuild-state "$config" --apply
 | 2 路由和审计 | `2026-12-28` 干净 HEAD Chat Markdown 与源码提案真实调用记录 prompt pack、route、usage、verification；[纯观察 CLI 显式备用链](PROVIDER_OBSERVATION_CLI.md#显式备用模型)、三协议离线两跳、请求绑定、共享预算、Attempt 父链与阶段审计故障收尾 | 真实中转跨供应商切换、写任务路由、跨进程累计预算和成本/缓存验收 |
 | 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)及 2026-12-28 干净 HEAD 真实 Chat 写入/验证；2026-12-28 源码提案 2 次 live 调用及隔离审查/apply/字节验证（`tests_run=false`）；单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归 | 同一 TaskRun/Attempt 源码反馈闭环、通用源码/文件写入和 Bash、写后修正跨进程故障验收、双调用真实服务验收及通用/跨进程真实任务的产物复验 |
 | 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账；2026-12-28 clean HEAD Markdown 与在途取消成功，Responses 与 Messages 受限纯观察 live 成功；只读 `status` 快照；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径 | 远程安装、通用受限 Agent 的成功/失败/取消端到端复盘、同一 TaskRun 源码闭环、常驻控制与 streaming、Messages 原生工具/SSE、Responses 原生工具/SSE、fallback/账单、status 到常驻 live 控制面的接线 |
-| 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒；2026-12-28 正式 `goal_revision_created`、立即 `task_run_evidence` 边界与 RecoveryInput plan revision/预算对账 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预；`plan_invalidated`、controller resume 与 object version 单调性校验仍缺 |
+| 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒；2026-12-28 正式 `goal_revision_created`、立即 `task_run_evidence` 边界、RecoveryInput plan revision/预算对账及正式 goal revision object version 单调性校验 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预；`plan_invalidated`、controller resume 与跨进程恢复仍缺 |
 | 6 项目知识 | 候选、审核、授权发布和接受证据重建 | 运行期记忆、已验证的本地 recipe、Wiki 来源和失效复核 |
 
 先联合验收包 1–4，启用自动切换前须满足包 5 的父链和总预算要求。完整 Phase 1 还需包 5–6 及适用的[验证计划](PHASE_1_VALIDATION_PLAN.md)。
@@ -2059,7 +2075,7 @@ HTTP）；2026-12-28 clean HEAD 取消已关闭，Responses 与 Messages 均取�
 - [user_command_inbox.rs](../src/user_command_inbox.rs) 提供持久化、command_id 幂等和冲突拒绝；controller 目前应用 pause／resume／cancel，其余命令未实现的分支会拒绝。
 - [state_store.rs](../src/state_store.rs) 可重建／持久化／reopen loop/step projection；[audit_store.rs](../src/audit_store.rs) 的 checkpoint 是覆盖范围 metadata，不是完整 controller/process snapshot。严格只读计划修订投影见 [plan_revision_projection.rs](../src/plan_revision_projection.rs)；它服务执行摘要与 WorkingMemory 的防误报/只读元数据投影，不作为恢复/续跑合同。
 - 私有 `RecoveryState` 现捕获可选 plan 元数据（schema_version、plan_id、plan_revision、goal_revision、stage、object_version），`RecoveryInput::assess` 用严格 plan 投影对账并拒绝缺失/不一致/非法历史；不保存 plan body，仍没有 resumed-controller constructor、不重放计划、不授权 resume，`resume_authorized=false`。
-- 2026-12-28 新增正式 `goal_revision_created` task_run 事件与 StateStore 重放：仅非 repair observation controller 生成；事件通过 `causation_id` 绑定内部 `goal_revised_and_plan_replaced`，并核对 goal/plan revision 链、plan_id 连续和内部 payload 字段；StateStore 成功时消费一次 goal revision 预算、更新 heartbeat 和 object_version。正式事件缺失/内部前缀/字段不一致 fail-closed；旧日志不推断或回填。实现与合同见 [PHASE_1_CONTRACTS.md](PHASE_1_CONTRACTS.md) `goal_revision_created` 段和验证计划；该切片不包含 controller resume、跨进程恢复、独立 `plan_invalidated` 事件或输出对象版本单调性历史校验。
+- 2026-12-28 新增正式 `goal_revision_created` task_run 事件与 StateStore 重放：仅非 repair observation controller 生成；事件通过 `causation_id` 绑定内部 `goal_revised_and_plan_replaced`，并核对 goal/plan revision 链、plan_id 连续和内部 payload 字段；StateStore 成功时消费一次 goal revision 预算、更新 heartbeat 和 object_version。正式事件缺失/内部前缀/字段不一致 fail-closed；旧日志不推断或回填。实现与合同见 [PHASE_1_CONTRACTS.md](PHASE_1_CONTRACTS.md) `goal_revision_created` 段和验证计划；该切片当时不包含 controller resume、跨进程恢复、独立 `plan_invalidated` 事件或输出对象版本单调性历史校验；后续已补正式 goal revision object version 单调性，见顶部。
 - 2026-12-28 修订 evidence/预算对账：观察型 controller 在正式事件后立即提交 `task_run_evidence`，使用 refs-count 本地 ID，避免下一次边界重复；三次追加中 evidence 失败不提交控制状态并阻断 token 预算。RecoveryInput 在存在 plan 时核对 `goal_revisions_used <= max_goal_revisions`、goal/plan revision 均等于 used+1；无 plan 的旧记录兼容。该检查不依赖 StateStore TaskRun 投影、不改变 `resume_authorized`；仍不实现 `plan_invalidated`、controller resume 或跨进程恢复。
 - [workspace_snapshot.rs](../src/workspace_snapshot.rs) 新增 Unix-only 单个既有 UTF-8 Markdown 文件的 capture/显式 restore primitive，并已由 bounded Markdown controller opt in 接线。仅配置 `with_snapshot_store(...)` 时 mutation 前 capture；restore 由 controller 的唯一授权入口显式调用，不是自动 rollback。底层 storage primitive 不接收 approval 布尔值，也不自行决定策略。正文不超过 1 MiB，private record 不超过 6 MiB + 64 KiB，store 在 workspace 外且检查 effective owner/私有权限；正文不进入公共 metadata/错误或自动模型/事件上下文。controller restore 要求 PolicyGate、`ApprovalScope::Once`、controller-run binding、project/goal/canonical workspace/scope/path 绑定、record 完整性和预期当前 content hash 匹配；已检测到的人类后续修改拒绝覆盖。snapshot hash 是 `SHA256(file bytes)`，旧 controller checkpoint 是 `SHA256(relative_path + NUL + file bytes)`，不可混用。权限不是加密/同用户隔离，hash 不是认证；仅保留 Unix permission mode，不保留 inode/owner/ACL/xattrs，不抗恶意并发或保证完整 crash transaction，replacement 后 sync 错误须检查当前文件。
 

@@ -201,6 +201,8 @@ pub(super) struct Replay<'a> {
     tool_call_steps: BTreeMap<&'a str, BTreeSet<&'a str>>,
     goal_revisions: BTreeMap<&'a str, u64>,
     plan_revisions: BTreeMap<&'a str, u64>,
+    goal_object_versions: BTreeMap<&'a str, u64>,
+    plan_object_versions: BTreeMap<&'a str, u64>,
     plan_ids: BTreeMap<&'a str, String>,
     plan_revision_events: BTreeMap<&'a str, &'a EventEnvelope>,
     seen: BTreeSet<&'a str>,
@@ -1265,6 +1267,17 @@ impl<'a> Replay<'a> {
                 {
                     return Err(invalid("invalid plan revision lineage"));
                 }
+                match (
+                    self.goal_object_versions.get(id).copied(),
+                    self.plan_object_versions.get(id).copied(),
+                ) {
+                    (None, None)
+                        if created.goal_object_version > 1 && created.plan_object_version > 1 => {}
+                    (Some(previous_goal), Some(previous_plan))
+                        if created.goal_object_version > previous_goal
+                            && created.plan_object_version > previous_plan => {}
+                    _ => return Err(invalid("non-increasing goal revision object version")),
+                }
                 let mut next = run.budget.clone();
                 next.consume_goal_revision()
                     .map_err(|_| invalid("goal revision budget exhausted"))?;
@@ -1272,6 +1285,10 @@ impl<'a> Replay<'a> {
                 run.heartbeat_at = Some(event.occurred_at.clone());
                 self.goal_revisions.insert(id, created.goal_revision);
                 self.plan_revisions.insert(id, created.plan_revision);
+                self.goal_object_versions
+                    .insert(id, created.goal_object_version);
+                self.plan_object_versions
+                    .insert(id, created.plan_object_version);
                 self.plan_ids.insert(id, created.plan_id);
             }
             _ if !payload.is_empty() => return Err(invalid("expected empty lifecycle payload")),
