@@ -126,6 +126,7 @@ struct Arguments {
     feedback: bool,
     draft_correction: bool,
     draft_correction_model: Option<String>,
+    fallback_model: Option<String>,
     repair: Option<(String, String)>,
     snapshot_once: bool,
     stdin_commands: bool,
@@ -159,6 +160,7 @@ fn parse(
     let mut feedback = false;
     let mut draft_correction = false;
     let mut draft_correction_model = None;
+    let mut fallback_model = None;
     let mut repair_loop = None;
     let mut repair_task = None;
     let mut repair_authorized = false;
@@ -207,6 +209,14 @@ fn parse(
                     && !value.starts_with("--") =>
             {
                 draft_correction_model = Some(value);
+            }
+            "--fallback-model"
+                if fallback_model.is_none()
+                    && !value.trim().is_empty()
+                    && !value.starts_with("--")
+                    && value != request.model_id =>
+            {
+                fallback_model = Some(value);
             }
             "--repair-loop" if executing && repair_loop.is_none() => repair_loop = Some(value),
             "--repair-task" if executing && repair_task.is_none() => repair_task = Some(value),
@@ -260,6 +270,11 @@ fn parse(
         }
         _ => return Err(invalid),
     };
+    if fallback_model.is_some()
+        && (feedback || draft_correction || draft_correction_model.is_some() || repair.is_some())
+    {
+        return Err(invalid);
+    }
     Ok(Arguments {
         config_path,
         request,
@@ -271,6 +286,7 @@ fn parse(
         feedback,
         draft_correction,
         draft_correction_model,
+        fallback_model,
         repair,
         snapshot_once,
         stdin_commands,
@@ -313,6 +329,12 @@ pub fn preflight(args: impl Iterator<Item = String>) -> Result<String, Box<dyn E
             .check_draft_model(&config, &model_id)
             .map_err(|_| CHECK_FAILED)?;
         result.push_str(" draft_model=checked");
+    }
+    if let Some(model_id) = args.fallback_model {
+        prepared
+            .check_fallback_model(&config, &model_id)
+            .map_err(|_| CHECK_FAILED)?;
+        result.push_str(" fallback_model=checked");
     }
     Ok(result)
 }
@@ -453,6 +475,13 @@ where
     } else if args.draft_correction {
         prepared
             .with_draft_correction_once(&config)
+            .map_err(|_| SCOPE_FAILED)?
+    } else {
+        prepared
+    };
+    let prepared = if let Some(model_id) = args.fallback_model.as_deref() {
+        prepared
+            .with_fallback_model_once(&config, model_id)
             .map_err(|_| SCOPE_FAILED)?
     } else {
         prepared
@@ -629,5 +658,112 @@ mod repair_args_tests {
         ] {
             assert!(parse(repair().into_iter().chain(pair.map(String::from)), true).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod fallback_args_tests {
+    use super::*;
+
+    fn base() -> Vec<String> {
+        "config project goal loop task model objective observation --workspace /work --path README.md"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn fallback_args(value: &str) -> Vec<String> {
+        base()
+            .into_iter()
+            .chain(["--fallback-model".into(), value.into()])
+            .collect()
+    }
+
+    #[test]
+    fn fallback_model_is_accepted_for_one_preflight_or_execution_candidate() {
+        let preflight = parse(fallback_args("other-model").into_iter(), false).unwrap();
+        assert_eq!(preflight.fallback_model.as_deref(), Some("other-model"));
+        let executed = parse(
+            fallback_args("other-model")
+                .into_iter()
+                .chain(["--authorize-markdown".into(), "once".into()]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(executed.fallback_model.as_deref(), Some("other-model"));
+    }
+
+    #[test]
+    fn fallback_model_rejects_empty_duplicate_and_primary_values() {
+        for args in [
+            fallback_args(""),
+            fallback_args(" "),
+            fallback_args("--authorize-markdown"),
+            fallback_args("model"),
+            fallback_args("other-model")
+                .into_iter()
+                .chain(["--fallback-model".into(), "third".into()])
+                .collect(),
+            fallback_args("other-model")
+                .into_iter()
+                .chain(["--fallback-model".into()])
+                .collect(),
+        ] {
+            assert!(parse(args.into_iter(), true).is_err());
+        }
+    }
+
+    #[test]
+    fn fallback_model_rejects_feedback_correction_and_repair_combinations() {
+        let digest = "a".repeat(64);
+        for suffix in [
+            vec!["--authorize-feedback", "once"],
+            vec!["--check-draft-model", "other-model"],
+            vec![
+                "--repair-loop",
+                "previous-loop",
+                "--repair-task",
+                "previous-task",
+                "--authorize-repair",
+                "once",
+            ],
+        ] {
+            let mut args = fallback_args("other-model");
+            args.extend(suffix.iter().map(|value| (*value).to_owned()));
+            if suffix.contains(&"--authorize-feedback") {
+                args.extend(["--authorize-markdown".into(), "once".into()]);
+            }
+            assert!(parse(args.into_iter(), true).is_err());
+        }
+        let mut draft = fallback_args("other-model");
+        draft.extend(
+            [
+                "--authorize-markdown",
+                "once",
+                "--authorize-source-sha256",
+                digest.as_str(),
+                "--authorize-draft-correction",
+                "once",
+            ]
+            .map(str::to_owned),
+        );
+        assert!(parse(draft.into_iter(), true).is_err());
+        let mut repair = fallback_args("other-model");
+        repair.extend(
+            [
+                "--authorize-markdown",
+                "once",
+                "--authorize-source-sha256",
+                digest.as_str(),
+                "--repair-loop",
+                "previous-loop",
+                "--repair-task",
+                "previous-task",
+                "--authorize-repair",
+                "once",
+            ]
+            .map(str::to_owned),
+        );
+        assert!(parse(repair.into_iter(), true).is_err());
     }
 }

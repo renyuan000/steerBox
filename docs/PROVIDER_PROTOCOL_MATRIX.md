@@ -77,8 +77,10 @@ Chat/Responses 与 Messages 的 HTTP 响应体超时现在保留 `Timeout` 分�
   `tests/config_provider_binding.rs`。本轮仅离线验证，没有新增真实服务调用。
 
 尚未完成的相关能力：Messages/Responses 原生工具/SSE/续接、HTTP token streaming、统一
-原生工具调用、通用 resolved-provider fallback、跨后端自动切换及并行多 LLM 调度。自动相邻档位升档
-当前仅有 Chat 的显式宿主库入口，不代表其它协议已具备相同能力。CLI 内置凭据解析仍仅有
+原生工具调用、通用 resolved-provider fallback、跨后端自动切换及并行多 LLM 调度。
+2026-12-28 已补 `loop provider-markdown` 的单备用模型 provider-failure fallback 生产接线
+（合成/本机跨协议 fixture 覆盖，非 live 跨供应商验收）；它仍是单次显式选择，不是通用自动
+fallback。自动相邻档位升档当前仅有 Chat 的显式宿主库入口，不代表其它协议已具备相同能力。CLI 内置凭据解析仍仅有
 显式 opt-in 的环境变量方式；真实 Chat 测试的文件读取辅助程序不是已交付的文件凭据功能。
 Chat/Responses 使用 Bearer，Messages 使用 `x-api-key`；自定义认证头/云签名不在本轮支持范围。
 真实调用证据见 `LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md`、

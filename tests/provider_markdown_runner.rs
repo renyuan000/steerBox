@@ -1916,6 +1916,1124 @@ mod markdown_source {
     fn partial_expected_blocks_edit() {
         exercise(Scenario::PartialExpected);
     }
+
+    fn fallback_inputs(
+        root: &Path,
+        primary_model: &str,
+        profiles: serde_json::Value,
+        limit: Option<u64>,
+    ) -> (RuntimeConfig, ProviderRunRequest, BoundedMarkdownRunConfig) {
+        let config = RuntimeConfig::from_json_str(
+            &json!({
+                "schema_version":1,"project_ref":"fallback-markdown",
+                "data_root":"/temp/steerbox/fallback-markdown",
+                "reported_token_limit":limit,
+                "model_profiles":profiles
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let request = ProviderRunRequest {
+            project_id: "project".into(),
+            goal_id: "goal".into(),
+            loop_run_id: "loop".into(),
+            task_run_id: "task".into(),
+            model_id: primary_model.into(),
+            objective: "Update README.md".into(),
+            observation: "synthetic observation".into(),
+        };
+        let run = BoundedMarkdownRunConfig {
+            workspace: root.into(),
+            allowed_paths: vec!["README.md".into()],
+            checkpoint_path: root.join("checkpoints.jsonl"),
+            trace_path: root.join("traces.jsonl"),
+            side_effect_path: root.join("effects.jsonl"),
+            approved: true,
+            human_steering_mode: HumanSteeringMode::HumanSteerableLoop,
+        };
+        (config, request, run)
+    }
+
+    struct FailingTransport {
+        calls: Cell<usize>,
+        status: u16,
+        auth_ref: &'static str,
+        command: Option<(UserCommandInbox, CommandKind)>,
+    }
+
+    impl FailingTransport {
+        fn new(status: u16, auth_ref: &'static str) -> Self {
+            Self {
+                calls: Cell::new(0),
+                status,
+                auth_ref,
+                command: None,
+            }
+        }
+
+        fn with_cancel(mut self, root: &Path) -> Self {
+            self.command = Some((
+                UserCommandInbox::open(root.join("commands.jsonl")),
+                CommandKind::Cancel,
+            ));
+            self
+        }
+
+        fn with_pause(mut self, root: &Path) -> Self {
+            self.command = Some((
+                UserCommandInbox::open(root.join("commands.jsonl")),
+                CommandKind::Pause,
+            ));
+            self
+        }
+
+        fn record(&self) {
+            self.calls.set(self.calls.get() + 1);
+            if let Some((inbox, kind)) = &self.command {
+                let id = match kind {
+                    CommandKind::Cancel => "cancel-fallback",
+                    CommandKind::Pause => "pause-fallback",
+                    _ => unreachable!("fallback test command"),
+                };
+                let command = UserCommand::new(
+                    id,
+                    "operator",
+                    "project",
+                    "goal",
+                    "task",
+                    "loop",
+                    *kind,
+                    "correlation",
+                    json!({}),
+                )
+                .unwrap();
+                inbox.submit(command).unwrap();
+            }
+        }
+    }
+
+    impl ProviderTransport for &FailingTransport {
+        fn send(
+            &self,
+            _: &str,
+            auth_ref: Option<&str>,
+            _: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert!(!streaming);
+            assert_eq!(auth_ref, Some(self.auth_ref));
+            self.record();
+            Ok(TransportResponse::body(self.status, "{}"))
+        }
+    }
+
+    impl AnthropicTransport for &FailingTransport {
+        fn send(
+            &self,
+            _: &str,
+            headers: &AnthropicHeaders,
+            _: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, AnthropicTransportError> {
+            assert!(!streaming);
+            assert_eq!(headers.api_key_ref.as_deref(), Some(self.auth_ref));
+            self.record();
+            Ok(TransportResponse::body(self.status, "{}"))
+        }
+    }
+
+    fn markdown_action(
+        workspace: &Path,
+        path: &str,
+        expected: &str,
+        replacement: &str,
+    ) -> serde_json::Value {
+        json!({
+            "decision":"complete_loop","summary":"bounded fallback edit",
+            "action":{"schema_version":1,"action_id":"fallback-edit-1","tool_id":"edit_markdown",
+                "parameters":{"path":path,"expected":expected,"replacement":replacement},
+                "path_scope":{"root":workspace,"allowed_paths":[path]},
+                "verification":{"verifier_tool_id":"markdown_link_check","parameters":{"path":path}}}
+        })
+    }
+
+    struct ChatEditTransport<'a> {
+        calls: Cell<usize>,
+        auth_ref: &'static str,
+        model_id: &'static str,
+        workspace: &'a Path,
+        path: &'static str,
+        replacement: &'static str,
+    }
+
+    impl ProviderTransport for &ChatEditTransport<'_> {
+        fn send(
+            &self,
+            _: &str,
+            auth_ref: Option<&str>,
+            body: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            self.calls.set(self.calls.get() + 1);
+            assert!(!streaming);
+            assert_eq!(auth_ref, Some(self.auth_ref));
+            let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(wire["model"], self.model_id);
+            let reply = markdown_action(self.workspace, self.path, SOURCE, self.replacement);
+            Ok(TransportResponse::body(
+                200,
+                json!({
+                    "id":"chat-fallback-primary","model":self.model_id,
+                    "choices":[{"message":{"content":reply.to_string()},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":2}
+                })
+                .to_string(),
+            ))
+        }
+    }
+
+    struct AnthropicEditTransport<'a> {
+        calls: Cell<usize>,
+        auth_ref: &'static str,
+        model_id: &'static str,
+        workspace: &'a Path,
+        replacement: &'static str,
+    }
+
+    impl AnthropicTransport for &AnthropicEditTransport<'_> {
+        fn send(
+            &self,
+            _: &str,
+            headers: &AnthropicHeaders,
+            body: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, AnthropicTransportError> {
+            self.calls.set(self.calls.get() + 1);
+            assert!(!streaming);
+            assert_eq!(headers.api_key_ref.as_deref(), Some(self.auth_ref));
+            let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(wire["model"], self.model_id);
+            let reply = markdown_action(self.workspace, "README.md", SOURCE, self.replacement);
+            Ok(TransportResponse::body(
+                200,
+                json!({
+                    "id":"anthropic-fallback","type":"message","role":"assistant",
+                    "model":self.model_id,
+                    "content":[{"type":"text","text":reply.to_string()}],
+                    "stop_reason":"end_turn",
+                    "usage":{"input_tokens":3,"output_tokens":2}
+                })
+                .to_string(),
+            ))
+        }
+    }
+
+    struct ResponsesEditTransport<'a> {
+        calls: Cell<usize>,
+        auth_ref: &'static str,
+        model_id: &'static str,
+        workspace: &'a Path,
+        replacement: &'static str,
+    }
+
+    impl ProviderTransport for &ResponsesEditTransport<'_> {
+        fn send(
+            &self,
+            _: &str,
+            auth_ref: Option<&str>,
+            body: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            self.calls.set(self.calls.get() + 1);
+            assert!(!streaming);
+            assert_eq!(auth_ref, Some(self.auth_ref));
+            let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(wire["model"], self.model_id);
+            assert!(wire["input"].is_array());
+            let reply = markdown_action(self.workspace, "README.md", SOURCE, self.replacement);
+            Ok(TransportResponse::body(
+                200,
+                json!({
+                    "object":"response","id":"responses-fallback","model":self.model_id,
+                    "status":"completed",
+                    "output":[{"type":"message","role":"assistant","status":"completed",
+                        "content":[{"type":"output_text","text":reply.to_string()}]}],
+                    "usage":{"input_tokens":3,"output_tokens":2}
+                })
+                .to_string(),
+            ))
+        }
+    }
+
+    struct CapturingProviderTransport<'a, T> {
+        inner: T,
+        bodies: &'a RefCell<Vec<String>>,
+    }
+
+    impl<T: ProviderTransport> ProviderTransport for CapturingProviderTransport<'_, T> {
+        fn send(
+            &self,
+            endpoint: &str,
+            auth_ref: Option<&str>,
+            body: &str,
+            timeout: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            let result = self
+                .inner
+                .send(endpoint, auth_ref, body, timeout, streaming);
+            self.bodies.borrow_mut().push(body.to_owned());
+            result
+        }
+    }
+
+    struct CapturingAnthropicTransport<'a, T> {
+        inner: T,
+        bodies: &'a RefCell<Vec<String>>,
+    }
+
+    impl<T: AnthropicTransport> AnthropicTransport for CapturingAnthropicTransport<'_, T> {
+        fn send(
+            &self,
+            endpoint: &str,
+            headers: &AnthropicHeaders,
+            body: &str,
+            timeout: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, AnthropicTransportError> {
+            let result = self.inner.send(endpoint, headers, body, timeout, streaming);
+            self.bodies.borrow_mut().push(body.to_owned());
+            result
+        }
+    }
+
+    struct ChatDecisionTransport<'a> {
+        calls: Cell<usize>,
+        auth_ref: &'static str,
+        model_id: &'static str,
+        content: &'a str,
+    }
+
+    impl ProviderTransport for &ChatDecisionTransport<'_> {
+        fn send(
+            &self,
+            _: &str,
+            auth_ref: Option<&str>,
+            body: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            self.calls.set(self.calls.get() + 1);
+            assert!(!streaming);
+            assert_eq!(auth_ref, Some(self.auth_ref));
+            let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(wire["model"], self.model_id);
+            Ok(TransportResponse::body(
+                200,
+                json!({
+                    "id":"chat-fallback-decision","model":self.model_id,
+                    "choices":[{"message":{"content":self.content},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":2}
+                })
+                .to_string(),
+            ))
+        }
+    }
+
+    struct AnthropicActionTransport<'a> {
+        calls: Cell<usize>,
+        auth_ref: &'static str,
+        model_id: &'static str,
+        content: &'a str,
+    }
+
+    impl AnthropicTransport for &AnthropicActionTransport<'_> {
+        fn send(
+            &self,
+            _: &str,
+            headers: &AnthropicHeaders,
+            body: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, AnthropicTransportError> {
+            self.calls.set(self.calls.get() + 1);
+            assert!(!streaming);
+            assert_eq!(headers.api_key_ref.as_deref(), Some(self.auth_ref));
+            let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(wire["model"], self.model_id);
+            Ok(TransportResponse::body(
+                200,
+                json!({
+                    "id":"anthropic-fallback-action","type":"message","role":"assistant",
+                    "model":self.model_id,
+                    "content":[{"type":"text","text":self.content}],
+                    "stop_reason":"end_turn",
+                    "usage":{"input_tokens":3,"output_tokens":2}
+                })
+                .to_string(),
+            ))
+        }
+    }
+
+    fn fallback_profiles(
+        primary: (&str, &str, &str, &str),
+        fallback: (&str, &str, &str, &str),
+    ) -> serde_json::Value {
+        let profile = |(model, provider, protocol, auth): (&str, &str, &str, &str)| {
+            json!({
+                "model_id":model,"provider":provider,"endpoint_protocol":protocol,
+                "endpoint":format!("https://{provider}.example.test/v1"),
+                "auth_ref":auth,"capabilities":["text"]
+            })
+        };
+        json!([profile(primary), profile(fallback)])
+    }
+
+    #[test]
+    fn fallback_builder_rejects_feedback_correction_and_repair_in_both_orders() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let profiles = fallback_profiles(
+            (
+                "primary-chat",
+                "relay-chat",
+                "openai-compatible-chat",
+                "secret-ref:primary-chat",
+            ),
+            (
+                "fallback-anthropic",
+                "relay-anthropic",
+                "anthropic-messages",
+                "secret-ref:fallback-anthropic",
+            ),
+        );
+        let (config, request, run) = fallback_inputs(root, "primary-chat", profiles, None);
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let prepare = || {
+            ForegroundProviderRun::prepare_markdown_with_source(
+                &config,
+                request.clone(),
+                run.clone(),
+                &digest,
+            )
+            .unwrap()
+        };
+        let prepared = || {
+            prepare()
+                .with_fallback_model_once(&config, "fallback-anthropic")
+                .unwrap()
+        };
+        assert!(prepared().with_feedback_once(&config).is_err());
+        assert!(prepare()
+            .with_feedback_once(&config)
+            .unwrap()
+            .with_fallback_model_once(&config, "fallback-anthropic")
+            .is_err());
+        assert!(prepared().with_draft_correction_once(&config).is_err());
+        assert!(prepare()
+            .with_draft_correction_once(&config)
+            .unwrap()
+            .with_fallback_model_once(&config, "fallback-anthropic")
+            .is_err());
+        assert!(prepared()
+            .with_draft_correction_model(&config, "fallback-anthropic")
+            .is_err());
+        assert!(prepared()
+            .with_repair_once(&config, "parent-loop", "parent-task")
+            .is_err());
+        assert!(prepare()
+            .with_repair_once(&config, "parent-loop", "parent-task")
+            .unwrap()
+            .with_fallback_model_once(&config, "fallback-anthropic")
+            .is_err());
+    }
+
+    #[test]
+    fn fallback_chat_provider_failure_writes_once_in_same_task_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let (config, request, run) = fallback_inputs(
+            root,
+            "primary-chat",
+            fallback_profiles(
+                (
+                    "primary-chat",
+                    "relay-chat",
+                    "openai-compatible-chat",
+                    "secret-ref:primary-chat",
+                ),
+                (
+                    "fallback-anthropic",
+                    "relay-anthropic",
+                    "anthropic-messages",
+                    "secret-ref:fallback-anthropic",
+                ),
+            ),
+            None,
+        );
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let primary = FailingTransport::new(503, "secret-ref:primary-chat");
+        let fallback = AnthropicEditTransport {
+            calls: Cell::new(0),
+            auth_ref: "secret-ref:fallback-anthropic",
+            model_id: "fallback-anthropic",
+            workspace: root,
+            replacement: REPLACEMENT,
+        };
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let bodies = RefCell::new(Vec::new());
+        let outcome =
+            ForegroundProviderRun::prepare_markdown_with_source(&config, request, run, &digest)
+                .unwrap()
+                .with_fallback_model_once(&config, "fallback-anthropic")
+                .unwrap()
+                .run_with_fallback_transports(
+                    &primary,
+                    CapturingAnthropicTransport {
+                        inner: &fallback,
+                        bodies: &bodies,
+                    },
+                    EventLog::open(root.join("events.jsonl")).unwrap(),
+                    calls.clone(),
+                    StreamReporter::new(Vec::new()),
+                )
+                .unwrap();
+        assert_eq!(outcome.loop_status, LoopStatus::Completed);
+        assert_eq!(primary.calls.get(), 1);
+        assert_eq!(fallback.calls.get(), 1);
+        assert_eq!(
+            fs::read(root.join("README.md")).unwrap(),
+            REPLACEMENT.as_bytes()
+        );
+        assert!(bodies
+            .borrow()
+            .iter()
+            .any(|body| body.contains("summary-echo-731")));
+        assert_eq!(calls.read_all().unwrap().len(), 1);
+        let failures = calls.read_failures().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].model_id, "primary-chat");
+        let events = EventLog::read_existing(root.join("events.jsonl")).unwrap();
+        let fallback_events: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "model_route_fallback")
+            .collect();
+        assert_eq!(fallback_events.len(), 1);
+        assert_eq!(fallback_events[0].payload["from_model"], "primary-chat");
+        assert_eq!(fallback_events[0].payload["to_model"], "fallback-anthropic");
+        let state = StateStore::rebuild(&events).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, TaskRunStatus::Succeeded);
+        let [parent, child] = task.attempts.as_slice() else {
+            panic!("expected primary and fallback attempts");
+        };
+        assert_eq!(parent.status, AttemptStatus::Failed);
+        assert_eq!(child.reason, AttemptReason::Fallback);
+        assert_eq!(
+            child.parent_attempt_id.as_deref(),
+            Some(parent.attempt_id.as_str())
+        );
+        assert_eq!(child.status, AttemptStatus::Succeeded);
+        assert_eq!(child.verification_status, "passed");
+        assert_eq!(task.budget.steps_used, 2);
+        assert_eq!(task.budget.model_calls_used, 2);
+        assert_eq!(task.budget.attempts_used, 2);
+        assert_eq!(task.budget.tool_calls_used, 2);
+    }
+
+    #[test]
+    fn fallback_messages_provider_failure_uses_responses_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let (config, request, run) = fallback_inputs(
+            root,
+            "primary-anthropic",
+            fallback_profiles(
+                (
+                    "primary-anthropic",
+                    "relay-anthropic",
+                    "anthropic-messages",
+                    "secret-ref:primary-anthropic",
+                ),
+                (
+                    "fallback-responses",
+                    "relay-responses",
+                    "openai-responses",
+                    "secret-ref:fallback-responses",
+                ),
+            ),
+            None,
+        );
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let primary = FailingTransport::new(503, "secret-ref:primary-anthropic");
+        let fallback = ResponsesEditTransport {
+            calls: Cell::new(0),
+            auth_ref: "secret-ref:fallback-responses",
+            model_id: "fallback-responses",
+            workspace: root,
+            replacement: REPLACEMENT,
+        };
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let bodies = RefCell::new(Vec::new());
+        let outcome =
+            ForegroundProviderRun::prepare_markdown_with_source(&config, request, run, &digest)
+                .unwrap()
+                .with_fallback_model_once(&config, "fallback-responses")
+                .unwrap()
+                .run_with_fallback_transports(
+                    CapturingProviderTransport {
+                        inner: &fallback,
+                        bodies: &bodies,
+                    },
+                    &primary,
+                    EventLog::open(root.join("events.jsonl")).unwrap(),
+                    calls.clone(),
+                    StreamReporter::new(Vec::new()),
+                )
+                .unwrap();
+        assert_eq!(outcome.loop_status, LoopStatus::Completed);
+        assert_eq!(primary.calls.get(), 1);
+        assert_eq!(fallback.calls.get(), 1);
+        assert_eq!(
+            fs::read(root.join("README.md")).unwrap(),
+            REPLACEMENT.as_bytes()
+        );
+        assert!(bodies
+            .borrow()
+            .iter()
+            .any(|body| body.contains("summary-echo-731")));
+        assert_eq!(calls.read_all().unwrap().len(), 1);
+        assert_eq!(calls.read_failures().unwrap().len(), 1);
+    }
+
+    fn run_primary_failure_without_fallback(
+        root: &Path,
+        primary_status: u16,
+        primary_is_chat: bool,
+        limit: Option<u64>,
+        command: Option<CommandKind>,
+    ) -> (Result<ProviderRunOutcome, ProviderRunError>, usize, usize) {
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let (profiles, primary_model, primary_ref, fallback_model, fallback_ref) =
+            if primary_is_chat {
+                (
+                    fallback_profiles(
+                        (
+                            "primary-chat",
+                            "relay-chat",
+                            "openai-compatible-chat",
+                            "secret-ref:primary-chat",
+                        ),
+                        (
+                            "fallback-anthropic",
+                            "relay-anthropic",
+                            "anthropic-messages",
+                            "secret-ref:fallback-anthropic",
+                        ),
+                    ),
+                    "primary-chat",
+                    "secret-ref:primary-chat",
+                    "fallback-anthropic",
+                    "secret-ref:fallback-anthropic",
+                )
+            } else {
+                (
+                    fallback_profiles(
+                        (
+                            "primary-anthropic",
+                            "relay-anthropic",
+                            "anthropic-messages",
+                            "secret-ref:primary-anthropic",
+                        ),
+                        (
+                            "fallback-responses",
+                            "relay-responses",
+                            "openai-responses",
+                            "secret-ref:fallback-responses",
+                        ),
+                    ),
+                    "primary-anthropic",
+                    "secret-ref:primary-anthropic",
+                    "fallback-responses",
+                    "secret-ref:fallback-responses",
+                )
+            };
+        let (config, request, run) = fallback_inputs(root, primary_model, profiles, limit);
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let mut primary = FailingTransport::new(primary_status, primary_ref);
+        if let Some(kind) = command {
+            primary = match kind {
+                CommandKind::Cancel => primary.with_cancel(root),
+                CommandKind::Pause => primary.with_pause(root),
+                _ => unreachable!("fallback test command"),
+            };
+        }
+        let anthropic_fallback = AnthropicEditTransport {
+            calls: Cell::new(0),
+            auth_ref: fallback_ref,
+            model_id: fallback_model,
+            workspace: root,
+            replacement: REPLACEMENT,
+        };
+        let responses_fallback = ResponsesEditTransport {
+            calls: Cell::new(0),
+            auth_ref: fallback_ref,
+            model_id: fallback_model,
+            workspace: root,
+            replacement: REPLACEMENT,
+        };
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let prepared =
+            ForegroundProviderRun::prepare_markdown_with_source(&config, request, run, &digest)
+                .unwrap()
+                .with_fallback_model_once(&config, fallback_model)
+                .unwrap();
+        let result = if primary_is_chat {
+            prepared.run_with_fallback_transports(
+                &primary,
+                &anthropic_fallback,
+                EventLog::open(root.join("events.jsonl")).unwrap(),
+                calls.clone(),
+                StreamReporter::new(Vec::new()),
+            )
+        } else {
+            prepared.run_with_fallback_transports(
+                &responses_fallback,
+                &primary,
+                EventLog::open(root.join("events.jsonl")).unwrap(),
+                calls.clone(),
+                StreamReporter::new(Vec::new()),
+            )
+        };
+        let fallback_sends = if primary_is_chat {
+            anthropic_fallback.calls.get()
+        } else {
+            responses_fallback.calls.get()
+        };
+        (result, primary.calls.get(), fallback_sends)
+    }
+
+    #[test]
+    fn non_retryable_provider_failure_never_starts_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let (result, primary, fallback) =
+            run_primary_failure_without_fallback(directory.path(), 401, true, None, None);
+        assert!(result.is_err());
+        assert_eq!(primary, 1);
+        assert_eq!(fallback, 0);
+        assert_eq!(
+            fs::read(directory.path().join("README.md")).unwrap(),
+            SOURCE.as_bytes()
+        );
+        let events = EventLog::read_existing(directory.path().join("events.jsonl")).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "model_route_fallback"));
+        let state = StateStore::rebuild(&events).unwrap();
+        assert_eq!(state.task_run("task").unwrap().attempts.len(), 1);
+    }
+
+    #[test]
+    fn parsed_action_rejection_never_starts_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let config = RuntimeConfig::from_json_str(
+            &json!({
+                "schema_version":1,"project_ref":"fallback-markdown",
+                "data_root":"/temp/steerbox/fallback-markdown",
+                "model_profiles":fallback_profiles(
+                    ("primary-chat","relay-chat","openai-compatible-chat","secret-ref:primary-chat"),
+                    ("fallback-anthropic","relay-anthropic","anthropic-messages","secret-ref:fallback-anthropic"))
+            }).to_string()).unwrap();
+        let request = ProviderRunRequest {
+            project_id: "project".into(),
+            goal_id: "goal".into(),
+            loop_run_id: "loop".into(),
+            task_run_id: "task".into(),
+            model_id: "primary-chat".into(),
+            objective: "Update README.md".into(),
+            observation: "synthetic observation".into(),
+        };
+        let run = BoundedMarkdownRunConfig {
+            workspace: root.into(),
+            allowed_paths: vec!["README.md".into()],
+            checkpoint_path: root.join("checkpoints.jsonl"),
+            trace_path: root.join("traces.jsonl"),
+            side_effect_path: root.join("effects.jsonl"),
+            approved: true,
+            human_steering_mode: HumanSteeringMode::HumanSteerableLoop,
+        };
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let primary = ChatEditTransport {
+            calls: Cell::new(0),
+            auth_ref: "secret-ref:primary-chat",
+            model_id: "primary-chat",
+            workspace: root,
+            path: "OTHER.md",
+            replacement: "after\n",
+        };
+        let fallback = AnthropicEditTransport {
+            calls: Cell::new(0),
+            auth_ref: "secret-ref:fallback-anthropic",
+            model_id: "fallback-anthropic",
+            workspace: root,
+            replacement: REPLACEMENT,
+        };
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let result =
+            ForegroundProviderRun::prepare_markdown_with_source(&config, request, run, &digest)
+                .unwrap()
+                .with_fallback_model_once(&config, "fallback-anthropic")
+                .unwrap()
+                .run_with_fallback_transports(
+                    &primary,
+                    &fallback,
+                    EventLog::open(root.join("events.jsonl")).unwrap(),
+                    calls.clone(),
+                    StreamReporter::new(Vec::new()),
+                );
+        assert!(result.is_err());
+        assert_eq!(primary.calls.get(), 1);
+        assert_eq!(fallback.calls.get(), 0);
+        assert_eq!(fs::read(root.join("README.md")).unwrap(), SOURCE.as_bytes());
+    }
+
+    #[test]
+    fn pending_cancel_before_fallback_prevents_second_send() {
+        let directory = tempfile::tempdir().unwrap();
+        let (result, primary, fallback) = run_primary_failure_without_fallback(
+            directory.path(),
+            503,
+            true,
+            None,
+            Some(CommandKind::Cancel),
+        );
+        assert!(result.is_err());
+        assert_eq!(primary, 1);
+        assert_eq!(fallback, 0);
+        assert_eq!(
+            fs::read(directory.path().join("README.md")).unwrap(),
+            SOURCE.as_bytes()
+        );
+        let events = EventLog::read_existing(directory.path().join("events.jsonl")).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "model_route_fallback"));
+        assert!(events
+            .iter()
+            .any(|event| event.event_type == "loop_cancelled"));
+    }
+
+    #[test]
+    fn reported_token_gate_before_fallback_prevents_second_send() {
+        let directory = tempfile::tempdir().unwrap();
+        let (result, primary, fallback) =
+            run_primary_failure_without_fallback(directory.path(), 503, true, Some(100), None);
+        assert!(result.is_err());
+        assert_eq!(primary, 1);
+        assert_eq!(fallback, 0);
+        assert_eq!(
+            fs::read(directory.path().join("README.md")).unwrap(),
+            SOURCE.as_bytes()
+        );
+        let events = EventLog::read_existing(directory.path().join("events.jsonl")).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "model_route_fallback"));
+    }
+
+    #[test]
+    fn fallback_failure_stops_after_two_sends_and_preserves_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let (config, request, run) = fallback_inputs(
+            root,
+            "primary-chat",
+            fallback_profiles(
+                (
+                    "primary-chat",
+                    "relay-chat",
+                    "openai-compatible-chat",
+                    "secret-ref:primary-chat",
+                ),
+                (
+                    "fallback-anthropic",
+                    "relay-anthropic",
+                    "anthropic-messages",
+                    "secret-ref:fallback-anthropic",
+                ),
+            ),
+            None,
+        );
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let primary = FailingTransport::new(503, "secret-ref:primary-chat");
+        let fallback = FailingTransport::new(503, "secret-ref:fallback-anthropic");
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let result =
+            ForegroundProviderRun::prepare_markdown_with_source(&config, request, run, &digest)
+                .unwrap()
+                .with_fallback_model_once(&config, "fallback-anthropic")
+                .unwrap()
+                .run_with_fallback_transports(
+                    &primary,
+                    &fallback,
+                    EventLog::open(root.join("events.jsonl")).unwrap(),
+                    calls.clone(),
+                    StreamReporter::new(Vec::new()),
+                );
+        assert!(result.is_err());
+        assert_eq!(primary.calls.get(), 1);
+        assert_eq!(fallback.calls.get(), 1);
+        assert_eq!(fs::read(root.join("README.md")).unwrap(), SOURCE.as_bytes());
+        let events = EventLog::read_existing(root.join("events.jsonl")).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "model_route_fallback")
+                .count(),
+            1
+        );
+        let state = StateStore::rebuild(&events).unwrap();
+        let task = state.task_run("task").unwrap();
+        assert_eq!(task.status, TaskRunStatus::Failed);
+        assert_eq!(task.attempts.len(), 2);
+        assert_eq!(task.attempts[1].reason, AttemptReason::Fallback);
+        assert_eq!(task.attempts[1].status, AttemptStatus::Failed);
+        assert_eq!(calls.read_failures().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn post_write_verification_failure_never_falls_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let (config, request, run) = fallback_inputs(
+            root,
+            "primary-chat",
+            fallback_profiles(
+                (
+                    "primary-chat",
+                    "relay-chat",
+                    "openai-compatible-chat",
+                    "secret-ref:primary-chat",
+                ),
+                (
+                    "fallback-anthropic",
+                    "relay-anthropic",
+                    "anthropic-messages",
+                    "secret-ref:fallback-anthropic",
+                ),
+            ),
+            None,
+        );
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let replacement = "# updated\n[broken](missing.md)\n";
+        let primary = ChatEditTransport {
+            calls: Cell::new(0),
+            auth_ref: "secret-ref:primary-chat",
+            model_id: "primary-chat",
+            workspace: root,
+            path: "README.md",
+            replacement,
+        };
+        let fallback = AnthropicEditTransport {
+            calls: Cell::new(0),
+            auth_ref: "secret-ref:fallback-anthropic",
+            model_id: "fallback-anthropic",
+            workspace: root,
+            replacement: REPLACEMENT,
+        };
+        let calls = ModelCallStore::open(root.join("calls.jsonl")).unwrap();
+        let result =
+            ForegroundProviderRun::prepare_markdown_with_source(&config, request, run, &digest)
+                .unwrap()
+                .with_fallback_model_once(&config, "fallback-anthropic")
+                .unwrap()
+                .run_with_fallback_transports(
+                    &primary,
+                    &fallback,
+                    EventLog::open(root.join("events.jsonl")).unwrap(),
+                    calls,
+                    StreamReporter::new(Vec::new()),
+                );
+        assert!(result.is_err());
+        assert_eq!(primary.calls.get(), 1);
+        assert_eq!(fallback.calls.get(), 0);
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            replacement
+        );
+        let events = EventLog::read_existing(root.join("events.jsonl")).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "model_route_fallback"));
+    }
+
+    #[test]
+    fn request_human_decision_rejection_never_falls_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let (config, request, run) = fallback_inputs(
+            root,
+            "primary-chat",
+            fallback_profiles(
+                (
+                    "primary-chat",
+                    "relay-chat",
+                    "openai-compatible-chat",
+                    "secret-ref:primary-chat",
+                ),
+                (
+                    "fallback-anthropic",
+                    "relay-anthropic",
+                    "anthropic-messages",
+                    "secret-ref:fallback-anthropic",
+                ),
+            ),
+            None,
+        );
+        let digest = format!("{:x}", Sha256::digest(SOURCE.as_bytes()));
+        let content = json!({
+            "decision":"request_human",
+            "summary":"the primary model requested human input"
+        })
+        .to_string();
+        let primary = ChatDecisionTransport {
+            calls: Cell::new(0),
+            auth_ref: "secret-ref:primary-chat",
+            model_id: "primary-chat",
+            content: &content,
+        };
+        let fallback = AnthropicEditTransport {
+            calls: Cell::new(0),
+            auth_ref: "secret-ref:fallback-anthropic",
+            model_id: "fallback-anthropic",
+            workspace: root,
+            replacement: REPLACEMENT,
+        };
+        let result =
+            ForegroundProviderRun::prepare_markdown_with_source(&config, request, run, &digest)
+                .unwrap()
+                .with_fallback_model_once(&config, "fallback-anthropic")
+                .unwrap()
+                .run_with_fallback_transports(
+                    &primary,
+                    &fallback,
+                    EventLog::open(root.join("events.jsonl")).unwrap(),
+                    ModelCallStore::open(root.join("calls.jsonl")).unwrap(),
+                    StreamReporter::new(Vec::new()),
+                );
+        assert!(result.is_err());
+        assert_eq!(primary.calls.get(), 1);
+        assert_eq!(fallback.calls.get(), 0);
+        assert_eq!(fs::read(root.join("README.md")).unwrap(), SOURCE.as_bytes());
+        let events = EventLog::read_existing(root.join("events.jsonl")).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "model_route_fallback"));
+    }
+
+    #[test]
+    fn pending_pause_before_fallback_prevents_second_send() {
+        let directory = tempfile::tempdir().unwrap();
+        let (result, primary, fallback) = run_primary_failure_without_fallback(
+            directory.path(),
+            503,
+            true,
+            None,
+            Some(CommandKind::Pause),
+        );
+        assert!(result.is_err());
+        assert_eq!(primary, 1);
+        assert_eq!(fallback, 0);
+        assert_eq!(
+            fs::read(directory.path().join("README.md")).unwrap(),
+            SOURCE.as_bytes()
+        );
+        let events = EventLog::read_existing(directory.path().join("events.jsonl")).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == "model_route_fallback"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "loop_paused")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn append_mode_fallback_writes_the_authorized_append_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("README.md"), SOURCE).unwrap();
+        let (config, request, run) = fallback_inputs(
+            root,
+            "primary-chat",
+            fallback_profiles(
+                (
+                    "primary-chat",
+                    "relay-chat",
+                    "openai-compatible-chat",
+                    "secret-ref:primary-chat",
+                ),
+                (
+                    "fallback-anthropic",
+                    "relay-anthropic",
+                    "anthropic-messages",
+                    "secret-ref:fallback-anthropic",
+                ),
+            ),
+            None,
+        );
+        let append = "# appended\n";
+        let content = json!({
+            "decision":"complete_loop","summary":"append fallback",
+            "action":{"schema_version":1,"action_id":"fallback-append-1","tool_id":"edit_markdown",
+                "parameters":{"path":"README.md","append":append},
+                "path_scope":{"root":root,"allowed_paths":["README.md"]},
+                "verification":{"verifier_tool_id":"markdown_link_check","parameters":{"path":"README.md"}}}
+        })
+        .to_string();
+        let primary = FailingTransport::new(503, "secret-ref:primary-chat");
+        let fallback = AnthropicActionTransport {
+            calls: Cell::new(0),
+            auth_ref: "secret-ref:fallback-anthropic",
+            model_id: "fallback-anthropic",
+            content: &content,
+        };
+        let outcome = ForegroundProviderRun::prepare_markdown_append(&config, request, run)
+            .unwrap()
+            .with_fallback_model_once(&config, "fallback-anthropic")
+            .unwrap()
+            .run_with_fallback_transports(
+                &primary,
+                &fallback,
+                EventLog::open(root.join("events.jsonl")).unwrap(),
+                ModelCallStore::open(root.join("calls.jsonl")).unwrap(),
+                StreamReporter::new(Vec::new()),
+            )
+            .unwrap();
+        assert_eq!(outcome.loop_status, LoopStatus::Completed);
+        assert_eq!(primary.calls.get(), 1);
+        assert_eq!(fallback.calls.get(), 1);
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            format!("{SOURCE}{append}")
+        );
+    }
 }
 
 mod markdown_append {

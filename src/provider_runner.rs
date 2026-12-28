@@ -8,7 +8,8 @@ use crate::domain::{GoalContract, HumanSteeringMode, LoopBudget, LoopStatus};
 use crate::event_log::EventLog;
 use crate::http_transport::{CredentialResolver, HttpProviderTransport};
 use crate::loop_controller::{
-    LoopControllerError, ReadOnlyLoopController, RepairBudget, WorkspaceEditActionRuntime,
+    LoopControllerError, ReadOnlyLoopController, RepairBudget, ResolvedProviderStep,
+    WorkspaceEditActionRuntime,
 };
 use crate::model_adapter::{ModelAdapterError, ModelDecision, ModelRequest, ModelResponse};
 use crate::model_call_store::ModelCallStore;
@@ -189,6 +190,7 @@ pub struct BoundedMarkdownProviderRun {
     inner: ForegroundProviderRun,
     feedback: Option<ForegroundProviderRun>,
     correction: Option<ForegroundProviderRun>,
+    fallback: Option<ForegroundProviderRun>,
     run: BoundedMarkdownRunConfig,
     workspace_identity: markdown_paths::MarkdownWorkspaceIdentity,
     binding: MarkdownBinding,
@@ -349,6 +351,7 @@ impl ForegroundProviderRun {
             inner,
             feedback: None,
             correction: None,
+            fallback: None,
             run,
             workspace_identity,
             binding,
@@ -1254,6 +1257,7 @@ impl BoundedMarkdownProviderRun {
     ) -> Result<Self, ProviderRunError> {
         let request = &self.inner.request;
         if self.repair.is_some()
+            || self.fallback.is_some()
             || self.binding.disclosure_digest().is_none()
             || parent_loop.trim().is_empty()
             || parent_task.trim().is_empty()
@@ -1284,6 +1288,7 @@ impl BoundedMarkdownProviderRun {
             || self.inner.request.loop_run_id == "step-2"
             || self.feedback.is_some()
             || self.correction.is_some()
+            || self.fallback.is_some()
         {
             return Err(ProviderRunError::InvalidRequest);
         }
@@ -1328,6 +1333,137 @@ impl BoundedMarkdownProviderRun {
         Ok(prepared)
     }
 
+    /// Freeze one explicit fallback model for a single-write Markdown run.
+    /// Fallback is entered only for retryable provider-invocation failures
+    /// before any parsed action; it cannot be combined with feedback,
+    /// draft-correction or repair modes.
+    pub fn with_fallback_model_once(
+        mut self,
+        config: &RuntimeConfig,
+        model_id: &str,
+    ) -> Result<Self, ProviderRunError> {
+        self.validate_fallback_model(config, model_id)?;
+        if !self.run.approved {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let source = match &self.binding {
+            MarkdownBinding::Disclose(digest) => {
+                Some(authorized_markdown_source(&self.run, digest)?)
+            }
+            _ => None,
+        };
+        let input = match &self.binding {
+            MarkdownBinding::Edit => MarkdownInput::Edit(None),
+            MarkdownBinding::Disclose(_) => MarkdownInput::Edit(source.as_deref()),
+            MarkdownBinding::LocalAppend(_) => MarkdownInput::Append,
+        };
+        let candidate = self.prepare_fallback_candidate(config, model_id, input)?;
+        if !self.inner.prompt.same_fallback_task(&candidate.prompt) {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let mut primary_route = self.inner.route.clone();
+        primary_route.candidate_models =
+            vec![self.inner.request.model_id.clone(), model_id.to_owned()];
+        primary_route.fallback_chain = vec![model_id.to_owned()];
+        primary_route
+            .validate()
+            .map_err(|_| ProviderRunError::InvalidRequest)?;
+        self.inner.route = primary_route;
+        self.fallback = Some(candidate);
+        Ok(self)
+    }
+
+    /// Validate the fallback route/prompt binding without enabling execution.
+    pub fn check_fallback_model(
+        &self,
+        config: &RuntimeConfig,
+        model_id: &str,
+    ) -> Result<(), ProviderRunError> {
+        self.validate_fallback_model(config, model_id)?;
+        let source = match &self.binding {
+            MarkdownBinding::Disclose(digest) => {
+                Some(authorized_markdown_source(&self.run, digest)?)
+            }
+            _ => None,
+        };
+        let input = match &self.binding {
+            MarkdownBinding::Edit => MarkdownInput::Edit(None),
+            MarkdownBinding::Disclose(_) => MarkdownInput::Edit(source.as_deref()),
+            MarkdownBinding::LocalAppend(_) => MarkdownInput::Append,
+        };
+        let candidate = self.prepare_fallback_candidate(config, model_id, input)?;
+        if !self.inner.prompt.same_fallback_task(&candidate.prompt) {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    fn validate_fallback_model(
+        &self,
+        config: &RuntimeConfig,
+        model_id: &str,
+    ) -> Result<(), ProviderRunError> {
+        if model_id.trim().is_empty()
+            || model_id.starts_with("--")
+            || model_id == self.inner.request.model_id
+            || self.inner.reported_token_limit != config.reported_token_limit
+            || self.feedback.is_some()
+            || self.correction.is_some()
+            || self.fallback.is_some()
+            || self.repair.is_some()
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    fn prepare_fallback_candidate(
+        &self,
+        config: &RuntimeConfig,
+        model_id: &str,
+        input: MarkdownInput<'_>,
+    ) -> Result<ForegroundProviderRun, ProviderRunError> {
+        let profile = config
+            .model_profiles
+            .iter()
+            .find(|profile| profile.model_id == model_id)
+            .ok_or(ProviderRunError::InvalidRequest)?;
+        if profile
+            .effect
+            .as_ref()
+            .is_some_and(|effect| effect.automatic_upgrade)
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let mut request = self.inner.request.clone();
+        request.model_id = model_id.to_owned();
+        let mut route = self.inner.route.clone();
+        route.route_decision_id = format!("{}:fallback:1", self.inner.route.route_decision_id);
+        route.selected_model = model_id.to_owned();
+        route.selected_provider = profile.provider.clone();
+        route.selected_endpoint = format!("foreground:{model_id}");
+        route.candidate_models = vec![self.inner.request.model_id.clone(), model_id.to_owned()];
+        route.fallback_chain = Vec::new();
+        route
+            .validate()
+            .map_err(|_| ProviderRunError::InvalidRequest)?;
+        let candidate = ForegroundProviderRun::prepare_bound(
+            config,
+            request,
+            Some((&self.run, input)),
+            Some(&route),
+            None,
+            |_| {},
+        )?;
+        if candidate.profile.model_id != model_id
+            || candidate.route != route
+            || candidate.reported_token_limit != self.inner.reported_token_limit
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        Ok(candidate)
+    }
+
     /// Validate the alternate route without loading the draft or enabling execution.
     pub fn check_draft_model(
         &self,
@@ -1349,6 +1485,7 @@ impl BoundedMarkdownProviderRun {
             || self.inner.reported_token_limit != config.reported_token_limit
             || self.run.allowed_paths.len() != 1
             || self.repair.is_some()
+            || self.fallback.is_some()
         {
             return Err(ProviderRunError::InvalidRequest);
         }
@@ -1384,9 +1521,12 @@ impl BoundedMarkdownProviderRun {
     }
 
     fn switches_model(&self) -> bool {
-        self.correction
-            .as_ref()
-            .is_some_and(|c| c.request.model_id != self.inner.request.model_id)
+        self.alternate()
+            .is_some_and(|candidate| candidate.request.model_id != self.inner.request.model_id)
+    }
+
+    fn alternate(&self) -> Option<&ForegroundProviderRun> {
+        self.correction.as_ref().or(self.fallback.as_ref())
     }
 
     pub fn run_with_draft_transports<
@@ -1420,10 +1560,7 @@ impl BoundedMarkdownProviderRun {
                 _ => Err(ProviderRunError::UnsupportedProtocol),
             }
         };
-        let candidate = self
-            .correction
-            .as_ref()
-            .ok_or(ProviderRunError::InvalidRequest)?;
+        let candidate = self.alternate().ok_or(ProviderRunError::InvalidRequest)?;
         let adapters = DraftAdapters {
             primary: build(&self.inner.profile)?,
             alternate: build(&candidate.profile)?,
@@ -1432,12 +1569,32 @@ impl BoundedMarkdownProviderRun {
         self.run_with_resolved_adapter(adapters, events, calls, sink)
     }
 
+    /// Explicit fallback equivalent of `run_with_draft_transports`: two
+    /// transports select the primary and frozen alternate profile by request
+    /// model, and the controller keeps one bounded TaskRun/Attempt lineage.
+    pub fn run_with_fallback_transports<
+        'a,
+        T: ProviderTransport + 'a,
+        A: AnthropicTransport + 'a,
+        S: ProgressSink + 'static,
+    >(
+        self,
+        openai: T,
+        anthropic: A,
+        events: EventLog,
+        calls: ModelCallStore,
+        sink: S,
+    ) -> Result<ProviderRunOutcome, ProviderRunError> {
+        self.run_with_draft_transports(openai, anthropic, events, calls, sink)
+    }
+
     /// Separately authorize one tool-free report on a successful local verification.
     pub fn with_feedback_once(mut self, config: &RuntimeConfig) -> Result<Self, ProviderRunError> {
         if !self.run.approved
             || self.inner.request.loop_run_id == "step-2"
             || self.feedback.is_some()
             || self.correction.is_some()
+            || self.fallback.is_some()
             || matches!(self.binding, MarkdownBinding::LocalAppend(_))
         {
             return Err(ProviderRunError::InvalidRequest);
@@ -1547,6 +1704,11 @@ impl BoundedMarkdownProviderRun {
         model_calls: ModelCallStore,
         sink: S,
     ) -> Result<ProviderRunOutcome, ProviderRunError> {
+        if self.fallback.is_some()
+            && (self.feedback.is_some() || self.correction.is_some() || self.repair.is_some())
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
         let switched = self.switches_model();
         let paths =
             self.validate_runtime_paths(events.path(), &model_calls.storage_paths()[0], None)?;
@@ -1556,6 +1718,7 @@ impl BoundedMarkdownProviderRun {
             binding,
             feedback,
             correction,
+            fallback,
             snapshot_once,
             repair,
             write_path_check,
@@ -1570,6 +1733,7 @@ impl BoundedMarkdownProviderRun {
         let inherited = if let Some((config, parent_loop, parent_task)) = repair {
             if feedback.is_some()
                 || correction.is_some()
+                || fallback.is_some()
                 || events.path() != config.events_path()
                 || model_calls.storage_paths()[0] != config.model_calls_path()
                 || run.checkpoint_path != config.checkpoints_path()
@@ -1628,8 +1792,13 @@ impl BoundedMarkdownProviderRun {
         );
         goal.allowed_tools = vec!["edit_markdown".into(), "markdown_link_check".into()];
         goal.human_steering_mode = run.human_steering_mode;
+        if let Some(fallback) = &fallback {
+            goal.allowed_models = vec![request.model_id.clone(), fallback.request.model_id.clone()];
+        }
         let budget = if correction.is_some() {
             LoopBudget::new(2, 2, 2, if switched { 2 } else { 1 }, 0, 2, 2, 2)
+        } else if fallback.is_some() {
+            LoopBudget::new(2, 2, 2, 2, 0, 2, 2, 2)
         } else if feedback.is_some() {
             LoopBudget::new(2, 2, 2, 1, 0, 2, 2, 1)
         } else {
@@ -1779,6 +1948,49 @@ impl BoundedMarkdownProviderRun {
                         "step-2",
                     )
                 })
+        } else if let Some(fallback) = fallback.as_ref() {
+            let primary_model = edit_request.model_id.clone();
+            let fallback_model = fallback.request.model_id.clone();
+            let primary_route = inner.route.clone();
+            let primary_pack = inner.prompt.clone();
+            let fallback_route = fallback.route.clone();
+            let fallback_pack = fallback.prompt.clone();
+            let fallback_request = ModelRequest {
+                model_id: fallback.request.model_id.clone(),
+                goal_id: fallback.request.goal_id.clone(),
+                loop_run_id: fallback.request.loop_run_id.clone(),
+                step_id: "step-1:fallback:1".into(),
+                objective: fallback.request.objective.clone(),
+                observation: fallback.request.observation.clone(),
+            };
+            controller.run_resolved_routed_model_step_with_checked_workspace_edit(
+                &adapter,
+                &inner.route,
+                "step-1",
+                &runtime,
+                Some(&check_projection_paths),
+                |_, model| {
+                    if model == primary_model {
+                        Ok(ResolvedProviderStep {
+                            request: edit_request.clone(),
+                            pack: primary_pack.clone(),
+                            route: primary_route.clone(),
+                        })
+                    } else if model == fallback_model {
+                        Ok(ResolvedProviderStep {
+                            request: fallback_request.clone(),
+                            pack: fallback_pack.clone(),
+                            route: fallback_route.clone(),
+                        })
+                    } else {
+                        Err(LoopControllerError::ModelAdapter(
+                            ModelAdapterError::ResolvedBindingMismatch {
+                                field: "fallback_model",
+                            },
+                        ))
+                    }
+                },
+            )
         } else {
             controller.run_resolved_model_step_with_checked_workspace_edit(
                 &adapter,

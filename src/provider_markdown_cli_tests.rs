@@ -2269,3 +2269,165 @@ fn markdown_cli_metadata_progress_discards_untrusted_identity_summary_and_counts
     assert_eq!(events[0].summary, None);
     assert_eq!(events[0].progress, None);
 }
+
+#[test]
+fn fallback_preflight_validates_model_binding_without_creating_runtime_files() {
+    let fixture = Fixture::new(false);
+    let mut config: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.config.config_path()).unwrap()).unwrap();
+    config["model_profiles"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "model_id":"fallback-model",
+            "provider":"openai-compatible",
+            "endpoint":"https://synthetic.example.test/v1",
+            "auth_ref":"env:SYNTHETIC_MARKDOWN_CLI_NOT_CONFIGURED",
+            "capabilities":["text"]
+        }));
+    let config = RuntimeConfig::from_json_str(&config.to_string()).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let before = fs::read(fixture.workspace.join("README.md")).unwrap();
+    let mut args = fixture.args();
+    let position = args
+        .iter()
+        .position(|arg| arg == "--authorize-markdown")
+        .unwrap();
+    args.drain(position..position + 2);
+    args.extend(["--fallback-model".into(), "fallback-model".into()]);
+    let result = preflight(args.into_iter()).unwrap();
+    assert!(result.contains("fallback_model=checked"), "{result}");
+    assert_eq!(
+        fs::read(fixture.workspace.join("README.md")).unwrap(),
+        before
+    );
+    assert_eq!(fixture.contents("OTHER.md"), "untouched\n");
+    for path in [
+        config.events_path(),
+        config.model_calls_path(),
+        config.state_path(),
+        config.commands_path(),
+    ] {
+        assert!(!path.exists(), "preflight created {path:?}");
+    }
+    let mut invalid = fixture.args();
+    let position = invalid
+        .iter()
+        .position(|arg| arg == "--authorize-markdown")
+        .unwrap();
+    invalid.drain(position..position + 2);
+    invalid.extend(["--fallback-model".into(), "fixture-model".into()]);
+    assert!(preflight(invalid.into_iter()).is_err());
+    assert!(!config.events_path().exists());
+}
+
+struct CliFailingTransport {
+    status: u16,
+    sends: Cell<usize>,
+}
+
+impl ProviderTransport for &CliFailingTransport {
+    fn send(
+        &self,
+        _: &str,
+        auth_ref: Option<&str>,
+        _: &str,
+        _: Duration,
+        streaming: bool,
+    ) -> Result<TransportResponse, TransportError> {
+        self.sends.set(self.sends.get() + 1);
+        assert!(!streaming);
+        assert!(auth_ref.is_some());
+        Ok(TransportResponse::body(self.status, "{}"))
+    }
+}
+
+struct CliAnthropicActionTransport<'a> {
+    content: &'a str,
+    sends: Cell<usize>,
+}
+
+impl AnthropicTransport for &CliAnthropicActionTransport<'_> {
+    fn send(
+        &self,
+        _: &str,
+        headers: &AnthropicHeaders,
+        _: &str,
+        _: Duration,
+        streaming: bool,
+    ) -> Result<TransportResponse, AnthropicTransportError> {
+        self.sends.set(self.sends.get() + 1);
+        assert!(!streaming);
+        assert!(headers.api_key_ref.is_some());
+        Ok(TransportResponse::body(
+            200,
+            json!({
+                "id":"cli-fallback","type":"message","role":"assistant",
+                "model":"fallback-model",
+                "content":[{"type":"text","text":self.content}],
+                "stop_reason":"end_turn",
+                "usage":{"input_tokens":3,"output_tokens":2}
+            })
+            .to_string(),
+        ))
+    }
+}
+
+#[test]
+fn cli_fallback_flag_reaches_the_runtime_fallback_path() {
+    let fixture = Fixture::new(false);
+    let mut config: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.config.config_path()).unwrap()).unwrap();
+    config["model_profiles"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "model_id":"fallback-model",
+            "provider":"relay-anthropic",
+            "endpoint_protocol":"anthropic-messages",
+            "endpoint":"https://anthropic.example.test/v1",
+            "auth_ref":"env:SYNTHETIC_MARKDOWN_CLI_FALLBACK",
+            "capabilities":["text"]
+        }));
+    let config = RuntimeConfig::from_json_str(&config.to_string()).unwrap();
+    config.write_json(config.config_path()).unwrap();
+    let content = json!({
+        "decision":"complete_loop","summary":"fallback edit",
+        "action":{"schema_version":1,"action_id":"fallback-cli-edit","tool_id":"edit_markdown",
+            "parameters":{"path":"README.md","expected":"before\n","replacement":"after\n"},
+            "path_scope":{"root":fixture.workspace,"allowed_paths":["README.md"]},
+            "verification":{"verifier_tool_id":"markdown_link_check","parameters":{"path":"README.md"}}}
+    })
+    .to_string();
+    let mut args = fixture.args();
+    args.extend(["--fallback-model".into(), "fallback-model".into()]);
+    let primary = CliFailingTransport {
+        status: 503,
+        sends: Cell::new(0),
+    };
+    let fallback = CliAnthropicActionTransport {
+        content: &content,
+        sends: Cell::new(0),
+    };
+    let output = run_with(args.into_iter(), |prepared, _, events, calls| {
+        prepared.run_with_fallback_transports(
+            &primary,
+            &fallback,
+            events,
+            calls,
+            StreamReporter::new(Vec::new()),
+        )
+    })
+    .unwrap();
+    assert!(output.contains("loop_status=Completed"), "{output}");
+    assert_eq!(
+        fixture.contents("README.md"),
+        "after
+"
+    );
+    assert_eq!(primary.sends.get(), 1);
+    assert_eq!(fallback.sends.get(), 1);
+    let calls = ModelCallStore::open(fixture.config.model_calls_path()).unwrap();
+    assert_eq!(calls.read_all().unwrap().len(), 1);
+    assert_eq!(calls.read_failures().unwrap().len(), 1);
+}

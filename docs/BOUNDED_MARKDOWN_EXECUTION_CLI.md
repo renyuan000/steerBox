@@ -13,6 +13,7 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
   --workspace <absolute-path> --path <relative.md>...
   --authorize-markdown once [--authorize-source-sha256 <digest>]
   [--authorize-snapshot once]
+  [--fallback-model <id>]
   [--repair-loop <parent_loop> --repair-task <parent_task> --authorize-repair once]
   [--authorize-feedback once | --authorize-draft-correction once [--draft-correction-model <id>]]
   [--stdin-commands once]
@@ -37,6 +38,33 @@ steerbox loop provider-markdown <config.json> <project_id> <goal_id>
 这里的 `once` 不是 `ApprovalStore` 的 `ApprovalScope::Once` 记录，不创建持久化审批，
 没有可恢复的消费账本、跨进程去重或重新执行许可。失败不会自动退款、回滚或重试；
 不确定现场必须人工核对，不能给同一任务换新 ID 后盲目重跑。
+
+## 显式供应商失败 fallback（2026-12-28）
+
+`loop provider-markdown` 现在接受一个显式 `--fallback-model <id>`。它只用于一次受控单文件
+写入任务中的供应商调用失败切换，不是自动选路或持续重试：
+
+- 主模型在**解析出 action/decision 之前**因可重试的 provider 调用错误（如 429、超时、传输/上游
+  失败）结束时，才允许切换到指定的备用模型；只能切换一次，最多两次模型发送。备用模型
+  失败后不进行第三次发送。
+- 备用模型使用已冻结的独立 route/prompt/provider 绑定，共享同一 TaskRun 的 step、tool、
+  model-call 与已报告 token 预算；创建带 `parent_attempt_id` 的 Fallback Attempt，保留主模型
+  失败记录并写入 `model_route_fallback`。仍至多执行一次授权范围内的 Markdown 写入及同文件验证。
+  两个调用共享 120 秒总期限；当前不提供 Markdown 专用的 `--total-timeout-ms`。
+- 主模型已返回可解析响应/action、action 被拒绝、写入后验证失败、无 action 或请求人工输入，
+  或已有 pending cancel/pause 时，都不会启动 fallback。已报告 token 预算下，主失败
+  用量未知时不会发送备用请求；已知用量沿用现有 TaskRun token 账本，不能当作零成本。
+- `--fallback-model` 不能与 `--authorize-feedback once`、`--authorize-draft-correction
+  [--draft-correction-model]`、`--check-draft-model` 或 `--repair-*` 组合；重复、空、同于主模型
+  的备用 ID 拒绝。普通单文件编辑与 `--append-only once` 均支持这一显式 fallback；快照、
+  stdin 命令和现有工作区/审批检查仍按原合同执行，不扩大写入范围。
+- 原文授权边界：若同时给出 `--authorize-source-sha256`，该授权覆盖本次显式选择的**主模型和
+  fallback 模型**，因为授权原文可能发送给备用端点。启用 `--fallback-model` 前必须核对两份
+  配置的供应商、端点、协议、上游模型和正文发送范围；只读/不含原文的任务不因该开关获得额外
+  正文披露。预检可追加 `--fallback-model <id>`，成功输出 `fallback_model=checked`，仍不读取
+  凭据、不联网、不加载原文、不创建运行文件。
+- 该实现仅通过合成/本机 fixture 验证；真实跨供应商 live、实际账单和业务级效果仍未验收。
+  没有新增事件类型；沿用失败记录、`model_route_fallback` 和既有预算/Attempt 审计。
 
 ## 单文件追加
 
@@ -109,7 +137,8 @@ steerbox loop provider-markdown "$config" docs-demo goal-notes \
 ## 配置、凭据与运行前检查
 
 - Loop ID 不可使用 `step-1`。启用写后反馈、写前草稿修正或用 `--check-draft-model`
-  预检备用模型时，也不可使用 `step-2`。普通单步仍允许 `step-2`。
+  预检草案备用模型时，也不可使用 `step-2`。显式 provider-failure fallback 使用
+  `step-1:fallback:1`，不受该 `step-2` 限制；普通单步仍允许 `step-2`。
   这些是本次运行的步骤名称冲突检查，不读取历史账本。
 - Markdown 预检和执行都要求所选 profile 配置 `auth_ref`，包括 OpenAI-compatible
   Chat。缺少引用会在准备请求时被拒绝。预检只检查本地绑定。执行默认拒绝解析凭据，
@@ -391,8 +420,9 @@ steerbox execution diagnose-markdown <config.json> <loop_run_id> <task_run_id> <
 执行的参数、路径/隔离和默认凭据拒绝；双协议成功编辑、历史 guard、非完成结果、
 投影单独/双重失败及进度字段清除另由注入式 CLI 单元测试覆盖，不能称作进程成功或 live 证据。
 
-不交付任意文件/Bash、多步写入、自动重试、fallback、自动升档、后台 worker、
-调用期间 status/cancel 或完整恢复。`execution` 历史查询、inbox Resume 和状态投影
+不交付任意文件/Bash、多步写入、自动重试、自动选路/自动升档、后台 worker、
+调用期间 status/cancel 或完整恢复；显式一次 provider-failure fallback 已由本节顶部
+“显式供应商失败 fallback”覆盖，不等同于自动 fallback 或 live 验收。`execution` 历史查询、inbox Resume 和状态投影
 不等于跨进程续跑；身份 guard 不保证原子认领或 exactly-once。
 本片实际代码链已独立复审；真实环境的写链审查及获准live E2E仍是放行门禁，
 本片不代表完整Phase 1完成。

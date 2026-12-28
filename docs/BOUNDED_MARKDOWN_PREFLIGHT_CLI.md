@@ -4,7 +4,7 @@
 不是模型驱动写入命令；实现、测试和提交状态以本轮外置收据为准。
 
 ```text
-steerbox loop preflight-markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --path <relative.md>...
+steerbox loop preflight-markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --path <relative.md>... [--check-draft-model <id>] [--fallback-model <id>]
 ```
 
 沿用 `BOUNDED_MARKDOWN_RUNTIME_GATES.md` 的模型/提示绑定和 scope/runtime 检查，
@@ -22,7 +22,9 @@ steerbox loop preflight-markdown <config.json> <project_id> <goal_id> <loop_run_
    opaque auth_ref，不应向配置或命令行填入真实密钥。配置加载仍是既有整文件 JSON 读取，
    本片不提供配置文件自身的安全打开/大小上限保证。
 3. 用 `approved=false`、`HumanSteerableLoop` 构造 `BoundedMarkdownRunConfig`，
-   复用 `prepare_markdown`。scope 只检查真实文件元数据，不读取文件正文。
+   复用 `prepare_markdown`。scope 只检查真实文件元数据，不读取文件正文。给出
+   `--fallback-model <id>` 时额外复用 `check_fallback_model`：要求备用 ID 唯一、非空、不同于
+   主模型、配置中存在且不启用自动 upgrade；绑定检查不解析凭据、不加载原文、不执行 transport。
 4. 用 `validate_runtime_paths` 检查 events、model 成败/lock、tool/lock、checkpoint、
    trace、side-effect、commands 和 state 的全部十二条目的地，保留 no-symlink、single-link、
    常规文件类型和别名拒绝。父目录须已存在；预检不自动初始化。
@@ -37,6 +39,9 @@ steerbox loop preflight-markdown <config.json> <project_id> <goal_id> <loop_run_
 ```text
 preflight=passed scope=markdown execution=disabled credentials=not_checked transport=not_checked history=not_checked
 ```
+
+若带 `--check-draft-model`/`--fallback-model`，同一行追加 `draft_model=checked` 或
+`fallback_model=checked`。这些检查不授权写入或发送，也不替代执行前的 runtime 复核。
 
 失败 exit1，输出固定参数、配置或 scope/runtime 检查错误；沿用 CLI 的静态 usage。
 不打开 EventLog/ModelCallStore，不读历史正文、不解析凭据、不创建 transport、不联网、

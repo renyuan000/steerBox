@@ -1,7 +1,9 @@
 # 受控 Markdown runner 的运行前门禁
 
 2026-11-09。原门禁切片是已有单动作 Markdown library runner 的安全底座，本身不新增 CLI，
-不放开通用文件/Bash、多步写入、自动重试、fallback 或审批策略。
+不放开通用文件/Bash、多步写入、自动重试、自动/通用 fallback 或审批策略。后续在 2026-12-28
+接入受限的显式单备用 provider-failure fallback，见 BOUNDED_MARKDOWN_EXECUTION_CLI.md；本门禁
+切片本身仍未包含该能力。
 
 ## 调用顺序
 

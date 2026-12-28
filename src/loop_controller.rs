@@ -515,6 +515,31 @@ pub struct ResolvedProviderCandidate {
     pub route: RouteDecision,
 }
 
+/// One resolved step binding when the caller supplies a single adapter that
+/// dispatches by request model. This lets an action-capable fallback reuse one
+/// guarded adapter without moving provider-specific boxes into each candidate.
+pub struct ResolvedProviderStep {
+    pub request: ModelRequest,
+    pub pack: ResolvedPromptPack,
+    pub route: RouteDecision,
+}
+
+trait ResolvedStepTarget {
+    fn target(&self) -> (&ModelRequest, &ResolvedPromptPack, &RouteDecision);
+}
+
+impl ResolvedStepTarget for ResolvedProviderCandidate {
+    fn target(&self) -> (&ModelRequest, &ResolvedPromptPack, &RouteDecision) {
+        (&self.request, &self.pack, &self.route)
+    }
+}
+
+impl ResolvedStepTarget for ResolvedProviderStep {
+    fn target(&self) -> (&ModelRequest, &ResolvedPromptPack, &RouteDecision) {
+        (&self.request, &self.pack, &self.route)
+    }
+}
+
 impl<'a> WorkspaceEditActionRuntime<'a> {
     pub fn new(
         registry: &'a ToolRegistry,
@@ -2507,270 +2532,70 @@ impl ReadOnlyLoopController {
         &mut self,
         route: &RouteDecision,
         step_id: impl Into<String>,
-        mut resolve_candidate: F,
+        resolve_candidate: F,
     ) -> Result<ModelDecision, LoopControllerError>
     where
         F: FnMut(&RouteDecision, &str) -> Result<ResolvedProviderCandidate, LoopControllerError>,
     {
-        route.validate()?;
-        if !self.goal.allowed_models.is_empty()
-            && !self.goal.allowed_models.contains(&route.selected_model)
-        {
-            return Err(ModelRouterError::NoCompatibleModels {
-                task_id: route.task_id.clone(),
-                reasons: "selected model is outside goal allowed_models".into(),
-            }
-            .into());
-        }
         let step_id = step_id.into();
-        let mut attempted_models = Vec::new();
-        let mut current_route = route.clone();
-        let primary_model = route.selected_model.clone();
-        let primary = match resolve_candidate(route, &primary_model) {
-            Ok(primary) => primary,
-            Err(error) => {
-                self.close_failed_routed_run()?;
-                return Err(error);
-            }
-        };
-        if let Err(error) = validate_resolved_candidate(&primary, route, &primary_model) {
-            self.close_failed_routed_run()?;
-            return Err(error);
-        }
-        if primary.route != *route {
-            self.close_failed_routed_run()?;
-            return Err(ModelAdapterError::ResolvedBindingMismatch { field: "route" }.into());
-        }
-        if self.observation.is_none() {
-            self.bind_current_attempt_route(&primary.route)?;
-        }
-        let mut route_ids = vec![primary.route.route_decision_id.clone()];
-        let mut result = self
-            .run_resolved_model_step_internal(
-                primary.adapter.as_ref(),
-                primary.request,
-                &primary.pack,
-                &primary.route,
-                step_id.clone(),
+        let mut run_step = |controller: &mut ReadOnlyLoopController,
+                            candidate: ResolvedProviderCandidate,
+                            step_id: &str,
+                            check_no_progress: bool| {
+            controller.run_resolved_model_step_internal(
+                candidate.adapter.as_ref(),
+                candidate.request,
+                &candidate.pack,
+                &candidate.route,
+                step_id,
                 None,
-                true,
+                check_no_progress,
             )
-            .map(|outcome| outcome.decision);
-        attempted_models.push(primary_model);
+        };
+        run_resolved_routed_model_step_with(self, route, &step_id, resolve_candidate, &mut run_step)
+            .map(|outcome| outcome.decision)
+    }
 
-        loop {
-            let Err(error) = result else {
-                return result;
-            };
-            if !is_retryable_model_error(&error) {
-                return Err(Self::with_stop_audit_error(
-                    error,
-                    self.close_failed_routed_run(),
-                ));
-            }
-            let Some(next_candidate) = next_fallback_model(route, &attempted_models) else {
-                let context = retryable_adaptation_context(
-                    &self.task_run.budget,
-                    route,
-                    &attempted_models,
-                    &error,
-                );
-                let audit = self.append_model_event(
-                    "model_adaptation_stopped",
-                    &format!("{}:adaptation_stopped", route.route_decision_id),
-                    json!({
-                        "route_decision_id": route.route_decision_id,
-                        "step_id": step_id,
-                        "action": "stop",
-                        "reason": "fallback_chain_exhausted",
-                        "status": context.assessment.status,
-                        "signal": context.assessment.signal,
-                    }),
-                );
-                return Err(self.stop_routed_after_audit(error, audit));
-            };
-            if !self.goal.allowed_models.is_empty()
-                && !self
-                    .goal
-                    .allowed_models
-                    .iter()
-                    .any(|allowed| allowed == next_candidate)
-            {
-                return Err(Self::with_stop_audit_error(
-                    error,
-                    self.close_failed_routed_run(),
-                ));
-            }
-            let adaptation = plan_adaptation(
-                route,
-                &attempted_models,
-                retryable_adaptation_context(
-                    &self.task_run.budget,
-                    route,
-                    &attempted_models,
-                    &error,
-                ),
-            )?;
-            if adaptation.decision.action != AdaptationAction::Fallback {
-                let audit = self.append_model_event(
-                    "model_adaptation_stopped",
-                    &format!("{}:adaptation_stopped", route.route_decision_id),
-                    serde_json::json!({
-                        "route_decision_id": route.route_decision_id,
-                        "attempted_models": attempted_models,
-                        "action": adaptation.decision.action,
-                        "reason": adaptation.decision.reason_code,
-                    }),
-                );
-                let stop_error =
-                    if self.task_run.budget.attempts_used >= self.task_run.budget.max_attempts {
-                        LoopControllerError::TaskRun(AttemptLineageError::AttemptBudgetExhausted)
-                    } else {
-                        error
-                    };
-                return Err(self.stop_routed_after_audit(stop_error, audit));
-            }
-            let fallback_model = adaptation
-                .next_model
-                .expect("fallback adaptation must select a route candidate");
-            if !self.goal.allowed_models.is_empty()
-                && !self.goal.allowed_models.contains(&fallback_model)
-            {
-                return Err(Self::with_stop_audit_error(
-                    error,
-                    self.close_failed_routed_run(),
-                ));
-            }
-            let fallback_index = attempted_models.len();
-            let fallback_step_id = format!("{step_id}:fallback:{fallback_index}");
-            if self.observation.is_some() {
-                if let Err(checkpoint) = self.checkpoint_observation_retry() {
-                    if self.observation_interrupted() {
-                        return Err(LoopControllerError::ObservationAndCloseFailed {
-                            original_error: Box::new(error),
-                            close_error: Box::new(checkpoint),
-                        });
-                    }
-                    return Err(checkpoint);
-                }
-            }
-            // Probe on a copy. Only the actual model step charges the shared budget.
-            let mut remaining = self.budget.clone();
-            if let Err(kind) = remaining
-                .consume_step()
-                .and_then(|_| remaining.consume_model_call())
-            {
-                let audit = self.append_model_event(
-                    "loop_budget_exhausted",
-                    &format!("{fallback_step_id}:budget"),
-                    json!({"budget_kind": format!("{kind:?}")}),
-                );
-                return Err(
-                    self.stop_routed_after_audit(LoopControllerError::BudgetExhausted(kind), audit)
-                );
-            }
-            if let Some(tokens) = self.task_run.reported_token_budget.as_ref() {
-                let call_id = format!("call-{}-{fallback_step_id}", self.loop_run.loop_run_id);
-                if let Err(error) = tokens.check_send(&call_id) {
-                    self.close_failed_routed_run()?;
-                    return Err(error.into());
-                }
-            }
-            let candidate = match resolve_candidate(&current_route, &fallback_model) {
-                Ok(candidate) => candidate,
-                Err(error) => {
-                    self.close_failed_routed_run()?;
-                    return Err(error);
-                }
-            };
-            if let Err(error) = validate_resolved_candidate(&candidate, route, &fallback_model) {
-                self.close_failed_routed_run()?;
-                return Err(error);
-            }
-            if route_ids.contains(&candidate.route.route_decision_id)
-                || !primary.pack.same_fallback_task(&candidate.pack)
-                || candidate.route.privacy_requirement != route.privacy_requirement
-                || candidate.route.risk_level != route.risk_level
-                || candidate.route.approval_required != route.approval_required
-                || candidate.request.goal_id != self.goal.goal_id
-                || candidate.request.loop_run_id != self.loop_run.loop_run_id
-            {
-                self.close_failed_routed_run()?;
-                return Err(ModelAdapterError::ResolvedBindingMismatch {
-                    field: "fallback_boundary",
-                }
-                .into());
-            }
-            route_ids.push(candidate.route.route_decision_id.clone());
-
-            let parent_attempt_id =
-                self.task_run.current_attempt_id.clone().ok_or_else(|| {
-                    AttemptLineageError::AttemptNotFound("current_attempt_id".into())
-                })?;
-            let child_attempt = if self.observation.is_some() {
-                self.prepare_action()?;
-                self.start_observation_child(
-                    &parent_attempt_id,
-                    observation::ChildRun::Fallback,
-                    &candidate.pack,
-                    &candidate.route,
-                )?
-            } else {
-                let parent_evidence_refs = self
-                    .task_run
-                    .attempt(&parent_attempt_id)
-                    .map(|attempt| attempt.evidence_refs.clone())
-                    .unwrap_or_default();
-                self.task_run.finish_attempt(
-                    &parent_attempt_id,
-                    AttemptStatus::Failed,
-                    "model_retryable_failure",
-                    Vec::new(),
-                    parent_evidence_refs,
-                )?;
-                let child = self.task_run.start_attempt(
-                    format!(
-                        "{}:attempt:fallback:{}",
-                        self.loop_run.loop_run_id,
-                        self.task_run.attempts.len()
-                    ),
-                    AttemptReason::Fallback,
-                    Some(parent_attempt_id),
-                )?;
-                self.budget = self.task_run.budget.clone();
-                self.bind_attempt_route(&child.attempt_id, &candidate.route)?;
-                child
-            };
-            if let Err(audit_error) = self.append_model_event(
-                "model_route_fallback",
-                &format!("{}:route_fallback", child_attempt.attempt_id),
-                json!({
-                    "from_route_decision_id": current_route.route_decision_id,
-                    "to_route_decision_id": candidate.route.route_decision_id,
-                    "from_model": attempted_models.last(),
-                    "to_model": fallback_model,
-                    "parent_attempt_id": child_attempt.parent_attempt_id,
-                    "attempt_no": child_attempt.attempt_no,
-                    "attempted_models": attempted_models,
-                    "error_class": retryable_model_error_class(&error),
-                }),
-            ) {
-                return Err(self.stop_routed_after_audit(error, Err(audit_error)));
-            }
-            attempted_models.push(fallback_model);
-            current_route = candidate.route.clone();
-            result = self
-                .run_resolved_model_step_internal(
-                    candidate.adapter.as_ref(),
-                    candidate.request,
-                    &candidate.pack,
-                    &candidate.route,
-                    fallback_step_id,
-                    None,
-                    false,
-                )
-                .map(|outcome| outcome.decision);
-        }
+    /// Like `run_resolved_routed_model_step`, but every candidate uses the same
+    /// guarded adapter and the fallback step may perform one bounded Markdown
+    /// workspace edit. The resolver still supplies a distinct request, prompt
+    /// pack and route for each model.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_resolved_routed_model_step_with_checked_workspace_edit<
+        A: ResolvedModelAdapter + ?Sized,
+        F,
+    >(
+        &mut self,
+        adapter: &A,
+        route: &RouteDecision,
+        step_id: impl Into<String>,
+        runtime: &WorkspaceEditActionRuntime<'_>,
+        write_check: Option<&dyn Fn() -> Result<(), LoopControllerError>>,
+        resolve_candidate: F,
+    ) -> Result<ModelDecision, LoopControllerError>
+    where
+        F: FnMut(&RouteDecision, &str) -> Result<ResolvedProviderStep, LoopControllerError>,
+    {
+        let step_id = step_id.into();
+        let mut run_step = |controller: &mut ReadOnlyLoopController,
+                            target: ResolvedProviderStep,
+                            step_id: &str,
+                            check_no_progress: bool| {
+            controller.run_resolved_model_step_internal(
+                adapter,
+                target.request,
+                &target.pack,
+                &target.route,
+                step_id,
+                Some(ResolvedModelActionRuntime::WorkspaceEdit(
+                    runtime,
+                    write_check,
+                )),
+                check_no_progress,
+            )
+        };
+        run_resolved_routed_model_step_with(self, route, &step_id, resolve_candidate, &mut run_step)
+            .map(|outcome| outcome.decision)
     }
 
     pub fn run_resolved_model_step_with_action<A: ResolvedModelAdapter + ?Sized>(
@@ -7683,13 +7508,282 @@ fn validate_effect_upgrade_candidate(
     Ok(())
 }
 
-fn validate_resolved_candidate(
-    candidate: &ResolvedProviderCandidate,
+fn run_resolved_routed_model_step_with<T, F, G>(
+    controller: &mut ReadOnlyLoopController,
+    route: &RouteDecision,
+    step_id: &str,
+    mut resolve_candidate: F,
+    run_step: &mut G,
+) -> Result<ResolvedStepOutcome, LoopControllerError>
+where
+    T: ResolvedStepTarget,
+    F: FnMut(&RouteDecision, &str) -> Result<T, LoopControllerError>,
+    G: FnMut(
+        &mut ReadOnlyLoopController,
+        T,
+        &str,
+        bool,
+    ) -> Result<ResolvedStepOutcome, LoopControllerError>,
+{
+    route.validate()?;
+    if !controller.goal.allowed_models.is_empty()
+        && !controller
+            .goal
+            .allowed_models
+            .contains(&route.selected_model)
+    {
+        return Err(ModelRouterError::NoCompatibleModels {
+            task_id: route.task_id.clone(),
+            reasons: "selected model is outside goal allowed_models".into(),
+        }
+        .into());
+    }
+    let mut attempted_models = Vec::new();
+    let mut current_route = route.clone();
+    let primary_model = route.selected_model.clone();
+    let primary = match resolve_candidate(route, &primary_model) {
+        Ok(primary) => primary,
+        Err(error) => {
+            controller.close_failed_routed_run()?;
+            return Err(error);
+        }
+    };
+    if let Err(error) = validate_resolved_candidate(&primary, route, &primary_model) {
+        controller.close_failed_routed_run()?;
+        return Err(error);
+    }
+    if primary.target().2 != route {
+        controller.close_failed_routed_run()?;
+        return Err(ModelAdapterError::ResolvedBindingMismatch { field: "route" }.into());
+    }
+    if controller.observation.is_none() {
+        controller.bind_current_attempt_route(primary.target().2)?;
+    }
+    let mut route_ids = vec![primary.target().2.route_decision_id.clone()];
+    let primary_pack = primary.target().1.clone();
+    let mut result = run_step(controller, primary, step_id, true);
+    attempted_models.push(primary_model);
+
+    loop {
+        let Err(error) = result else {
+            return result;
+        };
+        if !is_retryable_model_error(&error) {
+            return Err(ReadOnlyLoopController::with_stop_audit_error(
+                error,
+                controller.close_failed_routed_run(),
+            ));
+        }
+        let Some(next_candidate) = next_fallback_model(route, &attempted_models) else {
+            let context = retryable_adaptation_context(
+                &controller.task_run.budget,
+                route,
+                &attempted_models,
+                &error,
+            );
+            let audit = controller.append_model_event(
+                "model_adaptation_stopped",
+                &format!("{}:adaptation_stopped", route.route_decision_id),
+                json!({
+                    "route_decision_id": route.route_decision_id,
+                    "step_id": step_id,
+                    "action": "stop",
+                    "reason": "fallback_chain_exhausted",
+                    "status": context.assessment.status,
+                    "signal": context.assessment.signal,
+                }),
+            );
+            return Err(controller.stop_routed_after_audit(error, audit));
+        };
+        if !controller.goal.allowed_models.is_empty()
+            && !controller
+                .goal
+                .allowed_models
+                .iter()
+                .any(|allowed| allowed == next_candidate)
+        {
+            return Err(ReadOnlyLoopController::with_stop_audit_error(
+                error,
+                controller.close_failed_routed_run(),
+            ));
+        }
+        let adaptation = plan_adaptation(
+            route,
+            &attempted_models,
+            retryable_adaptation_context(
+                &controller.task_run.budget,
+                route,
+                &attempted_models,
+                &error,
+            ),
+        )?;
+        if adaptation.decision.action != AdaptationAction::Fallback {
+            let audit = controller.append_model_event(
+                "model_adaptation_stopped",
+                &format!("{}:adaptation_stopped", route.route_decision_id),
+                serde_json::json!({
+                    "route_decision_id": route.route_decision_id,
+                    "attempted_models": attempted_models,
+                    "action": adaptation.decision.action,
+                    "reason": adaptation.decision.reason_code,
+                }),
+            );
+            let stop_error = if controller.task_run.budget.attempts_used
+                >= controller.task_run.budget.max_attempts
+            {
+                LoopControllerError::TaskRun(AttemptLineageError::AttemptBudgetExhausted)
+            } else {
+                error
+            };
+            return Err(controller.stop_routed_after_audit(stop_error, audit));
+        }
+        let fallback_model = adaptation
+            .next_model
+            .expect("fallback adaptation must select a route candidate");
+        if !controller.goal.allowed_models.is_empty()
+            && !controller.goal.allowed_models.contains(&fallback_model)
+        {
+            return Err(ReadOnlyLoopController::with_stop_audit_error(
+                error,
+                controller.close_failed_routed_run(),
+            ));
+        }
+        let fallback_index = attempted_models.len();
+        let fallback_step_id = format!("{step_id}:fallback:{fallback_index}");
+        if controller.observation.is_some() {
+            if let Err(checkpoint) = controller.checkpoint_observation_retry() {
+                if controller.observation_interrupted() {
+                    return Err(LoopControllerError::ObservationAndCloseFailed {
+                        original_error: Box::new(error),
+                        close_error: Box::new(checkpoint),
+                    });
+                }
+                return Err(checkpoint);
+            }
+        }
+        // Probe on a copy. Only the actual model step charges the shared budget.
+        let mut remaining = controller.budget.clone();
+        if let Err(kind) = remaining
+            .consume_step()
+            .and_then(|_| remaining.consume_model_call())
+        {
+            let audit = controller.append_model_event(
+                "loop_budget_exhausted",
+                &format!("{fallback_step_id}:budget"),
+                json!({"budget_kind": format!("{kind:?}")}),
+            );
+            return Err(controller
+                .stop_routed_after_audit(LoopControllerError::BudgetExhausted(kind), audit));
+        }
+        if let Some(tokens) = controller.task_run.reported_token_budget.as_ref() {
+            let call_id = format!(
+                "call-{}-{fallback_step_id}",
+                controller.loop_run.loop_run_id
+            );
+            if let Err(error) = tokens.check_send(&call_id) {
+                controller.close_failed_routed_run()?;
+                return Err(error.into());
+            }
+        }
+        let candidate = match resolve_candidate(&current_route, &fallback_model) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                controller.close_failed_routed_run()?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = validate_resolved_candidate(&candidate, route, &fallback_model) {
+            controller.close_failed_routed_run()?;
+            return Err(error);
+        }
+        let candidate_route = candidate.target().2.clone();
+        let candidate_request = candidate.target().0;
+        let candidate_route_id = candidate_route.route_decision_id.clone();
+        if route_ids.contains(&candidate_route_id)
+            || !primary_pack.same_fallback_task(candidate.target().1)
+            || candidate_route.privacy_requirement != route.privacy_requirement
+            || candidate_route.risk_level != route.risk_level
+            || candidate_route.approval_required != route.approval_required
+            || candidate_request.goal_id != controller.goal.goal_id
+            || candidate_request.loop_run_id != controller.loop_run.loop_run_id
+        {
+            controller.close_failed_routed_run()?;
+            return Err(ModelAdapterError::ResolvedBindingMismatch {
+                field: "fallback_boundary",
+            }
+            .into());
+        }
+        route_ids.push(candidate_route_id.clone());
+
+        let parent_attempt_id = controller
+            .task_run
+            .current_attempt_id
+            .clone()
+            .ok_or_else(|| AttemptLineageError::AttemptNotFound("current_attempt_id".into()))?;
+        let child_attempt = if controller.observation.is_some() {
+            controller.prepare_action()?;
+            controller.start_observation_child(
+                &parent_attempt_id,
+                observation::ChildRun::Fallback,
+                candidate.target().1,
+                candidate.target().2,
+            )?
+        } else {
+            let parent_evidence_refs = controller
+                .task_run
+                .attempt(&parent_attempt_id)
+                .map(|attempt| attempt.evidence_refs.clone())
+                .unwrap_or_default();
+            controller.task_run.finish_attempt(
+                &parent_attempt_id,
+                AttemptStatus::Failed,
+                "model_retryable_failure",
+                Vec::new(),
+                parent_evidence_refs,
+            )?;
+            let child = controller.task_run.start_attempt(
+                format!(
+                    "{}:attempt:fallback:{}",
+                    controller.loop_run.loop_run_id,
+                    controller.task_run.attempts.len()
+                ),
+                AttemptReason::Fallback,
+                Some(parent_attempt_id),
+            )?;
+            controller.budget = controller.task_run.budget.clone();
+            controller.bind_attempt_route(&child.attempt_id, &candidate_route)?;
+            child
+        };
+        if let Err(audit_error) = controller.append_model_event(
+            "model_route_fallback",
+            &format!("{}:route_fallback", child_attempt.attempt_id),
+            json!({
+                "from_route_decision_id": current_route.route_decision_id,
+                "to_route_decision_id": candidate_route_id,
+                "from_model": attempted_models.last(),
+                "to_model": fallback_model,
+                "parent_attempt_id": child_attempt.parent_attempt_id,
+                "attempt_no": child_attempt.attempt_no,
+                "attempted_models": attempted_models,
+                "error_class": retryable_model_error_class(&error),
+            }),
+        ) {
+            return Err(controller.stop_routed_after_audit(error, Err(audit_error)));
+        }
+        attempted_models.push(fallback_model);
+        current_route = candidate_route;
+        result = run_step(controller, candidate, &fallback_step_id, false);
+    }
+}
+
+fn validate_resolved_candidate<T: ResolvedStepTarget>(
+    candidate: &T,
     parent_route: &RouteDecision,
     model_id: &str,
 ) -> Result<(), LoopControllerError> {
-    candidate.route.validate()?;
-    if candidate.route.selected_model != model_id {
+    let (request, pack, route) = candidate.target();
+    route.validate()?;
+    if route.selected_model != model_id {
         return Err(LoopControllerError::ModelAdapter(
             ModelAdapterError::ResolvedBindingMismatch {
                 field: "fallback_model",
@@ -7698,48 +7792,40 @@ fn validate_resolved_candidate(
     }
     for (actual, expected, field) in [
         (
-            candidate.route.task_id.as_str(),
+            route.task_id.as_str(),
             parent_route.task_id.as_str(),
             "task_id",
         ),
         (
-            candidate.route.route_decision_id.as_str(),
-            candidate.pack.metadata().route_decision_id.as_str(),
+            route.route_decision_id.as_str(),
+            pack.metadata().route_decision_id.as_str(),
             "route_decision_id",
         ),
         (
-            candidate.route.task_id.as_str(),
-            candidate.pack.metadata().task_id.as_str(),
+            route.task_id.as_str(),
+            pack.metadata().task_id.as_str(),
             "pack_task_id",
         ),
         (
-            candidate.route.selected_provider.as_str(),
-            candidate.pack.provider_id(),
+            route.selected_provider.as_str(),
+            pack.provider_id(),
             "provider_id",
         ),
         (
-            candidate.route.selected_endpoint.as_str(),
-            candidate.pack.endpoint_id(),
+            route.selected_endpoint.as_str(),
+            pack.endpoint_id(),
             "endpoint_id",
         ),
+        (route.selected_model.as_str(), pack.model_id(), "model_id"),
         (
-            candidate.route.selected_model.as_str(),
-            candidate.pack.model_id(),
-            "model_id",
-        ),
-        (
-            candidate.request.model_id.as_str(),
-            candidate.pack.model_id(),
+            request.model_id.as_str(),
+            pack.model_id(),
             "request_model_id",
         ),
+        (request.objective.as_str(), pack.objective(), "objective"),
         (
-            candidate.request.objective.as_str(),
-            candidate.pack.objective(),
-            "objective",
-        ),
-        (
-            candidate.request.observation.as_str(),
-            candidate.pack.observation(),
+            request.observation.as_str(),
+            pack.observation(),
             "observation",
         ),
     ] {

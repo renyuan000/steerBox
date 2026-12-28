@@ -1,5 +1,20 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 受限 Markdown 显式供应商失败 fallback（P1-P4 切片）
+
+`loop provider-markdown` / `preflight-markdown` 增加单备用模型 `--fallback-model`。合成/本机
+验证覆盖：retryable provider failure 后在同一 TaskRun 内建立 parent-linked Fallback Attempt，
+共享预算和 120 秒期限，保留主失败记录，备用成功完成一次 Markdown 写入+验证；主失败后
+action 已解析、action 拒绝、写入后验证失败、request_human、pending cancel/pause、token 门禁
+或备用失败时不再发送；跨协议 Chat→Anthropic 与 Messages→Responses；append、source 披露、
+CLI 执行接线、构造顺序互斥与 mutation-free 预检。备用模型只允许一个，不实现自动/多候选
+fallback；原文授权覆盖主模型和显式备用端点，需操作者核对两端。
+验证：`provider_markdown_runner` 66、`provider_markdown_cli` 26、`provider_markdown_gates`
+15、`provider_fallback_run` 7、`provider_fallback_cli` 6、`model_call_controller_audit` 139、
+lib 481 passed/1 ignored、bin 199；lib/bin 与 changed test targets 严格 Clippy、rustfmt、
+diff check 通过。未调用真实收费 provider；不关闭 live 跨供应商、实际账单、同一 TaskRun 源码
+反馈、通用源码/Bash、原生工具/SSE、完整恢复或完整 P1-P4/Phase 1。
+
 ## 2026-12-28 项目记忆采用审计生产者（P6）
 
 在 `model_input` 消费边界新增 host-only `ReadOnlyLoopController::record_project_memory_adoption`：
