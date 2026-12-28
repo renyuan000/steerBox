@@ -74,7 +74,7 @@ mod observation;
 mod project_memory;
 pub mod source_patch;
 mod working_memory;
-pub use project_memory::ProjectMemoryHit;
+pub use project_memory::{MemoryConsumerKind, ProjectMemoryAdoption, ProjectMemoryHit};
 pub use working_memory::{WorkingMemory, WorkingPlan, WorkingStep};
 
 const MAX_MODEL_TOOL_CONTEXT_BYTES: usize = 64 * 1024;
@@ -124,6 +124,8 @@ pub enum LoopControllerError {
     WorkingMemoryUnavailable,
     #[error("project memory evidence is unavailable or inconsistent")]
     ProjectMemoryUnavailable,
+    #[error("project memory consumer kind is not supported")]
+    ProjectMemoryConsumerUnsupported,
     #[error("project wiki query scope does not match current loop")]
     ProjectWikiScopeMismatch,
     #[error("project wiki query is invalid or unavailable")]

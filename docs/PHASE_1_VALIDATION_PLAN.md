@@ -1,5 +1,18 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 项目记忆采用审计生产者（P6）
+
+在 `model_input` 消费边界新增 host-only `ReadOnlyLoopController::record_project_memory_adoption`：
+校验同 loop/task/attempt 的检索 requested/filtered(hit)/used 链与其 policy allow、committed
+`model_call_started` consumer 及 run 身份/顺序、active record 当前时效、环境与内容摘要，并对
+`adopt_project_memory` 记录新的 PolicyGate 决定后追加 metadata-only `memory_adopted`。幂等键
+绑定运行身份、consumer 与记忆版本：同键同内容重放，同键不同 adoption_id/证据或同
+adoption_id 不同键拒绝；缺 consumer/检索、错序、错 attempt、本地 recipe 类型、policy 拒绝和
+after-retrieval 撤销均拒绝。API 只记录宿主声明，不证明实际模型使用或授权。
+验证：`memory_store` 40 passed、lib 481 passed/1 ignored、bin 194 passed；lib/bin 与
+`memory_store` 目标严格 Clippy、rustfmt、diff check 通过。仍不关闭 `memory_effect_evaluated`、
+`local_recipe` 采用、版本替代/再验证、Wiki/recipe 或完整 P6。
+
 ## 2026-12-28 项目记忆显式失效生产者（P6）
 
 `MemoryStore::revoke_project_memory` 与 `expire_project_memory` 作为 host-only API 追加
@@ -10,8 +23,9 @@
 不写入正文、不自动触发；读取不产生失效事件。测试覆盖撤销后检索隐藏、历史重建保留、重复撤销/过期、未激活、错误项目、时间
 早于 activation、expiry 边界前拒绝/边界成功/无期限拒绝，以及事件无原文泄露。
 验证：`memory_store` 37 passed、lib 481 passed/1 ignored、bin 194 passed；lib/bin 与
-`memory_store` 目标严格 Clippy、rustfmt、diff check 通过。仍不关闭 memory adoption/effect、
-版本替代、来源变化自动失效、Wiki/recipe 或完整 P6。
+`memory_store` 目标严格 Clippy、rustfmt、diff check 通过。该切片当时不关闭 memory
+adoption/effect、版本替代、来源变化自动失效、Wiki/recipe 或完整 P6；后续 `model_input`
+adoption 生产已补，见上节，effect/local_recipe/版本替代等仍开放。
 
 ## 2026-12-28 正式 goal revision object version 单调性校验（P5）
 

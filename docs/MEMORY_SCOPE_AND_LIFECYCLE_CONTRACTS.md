@@ -392,6 +392,20 @@ Phase 1 不实现：
 | 实际采用 | 新增 `memory_adopted`。由宿主在实际消费点记录 `adoption_id`、`retrieval_id`、`memory_id`、`object_version`、`content_digest`、`policy_decision_ref` 和 `consumer_event_ref`。事件沿用 `EventEnvelope` 的项目与运行身份，绑定 `loop_run_id`，以及存在时的 `task_run_id`、`attempt_id`、`step_id`。`consumer_kind` 为 `model_input` 或 `local_recipe`，分别引用已提交的脱敏模型请求记录和实际应用 recipe 的执行记录。上下文候选入选或 recipe 建议均停留在检索阶段。消费记录缺失、作用域不符或写审计失败时，采用状态为待核对，统计不计为已采用，也不得为补记而重发消费动作。 |
 | 效果观察 | 新增 `memory_effect_evaluated`。记录 `evaluation_id`、参与的 `adoption_ids[]`、`outcome_event_refs[]`、版本化 `metric_spec_ref`、`baseline_ref?`、`attribution_scope`、`status` 与 `reason_code`。指标规约在评估前冻结，声明观测窗口、单位、方向和判定阈值。结果必须对应同一运行身份和窗口，并在采用之后产生。按项目记录，保留有利、无变化和有害结果。 |
 
+2026-12-28 实现（仅 `model_input` 采用；`local_recipe` 尚未支持）：`ReadOnlyLoopController::
+record_project_memory_adoption` 由可信宿主在模型请求已提交后调用。它先校验同一
+loop/task/attempt 下完整的 `memory_retrieval_requested` → `filtered(hit)` →
+`used(returned_metadata_only)` 链及其检索 policy allow，再要求 `consumer_event_ref` 精确指向
+之后提交的 `model_call_started` 请求记录；对 `adopt_project_memory` 记录新的 PolicyGate allow
+决定，按当前环境重新核对 active record 的 ID/版本/内容摘要与时效，才追加 metadata-only
+`memory_adopted`。事件 payload 包含契约要求的 adoption/retrieval/memory/object_version/
+content_digest/policy_decision_ref/consumer_event_ref/consumer_kind，并绑定项目、goal、
+task_run、loop 与当前 attempt（有则复制 consumer step）。采用幂等键绑定运行身份、消费事件与
+记忆版本：同键同内容（包括同一 adoption_id）重放返回既有序列且不追加；同键不同 adoption_id
+或其他证据、同 adoption_id 不同键均拒绝。`local_recipe` 目前以固定 unsupported-consumer
+错误拒绝，直到存在已验证的本地 recipe 执行记录。该 API 只记录宿主声明，
+不能证明模型实际使用了记忆、不能注入 prompt、不授予权限，也不产生 `memory_effect_evaluated`。
+
 `status` 取 `observed`、`compared` 或 `inconclusive`。只有运行结果时记 `observed`，可报告验证结果、重试次数等实际观测值。`compared` 要求可回放的离线配对对照，绑定同一 fixture、初始状态、工具与策略版本、预算及确定性替身，仅改变被评估经验的采用条件。记录基线值、采用值和差值。多条经验共同变化时 `attribution_scope` 只能指向该组。证据缺失、窗口未闭合或对照同时改变其他条件时记 `inconclusive`，保留原因。对照结论限于该 fixture 条件。
 
 重放按独立事件身份去重。采用幂等键绑定运行身份、消费事件与记忆版本。评估幂等键绑定采用集合、指标规约和对照引用。同键不同内容报冲突。统计分别计数返回、采用、观察和有效对照，按版本保留分母和未决数量。效果证据可用于后续人工复核，适用范围、时效和发布仍走原门禁。

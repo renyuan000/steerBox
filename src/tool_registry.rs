@@ -136,6 +136,7 @@ pub struct ToolRegistry {
 
 pub const PROJECT_MEMORY_PROMOTION_TOOL: &str = "promote_project_memory";
 pub const PROJECT_MEMORY_RETRIEVAL_TOOL: &str = "retrieve_project_memory";
+pub const PROJECT_MEMORY_ADOPTION_TOOL: &str = "adopt_project_memory";
 pub const MEMORY_CANDIDATE_RETRIEVAL_TOOL: &str = "retrieve_memory_candidates";
 pub const PROJECT_WIKI_RETRIEVAL_TOOL: &str = "retrieve_project_wiki";
 
@@ -309,6 +310,18 @@ impl ToolRegistry {
     }
 
     /// Host-only policy profile; never added to the model-facing baseline.
+    /// Host-only adoption audit profile; never added to the model baseline.
+    pub(crate) fn project_memory_adoption() -> Result<Self, ToolRegistryError> {
+        let mut registry = Self::new();
+        registry.register(readonly_profile(
+            PROJECT_MEMORY_ADOPTION_TOOL,
+            "Adopt project memory",
+            "Record a host-attested project memory adoption at a committed consumer boundary",
+            "project-memory-adoption",
+        ))?;
+        Ok(registry)
+    }
+
     pub(crate) fn project_memory_retrieval() -> Result<Self, ToolRegistryError> {
         let mut registry = Self::new();
         registry.register(readonly_profile(

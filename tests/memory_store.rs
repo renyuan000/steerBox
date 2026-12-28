@@ -6,7 +6,10 @@ use steerbox::approval_contract::{
 };
 use steerbox::domain::{EventEnvelope, GoalContract, LoopBudget};
 use steerbox::event_log::EventLog;
-use steerbox::loop_controller::{LoopControllerError, ProjectMemoryHit, ReadOnlyLoopController};
+use steerbox::loop_controller::{
+    LoopControllerError, MemoryConsumerKind, ProjectMemoryAdoption, ProjectMemoryHit,
+    ReadOnlyLoopController,
+};
 use steerbox::memory::{
     MemoryCandidate, MemoryCandidateState, MemoryConfidence, MemoryProvenance, MemoryQuery,
     MemoryScope,
@@ -19,7 +22,9 @@ use steerbox::memory_store::{
     PROJECT_MEMORY_PROMOTION_TOOL,
 };
 use steerbox::policy_gate::PolicyRequest;
-use steerbox::tool_registry::ToolRegistry;
+use steerbox::tool_registry::{
+    ToolRegistry, PROJECT_MEMORY_ADOPTION_TOOL, PROJECT_MEMORY_RETRIEVAL_TOOL,
+};
 
 fn test_directory() -> tempfile::TempDir {
     tempfile::tempdir().expect("memory store test directory creates")
@@ -229,6 +234,57 @@ impl PromotionFixture {
             assert!(!format!("{error:?} {error}").contains("private fixture claim"));
         }
         result
+    }
+
+    fn reader_controller(
+        &self,
+        loop_id: &str,
+        task_id: &str,
+        allowed: &[&str],
+    ) -> ReadOnlyLoopController {
+        let mut goal = GoalContract::new(
+            "adopt-goal",
+            &self.goal.project_id,
+            "inspect project memory",
+            vec![],
+            vec![],
+            vec![],
+        );
+        goal.allowed_tools = allowed.iter().map(|tool| (*tool).to_owned()).collect();
+        ReadOnlyLoopController::start(
+            EventLog::open(self.log.path()).unwrap(),
+            goal,
+            loop_id,
+            task_id,
+            LoopBudget::new(4, 2, 0, 2, 0, 1, 1, 1),
+        )
+        .unwrap()
+    }
+
+    fn append_model_request(&self, loop_id: &str, task_id: &str, attempt: &str, event_id: &str) {
+        let mut consumer = EventEnvelope::new(
+            "loop_run",
+            event_id,
+            "model_call_started",
+            loop_id,
+            loop_id,
+            serde_json::json!({
+                "model_call_id": "call-adoption",
+                "model_id": "fixture-model",
+                "route_decision_id": "route-adoption",
+                "resolved_prompt_pack_id": "prompt-adoption",
+            }),
+        )
+        .unwrap();
+        consumer.project_id = Some(self.goal.project_id.clone());
+        consumer.goal_id = Some("adopt-goal".into());
+        consumer.task_run_id = Some(task_id.into());
+        consumer.attempt_id = Some(attempt.into());
+        consumer.loop_run_id = Some(loop_id.into());
+        EventLog::open(self.log.path())
+            .unwrap()
+            .append(consumer)
+            .unwrap();
     }
 
     fn assert_unpublished(&self, status: ApprovalStatus) {
@@ -599,6 +655,308 @@ fn host_expiry_requires_deadline_and_respects_the_boundary() {
         )
         .is_err());
     assert_eq!(log.read_all().unwrap().len(), before);
+}
+
+#[test]
+fn host_records_memory_adoption_and_replays_idempotently() {
+    assert!(ToolRegistry::baseline()
+        .unwrap()
+        .get(PROJECT_MEMORY_ADOPTION_TOOL)
+        .is_none());
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    let path = f.dir.path().join("approvals.jsonl");
+    let environment = applicability(&f.goal.project_id, "v1");
+    let mut controller = f.reader_controller(
+        "adopt-loop",
+        "adopt-task",
+        &[PROJECT_MEMORY_RETRIEVAL_TOOL, PROJECT_MEMORY_ADOPTION_TOOL],
+    );
+    let hit = controller
+        .retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &path,
+            "promotion",
+            &environment,
+            "retrieval-1",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.memory_id, "promotion");
+    assert!(!EventLog::read_existing(f.log.path())
+        .unwrap()
+        .iter()
+        .any(|event| event.event_type == "memory_adopted"));
+    let attempt = controller.current_attempt_id().unwrap().to_owned();
+    f.append_model_request("adopt-loop", "adopt-task", &attempt, "consumer-1");
+    let adoption = ProjectMemoryAdoption {
+        adoption_id: "adoption-1",
+        retrieval_id: "retrieval-1",
+        consumer_event_ref: "consumer-1",
+        consumer_kind: MemoryConsumerKind::ModelInput,
+    };
+    let sequence = controller
+        .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &adoption)
+        .unwrap();
+    let events = EventLog::read_existing(f.log.path()).unwrap();
+    let adopted = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(adopted.event_type, "memory_adopted");
+    assert_eq!(adopted.aggregate_type, "loop_run");
+    assert_eq!(adopted.aggregate_id, "adopt-loop");
+    assert_eq!(
+        adopted.project_id.as_deref(),
+        Some(f.goal.project_id.as_str())
+    );
+    assert_eq!(adopted.goal_id.as_deref(), Some("adopt-goal"));
+    assert_eq!(adopted.task_run_id.as_deref(), Some("adopt-task"));
+    assert_eq!(adopted.loop_run_id.as_deref(), Some("adopt-loop"));
+    assert_eq!(adopted.attempt_id.as_deref(), Some(attempt.as_str()));
+    assert_eq!(adopted.payload["adoption_id"], "adoption-1");
+    assert_eq!(adopted.payload["retrieval_id"], "retrieval-1");
+    assert_eq!(adopted.payload["memory_id"], "promotion");
+    assert_eq!(adopted.payload["object_version"], 1);
+    assert_eq!(adopted.payload["consumer_event_ref"], "consumer-1");
+    assert_eq!(adopted.payload["consumer_kind"], "model_input");
+    let policy_ref = adopted.payload["policy_decision_ref"].as_str().unwrap();
+    let policy = events
+        .iter()
+        .find(|event| event.event_id == policy_ref)
+        .unwrap();
+    assert_eq!(policy.event_type, "policy_decision");
+    assert_eq!(policy.payload["tool_id"], PROJECT_MEMORY_ADOPTION_TOOL);
+    assert_eq!(policy.payload["decision"], "allow");
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("private fixture claim"));
+
+    let count = events.len();
+    let replay = controller
+        .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &adoption)
+        .unwrap();
+    assert_eq!(replay, sequence);
+    assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), count);
+
+    let same_key = ProjectMemoryAdoption {
+        adoption_id: "adoption-2",
+        ..adoption
+    };
+    assert!(controller
+        .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &same_key)
+        .is_err());
+    assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), count);
+
+    f.append_model_request("adopt-loop", "adopt-task", &attempt, "consumer-2");
+    let count = EventLog::read_existing(f.log.path()).unwrap().len();
+    let mismatched = ProjectMemoryAdoption {
+        consumer_event_ref: "consumer-2",
+        ..adoption
+    };
+    assert!(controller
+        .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &mismatched)
+        .is_err());
+    assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), count);
+}
+
+#[test]
+fn memory_adoption_rejects_missing_consumer_unsupported_kind_policy_and_revoked_memory() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    let path = f.dir.path().join("approvals.jsonl");
+    let environment = applicability(&f.goal.project_id, "v1");
+    let mut controller = f.reader_controller(
+        "adopt-negative-loop",
+        "adopt-negative-task",
+        &[PROJECT_MEMORY_RETRIEVAL_TOOL],
+    );
+    assert!(controller
+        .retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &path,
+            "promotion",
+            &environment,
+            "retrieval-negative",
+        )
+        .unwrap()
+        .is_some());
+    let attempt = controller.current_attempt_id().unwrap().to_owned();
+    f.append_model_request(
+        "adopt-negative-loop",
+        "adopt-negative-task",
+        &attempt,
+        "consumer-negative",
+    );
+    let before = EventLog::read_existing(f.log.path()).unwrap().len();
+
+    let missing_consumer = ProjectMemoryAdoption {
+        adoption_id: "adopt-missing",
+        retrieval_id: "retrieval-negative",
+        consumer_event_ref: "does-not-exist",
+        consumer_kind: MemoryConsumerKind::ModelInput,
+    };
+    assert!(matches!(
+        controller.record_project_memory_adoption(
+            &f.store,
+            &f.goal,
+            &path,
+            &environment,
+            &missing_consumer
+        ),
+        Err(LoopControllerError::ProjectMemoryUnavailable)
+    ));
+    assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), before);
+
+    let unsupported = ProjectMemoryAdoption {
+        adoption_id: "adopt-local",
+        retrieval_id: "retrieval-negative",
+        consumer_event_ref: "consumer-negative",
+        consumer_kind: MemoryConsumerKind::LocalRecipe,
+    };
+    assert!(matches!(
+        controller.record_project_memory_adoption(
+            &f.store,
+            &f.goal,
+            &path,
+            &environment,
+            &unsupported
+        ),
+        Err(LoopControllerError::ProjectMemoryConsumerUnsupported)
+    ));
+    assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), before);
+
+    let denied = ProjectMemoryAdoption {
+        adoption_id: "adopt-policy",
+        retrieval_id: "retrieval-negative",
+        consumer_event_ref: "consumer-negative",
+        consumer_kind: MemoryConsumerKind::ModelInput,
+    };
+    assert!(matches!(
+        controller.record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &denied),
+        Err(LoopControllerError::PolicyDenied { .. })
+    ));
+    let after_policy = EventLog::read_existing(f.log.path()).unwrap();
+    assert!(after_policy.len() > before);
+    assert!(!after_policy
+        .iter()
+        .any(|event| event.event_type == "memory_adopted"));
+
+    let mut revocation_log = EventLog::open(f.log.path()).unwrap();
+    f.store
+        .revoke_project_memory("promotion", &f.goal, &mut revocation_log, &path, Utc::now())
+        .unwrap();
+    let revoked_count = EventLog::read_existing(f.log.path()).unwrap().len();
+    let revoked = ProjectMemoryAdoption {
+        adoption_id: "adopt-revoked",
+        retrieval_id: "retrieval-negative",
+        consumer_event_ref: "consumer-negative",
+        consumer_kind: MemoryConsumerKind::ModelInput,
+    };
+    assert!(matches!(
+        controller.record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &revoked),
+        Err(LoopControllerError::ProjectMemoryUnavailable)
+    ));
+    assert_eq!(
+        EventLog::read_existing(f.log.path()).unwrap().len(),
+        revoked_count
+    );
+}
+
+#[test]
+fn memory_adoption_requires_retrieval_and_current_model_request_boundary() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    let path = f.dir.path().join("approvals.jsonl");
+    let environment = applicability(&f.goal.project_id, "v1");
+    let mut controller = f.reader_controller(
+        "adopt-boundary-loop",
+        "adopt-boundary-task",
+        &[PROJECT_MEMORY_RETRIEVAL_TOOL, PROJECT_MEMORY_ADOPTION_TOOL],
+    );
+    let attempt = controller.current_attempt_id().unwrap().to_owned();
+    f.append_model_request(
+        "adopt-boundary-loop",
+        "adopt-boundary-task",
+        &attempt,
+        "consumer-before-retrieval",
+    );
+    assert!(controller
+        .retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &path,
+            "promotion",
+            &environment,
+            "retrieval-boundary",
+        )
+        .unwrap()
+        .is_some());
+    f.append_model_request(
+        "adopt-boundary-loop",
+        "adopt-boundary-task",
+        &attempt,
+        "consumer-boundary",
+    );
+    f.append_model_request(
+        "adopt-boundary-loop",
+        "adopt-boundary-task",
+        "other:attempt",
+        "consumer-wrong-attempt",
+    );
+    let events = EventLog::read_existing(f.log.path()).unwrap();
+    let used = events
+        .iter()
+        .find(|event| {
+            event.event_type == "memory_retrieval_used"
+                && event.payload["retrieval_id"] == "retrieval-boundary"
+        })
+        .unwrap();
+    let used_event_id = used.event_id.as_str();
+
+    for (adoption_id, retrieval_id, consumer_event_ref, expected) in [
+        (
+            "adopt-before",
+            "retrieval-boundary",
+            "consumer-before-retrieval",
+            LoopControllerError::ProjectMemoryUnavailable,
+        ),
+        (
+            "adopt-wrong-type",
+            "retrieval-boundary",
+            used_event_id,
+            LoopControllerError::ProjectMemoryUnavailable,
+        ),
+        (
+            "adopt-wrong-attempt",
+            "retrieval-boundary",
+            "consumer-wrong-attempt",
+            LoopControllerError::ProjectMemoryUnavailable,
+        ),
+        (
+            "adopt-no-retrieval",
+            "missing-retrieval",
+            "consumer-boundary",
+            LoopControllerError::ProjectMemoryUnavailable,
+        ),
+    ] {
+        let adoption = ProjectMemoryAdoption {
+            adoption_id,
+            retrieval_id,
+            consumer_event_ref,
+            consumer_kind: MemoryConsumerKind::ModelInput,
+        };
+        let error = controller
+            .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &adoption)
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string(), "{adoption_id}");
+    }
+    assert!(!EventLog::read_existing(f.log.path())
+        .unwrap()
+        .iter()
+        .any(|event| event.event_type == "memory_adopted"));
 }
 
 #[test]
