@@ -382,6 +382,7 @@ mod query {
     use steerbox::event_log::EventLog;
     use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
     use steerbox::memory::MemoryQuery;
+    use steerbox::memory_store::MemoryStore;
     use steerbox::recovery_input::{RecoveryInputPaths, RecoveryVerdict};
     use steerbox::tool_registry::PROJECT_WIKI_RETRIEVAL_TOOL;
     use steerbox::wiki::{
@@ -780,6 +781,40 @@ mod query {
                 "policy_decision" | "wiki_retrieval_requested"
             ) || event.event_type.starts_with("wiki_page_")
         }));
+    }
+
+    #[test]
+    fn memory_source_revocation_invalidates_published_wiki_source() {
+        let (dir, mut log, host) = fixture();
+        let mut source = EventEnvelope::new(
+            "verification",
+            "build",
+            "verification_completed",
+            "source",
+            "source",
+            serde_json::json!({"status":"passed"}),
+        )
+        .unwrap();
+        source.project_id = Some("project-a".into());
+        log.append(source).unwrap();
+        let store = MemoryStore::open(dir.path().join("memory.jsonl"));
+        store
+            .revoke_project_memory_source("project-a", "build", &mut log, chrono::Utc::now())
+            .unwrap();
+        assert!(query_project_wiki(&host, &mut log, TOPIC)
+            .unwrap()
+            .is_none());
+        let events = log.read_all().unwrap();
+        let revoked = events
+            .iter()
+            .find(|event| event.event_type == "memory_source_revoked")
+            .unwrap();
+        assert_eq!(revoked.aggregate_id, "build");
+        let stale = events
+            .iter()
+            .find(|event| event.event_type == "wiki_page_staled")
+            .expect("revoked source produces a stale audit event");
+        assert_eq!(stale.payload["reason"], "source_revoked");
     }
 
     #[test]

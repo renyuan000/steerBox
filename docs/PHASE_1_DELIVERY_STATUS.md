@@ -1,5 +1,28 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 最终交叉回归与剩余门禁
+
+本轮不新增生产功能，补齐最近 P6 失效链路的交叉回归：
+
+- `MemoryStore::revoke_project_memory_source` 在已有匹配 `verification_revoked` 时返回 Replay，
+  把撤销事件本身作为源时拒绝；失败前后 `approvals.jsonl`、`memory.jsonl` 与事件日志字节不变。
+- `MemoryStore::revoke_project_memory_source("project-a", "build", ...)` 追加的
+  `memory_source_revoked` 被既有 Wiki query 消费，隐藏已发布页面并写入
+  `wiki_page_staled`（`reason=source_revoked`）。
+- 这些回归验证 memory/wiki 两个消费端对同一来源撤销事件的实际闭环，不新增自动来源检测、
+  受信发布存储、默认 wiki-first、revalidation、版本替代或 P1–P4 live 能力。
+
+验证（隔离 `/temp`）：`memory_store` 50 passed、`wiki_contracts` 30 passed、lib 481 passed/
+1 ignored、bin 199 passed；lib/bin 与 `memory_store`/`wiki_contracts` 目标严格 Clippy、rustfmt、
+diff check 通过。未发起付费模型调用。
+
+Phase 1 仍未完成，当前剩余主要门禁至少包括：P1–P4 的真实跨供应商 live fallback/账单、
+同一 TaskRun 源码反馈、通用源码/Bash/文件写入、Messages/Responses 原生工具与 SSE、远程安装/
+常驻/streaming；P5 的 `plan_invalidated`、controller resume、跨进程预算与恢复；P6 的
+`compared`/基线/差值、`local_recipe` 采用、新版本替代/再验证、来源变化自动检测、受信 Wiki
+发布存储与 revision/默认 wiki-first/低风险发布、promotion materialization 和 WorkingMemory
+持续闭环。不能将本记录解释为完整 Phase 1 或 P1–P4 联合验收通过。
+
 ## 2026-12-28 项目 Wiki 页面显式撤销生产者（P6）
 
 新增 host-only `wiki::revoke_project_wiki_page(publication, log, as_of)`：可信宿主提供完整

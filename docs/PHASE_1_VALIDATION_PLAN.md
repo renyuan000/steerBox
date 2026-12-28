@@ -1,5 +1,15 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 最终交叉回归与剩余门禁
+
+新增交叉回归：已有匹配 `verification_revoked` 时 memory source revocation 返回 Replay，
+撤销事件本身作为源被拒绝，失败前后审批/记忆/事件日志字节不变；`memory_source_revoked`
+经 memory producer 写入后被 Wiki query 消费，隐藏发布页并记录 `source_revoked` stale 审计。
+验证：`memory_store` 50 passed、`wiki_contracts` 30 passed、lib 481 passed/1 ignored、bin 199
+passed；lib/bin 与相关测试目标严格 Clippy、rustfmt、diff check 通过。没有新增 live、真实账单、
+自动来源检测、受信 Wiki 存储/默认 wiki-first、compared effect、local_recipe、版本替代或
+P1–P4 联合验收能力，Phase 1 仍未完成。
+
 ## 2026-12-28 项目 Wiki 页面显式撤销生产者（P6）
 
 `wiki::revoke_project_wiki_page` 接受宿主提供的完整项目 `WikiPublication`，要求

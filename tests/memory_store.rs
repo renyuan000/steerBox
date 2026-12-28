@@ -1880,6 +1880,39 @@ fn host_source_revocation_hides_memory_but_preserves_history() {
 }
 
 #[test]
+fn host_source_revocation_replays_existing_verification_revocation_without_file_changes() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    revoke_verification(&f, &f.goal.project_id);
+    let approvals = f.dir.path().join("approvals.jsonl");
+    let memory = f.dir.path().join("memory.jsonl");
+    let approvals_before = fs::read(&approvals).unwrap();
+    let memory_before = fs::read(&memory).unwrap();
+    let mut log = EventLog::open(f.log.path()).unwrap();
+    let before = log.read_all().unwrap().len();
+    let log_before = fs::read(f.log.path()).unwrap();
+    assert!(matches!(
+        f.store
+            .revoke_project_memory_source(&f.goal.project_id, "event:one", &mut log, Utc::now(),),
+        Err(MemoryPromotionError::Replay)
+    ));
+    assert_eq!(log.read_all().unwrap().len(), before);
+    assert!(matches!(
+        f.store.revoke_project_memory_source(
+            &f.goal.project_id,
+            "revoke-verification",
+            &mut log,
+            Utc::now(),
+        ),
+        Err(MemoryPromotionError::InvalidEvidence)
+    ));
+    assert_eq!(log.read_all().unwrap().len(), before);
+    assert_eq!(fs::read(f.log.path()).unwrap(), log_before);
+    assert_eq!(fs::read(&approvals).unwrap(), approvals_before);
+    assert_eq!(fs::read(&memory).unwrap(), memory_before);
+}
+
+#[test]
 fn foreign_verification_revocation_does_not_hide_the_same_source_id() {
     let mut f = PromotionFixture::new_with_validation(true);
     f.approve(ApprovalScope::Once);
