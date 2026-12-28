@@ -1,5 +1,30 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 clean HEAD 在途取消与 Responses/Messages live 探测（3 次授权已用）
+
+使用干净归档构建的 `79f287b37946f268ed4a5c9ea86c620955a6b494` release 二进制
+（`sha256:59da0f0f...`）完成最多 3 次付费调用授权下的三次单次调用，3 次全部使用。同一
+二进制在隔离 `/temp` 完成离线安装/初始化/配置/状态检查。调用均无重试、fallback、反馈或
+工作区写入；凭据仅从 env 读取，三份证据均 `credential_ok=true`。
+
+1. Chat 纯观察 + 在途 stdin cancel：`model_completed_present_at_send=false` 时发送 cancel，
+   命令 `status=applied`，产生 `loop_cancelled`/`task_run_cancelled`，无
+   `loop_completed`/`task_run_succeeded`；模型输入 307/输出 103/reasoning 80/上报 410。
+   关闭 clean HEAD 在途取消证据缺口（安全边界应用，不中断 HTTP）。
+2. Responses：显式 `openai-responses` 和 `/v1` 端点，一次纯观察调用
+   `model_call_completed` 成功并取消；输入 306/输出 116/reasoning 94/上报 422，无失败或
+   Chat 降级。仅限受限纯观察路径。
+3. Messages：显式 `anthropic-messages` 和根端点，一次调用到达 provider 并记录输入 306/
+   输出 74，但以 `UnsafeTermination` 安全失败；`failure_stage=provider_response`、
+   `failure_class=response_unmappable`，stderr 为 `provider termination cannot authorize
+   a decision`；未落盘 raw response/stop_reason/content-block 类型，cancel 为 `classified`，
+   loop/TaskRun 失败。Messages live 验收仍开放。
+
+本轮后累计 9 次授权/8 次使用/1 次未用（剩余 1 次仅限源码提案批次）。实际账单未核对，
+真实跨供应商 fallback、通用源码/Bash、同一 TaskRun/Attempt 源码反馈及完整 Phase 1 仍未
+关闭。完整证据见
+[LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md)。
+
 ## 2026-12-28 失败工具 recipe candidate 只读 CLI
 
 新增 `steerbox execution recipe-candidate <config.json> <goal_id> <task_id> <loop_run_id> <task_run_id> <source_event_id>`。

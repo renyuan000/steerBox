@@ -1,5 +1,37 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 clean HEAD 在途取消与 Responses/Messages live 探测（3 次授权已用）
+
+在干净构建的 `79f287b37946f268ed4a5c9ea86c620955a6b494` release 二进制
+（`sha256:59da0f0f...`）上完成新一轮最多 3 次付费调用授权，3 次全部使用；本轮前
+累计为 6 次授权/5 次使用/1 次未用（未用 1 次仅限源码提案批次），本轮后累计 9 次授权/8 次
+使用/1 次未用。同一二进制在隔离 `/temp` 完成 `config validate`、`init`、`config validate`
+和 `status` 离线安装检查。三次调用均未启用重试、fallback、反馈或工作区写入，凭据仅经子进程
+环境传入，全部证据 `credential_ok=true`。
+
+- **clean HEAD 在途取消（已关闭）**：Chat profile 一次纯观察调用，观察者在
+  `model_call_started` 后、`model_completed_present_at_send=false` 时经 stdin 发送
+  cancel；命令 `status=applied`，随后出现 `loop_cancelled` 和 `task_run_cancelled`，无
+  `loop_completed`/`task_run_succeeded`；模型调用成功（输入 307/输出 103/reasoning 80/
+  上报 410）。该结论仍是安全边界应用，不声称中断在途 HTTP。
+- **Responses 协议（受限纯观察 live 成功）**：显式 `openai-responses`、端点
+  `https://big-model.smart-agi.com/v1`，一次纯观察调用成功完成决策解析（输入 306/
+  输出 116/reasoning 94/上报 422），无失败或 Chat 降级，cancel 同样应用。只证明纯观察
+  受限路径，不覆盖原生工具、SSE、续接或 Markdown。
+- **Messages 协议（仍未通过）**：显式 `anthropic-messages`、端点
+  `https://big-model.smart-agi.com`，调用到达 provider 并见 306/74 Tokens，但适配器在
+  终止/内容结构检查中以 `UnsafeTermination` 安全失败（
+  `failure_stage=provider_response`、`failure_class=response_unmappable`，
+  stderr `provider termination cannot authorize a decision`）；raw response、stop_reason
+  和 content-block 类型未落盘。cancel 命令为 `classified`，未应用；loop/TaskRun 失败。
+  Messages live 验收仍开放，不能据此次结果放宽终止检查。
+
+完整命令、时间线、事件序号、token 和证据路径见
+[LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md)；
+本轮未核对真实账单，仍不关闭真实跨供应商 fallback、实际账单、通用源码/Bash、同一
+TaskRun/Attempt 源码反馈或完整 Phase 1。三条协议探测中的 clean HEAD 取消已由本节关闭，
+Responses 仅完成受限纯观察，Messages 仍开放。
+
 ## 2026-12-28 P13 只读终态前缀分类
 
 `inspect-empty-sum-recheck` 报告在既有 `empty-sum-v1:repair-verification:1` 中新增只读
@@ -87,9 +119,10 @@ append 成功（输入 643/输出 303/reasoning 158/上报 946），一次纯观
 `approval_clock` 加法；干净 build 的 Markdown 复验见上，取消结果仍为补充证据。完整记录见
 [LIVE_P14_REVALIDATION_2026_12_28.md](LIVE_P14_REVALIDATION_2026_12_28.md)。
 
-该结果推进 P1-P4 的实际安装/中转/受控写入与在途命令证据，但不关闭 Responses/Messages live、
-真实跨供应商 fallback、实际账单、通用源码/Bash 开发任务、干净 HEAD 二进制在途取消或同一
-TaskRun/Attempt 源码闭环。
+该结果推进 P1-P4 的实际安装/中转/受控写入与在途命令证据；后续 clean HEAD 记录已关闭
+干净 HEAD 二进制在途取消，并完成 Responses 受限纯观察 live，但 Messages 仍仅在 provider
+侧可达后被适配器安全拒绝，真实跨供应商 fallback、实际账单、通用源码/Bash 开发任务或同一
+TaskRun/Attempt 源码闭环仍未关闭。
 
 ## 2026-12-28 真实源码提案与隔离 apply/verify（追加授权 3 次，用 2 次）
 
@@ -419,7 +452,7 @@ history provenance 链）；`provider_readonly_cli` 17 项通过。该切片把�
 
 以提交 `3bc6723`（代码包含 `4824032` 的 Markdown 提示与 append 路径修复）的本地归档安装调试版到 `.steerbox/p14-live-20261228/install`，在新项目 `p14live-20261227-165614-fd2387a2` 上使用既有第三方中转 profile（`deepseek-v4.1-flash-1017`、`openai-compatible-chat`、`reported_token_limit=4096`）执行一次 `loop provider-markdown --authorize-markdown once --append-only once --credential-source env`。仅调用模型一次，未启用重试、fallback、反馈、修正或修复。`config check-credential` 与 `loop preflight-markdown` 通过；执行退出 0，输出 `decision=CompleteLoop loop_status=Completed scope=markdown`。模型调用成功（`finish_reason=stop`，输入 639、输出 264、reasoning 126、上报合计 903 Tokens，无失败记录）；`execution summary` 为 `success/completed/passed`、验证序号 15；`execution verify-markdown` 返回 `verified=true`、`artifact_status=matches_checkpoint`、`content_hash_matches=true`、`missing_local_links=0`；`model-call coverage` 为 1 次启动、1 次成功、0 缺口、0 失败。工作区仅 `README.md` 追加 `## Phase 1 Acceptance`，从 `sha256:e8da78ddb5e1a3d78a6f3c20bf199a03139c2d9df0a9e8310a01174abb915bc7` 变为 `sha256:528972151e643f63076751918c55ee3dd065445a8218650f39aad00dd8d8b079`，`git status` 为 `M README.md`。命令输出、事件、账本和摘要位于 `.steerbox/p14-live-20261228/evidence-markdown/`；输出与审计文件未检出认证值。实际金额仍未与第三方账单核对，调用为未定价。
 
-这证明当前基线的“安装→初始化→配置第三方中转→真实 LLM 受控 Markdown 写入→链接验证→审计复查”正向链路已打通，满足用户 P1-P4 目标中的首个低风险真实开发任务切片。按本文“首个受限可用版本”的完整包 1–4 门槛，Responses/Messages 真实服务、真实跨供应商 fallback、外部账单与按成功交付成本、真实在途取消/常驻控制，以及模型驱动的源码/Bash 开发闭环仍未完成，因此不把本次记录当作完整 P1-P4 或 Phase 1 通过。（该段为当时记录；2026-12-28 后续 live 证据见顶部，其中在途取消为工作树二进制纯观察的安全边界补充证据，clean HEAD 在途取消仍未验证。）
+这证明当前基线的“安装→初始化→配置第三方中转→真实 LLM 受控 Markdown 写入→链接验证→审计复查”正向链路已打通，满足用户 P1-P4 目标中的首个低风险真实开发任务切片。按本文“首个受限可用版本”的完整包 1–4 门槛，Responses/Messages 真实服务、真实跨供应商 fallback、外部账单与按成功交付成本、真实在途取消/常驻控制，以及模型驱动的源码/Bash 开发闭环仍未完成，因此不把本次记录当作完整 P1-P4 或 Phase 1 通过。（该段为当时记录；2026-12-28 后续 live 证据见顶部：clean HEAD 在途取消已关闭，Responses 完成受限纯观察 live，Messages 仍被适配器安全拒绝。）
 
 ## 2026-12-28 真实 Markdown 追加尝试（响应合同拒绝）
 
@@ -1297,7 +1330,7 @@ CLI 的任务、尝试与产物摘要。回读通过只适用于 `source_bytes`�
 | 层次 | 当前可用范围 | 证据与待完成工作 |
 |---|---|---|
 | 安装与初始化（包 4） | 本地安装、init/setup、模板导入、预检、防覆盖 | 本轮隔离安装通过。远程安装和发行签名待验证 |
-| 模型与中转（包 1） | Chat、Responses、Messages 三协议，模型选择和响应模型名差异提醒 | 三协议本机回环通过。历史实测仅覆盖单一第三方 Chat，最终上游输入未知 |
+| 模型与中转（包 1） | Chat、Responses、Messages 三协议，模型选择和响应模型名差异提醒 | 三协议本机回环通过。2026-12-28 单一第三方 Chat/Responses 受限纯观察 live 成功；Messages 到达 provider 后被适配器安全拒绝；最终上游输入未知 |
 | 预算与选路（包 2） | 显式备用模型、调用与 Token 预算、缓存统计、估价及账单对账 | 尚缺真实跨供应商验收、跨进程预算连续性、按成功交付的实际成本选路 |
 | 研发执行（包 3） | 普通 provider-readonly 限 Git 状态和 Markdown 链接检查；独立源码提案入口可在调用者预授权且摘要绑定的单文件上搜索、读取并提案，不写工作区；2026-12-28 干净 HEAD 真实模型一次源码提案 live 成功，并在隔离合成工作区经可信测试 operator 审查后完成独立 loop/task 的 apply/字节 verify | 真实模型对多文件清单的自主选择/解释未验证；安装版真实 README 修改记录不等于通用源码任务。构建/测试授权、失败后反馈、同一 TaskRun 闭环和通用交付仍缺；见 [LIVE_SOURCE_PROPOSAL_2026_12_28.md](LIVE_SOURCE_PROPOSAL_2026_12_28.md) |
 | 审批与干预（包 4–5） | 可指定审批模型、查询审批状态、提交控制命令，在安全边界处理 | 审批意见不代替人工授权。仍需在途干预和常驻接收命令的联调 |
@@ -1431,14 +1464,14 @@ steerbox recovery rebuild-state "$config" --apply
 - `cargo test --offline --locked --bin steerbox cross_protocol_draft` 覆盖备用请求已发、
   响应尚未返回时暂停或取消，保留两笔已知用量且无写入（`fb36a21`）。
 - `cargo test --offline --locked --test task_usage_cli --test model_coverage_cli` 通过 25 项。
-  全量离线测试以 `--test-threads=1` 运行通过 1,701 项。2026-12-28 Chat 真实中转见顶部 live 记录（干净 HEAD 受控 Markdown 成功；另有工作树二进制纯观察安全边界取消）；远程安装仍待验收。
+  全量离线测试以 `--test-threads=1` 运行通过 1,701 项。2026-12-28 真实中转见顶部 live 记录（干净 HEAD 受控 Markdown、在途取消和源码提案成功；Responses 纯观察成功；Messages 适配器安全拒绝）；远程安装仍待验收。
 
 | 包 | 当前证据 | 剩余验收重点 |
 |---|---|---|
-| 1 供应商 | [单一第三方 Chat 观察和只读工具](LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md)、[2026-12-28 真实 Markdown 与在途取消](LIVE_P14_REVALIDATION_2026_12_28.md)、[追加源码提案](LIVE_SOURCE_PROPOSAL_2026_12_28.md)；在途取消为工作树二进制纯观察、安全边界应用 | Responses、Messages 真实服务验证及受控网络/认证/超时失败矩阵；clean HEAD 在途取消复验 |
+| 1 供应商 | [单一第三方 Chat 观察和只读工具](LIVE_CHAT_READONLY_VALIDATION_2026_11_25.md)、[2026-12-28 真实 Markdown 与在途取消](LIVE_P14_REVALIDATION_2026_12_28.md)、[追加源码提案](LIVE_SOURCE_PROPOSAL_2026_12_28.md)、[clean HEAD 取消与 Responses/Messages 探测](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md)；clean HEAD 取消已关闭，Responses 受限纯观察 live 成功，Messages 到达 provider 后被适配器安全拒绝 | Messages live 验收、Responses 原生工具/SSE/续接、受控网络/认证/超时失败矩阵；真实跨供应商 fallback |
 | 2 路由和审计 | `2026-12-28` 干净 HEAD Chat Markdown 与源码提案真实调用记录 prompt pack、route、usage、verification；[纯观察 CLI 显式备用链](PROVIDER_OBSERVATION_CLI.md#显式备用模型)、三协议离线两跳、请求绑定、共享预算、Attempt 父链与阶段审计故障收尾 | 真实中转跨供应商切换、写任务路由、跨进程累计预算和成本/缓存验收 |
 | 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)及 2026-12-28 干净 HEAD 真实 Chat 写入/验证；2026-12-28 源码提案 2 次 live 调用及隔离审查/apply/字节验证（`tests_run=false`）；单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归 | 同一 TaskRun/Attempt 源码反馈闭环、通用源码/文件写入和 Bash、写后修正跨进程故障验收、双调用真实服务验收及通用/跨进程真实任务的产物复验 |
-| 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账；2026-12-28 干净 HEAD Markdown 成功，另有工作树二进制纯观察在途取消补充证据；只读 `status` 快照；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径 | 远程安装、通用受限 Agent 的成功/失败/取消端到端复盘、同一 TaskRun 源码闭环、常驻控制与 streaming、clean HEAD 在途取消、其他协议/fallback/账单、status 到常驻 live 控制面的接线 |
+| 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账；2026-12-28 clean HEAD Markdown 与在途取消成功，Responses 受限纯观察 live 成功，Messages 被安全拒绝；只读 `status` 快照；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径 | 远程安装、通用受限 Agent 的成功/失败/取消端到端复盘、同一 TaskRun 源码闭环、常驻控制与 streaming、Messages live、Responses 原生工具/SSE、fallback/账单、status 到常驻 live 控制面的接线 |
 | 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒；2026-12-28 正式 `goal_revision_created`、立即 `task_run_evidence` 边界与 RecoveryInput plan revision/预算对账 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预；`plan_invalidated`、controller resume 与 object version 单调性校验仍缺 |
 | 6 项目知识 | 候选、审核、授权发布和接受证据重建 | 运行期记忆、已验证的本地 recipe、Wiki 来源和失效复核 |
 
@@ -1549,8 +1582,9 @@ lib/bin build、fmt/diff 通过，独立只读质量复审无剩余阻断。
 
 ### 当前主线队列（本轮核对，不等同于已完成）
 
-1. 接入验收：Chat 已有单一第三方纯观察/只读工具 live 证据；Responses、Messages
-   尚缺真实服务验收。三种协议配置支持不等于所有后端/中转已验收，原生 Gemini/Bedrock 未实现。
+1. 接入验收：Chat 与 Responses 已有 2026-12-28 受限纯观察 live 证据；Messages 已到达
+   live provider 但被适配器以 `UnsafeTermination` 安全拒绝，尚未验收。三种协议配置支持
+   不等于所有后端/中转已验收，原生 Gemini/Bedrock 未实现。
 2. 恢复落地：显式纯观察恢复已有宿主库与 opt-in CLI；生产 token streaming、
    语义进展 watchdog 与跨后端安全切换/并行调度未完成。
 3. 开发闭环：单一第三方 Chat 已有安装版单文件 Markdown 写入与复验记录。
@@ -1847,10 +1881,12 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 
 下列编号表示验收归并，不表示剩余工时、任务条数或完成百分比。
 下表为当前（2026-12-28）包级状态，真实调用证据以本文开头 2026-12-28 Markdown、在途取消和追加源码提案记录为准：
-已有干净 HEAD Chat Markdown 与源码提案正向证据；另有工作树二进制纯观察在途 stdin cancel 补充证据
-（安全边界应用，不中止 HTTP）。Responses/Messages 真实服务、真实跨供应商 fallback、实际账单、通用
-源码/Bash、clean HEAD 在途取消、同一 TaskRun 源码闭环和常驻控制仍未验收。本会话两次授权共允许 6 次
-真实调用，实际使用 5 次（Markdown/取消 3 次 + 源码提案 2 次），剩余 1 次未用；未再调用收费模型。
+已有干净 HEAD Chat Markdown、在途 stdin cancel 与源码提案正向证据（取消在安全边界应用，不中止
+HTTP）；2026-12-28 clean HEAD 取消已关闭，Responses 受限纯观察 live 成功，Messages 到达 provider
+后被适配器安全拒绝，尚未通过。真实跨供应商 fallback、实际账单、通用源码/Bash、Messages live、
+同一 TaskRun 源码闭环和常驻控制仍未验收。本会话三次授权共允许 9 次真实调用，实际使用 8 次（首批
+Markdown/取消 3 次 + 源码提案 2 次 + clean HEAD 取消/Responses/Messages 3 次），剩余 1 次未用
+（仅限源码提案批次）；未再调用收费模型。
 
 包 5 的增量：宿主可显式传入审批来源，关联快照恢复的策略、单次审批、请求、
 终态与副作用记录（82ecba4）。详见[恢复来源](RECOVERY_INPUT_CONTRACT.md#source-boundaries)。
@@ -1859,10 +1895,10 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 
 | 包 | 交付结果 | 验收层级 | 当前边界 |
 |---|---|---|---|
-| 1 | 真实网络 transport 与隔离 credential 配置 | 首个受限可用版本门槛 | non-stream OpenAI-compatible/Anthropic HTTP transport、注入式 credential resolver、`EnvironmentCredentialResolver` 的 opaque `env:NAME` 边界、secret-free provider profile binding、Anthropic profile binding、Anthropic library-only foreground runner 和 localhost 安全集成测试已通过；bounded Markdown runner 现在也有 OpenAI-compatible 与 Anthropic injected/fake transport 覆盖；CLI 默认仍 fail-closed，显式 env source 提供受限本地凭据解析；2026-12-28 Chat relay Markdown、工作树二进制纯观察取消和源码提案调用已 live（取消在安全边界应用，不中止 HTTP），Responses/Messages live 与受控失败矩阵仍未交付 |
+| 1 | 真实网络 transport 与隔离 credential 配置 | 首个受限可用版本门槛 | non-stream OpenAI-compatible/Anthropic HTTP transport、注入式 credential resolver、`EnvironmentCredentialResolver` 的 opaque `env:NAME` 边界、secret-free provider profile binding、Anthropic profile binding、Anthropic library-only foreground runner 和 localhost 安全集成测试已通过；bounded Markdown runner 现在也有 OpenAI-compatible 与 Anthropic injected/fake transport 覆盖；CLI 默认仍 fail-closed，显式 env source 提供受限本地凭据解析；2026-12-28 Chat relay Markdown、clean HEAD 在途取消和源码提案调用已 live（取消在安全边界应用，不中止 HTTP）；Responses 受限纯观察 live 成功，Messages live 到达 provider 后被适配器安全拒绝；Messages live 验收、Responses 原生工具/SSE/续接与受控失败矩阵仍未交付 |
 | 2 | prompt 解析、后端绑定与实际调用审计 | 首个受限可用版本门槛 | opt-in resolved bridge、成功 ModelCallStore 和 adapter-error 的独立 failure JSONL 已接线；routed fixture/model-adapter fallback 以及 resolved-provider local contract fallback 已有 child Attempt、parent lineage、失败 JSONL 保留和共享预算；2026-12-28 干净 HEAD Chat Markdown 与源码提案已通过真实 provider 记录 prompt/route/usage/verification；真实跨协议 fallback、provider resolver 的其他生产接线和完整恢复绑定仍未交付 |
 | 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；2026-12-28 干净 HEAD 已用真实 Chat 完成一次 bounded Markdown 编辑/验证及一次源码提案+独立 operator 隔离审查/apply/字节验证；写后修正跨进程故障验收、双调用真实服务验收、同一 TaskRun 源码反馈、通用源码/文件写入、Bash 或多步 coding loop 仍未交付 |
-| 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、独立进程 `command listen` 和 `loop provider`/`loop provider-markdown` 的 `--stdin-commands once` 进程内 stdin 已有；2026-12-28 已取得一次干净 HEAD 受控 Markdown 追加 live 证据，另有一次工作树二进制纯观察在途 stdin cancel 补充证据（clean HEAD 取消未验证）；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径成功；仍缺通用/常驻受限 Agent 入口、同一 TaskRun 源码闭环、通用源码/Bash E2E、streaming、Responses/Messages、fallback、账单 |
+| 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、独立进程 `command listen` 和 `loop provider`/`loop provider-markdown` 的 `--stdin-commands once` 进程内 stdin 已有；2026-12-28 已取得一次干净 HEAD 受控 Markdown 追加 live 证据，另有 clean HEAD 在途取消、Responses 受限纯观察 live 成功和 Messages 安全拒绝记录；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径成功；仍缺通用/常驻受限 Agent 入口、同一 TaskRun 源码闭环、通用源码/Bash E2E、streaming、Messages live、Responses 原生工具/SSE、fallback、账单 |
 | 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧；严格只读 goal/plan revision 投影已接入 Markdown summary 防误报，RecoveryState 可捕获 plan 元数据并由 assess 对账；2026-12-28 新增正式 `goal_revision_created` 事实与 StateStore 对修订预算、心跳、对象版本的重放（含 causation/plan_id/内部计划字段核对和失败前缀对账），并补齐观察修订后立即提交 `task_run_evidence` 与 RecoveryInput 的 plan revision/预算对账；独立 `plan_invalidated` 事件、controller 恢复、跨进程 resume 和完整残留历史迁移仍未交付 |
 | 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、成功工具事件的显式调用 identity、MemoryCandidate/Catalog、JSONL store、scoped retrieval、promotion decision 的 project/policy 锚定、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口及 WorkingMemory 当前计划元数据投影已交付局部切片；verified local recipe／registry、promotion 完整接线与 materialization、默认 wiki-first retrieval、可信发布存储、低风险发布及 WorkingMemory 持续闭环仍未交付 |
 
@@ -1880,15 +1916,16 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - [http_transport.rs](../src/http_transport.rs) 已提供 non-stream OpenAI-compatible HTTP transport；credential resolver 可注入，生产默认拒绝普通 HTTP，显式禁用 redirect、自动 retry 和 Referer，并限制响应体大小。
 - `tests/http_transport.rs` 的 localhost-only 测试已覆盖 credential 失败零连接、请求头／body、HTTPS/loopback policy、redirect、响应上限、timeout 和 streaming 明确拒绝。
 - 2026-12-28: 获准真实 Chat 中转调用已发生。干净 HEAD 归档二进制完成受控 Markdown append（1 次模型调用成功）；工作树二进制完成一次纯观察在途 stdin cancel（模型调用完成并保留用量，取消在安全边界应用）。均使用 `env:` 凭据引用，证据未检出凭据正文；见 [LIVE_P14_REVALIDATION_2026_12_28.md](LIVE_P14_REVALIDATION_2026_12_28.md)。
+- 2026-12-28 clean HEAD 批次：`79f287b` release 二进制完成一次在途取消（已关闭）、一次 Responses 受限纯观察 live 成功、一次 Messages 到达 provider 后被适配器安全拒绝；见 [LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md)。
 - 2026-12-28: 追加授权的一次干净 HEAD 源码提案也在同一 Chat relay 上完成 2 次成功调用、0 失败并产出私有提案；见 [LIVE_SOURCE_PROPOSAL_2026_12_28.md](LIVE_SOURCE_PROPOSAL_2026_12_28.md)。
 
 剩余：
 
-- Chat relay endpoint 与 `env:` credential resolver 已在 2026-12-28 受控调用中实际使用；Responses/Messages 真实服务、受控超时/认证/网络失败的 live 矩阵、其他中转配置与非成功响应的安全分类仍待验收；不得把 resolver 返回的 credential 正文写入 registry、prompt、事件、trace、checkpoint、summary 或错误摘要。
-- 一次 Chat live 成功不能冒充 Responses/Messages、失败分类或其他 endpoint 已验收。
+- Chat relay endpoint 与 `env:` credential resolver 已在 2026-12-28 受控调用中实际使用；Messages live 验收、Responses 原生工具/SSE/续接、受控超时/认证/网络失败的 live 矩阵、其他中转配置与非成功响应的安全分类仍待验收；不得把 resolver 返回的 credential 正文写入 registry、prompt、事件、trace、checkpoint、summary 或错误摘要。
+- 一次协议或环境的 live 成功不能冒充 Messages、其他协议能力、失败分类或其他 endpoint 已验收。
 - 验证超时、网络失败、认证失败及非成功响应的终止和安全分类，不把上游敏感正文透传给日志。
 
-可复现验收证据：`cargo test --locked --test config_provider_binding --test provider_model_adapter --test resolved_provider_model_adapter` 已通过 17 项（3+5+9），其中配置绑定 focused 测试为 3 项；全量 test、clippy、build、fmt 和 diff 门禁亦已由 master 复跑通过。这些测试覆盖 secret-free metadata binding、fake 请求体与安全错误分类，不能代替 live 验收。2026-12-28 已记录 Chat live 请求的模型标识、用量与安全审计引用；Responses/Messages、受控失败矩阵和其他 endpoint 仍需在获准环境验证；不记录 credential 正文。
+可复现验收证据：`cargo test --locked --test config_provider_binding --test provider_model_adapter --test resolved_provider_model_adapter` 已通过 17 项（3+5+9），其中配置绑定 focused 测试为 3 项；全量 test、clippy、build、fmt 和 diff 门禁亦已由 master 复跑通过。这些测试覆盖 secret-free metadata binding、fake 请求体与安全错误分类，不能代替 live 验收。2026-12-28 已记录 Chat/Responses 纯观察与 Messages 安全拒绝请求的模型标识、用量与安全审计引用；Messages live、Responses 原生工具/SSE/续接、受控失败矩阵和其他 endpoint 仍需在获准环境验证；不记录 credential 正文。
 
 正式依据：Scope「10. 多模型接入最小垂直切片」；Contracts「十一、Secret 与敏感数据边界」；TODO P12；Validation V13。
 
@@ -1901,17 +1938,17 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 - provider bridge 的固定输出契约位于 system；用户 objective／observation 经 JSON 编码放入 user。该分层修复不等于完整 prompt resolution 或提示注入防护。
 - `ReadOnlyLoopController::run_resolved_model_step` 已将 `ResolvedPromptPack`、`ProviderModelAdapter`、`ModelCallRecord` 和 `ModelCallStore` 接成 opt-in 路径；成功、provider 失败、审计写入失败、binding mismatch 和审批阻断均有 focused 回归。
 - resolved adapter-error 分支已追加独立 `ModelCallFailureRecord`，成功与 failure JSONL 分开；失败记录不保存原始 provider error，不伪造缺失的 response facts，failure audit 错误 fail-closed。前置 binding/approval 和 routed 等其它失败路径不因此自动获得该覆盖。
-- 2026-12-28: 干净 HEAD 的真实 Chat Markdown 调用沿 `ResolvedPromptPack`／route／`ProviderModelAdapter`／`ModelCallStore` 路径记录 1 次成功调用，包含 route、prompt pack、usage 和 verification_status；工作树二进制的一次在途取消调用也保留了成功模型记录。见 live 文档。
+- 2026-12-28: 干净 HEAD 的真实 Chat Markdown 调用沿 `ResolvedPromptPack`／route／`ProviderModelAdapter`／`ModelCallStore` 路径记录 1 次成功调用，包含 route、prompt pack、usage 和 verification_status；工作树二进制的一次在途取消调用也保留了成功模型记录；后续 clean HEAD 批次另有 Chat 取消与 Responses 成功记录及 Messages 失败记录。见 [LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md)。
 - 2026-12-28: 干净 HEAD 源码提案 live 运行沿同一 resolved prompt/route/ModelCallStore 路径记录 2 次成功调用（无失败；输入 2591/输出 493/reasoning 178/上报合计 3084）；后续审查/apply/verify 是独立 operator loop/task。见 live source 文档。
 
 剩余：
 
-- Chat relay 的 provider bridge 与 ModelCallStore 正向路径已获得干净 HEAD Markdown 与源码提案的真实调用证据（源码提案 2 次）；resolved-provider fallback 的生产接线与 live 验收、Responses/Messages live 仍未完成。
+- Chat relay 的 provider bridge 与 ModelCallStore 正向路径已获得干净 HEAD Markdown 与源码提案的真实调用证据（源码提案 2 次）；后续批次已获得 Responses 受限纯观察 live 与 Messages 失败分类记录。resolved-provider fallback 的生产接线与 live 验收、Messages live 仍未完成。
 - 在真实 provider 与 resolved fallback 的生产接入中复用并验收现有 resolver、冻结请求及模板 binding，扩展适用 skill/context 层；干净 HEAD Chat Markdown/源码提案已有 live 正向证据，其他协议与 fallback 尚未验收。
 - Chat Markdown/源码提案已记录 prompt pack、route、model call、usage 与 verification 的 live 关联；通用源码/Bash 多步 coding loop、fallback 父链 live 和更完整 output artifact/lineage 仍待完成。
 - resolved-provider local contract fallback 已有能力兼容校验、非静默事件、新 Attempt／父链／共享累计预算、失败 JSONL 保留及候选 route/prompt 重新解析；剩余为生产入口接线、相关分支和 live 验收。新增路径仍须复用并单独验收 lineage／总预算门禁，未通过时关闭该路径，不事后补记 lineage。
 
-历史验收记录（非 2026-10-14 复跑）：`cargo test --locked --test http_transport --test model_call_controller_audit --test task_attempt_lineage --test prepared_provider_request --test resolved_prompt --test resolved_provider_model_adapter --test provider_adapter --test provider_model_adapter`，49 passed、0 failed；随后 all-targets/all-features test、clippy 和 build 均退出 0。当前基线复跑见末尾；2026-12-28 Chat Markdown/源码提案 live 见上；resolved-provider/live fallback、Responses/Messages、跨进程恢复和完整 coding loop 仍未验收。
+历史验收记录（非 2026-10-14 复跑）：`cargo test --locked --test http_transport --test model_call_controller_audit --test task_attempt_lineage --test prepared_provider_request --test resolved_prompt --test resolved_provider_model_adapter --test provider_adapter --test provider_model_adapter`，49 passed、0 failed；随后 all-targets/all-features test、clippy 和 build 均退出 0。当前基线复跑见末尾；2026-12-28 Chat Markdown/源码提案与后续 clean HEAD 协议探测 live 见上；resolved-provider/live fallback、Messages live、跨进程恢复和完整 coding loop 仍未验收。
 
 正式依据：Scope「10. 多模型接入最小垂直切片」；TODO P2／P12；Validation V13 及「最小验收命令」。
 
@@ -1930,7 +1967,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 剩余：
 
 - resolved provider 的 opt-in 路径已接入 `run_resolved_model_step_with_action`：fake provider 响应经 `PolicyGate → ReadOnlyToolExecutor → verification`，最终 `ModelCallRecord` 写入实际 `tool_call_count`、`verification_status` 和错误分类；旧 resolved 入口遇到 action 会 fail-closed。2026-12-28 真实 Chat 的受控 Markdown 与源码提案/独立 operator 审查路径已有 live 证据；同一 TaskRun/Attempt 源码反馈、通用源码/Bash、通用文件写入、完整 artifact 持久化和跨进程恢复仍待完成。
-- 扩展文件读／写／edit、Bash 等副作用工具；当前 bounded Markdown runner 已接入模型动作 controller 的 PolicyGate、checkpoint／side-effect ledger、写后验证和失败证据，并在 2026-12-28 有一次干净 HEAD 真实 Chat 成功证据；工作树二进制在途取消属于纯观察 `loop provider` 的补充证据，不是 bounded Markdown 证据；失败不自动恢复；通用模型驱动多步写入、通用源码编辑与 Bash live 验收仍待完成。通用工具仍必须有 PolicyGate、checkpoint／side-effect ledger、写后验证和失败恢复边界。模型说 complete 不得替代真实验证。
+- 扩展文件读／写／edit、Bash 等副作用工具；当前 bounded Markdown runner 已接入模型动作 controller 的 PolicyGate、checkpoint／side-effect ledger、写后验证和失败证据，并在 2026-12-28 有一次干净 HEAD 真实 Chat 成功证据；后续 clean HEAD 在途取消和 Responses/Messages 探测属于纯观察 `loop provider` 证据，不是 bounded Markdown 证据；失败不自动恢复；通用模型驱动多步写入、通用源码编辑与 Bash live 验收仍待完成。通用工具仍必须有 PolicyGate、checkpoint／side-effect ledger、写后验证和失败恢复边界。模型说 complete 不得替代真实验证。
 - 将 goal alignment／drift 检查及 ToolCallRecord／VerificationResult 的适用关联接入实际链；限制模型、工具、步骤、重试和无进展，不允许无限自循环。当前只读工具的 raw output 脱敏已接线，`ToolCallOutput::redacted_for_model()` 提供显式的模型交接脱敏边界；多步只读 `run_resolved_model_loop()` 已强制通过该边界构造下一步 observation，全链路审计脱敏验收及通用文件写入／Bash 的副作用验证与恢复仍待完成。
 - 写后修正的跨进程故障验收、双调用真实服务验收和通用/跨进程真实任务产物复验仍待完成；bounded Markdown 的 verify-markdown 已覆盖单次干净 HEAD 写入。
 
@@ -1942,7 +1979,7 @@ ModelRouter 有静态 capability/risk/privacy/cost/latency 约束及 determinist
 
 已有：
 
-- 2026-12-28: 干净 HEAD 归档 release 二进制在 Chat 中转完成一次真实受控 Markdown append（退出 0、验证序号 15、输入 647/输出 313/reasoning 115/上报 960、无失败）；工作树二进制另完成一次纯观察在途 stdin cancel（安全边界应用、loop/task 取消、模型用量 307/95/67/402 保留）。完整证据与边界见 live 文档；在途取消不中止 HTTP 请求。
+- 2026-12-28: 干净 HEAD 归档 release 二进制在 Chat 中转完成一次真实受控 Markdown append（退出 0、验证序号 15、输入 647/输出 313/reasoning 115/上报 960、无失败）；工作树二进制另完成一次纯观察在途 stdin cancel（安全边界应用、loop/task 取消、模型用量 307/95/67/402 保留）。后续 clean HEAD 批次完成 Chat 在途取消、Responses 受限纯观察 live 成功及 Messages 适配器安全拒绝；完整证据见 [LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md)。在途取消不中止 HTTP 请求。
 - 2026-12-28: 只读统一状态快照 `steerbox status <config.json> [--loop <loop_run_id>]` 已交付；聚合 loops/task/plan、活动命令和有效审批，不写 store、不消费审批、不授权控制；详细字段、过滤、错误脱敏和快照边界见 [RUNTIME_STATUS.md](RUNTIME_STATUS.md)。
 - 2026-12-28: 一次追加授权的 clean HEAD 源码提案 live 运行成功（2 次调用、1 次未用），随后在隔离合成工作区完成 operator 审查、独立 loop/task 的 apply 和字节验证；测试未运行、非同一 TaskRun/Attempt、非通用源码/Bash。见 [LIVE_SOURCE_PROPOSAL_2026_12_28.md](LIVE_SOURCE_PROPOSAL_2026_12_28.md)。
 - `loop preflight-markdown` 已接线现有 library 纯预检：双协议绑定、1..256 个显式授权文件、十一条审计/状态目的地及 CLI 独立的 runtime/workspace 双向隔离；固定输出明确 `execution=disabled`，无凭据解析、历史正文读取、模型/工具运行或运行文件创建。17 项新测试与既有37项通过，规格/质量审核通过；全量/提交/合入复验见验证计划及外置收据。合同见 `BOUNDED_MARKDOWN_PREFLIGHT_CLI.md`；不关闭下述执行、状态/取消及 live 待办。

@@ -4,8 +4,10 @@ Status: current-session live evidence. This does not complete P1-P4 joint
 acceptance. This record covers the first authorization of at most three paid
 model calls; all three were used. A later, separate three-call authorization is
 recorded in [LIVE_SOURCE_PROPOSAL_2026_12_28.md](LIVE_SOURCE_PROPOSAL_2026_12_28.md);
-it used two and left one unused. Cumulatively, six calls were authorized, five
-used, and one unused.
+it used two and left one unused. A further three-call batch is recorded in
+[LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md);
+it used all three calls. Cumulatively, nine calls were authorized, eight used,
+and one unused; the unused call remains restricted to the source-proposal batch.
 
 ## Source and binary provenance
 
@@ -100,13 +102,16 @@ model-call coverage is one call each.
 
 ## Not yet proven
 
-- Responses and Anthropic Messages live service validation.
-- Real cross-provider fallback and live retry/failure paths.
+- Anthropic Messages live acceptance. The later clean-HEAD batch recorded the
+  Messages endpoint as reachable but safely rejected by the adapter; it also
+  records clean-HEAD in-flight cancel and restricted Responses live. See
+  [LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md](LIVE_CANCEL_AND_PROTOCOL_REVALIDATION_2026_12_28.md).
+- Real cross-provider fallback and live retry paths. A Messages provider
+  response failure record exists, but no retry or fallback live path was
+  exercised.
 - Actual relay billing reconciliation.
 - A generic source/Bash development task or a same-TaskRun/Attempt source
   feedback loop. A real model-driven source proposal followed by isolated
   operator review, apply and byte verification is recorded separately in
   [LIVE_SOURCE_PROPOSAL_2026_12_28.md](LIVE_SOURCE_PROPOSAL_2026_12_28.md);
   it does not close the same-run or functional-test gaps.
-- A clean-HEAD binary live in-flight cancel result; the cancel call above used
-  the worktree binary with the additive approval-clock module.

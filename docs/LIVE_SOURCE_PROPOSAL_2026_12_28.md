@@ -6,8 +6,11 @@ most three additional paid calls for one bounded source-proposal run. Two model
 calls were used; one authorized call was unused. No additional source-proposal
 run, model retry, fallback, correction or feedback-model call was made;
 offline apply/verify procedure corrections below used no model calls.
-Together with the earlier three-call batch, the session has six authorized
-calls, five used and one unused.
+Together with the earlier three-call batch, as of this record the session had
+six authorized calls, five used and one unused. A later three-call batch used
+three more calls; cumulatively the session has nine authorized calls, eight used
+and one unused, with the unused call still restricted to this source-proposal
+batch.
 
 ## Binary and authorization
 
