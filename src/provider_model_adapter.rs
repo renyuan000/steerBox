@@ -38,6 +38,26 @@ pub struct ResolvedModelResponseWithAction {
     pub input_context_hash: String,
 }
 
+/// Static, metadata-only classification of a provider termination value.
+/// Unknown or provider-specific values are reduced to `other`; no provider
+/// prose is retained in failure evidence.
+pub(crate) fn safe_finish_reason(value: Option<&str>) -> Option<&'static str> {
+    match value {
+        None | Some("") => None,
+        Some("stop") => Some("stop"),
+        Some("length") => Some("length"),
+        Some("end_turn") => Some("end_turn"),
+        Some("max_tokens") => Some("max_tokens"),
+        Some("tool_use") => Some("tool_use"),
+        Some("pause_turn") => Some("pause_turn"),
+        Some("refusal") => Some("refusal"),
+        Some("stop_sequence") => Some("stop_sequence"),
+        Some("content_filter") => Some("content_filter"),
+        Some("function_call") => Some("function_call"),
+        Some(_) => Some("other"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCallEvidence {
     input_context_hash: String,
@@ -90,13 +110,7 @@ impl ResolvedCallEvidence {
                 .usage
                 .as_ref()
                 .and_then(|usage| usage.cache_write_tokens),
-            finish_reason: match response.finish_reason.as_deref() {
-                Some("stop") => Some("stop"),
-                Some("length") => Some("length"),
-                Some("end_turn") => Some("end_turn"),
-                Some("max_tokens") => Some("max_tokens"),
-                _ => None,
-            },
+            finish_reason: safe_finish_reason(response.finish_reason.as_deref()),
         })
     }
 
@@ -171,6 +185,7 @@ impl ResolvedCallFailure {
     pub(crate) fn after_wire_rejection(
         input_context_hash: &str,
         evidence: crate::provider_adapter::GenerationRejectionEvidence,
+        finish_reason: Option<&'static str>,
     ) -> Self {
         Self {
             cause: ModelAdapterError::DecisionOutputRejected {
@@ -185,7 +200,7 @@ impl ResolvedCallFailure {
                 reasoning_tokens: evidence.reasoning_tokens,
                 cache_read_tokens: evidence.cache_read_tokens,
                 cache_write_tokens: evidence.cache_write_tokens,
-                finish_reason: None,
+                finish_reason,
             })),
         }
     }
@@ -417,7 +432,7 @@ impl<T: ProviderTransport> ProviderModelAdapter<T> {
             .complete_prepared(&prepared)
             .map_err(|error| match error {
                 crate::provider_adapter::ProviderAdapterError::GenerationRejected(evidence) => {
-                    ResolvedCallFailure::after_wire_rejection(&input_context_hash, evidence)
+                    ResolvedCallFailure::after_wire_rejection(&input_context_hash, evidence, None)
                 }
                 crate::provider_adapter::ProviderAdapterError::ResponseParseWithUsage(usage) => {
                     ResolvedCallFailure::after_parse_error(&input_context_hash, *usage)
@@ -653,7 +668,7 @@ mod tests {
                 response.usage.as_ref(),
             );
             for failure in [
-                ResolvedCallFailure::after_wire_rejection(&hash, rejection),
+                ResolvedCallFailure::after_wire_rejection(&hash, rejection, None),
                 ResolvedCallFailure::after_response(
                     ModelAdapterError::ProviderTextUnmappable,
                     &hash,

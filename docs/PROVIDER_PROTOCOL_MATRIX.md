@@ -1,6 +1,6 @@
 # Provider Protocol Matrix
 
-状态：设计基线及受限实现更新（2026-12-28；Chat 与 Responses 已有单一第三方的受限纯观察 live 证据；Messages 已到达 live provider 但被适配器安全拒绝，不代表其它协议或 Phase 1 全部完成）
+状态：设计基线及受限实现更新（2026-12-28；Chat 与 Responses 已有单一第三方的受限纯观察 live 证据；Messages 已到达 live provider 但被适配器安全拒绝，后续离线解析增强待 live 复验，不代表其它协议或 Phase 1 全部完成）
 
 ## 结论
 
@@ -17,7 +17,7 @@ Anthropic Messages 已作为独立协议接入。协议差异必须由 provider-
 |---|---|---|---|
 | OpenAI Chat Completions 兼容 | `/v1/chat/completions` | 已有 adapter、fake/localhost 测试、bounded Markdown runner；单一第三方纯观察及只读工具 live 闭环通过 | usage 扩展仅在 wire 边界忽略，内部统计契约严格；基础 SSE 仅离线解析验收，HTTP token streaming 未验收 |
 | OpenAI Responses | `/responses`（也可显式配置 `/v1` 或完整地址） | 已实现受限、同步、非流式 adapter；离线注入与 localhost 测试覆盖；2026-12-28 单次纯观察 live 成功（含在途 cancel；无工具/流式） | 独立 input/output/status 解析、`store:false`、固定 `reasoning.effort`；原生工具调用、SSE、续接未实现，不自动降级成 Chat |
-| Anthropic Messages | `/v1/messages` | 已有独立 adapter、fake/injected 覆盖；2026-12-28 单次纯观察 live 到达 provider，但响应被适配器以 `UnsafeTermination` 安全拒绝，live 尚未通过 | 独立 system、消息块、认证 header、响应解析和错误分类；显式协议允许自定义中转 provider 名称 |
+| Anthropic Messages | `/v1/messages` | 已有独立 adapter、fake/injected 覆盖；2026-12-28 单次纯观察 live 到达 provider，但响应被适配器以 `UnsafeTermination` 安全拒绝，live 尚未通过；后续离线解析支持 `thinking`/`redacted_thinking` 与单个 text block，并保留 safe rejection `finish_reason`，仍待 live 复验 | 独立 system、消息块、认证 header、响应解析和错误分类；显式协议允许自定义中转 provider 名称 |
 | Google Gemini 原生 | `generateContent` / `streamGenerateContent` | 未实现 | 独立 `contents/parts`、工具调用、缓存和安全设置；不能仅依赖 OpenAI 兼容层 |
 | Google Gemini OpenAI 兼容入口 | OpenAI 风格 endpoint | 未单独验收 | 可复用 OpenAI-compatible adapter，但必须做 endpoint/provider capability 声明和 fixture 验证 |
 | AWS Bedrock Converse / InvokeModel | AWS provider APIs | 未实现 | 独立 SigV4/credential boundary、模型族 request schema 和响应映射；不能把云凭据放入 auth_ref 之外 |

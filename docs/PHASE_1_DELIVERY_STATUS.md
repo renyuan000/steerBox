@@ -1,5 +1,21 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 Anthropic 拒绝诊断与 reasoning block 支持（离线）
+
+基于上一轮 Messages 到达 provider 后以 `UnsafeTermination` 安全拒绝的事实，离线增强
+Anthropic adapter：`thinking` / `redacted_thinking` block 可与且仅可与一个 text decision block
+共存；`tool_use`、未知 block、重复 text block 和未批准的 stop/termination 仍拒绝。Anthropic
+生成被拒绝时，`ResolvedCallEvidence` / `ModelCallFailureRecord` 现在保留安全的 `finish_reason`
+分类（静态已知值白名单、未知值折叠为 `other`），不保存 provider 正文，便于下一次获准 Messages
+调用区分 stop reason 与内容 block 结构；该字段此前在该拒绝路径为 null。新增 regression 覆盖
+reasoning block 成功、重复 text、tool block 拒绝，以及 resolved 拒绝保留 `finish_reason`。
+共用静态 `safe_finish_reason` 分类已同时用于 resolved 响应的拒绝证据与 Anthropic wire
+拒绝路径。验证（隔离 `/temp`）：`anthropic_adapter` 18 passed、`resolved_provider_model_adapter`
+18 passed、`model_call_controller_audit` 139 passed；lib 481 passed/1 ignored、bin 194 passed；
+lib/bin 与改动测试目标的严格 Clippy、改动 Rust 源文件和测试文件 rustfmt 与 diff check 通过。未发起新的付费调用（累计仍 9 次授权/8 次
+使用/1 次未用），因此 Messages live 仍未验收；本切片可能解决 reasoning block 兼容性，但未以
+live 证据关闭该缺口，也不改变 Responses 的既有 live 结论。
+
 ## 2026-12-28 clean HEAD 在途取消与 Responses/Messages live 探测（3 次授权已用）
 
 在干净构建的 `79f287b37946f268ed4a5c9ea86c620955a6b494` release 二进制

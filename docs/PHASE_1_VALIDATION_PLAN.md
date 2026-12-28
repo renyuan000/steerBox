@@ -1,5 +1,19 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 Anthropic 拒绝诊断与 reasoning block 支持（离线）
+
+针对上一轮 Messages 失败，Anthropic adapter 离线支持 `thinking` / `redacted_thinking` block
+与恰好一个 text decision block 共存；`tool_use`、未知/重复 block 与非批准 stop reason 仍
+拒绝。Anthropic 生成拒绝的 resolved failure 现在保留安全 `finish_reason`（已知 stop reason
+白名单，未知值记 `other`，不保留 provider 正文），以便下一次获准调用区分终止值与内容结构。
+静态 `safe_finish_reason` 分类在 resolved 响应拒绝与 Anthropic wire 拒绝路径共用。新增
+reasoning block 成功、重复 text、未知 image block、无 text/空白 text 拒绝和 safe finish_reason
+回归。验证：`anthropic_adapter` 18、`resolved_provider_model_adapter` 18、
+`model_call_controller_audit` 139、lib 481 passed/1 ignored、bin 194 passed；lib/bin 与改动测试
+目标严格 Clippy、rustfmt、diff check 通过。未新增付费调用，累计仍
+9 次授权/8 次使用/1 次未用；Messages live 复验仍待新的明确授权，本离线切片不能关闭 Messages
+live 或 Phase 1。
+
 ## 2026-12-28 clean HEAD 在途取消与 Responses/Messages live 探测（3 次授权已用）
 
 使用干净归档构建的 `79f287b37946f268ed4a5c9ea86c620955a6b494` release 二进制

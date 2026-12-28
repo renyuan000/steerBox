@@ -5156,10 +5156,12 @@ fn anthropic_parse_failure_preserves_partial_usage_and_filters_finish_before_aud
         );
         assert_eq!(failures[0].input_tokens, Some(0));
         assert_eq!(failures[0].output_tokens, None);
-        assert_eq!(
-            failures[0].finish_reason.as_deref(),
-            (finish == "max_tokens").then_some("max_tokens")
-        );
+        let expected_finish = if finish == "max_tokens" {
+            Some("max_tokens")
+        } else {
+            Some("other")
+        };
+        assert_eq!(failures[0].finish_reason.as_deref(), expected_finish);
         let events = EventLog::open(directory.events())
             .unwrap()
             .read_all()

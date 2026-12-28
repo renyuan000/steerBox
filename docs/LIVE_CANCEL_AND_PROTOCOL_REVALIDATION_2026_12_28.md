@@ -118,3 +118,16 @@ failure record, not a successful usage row.
   actual relay billing reconciliation, general source/Bash development,
   same-TaskRun/Attempt source feedback, and the rest of Phase 1 formal
   acceptance.
+
+## Offline follow-up after this record
+
+No live re-probe was performed after the three-call batch. To make the
+Messages rejection diagnosable without storing provider prose, the Anthropic
+adapter now retains a safe `finish_reason` classification on generation
+rejection failure records and accepts `thinking`/`redacted_thinking` content
+blocks around exactly one text decision block. Tool/unknown blocks and
+unapproved stop reasons still fail closed. This gives a future authorized
+Messages run enough safe metadata to distinguish an unsupported stop reason
+from an unsupported content-block shape. Messages live acceptance therefore
+remains open; the old live record above remains the authoritative result of the
+three-call batch.

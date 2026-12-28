@@ -512,6 +512,51 @@ fn resolved_bridge_does_not_invent_missing_usage_or_finish_reason() {
 }
 
 #[test]
+fn resolved_anthropic_rejection_retains_safe_finish_reason() {
+    let pack = resolved_pack_for_protocol("anthropic");
+    let body = json!({
+        "id": "msg_fixture",
+        "type": "message",
+        "role": "assistant",
+        "model": "wire-model",
+        "content": [{"type": "text", "text": "unsafe"}],
+        "stop_reason": "stop",
+        "stop_sequence": null,
+        "usage": {"input_tokens": 3, "output_tokens": 2}
+    })
+    .to_string();
+    let transport = FakeTransport {
+        response: TransportResponse::body(200, body),
+        sends: Arc::new(Mutex::new(Vec::new())),
+    };
+    let adapter: Box<dyn ResolvedModelAdapter> = Box::new(AnthropicAdapter::new(
+        "fixture-provider",
+        BASE_URL,
+        transport,
+        None,
+    ));
+    let failure = adapter
+        .complete_resolved_with_action(request_for(&pack), &pack)
+        .err()
+        .expect("non-Messages stop reason must be rejected");
+    assert_eq!(
+        failure.cause(),
+        &ModelAdapterError::DecisionOutputRejected {
+            reason: DecisionOutputRejection::UnsafeTermination,
+        }
+    );
+    let evidence = failure.evidence().expect("safe failure evidence retained");
+    assert_eq!(evidence.finish_reason(), Some("stop"));
+    assert_eq!(evidence.input_tokens(), Some(3));
+    assert_eq!(evidence.output_tokens(), Some(2));
+    assert!(!format!(
+        "{failure}
+{failure:?}"
+    )
+    .contains("unsafe"));
+}
+
+#[test]
 fn resolved_wire_failures_have_no_response_evidence_for_both_protocols() {
     for protocol in ["openai", "anthropic"] {
         let pack = resolved_pack_for_protocol(protocol);
@@ -642,6 +687,11 @@ fn resolved_parse_failures_preserve_only_known_safe_evidence_for_both_protocols(
             );
             assert_eq!(evidence.input_tokens(), input_tokens);
             assert_eq!(evidence.output_tokens(), output_tokens);
+            let expected_finish = if protocol == "anthropic" && finish == Some(private_finish) {
+                Some("other")
+            } else {
+                expected_finish
+            };
             assert_eq!(evidence.finish_reason(), expected_finish);
             let diagnostic = format!("{failure}\n{failure:?}");
             for marker in [

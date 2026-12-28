@@ -240,26 +240,32 @@ impl<T: AnthropicTransport> AnthropicAdapter<T> {
                 usage.as_ref(),
             ))
         };
-        if parsed.content.iter().any(|block| block.kind != "text")
-            || !matches!(
-                parsed.stop_reason.as_deref(),
-                None | Some("" | "end_turn" | "stop_sequence" | "max_tokens")
+        if parsed.content.iter().any(|block| {
+            !matches!(
+                block.kind.as_str(),
+                "text" | "thinking" | "redacted_thinking"
             )
-        {
+        }) || !matches!(
+            parsed.stop_reason.as_deref(),
+            None | Some("" | "end_turn" | "stop_sequence" | "max_tokens")
+        ) {
             return Err(rejection(DecisionOutputRejection::UnsafeTermination));
         }
-        let text = parsed
-            .content
-            .first()
-            .and_then(|block| block.text.as_deref());
-        if parsed.content.len() != 1 || text.is_none_or(|text| text.trim().is_empty()) {
+        let mut text_blocks = parsed.content.iter().filter(|block| block.kind == "text");
+        let text = text_blocks.next().and_then(|block| block.text.as_deref());
+        if text_blocks.next().is_some() || text.is_none_or(|text| text.trim().is_empty()) {
             return Err(match parsed.stop_reason.as_deref() {
                 Some("max_tokens") => rejection(DecisionOutputRejection::OutputTruncated),
                 None | Some("") => rejection(DecisionOutputRejection::TerminationUnconfirmed),
                 _ => AnthropicAdapterError::ResponseParse,
             });
         }
-        if !parsed.content[0].other.is_empty() {
+        let text_block = parsed
+            .content
+            .iter()
+            .find(|block| block.kind == "text")
+            .expect("text block checked above");
+        if !text_block.other.is_empty() {
             return Err(AnthropicAdapterError::ResponseParse);
         }
         Ok(ProviderResponse {
@@ -616,7 +622,11 @@ fn resolved_failure(
     body: Option<&str>,
 ) -> ResolvedCallFailure {
     if let AnthropicAdapterError::GenerationRejected(evidence) = error {
-        return ResolvedCallFailure::after_wire_rejection(input_hash, evidence);
+        return ResolvedCallFailure::after_wire_rejection(
+            input_hash,
+            evidence,
+            rejection_finish_reason(body),
+        );
     }
     let cause = ModelAdapterError::Provider {
         class: error.class(),
@@ -625,6 +635,14 @@ fn resolved_failure(
         return ResolvedCallFailure::after_parse_error(input_hash, usage);
     }
     ResolvedCallFailure::new(cause)
+}
+
+fn rejection_finish_reason(body: Option<&str>) -> Option<&'static str> {
+    let value = serde_json::from_str::<serde_json::Value>(body?).ok()?;
+    let reason = value
+        .get("stop_reason")
+        .and_then(serde_json::Value::as_str)?;
+    crate::provider_model_adapter::safe_finish_reason(Some(reason))
 }
 
 fn parse_response(body: &str) -> Result<AnthropicResponse, AnthropicAdapterError> {

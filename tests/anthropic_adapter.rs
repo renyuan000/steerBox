@@ -654,6 +654,109 @@ fn actionful_rejections_preserve_first_failure_and_hide_unsafe_verification_cont
 }
 
 #[test]
+fn messages_accepts_reasoning_blocks_around_one_decision_text_block() {
+    let decision = r#"{"decision":"complete_loop","summary":"done"}"#;
+    let body = serde_json::json!({
+        "id": "msg_reasoning",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-fixture",
+        "content": [
+            {"type": "thinking", "thinking": "private reasoning", "signature": "signed"},
+            {"type": "text", "text": decision},
+            {"type": "redacted_thinking", "data": "opaque"}
+        ],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {"input_tokens": 7, "output_tokens": 5}
+    })
+    .to_string();
+    let adapter = AnthropicAdapter::new(
+        "anthropic",
+        "https://fixture.example.test",
+        FakeTransport::response(&body),
+        None,
+    );
+    let model_request = ModelRequest {
+        model_id: "claude-fixture".into(),
+        goal_id: "goal-1".into(),
+        loop_run_id: "loop-1".into(),
+        step_id: "step-1".into(),
+        objective: "inspect repository".into(),
+        observation: "read-only evidence".into(),
+    };
+    let response = ModelAdapter::complete_with_action(&adapter, model_request)
+        .expect("reasoning blocks are non-executable");
+    assert_eq!(response.decision, ModelDecision::CompleteLoop);
+    assert_eq!(response.summary, "done");
+    assert!(!format!("{response:?}").contains("private reasoning"));
+
+    let mut duplicate = serde_json::from_str::<Value>(&body).unwrap();
+    duplicate["content"] = serde_json::json!([
+        {"type": "text", "text": decision},
+        {"type": "text", "text": decision}
+    ]);
+    let duplicate = AnthropicAdapter::new(
+        "anthropic",
+        "https://fixture.example.test",
+        FakeTransport::response(&duplicate.to_string()),
+        None,
+    );
+    assert_eq!(
+        duplicate.complete(request()).unwrap_err(),
+        AnthropicAdapterError::ResponseParse
+    );
+
+    let mut unknown = serde_json::from_str::<Value>(&body).unwrap();
+    unknown["content"] = serde_json::json!([
+        {"type": "thinking", "thinking": "private reasoning", "signature": "signed"},
+        {"type": "text", "text": decision},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "opaque"}}
+    ]);
+    let unknown = AnthropicAdapter::new(
+        "anthropic",
+        "https://fixture.example.test",
+        FakeTransport::response(&unknown.to_string()),
+        None,
+    );
+    assert!(matches!(
+        unknown.complete(request()).unwrap_err(),
+        AnthropicAdapterError::GenerationRejected(_)
+    ));
+
+    let mut no_text = serde_json::from_str::<Value>(&body).unwrap();
+    no_text["content"] = serde_json::json!([
+        {"type": "thinking", "thinking": "private reasoning", "signature": "signed"}
+    ]);
+    let no_text = AnthropicAdapter::new(
+        "anthropic",
+        "https://fixture.example.test",
+        FakeTransport::response(&no_text.to_string()),
+        None,
+    );
+    assert_eq!(
+        no_text.complete(request()).unwrap_err(),
+        AnthropicAdapterError::ResponseParse
+    );
+
+    let mut blank_text = serde_json::from_str::<Value>(&body).unwrap();
+    blank_text["content"] = serde_json::json!([
+        {"type": "thinking", "thinking": "private reasoning", "signature": "signed"},
+        {"type": "text", "text": "   "}
+    ]);
+    let blank_text = AnthropicAdapter::new(
+        "anthropic",
+        "https://fixture.example.test",
+        FakeTransport::response(&blank_text.to_string()),
+        None,
+    );
+    assert_eq!(
+        blank_text.complete(request()).unwrap_err(),
+        AnthropicAdapterError::ResponseParse
+    );
+}
+
+#[test]
 fn rejects_streaming_and_malformed_or_empty_content() {
     let mut streaming = request();
     streaming.stream = true;
