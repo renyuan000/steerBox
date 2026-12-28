@@ -130,7 +130,7 @@ impl SourceFeedback {
     /// and exact identities, but does not re-read workspace bytes, approvals or
     /// authorize the next proposal/write.
     pub fn matches_history(&self, events: &[EventEnvelope], project_id: &str) -> bool {
-        self.matches_history_with_root(events, project_id, None)
+        self.matches_history_with_root(events, project_id, None, None)
     }
 
     /// Like `matches_history`, additionally requires the verified source chain
@@ -146,7 +146,25 @@ impl SourceFeedback {
         let Ok(root) = workspace_identity(workspace) else {
             return false;
         };
-        self.matches_history_with_root(events, project_id, Some(&root))
+        self.matches_history_with_root(events, project_id, Some(&root), None)
+    }
+
+    /// Like `matches_history_in_workspace`, and additionally binds the
+    /// verification result's `task_id` to the expected retained task origin.
+    /// This accepts legacy source verification events that omitted the event
+    /// envelope `task_id` while still requiring the verification result to name
+    /// the expected task.
+    pub fn matches_history_in_workspace_for_task(
+        &self,
+        events: &[EventEnvelope],
+        project_id: &str,
+        workspace: &Path,
+        expected_task_id: &str,
+    ) -> bool {
+        let Ok(root) = workspace_identity(workspace) else {
+            return false;
+        };
+        self.matches_history_with_root(events, project_id, Some(&root), Some(expected_task_id))
     }
 
     fn matches_history_with_root(
@@ -154,6 +172,7 @@ impl SourceFeedback {
         events: &[EventEnvelope],
         project_id: &str,
         expected_root: Option<&str>,
+        expected_task_id: Option<&str>,
     ) -> bool {
         if !self.validate() || project_id.trim().is_empty() {
             return false;
@@ -174,6 +193,36 @@ impl SourceFeedback {
                 && event.attempt_id.as_deref() == Some(self.attempt_id.as_str())
         };
         let root = verified.payload["workspace_root_hash"].as_str();
+        let verification = &verified.payload["verification_result"];
+        let verification_id = format!("{}:{STEP}:source_bytes", self.loop_run_id);
+        let expected_task_id = match verified.task_id.as_deref() {
+            Some(task_id) => {
+                if expected_task_id.is_some_and(|expected| expected != task_id) {
+                    return false;
+                }
+                Some(task_id)
+            }
+            None => expected_task_id
+                .filter(|task_id| !task_id.trim().is_empty())
+                .or_else(|| {
+                    let mut origins = events.iter().filter(|event| {
+                        event.event_type == "task_run_started"
+                            && event.task_run_id.as_deref() == Some(self.task_run_id.as_str())
+                            && event.project_id.as_deref() == Some(project_id)
+                    });
+                    let origin = origins.next()?;
+                    if origins.next().is_some() {
+                        return None;
+                    }
+                    origin
+                        .task_id
+                        .as_deref()
+                        .filter(|task_id| !task_id.trim().is_empty())
+                }),
+        };
+        let Some(expected_task_id) = expected_task_id else {
+            return false;
+        };
         if verified.schema_version != 1
             || verified.event_type != "source_bytes_verified"
             || !same_scope(verified)
@@ -182,7 +231,19 @@ impl SourceFeedback {
             || verified.payload["after_sha256"].as_str() != Some(self.after_sha256.as_str())
             || verified.payload["tests_run"] != false
             || verified.payload["tool_id"].as_str() != Some(TOOL)
-            || verified.payload["verification_result"]["status"].as_str() != Some("passed")
+            || verification["status"].as_str() != Some("passed")
+            || verification["verification_id"].as_str() != Some(verification_id.as_str())
+            || verification["task_id"].as_str() != Some(expected_task_id)
+            || verification["task_run_id"].as_str() != Some(self.task_run_id.as_str())
+            || verification["attempt_id"].as_str() != Some(self.attempt_id.as_str())
+            || verification["check_type"].as_str() != Some("source_bytes")
+            || verification["command_or_evaluator_ref"].as_str() != Some("source_readback_v1")
+            || !verification["artifact_refs"]
+                .as_array()
+                .is_some_and(|refs| {
+                    refs.iter()
+                        .any(|value| value.as_str() == Some(self.after_sha256.as_str()))
+                })
             || root.is_none()
         {
             return false;
@@ -238,6 +299,20 @@ impl SourceFeedback {
         authorized_sequence < started_sequence
             && started_sequence < changed_sequence
             && changed_sequence < self.verification_sequence
+    }
+
+    /// Render the metadata-only observation for a tool-free same-root feedback
+    /// model call. Only the closed verification metadata and the caller's own
+    /// observation are included; no source bytes are read or serialized.
+    pub fn task_feedback_observation(&self, caller_observation: &str) -> Option<String> {
+        self.validate().then_some(())?;
+        serde_json::to_string(&serde_json::json!({
+            "schema":"steerbox-source-feedback-task-observation:1",
+            "previous_verification":self,
+            "caller_observation":caller_observation,
+            "guidance":"Metadata-only prior apply verification. No source bytes are included, no source inspection or tools are available, and no action is authorized. Return complete_loop with no action.",
+        }))
+        .ok()
     }
 
     /// Render the metadata-only observation for the next bounded source
@@ -3473,7 +3548,18 @@ mod source_feedback_tests {
                     "after_sha256":hash('b'),
                     "tests_run":false,
                     "workspace_root_hash":root,
-                    "verification_result":{"status":"passed"}
+                    "verification_result":{
+                        "verification_id":"loop-fix:step-1:source_bytes",
+                        "task_id":"task",
+                        "task_run_id":"task-fix",
+                        "attempt_id":"loop-fix:attempt:1",
+                        "check_type":"source_bytes",
+                        "command_or_evaluator_ref":"source_readback_v1",
+                        "status":"passed",
+                        "artifact_refs":[hash('b')],
+                        "started_at":"2026-01-01T00:00:00Z",
+                        "finished_at":"2026-01-01T00:00:01Z"
+                    }
                 }),
             ),
         ];
@@ -3495,6 +3581,49 @@ mod source_feedback_tests {
         let mut wrong = events.clone();
         wrong[3].payload["verification_result"]["status"] = json!("failed");
         assert!(!feedback.matches_history(&wrong, "project"));
+
+        for (field, value) in [
+            ("verification_id", json!("other-loop:step-1:source_bytes")),
+            ("task_id", json!("other-task")),
+            ("task_run_id", json!("other-task-run")),
+            ("attempt_id", json!("other-attempt")),
+            ("check_type", json!("other_check")),
+            ("command_or_evaluator_ref", json!("other_evaluator")),
+            ("artifact_refs", json!([])),
+        ] {
+            let mut wrong = events.clone();
+            wrong[3].payload["verification_result"][field] = value;
+            assert!(
+                !feedback.matches_history(&wrong, "project"),
+                "accepted mismatched {field}"
+            );
+        }
+        let mut legacy = events.clone();
+        legacy[3].task_id = None;
+        // Legacy events without envelope task_id are accepted only when a
+        // trusted expected task (here explicit) or a unique origin supplies it.
+        assert!(feedback.matches_history_with_root(&legacy, "project", None, Some("task")));
+        assert!(!feedback.matches_history_with_root(&legacy, "project", None, Some("other")));
+        let mut legacy_with_origin = legacy.clone();
+        let mut origin = EventEnvelope::new(
+            "task_run",
+            "origin",
+            "task_run_started",
+            "task-fix",
+            "corr",
+            json!({}),
+        )
+        .unwrap();
+        origin.project_id = Some("project".into());
+        origin.goal_id = Some("goal".into());
+        origin.task_id = Some("task".into());
+        origin.task_run_id = Some("task-fix".into());
+        origin.sequence_no = Some(1);
+        legacy_with_origin.insert(0, origin);
+        assert!(feedback.matches_history(&legacy_with_origin, "project"));
+        let mut wrong_origin = legacy_with_origin.clone();
+        wrong_origin[0].task_id = Some("other".into());
+        assert!(!feedback.matches_history(&wrong_origin, "project"));
 
         let mut wrong = events.clone();
         wrong[3].sequence_no = Some(8);

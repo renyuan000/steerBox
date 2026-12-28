@@ -492,7 +492,7 @@ fn publication_identity_matches(
         && event.project_id.is_some()
         && event.goal_id.is_some()
         && event.task_run_id.is_some()
-        && event.task_id.is_none()
+        && event.task_id.as_deref().is_none_or(|id| id == task)
         && event.step_id.as_deref() == step
         && event.attempt_id.as_deref() == attempt
         && event.payload.is_object()

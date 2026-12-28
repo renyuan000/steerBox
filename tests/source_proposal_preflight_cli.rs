@@ -516,7 +516,18 @@ fn verification_history_flag_binds_feedback_to_the_exact_event_chain() {
                 "after_sha256":digest(SOURCE),
                 "tests_run":false,
                 "workspace_root_hash":root,
-                "verification_result":{"status":"passed"}
+                "verification_result":{
+                    "verification_id":"loop-fix:step-1:source_bytes",
+                    "task_id":"task",
+                    "task_run_id":"task-fix",
+                    "attempt_id":"loop-fix:attempt:1",
+                    "check_type":"source_bytes",
+                    "command_or_evaluator_ref":"source_readback_v1",
+                    "status":"passed",
+                    "artifact_refs":[digest(SOURCE)],
+                    "started_at":"2026-01-01T00:00:00Z",
+                    "finished_at":"2026-01-01T00:00:01Z"
+                }
             }),
         ),
     ];

@@ -308,6 +308,46 @@ same-root IDs。新 run 的 `review_scoped`/`apply_scoped_once`/`verify_source` 
 独立的 same-root verify API/CLI（需重新计算 same-root 审批摘要并复核完整发布链，当前不以弱校验入口代替），
 也未包含 held root 的模型反馈阶段或生产续跑入口；独立 same-root verify 与模型反馈延后。
 
+同 TaskRun 无工具模型反馈（Commit 3 切片）新增 `ForegroundProviderRun::prepare_source_feedback`、
+`source_feedback_target`、`BoundedSourceFeedbackProviderRun` 与 CLI
+`loop preflight-source-feedback` / `loop provider-source-feedback`。目标校验只接受：
+唯一 Running root TaskRun，准确为两个 Attempt（WaitingHuman proposal Attempt 与
+Succeeded/verification passed 的 apply child Attempt），当前 Attempt 就是 apply child；root 的 Loop
+必须准确只有 proposal Loop 与确定性 apply Loop（`<root>-source-apply-2`）两个，二者均 Completed、
+start Attempt 分别匹配，project/goal/task_run 与 origin 一致，不允许额外 completed/active Loop；
+apply Loop 的 `source_apply` claim 必须唯一且绑定 root/proposal/apply/child/loop 及 proposal_source
+的 project/task/attempt/proposal loop；apply Attempt 的 evidence refs 必须包含 feedback verification
+event；来自 apply 回执的闭合 `SourceFeedback` 元数据在项目日志中匹配唯一
+`source_bytes_verified`、`source_patch_authorized`、`source_patch_started`、
+`file_change_recorded` 链及当前工作区 root，且 `verification_result` 必须满足验证身份字段
+（verification_id 为 `<apply_loop>:step-1:source_bytes`、task_id 必须等于 retained root origin
+task id（旧 apply 事件缺少 envelope `task_id` 时仍须与 verification_result.task_id 及唯一
+ `task_run_started` origin 一致，不能同时缺失）、task_run_id/attempt_id 匹配、
+check_type=`source_bytes`、command_or_evaluator_ref=`source_readback_v1`、status=passed、
+artifact_refs 含 after_sha256）；没有活动 Loop；feedback Loop/Attempt 与所有相关存储
+标识未使用；`config.reported_token_limit` 必须与 root TaskRun 的 reported token budget
+`Some/None/limit` 精确一致，且对 feedback model call id 调用 `check_send`，拒绝 blocked/exhausted/
+settled；预算仍可容纳下一个 Attempt/step/model call。CLI 只读闭合 apply result 字段（未知字段拒绝），
+绑定 apply result 摘要、root/parent/apply/feedback Attempt、feedback Loop、project/goal/task、
+workspace 与 canonical/dev/inode `workspace_ref`、provider/model/objective/observation、prompt hash，
+并以 `--authorize-feedback` 校验执行授权；不读取源码正文、不向模型提供工具。`--check-credential once`
+只在预检阶段检查 `env:NAME` 可用性且不进入授权摘要；执行只允许 `--credential-source env`。
+
+反馈阶段不追加 `task_run_started`，以 reason=resume、parent=apply Attempt 启动下一个 child Attempt
+（`<root>:attempt:3` 或后续编号）及唯一 feedback Loop
+（`<root>-source-feedback-<attempt_no>`）；`loop_started` 携带 `source_feedback` claim
+（root/proposal/apply/feedback/loop、闭合 SourceFeedback、prompt hash、workspace_ref）。
+prompt 仅包含闭合 SourceFeedback 元数据与调用方 objective/observation；模型适配器只接受
+`complete_loop` 且无 action，工具列表为空，最多一次模型调用，拒绝任何 action 或其他 decision。
+成功时 feedback Loop 完成、child Attempt 以 `succeeded`/verification `not_run` 与累计 evidence refs
+结束，root TaskRun 以 `succeeded` 与同一 `not_run` 结束，累计 evidence 仍包含已验证 apply 的
+verification event；`completion_matches` 还要求最终 Attempt 与 TaskRun evidence 包含该 apply
+verification event。feedback 阶段本身不运行 verifier，不伪造 `passed`。失败、取消、预算/token 门槛、
+provider/action 失败或历史不一致时不得写 `task_run_succeeded`，也不得重复调用模型。该切片没有
+人类审批（无写入），没有独立 same-root verify，不自动发起第二次源码提案，也不改变
+recovery `resume_authorized`。独立 same-root verify 需重新计算完整 same-root 审批摘要并复核完整发布链，
+仍延后。
+
 源码发布在启动、审批、写入和完成边界检查恢复输入容量。事件预留包含完整写入后同步失败的尾部，
 命令安全边界检查与消费同一批 pending 快照，新到命令保留待处理。容量不足时拒绝继续，
 已开始运行或已消费审批的事实仍须保留。该检查不构成跨文件、跨独立写入者的原子容量预留。

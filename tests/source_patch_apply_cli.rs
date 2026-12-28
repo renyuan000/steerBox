@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use steerbox::{
@@ -2333,6 +2333,24 @@ fn run_source_proposal(
     private_destination: Option<(&Path, &str)>,
     handoff: bool,
 ) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
+    run_source_proposal_with_limit(
+        fixture,
+        protocol,
+        proposal,
+        private_destination,
+        handoff,
+        100,
+    )
+}
+
+fn run_source_proposal_with_limit(
+    fixture: &Fixture,
+    protocol: &str,
+    proposal: &str,
+    private_destination: Option<(&Path, &str)>,
+    handoff: bool,
+    reported_token_limit: u64,
+) -> Result<BoundedReadOnlyProviderRunOutcome, ProviderRunError> {
     struct Script<'a> {
         root: &'a Path,
         protocol: &'a str,
@@ -2404,7 +2422,7 @@ fn run_source_proposal(
         &json!({
             "schema_version":1, "project_ref":fixture.config.project_ref,
             "data_root":fixture.config.data_root,
-            "reported_token_limit":100,
+            "reported_token_limit":reported_token_limit,
             "model_profiles":[{"model_id":"fixture-model","provider":"openai-compatible",
                 "endpoint_protocol":protocol,
                 "endpoint":"https://fixture.example.test/v1",
@@ -2540,7 +2558,7 @@ fn retained_task_proposal_still_verifies_its_source_binding() {
 }
 
 #[test]
-fn retained_proposal_applies_in_task_as_child_attempt_and_verifies() {
+fn retained_proposal_applies_in_task_then_feedback_completes_root() {
     let fixture = Fixture::new();
     seed_units(fixture.workspace.path());
     let raw = source_decision(REPLACEMENT);
@@ -2687,6 +2705,275 @@ fn retained_proposal_applies_in_task_as_child_attempt_and_verifies() {
             .status,
         LoopStatus::Completed
     );
+
+    let feedback_config = RuntimeConfig::from_json_str(
+        &json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{
+                "model_id":"fixture-model", "provider":"openai-compatible",
+                "endpoint_protocol":OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"secret-ref:synthetic-feedback",
+                "capabilities":["text"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let feedback = SourceFeedback::from_result(&receipt).unwrap();
+    let target = steerbox::provider_runner::source_feedback_target(
+        &feedback_config,
+        root,
+        "task-propose",
+        &feedback,
+    )
+    .unwrap();
+    assert_eq!(target.apply_attempt_id, "task-propose:attempt:2");
+    assert_eq!(target.proposal_attempt_id, selector.attempt_id);
+    assert_eq!(target.feedback_attempt_id, "task-propose:attempt:3");
+    assert_eq!(target.feedback_loop_id, "task-propose-source-feedback-3");
+
+    // Exercise the public preflight CLI using only the closed apply receipt.
+    let apply_result_path = fixture.project.path().join("feedback-apply-result.json");
+    fs::write(&apply_result_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let preflight_config_path = fixture.project.path().join("feedback-config.json");
+    fs::write(
+        &preflight_config_path,
+        json!({
+            "schema_version":1, "project_ref":fixture.config.project_ref,
+            "data_root":fixture.config.data_root,
+            "reported_token_limit":100,
+            "model_profiles":[{
+                "model_id":"fixture-model", "provider":"openai-compatible",
+                "endpoint_protocol":OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+                "endpoint":"https://fixture.example.test/v1",
+                "auth_ref":"env:SYNTHETIC_FEEDBACK_TOKEN",
+                "capabilities":["text"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let preflight_output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .current_dir(fixture.project.path())
+        .args(["loop", "preflight-source-feedback"])
+        .arg(&preflight_config_path)
+        .arg("task-propose")
+        .arg(&apply_result_path)
+        .args([
+            "fixture-model",
+            "Assess the verified source change and complete feedback.",
+            "Caller observation: metadata only",
+        ])
+        .arg("--workspace")
+        .arg(root)
+        .args([
+            "--share-source-with",
+            "openai-compatible",
+            "--credential-source",
+            "env",
+        ])
+        .output()
+        .unwrap();
+    assert!(preflight_output.status.success(), "{preflight_output:?}");
+    assert_no_body(&preflight_output.stdout);
+    let preflight: Value = serde_json::from_slice(&preflight_output.stdout).unwrap();
+    assert_eq!(preflight["status"], "ready");
+    assert_eq!(preflight["task_run_id"], "task-propose");
+    assert_eq!(preflight["apply_attempt_id"], "task-propose:attempt:2");
+    assert_eq!(preflight["feedback_attempt_id"], "task-propose:attempt:3");
+    assert_eq!(
+        preflight["feedback_loop_run_id"],
+        "task-propose-source-feedback-3"
+    );
+    assert_eq!(preflight["source_binding"], "metadata_only");
+    assert_eq!(preflight["source_files"], 0);
+    assert_eq!(preflight["max_calls"], 1);
+    assert_eq!(preflight["workspace_write_authorized"], false);
+    assert_eq!(preflight["network_used"], false);
+    assert!(preflight["authorization_sha256"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+
+    let observation = feedback
+        .task_feedback_observation("Caller observation: metadata only")
+        .unwrap();
+    let prepared = ForegroundProviderRun::prepare_source_feedback(
+        &feedback_config,
+        ProviderRunRequest {
+            project_id: target.project_id.clone(),
+            goal_id: target.goal_id.clone(),
+            loop_run_id: target.feedback_loop_id.clone(),
+            task_run_id: target.root_task_run_id.clone(),
+            model_id: "fixture-model".into(),
+            objective: "Assess the verified source change and complete feedback.".into(),
+            observation,
+        },
+        root,
+        feedback.clone(),
+    )
+    .unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    struct FeedbackScript {
+        bodies: Arc<Mutex<Vec<String>>>,
+    }
+    impl ProviderTransport for FeedbackScript {
+        fn send(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            body: &str,
+            _: Duration,
+            streaming: bool,
+        ) -> Result<TransportResponse, TransportError> {
+            assert!(!streaming);
+            self.bodies.lock().unwrap().push(body.to_owned());
+            let content = json!({
+                "decision":"complete_loop",
+                "summary":"Verified source change; no further action."
+            })
+            .to_string();
+            let response = json!({
+                "id":"response-feedback", "model":"fixture-model",
+                "choices":[{"message":{"role":"assistant","content":content},
+                    "finish_reason":"stop"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+            });
+            Ok(TransportResponse::body(200, response.to_string()))
+        }
+    }
+    let tool_events_before = events
+        .iter()
+        .filter(|event| event.event_type == "tool_call_requested")
+        .count();
+    let outcome = prepared
+        .run_with_transport(
+            FeedbackScript {
+                bodies: Arc::clone(&bodies),
+            },
+            EventLog::open(feedback_config.events_path()).unwrap(),
+            ModelCallStore::open(feedback_config.model_calls_path()).unwrap(),
+            StreamReporter::new(Vec::new()),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome.outcome.decision,
+        steerbox::model_adapter::ModelDecision::CompleteLoop
+    );
+    assert_eq!(outcome.loop_status, LoopStatus::Completed);
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    assert_no_body(body.as_bytes());
+    assert!(body.contains("steerbox-source-feedback-task-observation:1"));
+    assert!(body.contains("task-propose-source-apply-2"));
+    assert!(body.contains(&feedback.verification_event_id));
+    drop(bodies);
+
+    let events = EventLog::open(feedback_config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.event_type == "task_run_started"
+                    && event.task_run_id.as_deref() == Some("task-propose")
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.loop_run_id.as_deref() == Some("task-propose-source-feedback-3")
+                    && event.event_type == "model_call_started"
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "tool_call_requested")
+            .count(),
+        tool_events_before
+    );
+    let state = StateStore::rebuild(&events).unwrap();
+    assert!(target.completion_matches(&state));
+    let task = state.task_run("task-propose").unwrap();
+    assert_eq!(task.status, TaskRunStatus::Succeeded);
+    assert_eq!(task.verification_status, "not_run");
+    assert_eq!(
+        task.current_attempt_id.as_deref(),
+        Some("task-propose:attempt:3")
+    );
+    assert_eq!(task.attempts.len(), 3);
+    assert_eq!(task.attempts[0].status, AttemptStatus::WaitingHuman);
+    assert_eq!(task.attempts[1].status, AttemptStatus::Succeeded);
+    assert_eq!(task.attempts[1].verification_status, "passed");
+    assert_eq!(task.attempts[2].status, AttemptStatus::Succeeded);
+    assert_eq!(task.attempts[2].verification_status, "not_run");
+    assert_eq!(
+        task.attempts[2].parent_attempt_id.as_deref(),
+        Some("task-propose:attempt:2")
+    );
+    assert_eq!(
+        state
+            .loop_run("task-propose-source-feedback-3")
+            .unwrap()
+            .status,
+        LoopStatus::Completed
+    );
+    assert_eq!(task.budget.attempts_used, 3);
+    assert_eq!(task.budget.steps_used, 3);
+    assert_eq!(task.budget.model_calls_used, 3);
+    let feedback_call = events
+        .iter()
+        .find(|event| {
+            event.loop_run_id.as_deref() == Some("task-propose-source-feedback-3")
+                && event.event_type == "model_call_completed"
+        })
+        .unwrap();
+    let feedback_finished = events
+        .iter()
+        .find(|event| {
+            event.event_type == "attempt_finished"
+                && event.attempt_id.as_deref() == Some("task-propose:attempt:3")
+        })
+        .unwrap();
+    let evidence = feedback_finished.payload["evidence_refs"]
+        .as_array()
+        .unwrap();
+    for reference in task.attempts[0]
+        .evidence_refs
+        .iter()
+        .chain(task.attempts[1].evidence_refs.iter())
+        .chain(task.attempts[2].evidence_refs.iter())
+    {
+        assert!(evidence
+            .iter()
+            .any(|value| value.as_str() == Some(reference.as_str())));
+        assert!(task.evidence_refs.contains(reference));
+    }
+    assert!(evidence
+        .iter()
+        .any(|value| value.as_str() == Some(feedback.verification_event_id.as_str())));
+    assert!(evidence
+        .iter()
+        .any(|value| value.as_str() == Some(feedback_call.event_id.as_str())));
+    assert!(task.attempts[2]
+        .evidence_refs
+        .contains(&feedback_call.event_id));
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "task_run_failed"));
 }
 
 #[test]

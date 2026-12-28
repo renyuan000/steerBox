@@ -7173,7 +7173,10 @@ impl ReadOnlyLoopController {
         }
         if matches!(
             event_type,
-            "tool_call_requested" | "tool_call_failed" | "goal_alignment_checked"
+            "tool_call_requested"
+                | "tool_call_failed"
+                | "goal_alignment_checked"
+                | "source_bytes_verified"
         ) {
             event.task_id = Some(self.task_run.task_id.clone());
         }

@@ -1,5 +1,25 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 同 TaskRun 无工具模型反馈子 Attempt（同任务反馈切片 3）
+
+`preflight-source-feedback` / `provider-source-feedback` 使用闭合 apply result 元数据，在 retained
+root TaskRun 下创建 feedback child Attempt/loop，不写新 `task_run_started`；prompt 无源码正文、无工具，
+只接受一次 `complete_loop` 无 action。成功时 feedback Attempt `succeeded`/`not_run`，root TaskRun
+写入 `task_run_succeeded`，累计 evidence 保留 apply verification；失败或预算/取消/action 拒绝不伪造成功。
+硬化目标校验要求 root 准确拥有 proposal + 确定性 apply 两个 Completed Loop（start Attempt/
+project/goal/task_run 匹配）、唯一 apply `source_apply` claim 绑定完整身份、apply evidence 含
+verification event、`SourceFeedback` 校验 verification_result 身份字段、reported token budget 与
+config 精确一致且 `check_send` 拒绝 blocked/exhausted/settled；`completion_matches` 要求最终
+Attempt/TaskRun evidence 含 apply verification event。apply result 闭合字段同时校验
+`verification_result` 与 proposal_source。
+验证（隔离 `/tmp`+tmpfs `/temp`）：`source_patch_apply_cli` 83 passed（同根 proposal/apply/feedback
+三 Attempt、累计 evidence、错误 root/parent/stale receipt/loop/claim/evidence/verification identity、
+action/non-complete/provider/cancel）；`source_proposal_preflight_cli` 14 passed；bin 206 passed
+（loopback HTTP CLI preflight/provider 成功、授权/credential/action/provider/cancel/token 负例）；
+lib 483 passed/1 ignored（含 token budget match/mismatch/exhaustion helper tests 与 SourceFeedback
+synthetic identity tests）；changed targets 严格 Clippy、rustfmt、diff check 通过。未调用付费模型。
+独立 same-root verify、第二次源码提案、生产续跑和 live 付费验收仍未完成。
+
 ## 2026-12-28 同 TaskRun 源码 apply 子 Attempt（同任务反馈切片 2）
 
 `review_scoped_in_task` / `apply_scoped_in_task` 及对应 CLI 只接受唯一

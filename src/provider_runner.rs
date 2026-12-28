@@ -50,10 +50,15 @@ const MARKDOWN_TASK: &str = "bounded_markdown_edit";
 const MARKDOWN_PROMPT: &str = "bounded-markdown-edit";
 const MAX_MARKDOWN_SOURCE_BYTES: usize = 16 * 1024;
 
+mod feedback;
 mod markdown_paths;
 mod readonly;
 mod recovery;
 mod routed;
+pub use feedback::{
+    source_feedback_target, BoundedSourceFeedbackProviderRun,
+    BoundedSourceFeedbackProviderRunOutcome, SourceFeedbackRuntimePathCheck, SourceFeedbackTarget,
+};
 pub use markdown_paths::MarkdownRuntimePathCheck;
 pub use readonly::{
     source_proposal_handoff_budget, BoundedReadOnlyProviderRun, BoundedReadOnlyProviderRunOutcome,
@@ -86,6 +91,8 @@ pub enum ProviderRunError {
     WriterBusy,
     #[error("bounded Markdown run did not reach a completed decision")]
     IncompleteMarkdownRun,
+    #[error("bounded source feedback run did not reach a completed decision")]
+    IncompleteSourceFeedbackRun,
     /// The Markdown run failed and its single terminal close attempt also failed.
     #[error("bounded Markdown run failed and terminal close failed")]
     MarkdownRunAndCloseFailed {

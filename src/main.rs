@@ -1068,6 +1068,12 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("loop"), Some("provider-source-proposal")) => {
             println!("{}", provider_readonly_cli::proposal::run(args)?);
         }
+        (Some("loop"), Some("preflight-source-feedback")) => {
+            println!("{}", provider_readonly_cli::feedback::preflight(args)?);
+        }
+        (Some("loop"), Some("provider-source-feedback")) => {
+            println!("{}", provider_readonly_cli::feedback::run(args)?);
+        }
         (Some("loop"), Some("provider")) => {
             println!("{}", provider_cli::run(args)?);
         }
@@ -2369,6 +2375,9 @@ fn print_usage() {
     eprintln!("    --check-credential once is opt-in preflight-only; it checks local env:NAME availability without transport, network, value or balance validation, and does not enter authorization_sha256.");
 
     eprintln!("  steerbox loop provider-source-proposal <same public scope as preflight-source-proposal, without --check-credential> --authorize-proposal <authorization_sha256>");
+    eprintln!("  steerbox loop preflight-source-feedback <config.json> <root-task-run-id> <apply-result.json> <model-id> <objective> <observation> --workspace <absolute> --share-source-with <provider_id> --credential-source env [--check-credential once]");
+    eprintln!("  steerbox loop provider-source-feedback <same public scope as preflight-source-feedback, without --check-credential> --authorize-feedback <authorization_sha256>");
+    eprintln!("    Tool-free metadata-only model feedback for one verified same-root apply; requires CompleteLoop with no action. No source bytes are sent.");
     eprintln!("    Default credential source is fail-closed; `--credential-source env` resolves only opaque env:NAME references.");
     eprintln!("  steerbox loop preflight-markdown <config.json> <project_id> <goal_id> <loop_run_id> <task_run_id> <model_id> <objective> <observation> --workspace <absolute> --path <relative.md>... [--check-draft-model <id>] [--fallback-model <id>]");
     eprintln!("  steerbox loop provider-markdown <same scope arguments as preflight-markdown> --authorize-markdown once [--authorize-source-sha256 <digest>] [--authorize-snapshot once] [--fallback-model <id>] [--authorize-feedback once | --authorize-draft-correction once [--draft-correction-model <id>]] [--stdin-commands once] [--credential-source env]");
