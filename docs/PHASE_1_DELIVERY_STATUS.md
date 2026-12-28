@@ -1,5 +1,17 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-28 当前 HEAD 安装脚本复验（f74d6fb）
+
+在隔离 `/tmp` 与 `/temp` 的 mount namespace 中运行 `bash scripts/verify_local_install.sh --committed`，
+安装源 `install_source=committed sha=f74d6fbc38c06e4dc1d6a067abd7b799d572be2b`，退出码 0，最终
+`local_install=passed`。脚本从该提交的 git archive 离线构建并安装二进制，未使用真实外部模型或真实
+凭据；控制台记录包含 `installed_draft_delivery=passed`、`installed_inflight_cancel=passed`、
+`installed_post_write_failure=passed`、三协议 `installed_append_success`/
+`installed_append_failure`、`installed_partial_refusal_redaction=passed` 以及
+`credentials_disabled=failed recorded_failures=1 workspace=unchanged`。该次只使用 `--committed`，
+未启用需要额外授权的 `--authorize-build once --authorize-tests once` 校准分支；不验证远程安装、
+真实收费 provider 或 P13 真实构建/测试校准。日志位于 `.steerbox/p33-install-verify.log`。
+
 ## 2026-12-28 Messages 受限纯观察 live 复验（新授权上限 2 次，使用 1 次）
 
 使用干净构建的 `2e0ec838dd3d57128a22d0c026e19742f083ee6e` release 二进制

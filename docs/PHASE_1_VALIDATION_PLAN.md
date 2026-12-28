@@ -1,5 +1,14 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 当前 HEAD 安装脚本复验（f74d6fb）
+
+隔离 `/tmp` 与 `/temp` 下运行 `bash scripts/verify_local_install.sh --committed`；安装源为
+`f74d6fbc38c06e4dc1d6a067abd7b799d572be2b` 的 git archive，退出 0，`local_install=passed`。
+覆盖安装版初始化/配置、三协议 loopback Markdown 追加成功/失败、draft correction、在途取消、
+写后验证失败、源 apply/verify 和凭据禁用失败；未使用真实外部模型/凭据。本次未启用
+`--authorize-build once --authorize-tests once` 校准分支，因此不覆盖 P13 真实构建/测试校准、
+远程安装或真实收费 provider。证据：`.steerbox/p33-install-verify.log`。
+
 ## 2026-12-28 Messages 受限纯观察 live 复验（新授权上限 2 次，使用 1 次）
 
 在干净构建的 `2e0ec83` release 二进制上，使用同一 `relay` / `deepseek-v4.1-flash-1017` /
