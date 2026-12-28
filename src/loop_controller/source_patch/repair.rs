@@ -158,6 +158,7 @@ pub(in crate::loop_controller) fn publish_reviewed(
         patch,
         scope: None,
         proposal_source: None,
+        in_task: None,
         repair: Some(binding),
     };
     check_append_boundaries(config).ok()?;

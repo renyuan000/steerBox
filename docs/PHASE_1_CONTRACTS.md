@@ -288,6 +288,26 @@ observation；反馈路径必须在该次授权的源码清单中，且 `after_s
 不写 `task_run_succeeded` 或 `task_run_waiting`。该模式是后续 same-TaskRun apply/feedback 的基础，
 当前尚无生产续跑入口，不授予 apply、反馈或自动审批权限；默认模式仍在完成后关闭 TaskRun/Attempt。
 
+同 TaskRun 源码 apply（Commit 2 切片）新增
+`review_scoped_in_task`、`apply_scoped_in_task` 及 CLI
+`dev review-source-set-in-task`、`dev apply-source-set-in-task`。
+该路径只接受唯一 Running root TaskRun，要求调用方给出的 parent Attempt 就是当前 Attempt 且为
+WaitingHuman proposal Attempt；`ProposalSourceSelector` 必须绑定该 root/parent。apply 继承 root 的
+origin Project/Goal/Task，创建下一个 child Attempt（`<root>:attempt:2` 或后续编号，reason=resume
+并链接 parent）及唯一 apply Loop（`<root>-source-apply-<attempt_no>`），不追加新的
+`task_run_started`。在消费一次性审批前，先持久追加 child `attempt_started` 与 apply
+`loop_started`；后者带 `source_apply` claim，绑定 root/parent/child/apply loop、approval request、
+源码清单摘要、审批摘要及已验证 proposal source。审批摘要绑定 root/parent/child/apply loop/approval
+request、selector、源码清单、before/after、workspace root 与 proposal source；apply 前后重新核验
+proposal source 与 `workspace_ref`。事件、审批、模型调用、工具调用、checkpoint、side-effect 与 trace
+标识必须未使用；错误 root/parent/selector/workspace、字节漂移、已用审批、已有 apply Loop/child
+Attempt 或部分前缀均拒绝，且拒绝时不得写入或消费审批。成功时验证事件归 child Attempt，apply Loop
+完成，child Attempt 以 `succeeded`/verification `passed` 与 evidence refs 结束，root TaskRun 保持
+`Running` 且不写 `task_run_succeeded`；回执返回既有 apply result 与 `model_feedback`，并携带
+same-root IDs。新 run 的 `review_scoped`/`apply_scoped_once`/`verify_source` 保持不变。该切片仍不提供
+独立的 same-root verify API/CLI（需重新计算 same-root 审批摘要并复核完整发布链，当前不以弱校验入口代替），
+也未包含 held root 的模型反馈阶段或生产续跑入口；独立 same-root verify 与模型反馈延后。
+
 源码发布在启动、审批、写入和完成边界检查恢复输入容量。事件预留包含完整写入后同步失败的尾部，
 命令安全边界检查与消费同一批 pending 快照，新到命令保留待处理。容量不足时拒绝继续，
 已开始运行或已消费审批的事实仍须保留。该检查不构成跨文件、跨独立写入者的原子容量预留。

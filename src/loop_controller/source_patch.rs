@@ -289,8 +289,22 @@ struct Publication<'a> {
     patch: PreparedPatch,
     scope: Option<VersionSet<'a>>,
     proposal_source: Option<ProposalSourceBinding>,
+    in_task: Option<InTaskTarget>,
     #[cfg(target_os = "linux")]
     repair: Option<repair::Binding<'a>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InTaskTarget {
+    root_task_run_id: String,
+    parent_attempt_id: String,
+    child_attempt_id: String,
+    child_attempt_no: u32,
+    apply_loop_run_id: String,
+    approval_request_id: String,
+    project_id: String,
+    goal_id: String,
+    task_id: String,
 }
 
 #[derive(Clone)]
@@ -386,6 +400,187 @@ pub(crate) fn approval_digest(
     let encoded = serde_json::to_vec(&("source-set-proposal-v1", intent, source))
         .map_err(|_| ApplyError::Invalid)?;
     Ok(format!("sha256:{:x}", Sha256::digest(encoded)))
+}
+
+fn in_task_approval_digest(
+    target: &InTaskTarget,
+    root: &str,
+    path: &str,
+    before: &str,
+    after: &str,
+    set: (&str, &str),
+    source: &ProposalSourceBinding,
+) -> Result<String, ApplyError> {
+    let selector_dir = source
+        .selector
+        .directory
+        .to_str()
+        .ok_or(ApplyError::Invalid)?;
+    let intent = intent_digest(
+        root,
+        path,
+        before,
+        after,
+        Some((set.0, set.1, &target.apply_loop_run_id)),
+    )
+    .map_err(|_| ApplyError::Invalid)?;
+    let encoded = serde_json::to_vec(&json!([
+        "source-feedback-v1:apply-approval:1",
+        &target.root_task_run_id,
+        &target.parent_attempt_id,
+        &target.child_attempt_id,
+        target.child_attempt_no,
+        &target.apply_loop_run_id,
+        &target.approval_request_id,
+        &target.project_id,
+        &target.goal_id,
+        &target.task_id,
+        &source.selector.loop_run_id,
+        &source.selector.task_run_id,
+        &source.selector.attempt_id,
+        selector_dir,
+        &source.selector.authorization,
+        &source.verified,
+        intent,
+    ]))
+    .map_err(|_| ApplyError::Invalid)?;
+    Ok(format!("sha256:{:x}", Sha256::digest(encoded)))
+}
+
+fn load_task_config(config_path: &Path) -> Result<RuntimeConfig, ApplyError> {
+    RuntimeConfig::load(config_path).map_err(|_| ApplyError::Invalid)
+}
+
+fn in_task_target(
+    config: &RuntimeConfig,
+    events: &[EventEnvelope],
+    root_task_run_id: &str,
+    parent_attempt_id: &str,
+    workspace_root: &str,
+) -> Result<InTaskTarget, ApplyError> {
+    if root_task_run_id.trim().is_empty() || parent_attempt_id.trim().is_empty() {
+        return Err(ApplyError::Invalid);
+    }
+    let state = StateStore::rebuild(events).map_err(|_| ApplyError::History)?;
+    let task = state
+        .task_run(root_task_run_id)
+        .ok_or(ApplyError::History)?;
+    if task.status != TaskRunStatus::Running
+        || task.workspace_ref.as_deref() != Some(workspace_root)
+        || task.current_attempt_id.as_deref() != Some(parent_attempt_id)
+    {
+        return Err(ApplyError::Mismatch);
+    }
+    let parent = task
+        .attempt(parent_attempt_id)
+        .ok_or(ApplyError::Mismatch)?;
+    if parent.status != AttemptStatus::WaitingHuman {
+        return Err(ApplyError::Mismatch);
+    }
+    let mut origins = events.iter().filter(|event| {
+        event.event_type == "task_run_started"
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+    });
+    let origin = origins.next().ok_or(ApplyError::Mismatch)?;
+    if origins.next().is_some() {
+        return Err(ApplyError::Mismatch);
+    }
+    let project_id = origin
+        .project_id
+        .clone()
+        .filter(|value| value == &config.project_ref)
+        .ok_or(ApplyError::Mismatch)?;
+    let goal_id = origin.goal_id.clone().ok_or(ApplyError::Mismatch)?;
+    let task_id = origin.task_id.clone().ok_or(ApplyError::Mismatch)?;
+    if task.task_id != task_id || origin.portfolio_id.is_some() {
+        return Err(ApplyError::Mismatch);
+    }
+    if state.loops().any(|loop_state| {
+        loop_state.task_run_id == root_task_run_id
+            && matches!(loop_state.status, LoopStatus::Running | LoopStatus::Paused)
+    }) {
+        return Err(ApplyError::Mismatch);
+    }
+    let child_attempt_no =
+        u32::try_from(task.attempts.len() + 1).map_err(|_| ApplyError::Invalid)?;
+    if task.budget.attempts_used >= task.budget.max_attempts {
+        return Err(ApplyError::Mismatch);
+    }
+    let child_attempt_id = format!("{root_task_run_id}:attempt:{child_attempt_no}");
+    let apply_loop_run_id = format!("{root_task_run_id}-source-apply-{child_attempt_no}");
+    let approval_request_id = format!("{apply_loop_run_id}:{STEP}:{TOOL}:approval");
+    let attempt_started_id =
+        format!("{root_task_run_id}:source-apply:{child_attempt_no}:attempt_started");
+    let attempt_finished_id =
+        format!("{root_task_run_id}:source-apply:{child_attempt_no}:attempt_finished");
+    let loop_started_id = format!("{apply_loop_run_id}:started");
+    let loop_completed_id = format!("{apply_loop_run_id}:completed");
+    if task.attempt(&child_attempt_id).is_some()
+        || state.loop_run(&apply_loop_run_id).is_some()
+        || events.iter().any(|event| {
+            event.event_id == attempt_started_id
+                || event.event_id == attempt_finished_id
+                || event.event_id == loop_started_id
+                || event.event_id == loop_completed_id
+                || event.loop_run_id.as_deref() == Some(apply_loop_run_id.as_str())
+                || event.attempt_id.as_deref() == Some(child_attempt_id.as_str())
+                || (event.aggregate_type == "loop_run" && event.aggregate_id == apply_loop_run_id)
+        })
+    {
+        return Err(ApplyError::Mismatch);
+    }
+    let approvals =
+        ApprovalStore::inspect(config.approvals_path()).map_err(|_| ApplyError::History)?;
+    if approvals.iter().any(|record| {
+        record.request.request_id == approval_request_id
+            || record.request.session_id == apply_loop_run_id
+            || (record.request.task_run_id == root_task_run_id && record.request.tool_id == TOOL)
+    }) {
+        return Err(ApplyError::Mismatch);
+    }
+    let call = format!("call-{apply_loop_run_id}-step-1");
+    if ModelCallStore::open(config.model_calls_path())
+        .map_err(|_| ApplyError::History)?
+        .contains_run_identity(&apply_loop_run_id, &call)
+        .map_err(|_| ApplyError::History)?
+    {
+        return Err(ApplyError::Mismatch);
+    }
+    if ToolCallRecordStore::open(config.tool_calls_path())
+        .map_err(|_| ApplyError::History)?
+        .contains_run_or_call(&apply_loop_run_id, &apply_loop_run_id, None)
+        .map_err(|_| ApplyError::History)?
+    {
+        return Err(ApplyError::Mismatch);
+    }
+    if CheckpointStore::open(config.checkpoints_path())
+        .latest_for(&apply_loop_run_id, None)
+        .map_err(|_| ApplyError::History)?
+        .is_some()
+        || SideEffectLedger::open(config.side_effects_path())
+            .read_all()
+            .map_err(|_| ApplyError::History)?
+            .iter()
+            .any(|record| record.loop_run_id == apply_loop_run_id)
+        || TraceStore::open(config.traces_path())
+            .read_all()
+            .map_err(|_| ApplyError::History)?
+            .iter()
+            .any(|record| record.loop_run_id.as_deref() == Some(apply_loop_run_id.as_str()))
+    {
+        return Err(ApplyError::Mismatch);
+    }
+    Ok(InTaskTarget {
+        root_task_run_id: root_task_run_id.to_owned(),
+        parent_attempt_id: parent_attempt_id.to_owned(),
+        child_attempt_id,
+        child_attempt_no,
+        apply_loop_run_id,
+        approval_request_id,
+        project_id,
+        goal_id,
+        task_id,
+    })
 }
 
 fn read_source_decision(input: impl Read) -> Result<Vec<u8>, ApplyError> {
@@ -486,10 +681,157 @@ fn scoped_publication<'a>(
             patch,
             scope: Some(scope),
             proposal_source,
+            in_task: None,
             #[cfg(target_os = "linux")]
             repair: None,
         },
     ))
+}
+
+fn scoped_publication_in_task<'a>(
+    config: &RuntimeConfig,
+    root_task_run_id: &str,
+    parent_attempt_id: &str,
+    workspace: &'a Path,
+    versions: &'a BTreeMap<String, String>,
+    proposal_selector: ProposalSourceSelector,
+    input: impl Read,
+) -> Result<(ScopedProposal, Publication<'a>), ApplyError> {
+    let root = identity(config, workspace)?;
+    let events = EventLog::read_existing(config.events_path()).map_err(|_| ApplyError::History)?;
+    let target = in_task_target(config, &events, root_task_run_id, parent_attempt_id, &root)?;
+    if proposal_selector.task_run_id != root_task_run_id
+        || proposal_selector.attempt_id != parent_attempt_id
+    {
+        return Err(ApplyError::Mismatch);
+    }
+    let decision = read_source_decision(input)?;
+    let verified = verify_completed_proposal(
+        &config.events_path(),
+        &config.project_ref,
+        &proposal_selector,
+    )
+    .map_err(|_| ApplyError::Mismatch)?;
+    if verified.project_id != config.project_ref
+        || verified.task_run_id != root_task_run_id
+        || verified.attempt_id != parent_attempt_id
+    {
+        return Err(ApplyError::Mismatch);
+    }
+    let digest = format!("sha256:{:x}", Sha256::digest(&decision));
+    if digest != verified.decision_sha256 || decision.len() as u64 != verified.byte_count {
+        return Err(ApplyError::Mismatch);
+    }
+    let source = ProposalSourceBinding {
+        selector: proposal_selector,
+        verified,
+    };
+    let (proposal, patch) = prepare_scoped(workspace, versions, Cursor::new(&decision))
+        .map_err(|_| ApplyError::Mismatch)?;
+    let (relative, before) = versions
+        .get_key_value(&proposal.path)
+        .ok_or(ApplyError::Mismatch)?;
+    let set = set_digest(versions)?;
+    let approval = in_task_approval_digest(
+        &target,
+        &root,
+        relative,
+        before,
+        &patch.after_sha256,
+        (&set, &config.project_ref),
+        &source,
+    )?;
+    verify_proposal_source(config, &source)?;
+    if identity(config, workspace)? != root {
+        return Err(ApplyError::Mismatch);
+    }
+    let scope = VersionSet {
+        versions,
+        digest: set,
+        approval,
+    };
+    Ok((
+        proposal,
+        Publication {
+            workspace,
+            relative,
+            root,
+            before,
+            patch,
+            scope: Some(scope),
+            proposal_source: Some(source),
+            in_task: Some(target),
+            #[cfg(target_os = "linux")]
+            repair: None,
+        },
+    ))
+}
+
+/// Return the private proposal plus a digest for separate operator approval,
+/// bound to a retained root TaskRun and its WaitingHuman proposal Attempt.
+#[allow(clippy::too_many_arguments)]
+pub fn review_scoped_in_task(
+    config_path: &Path,
+    root_task_run_id: &str,
+    parent_attempt_id: &str,
+    workspace: &Path,
+    versions: &BTreeMap<String, String>,
+    proposal_selector: ProposalSourceSelector,
+    input: impl Read,
+) -> Result<serde_json::Value, ApplyError> {
+    let config = load_task_config(config_path)?;
+    let (proposal, publication) = scoped_publication_in_task(
+        &config,
+        root_task_run_id,
+        parent_attempt_id,
+        workspace,
+        versions,
+        proposal_selector,
+        input,
+    )?;
+    let target = publication.in_task.as_ref().ok_or(ApplyError::Invalid)?;
+    let mut result = serde_json::to_value(proposal).map_err(|_| ApplyError::Invalid)?;
+    result["approval_sha256"] = json!(publication.scope.ok_or(ApplyError::Invalid)?.approval);
+    attach_source_binding(&mut result, publication.proposal_source.as_ref());
+    result["task_run_id"] = json!(target.root_task_run_id);
+    result["parent_attempt_id"] = json!(target.parent_attempt_id);
+    result["attempt_id"] = json!(target.child_attempt_id);
+    result["loop_run_id"] = json!(target.apply_loop_run_id);
+    result["approval_request_id"] = json!(target.approval_request_id);
+    Ok(result)
+}
+
+/// Apply one reviewed scoped proposal under an existing retained root TaskRun
+/// as a fresh child Attempt.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_scoped_in_task(
+    config_path: &Path,
+    root_task_run_id: &str,
+    parent_attempt_id: &str,
+    workspace: &Path,
+    versions: &BTreeMap<String, String>,
+    proposal_selector: ProposalSourceSelector,
+    approved: &str,
+    input: impl Read,
+) -> Result<serde_json::Value, ApplyError> {
+    let config = load_task_config(config_path)?;
+    let (_, publication) = scoped_publication_in_task(
+        &config,
+        root_task_run_id,
+        parent_attempt_id,
+        workspace,
+        versions,
+        proposal_selector,
+        input,
+    )?;
+    if !publication
+        .scope
+        .as_ref()
+        .is_some_and(|scope| scope.approval == approved)
+    {
+        return Err(ApplyError::Mismatch);
+    }
+    publish_in_task(config, publication)
 }
 
 /// Return the private proposal plus a digest for separate operator approval.
@@ -1279,6 +1621,7 @@ pub fn apply_once(
         patch,
         scope: None,
         proposal_source: None,
+        in_task: None,
         #[cfg(target_os = "linux")]
         repair: None,
     };
@@ -1409,6 +1752,289 @@ fn publish_once(
     if let Some(scope) = publication.scope {
         result["approval_sha256"] = json!(scope.approval);
     }
+    attach_source_binding(&mut result, publication.proposal_source.as_ref());
+    Ok(result)
+}
+
+fn publish_in_task(
+    config: RuntimeConfig,
+    publication: Publication<'_>,
+) -> Result<serde_json::Value, ApplyError> {
+    let relative = publication.relative;
+    let workspace = publication.workspace;
+    let target = publication
+        .in_task
+        .as_ref()
+        .ok_or(ApplyError::Invalid)?
+        .clone();
+    let Some(source) = publication.proposal_source.as_ref() else {
+        return Err(ApplyError::Mismatch);
+    };
+    verify_proposal_source(&config, source)?;
+    if identity(&config, workspace)? != publication.root {
+        return Err(ApplyError::Invalid);
+    }
+    let mut events = EventLog::open(config.events_path()).map_err(|_| ApplyError::History)?;
+    let _writer = events.try_run_writer().map_err(|_| ApplyError::History)?;
+    let history = events.read_all().map_err(|_| ApplyError::History)?;
+    let fresh = in_task_target(
+        &config,
+        &history,
+        &target.root_task_run_id,
+        &target.parent_attempt_id,
+        &publication.root,
+    )?;
+    if fresh != target {
+        return Err(ApplyError::Mismatch);
+    }
+    check_append_boundaries(&config).map_err(|_| ApplyError::History)?;
+    crate::provider_runner::check_repair_reservations(
+        events.path(),
+        &target.apply_loop_run_id,
+        &target.root_task_run_id,
+    )
+    .map_err(|_| ApplyError::Mismatch)?;
+    publication
+        .check_capacity(
+            &config,
+            &events,
+            &target.apply_loop_run_id,
+            PublicationStage::Startup,
+        )
+        .map_err(|_| ApplyError::Capacity)?;
+    let state = StateStore::rebuild(&history).map_err(|_| ApplyError::History)?;
+    let mut task = state
+        .task_run(&target.root_task_run_id)
+        .cloned()
+        .ok_or(ApplyError::Mismatch)?;
+    task.start_attempt(
+        target.child_attempt_id.clone(),
+        AttemptReason::Resume,
+        Some(target.parent_attempt_id.clone()),
+    )
+    .map_err(|_| ApplyError::Mismatch)?;
+    let attempt_started_id = format!(
+        "{}:source-apply:{}:attempt_started",
+        target.root_task_run_id, target.child_attempt_no
+    );
+    let loop_started_id = format!("{}:started", target.apply_loop_run_id);
+    let mut attempt_event = EventEnvelope::new(
+        "task_run",
+        attempt_started_id,
+        "attempt_started",
+        &target.root_task_run_id,
+        &target.apply_loop_run_id,
+        json!({"reason":"resume","parent_attempt_id":target.parent_attempt_id}),
+    )
+    .map_err(|_| ApplyError::Invalid)?;
+    attempt_event.project_id = Some(target.project_id.clone());
+    attempt_event.goal_id = Some(target.goal_id.clone());
+    attempt_event.task_id = Some(target.task_id.clone());
+    attempt_event.task_run_id = Some(target.root_task_run_id.clone());
+    attempt_event.attempt_id = Some(target.child_attempt_id.clone());
+    attempt_event.loop_run_id = Some(target.apply_loop_run_id.clone());
+    let scope = publication.scope.as_ref().ok_or(ApplyError::Invalid)?;
+    let claim = json!({
+        "schema":"source-feedback-v1:apply-start:1",
+        "root_task_run_id":target.root_task_run_id,
+        "parent_attempt_id":target.parent_attempt_id,
+        "child_attempt_id":target.child_attempt_id,
+        "apply_loop_run_id":target.apply_loop_run_id,
+        "approval_request_id":target.approval_request_id,
+        "proposal_source":source.verified,
+        "source_set_sha256":scope.digest,
+        "approval_sha256":scope.approval,
+    });
+    let mut loop_event = EventEnvelope::new(
+        "loop_run",
+        loop_started_id,
+        "loop_started",
+        &target.apply_loop_run_id,
+        &target.apply_loop_run_id,
+        json!({"status":"running","source_apply":claim}),
+    )
+    .map_err(|_| ApplyError::Invalid)?;
+    loop_event.project_id = Some(target.project_id.clone());
+    loop_event.goal_id = Some(target.goal_id.clone());
+    loop_event.task_run_id = Some(target.root_task_run_id.clone());
+    loop_event.attempt_id = Some(target.child_attempt_id.clone());
+    loop_event.loop_run_id = Some(target.apply_loop_run_id.clone());
+    let next = history.len() as u64 + 1;
+    attempt_event.sequence_no = Some(next);
+    loop_event.sequence_no = Some(next + 1);
+    StateStore::replay(history.iter().chain([&attempt_event, &loop_event]))
+        .map_err(|_| ApplyError::Mismatch)?;
+
+    events
+        .append(attempt_event)
+        .map_err(|_| ApplyError::Stopped {
+            reason: "source apply start failed",
+            state: "not published",
+            audit_incomplete: false,
+        })?;
+    events.append(loop_event).map_err(|_| ApplyError::Stopped {
+        reason: "source apply start failed",
+        state: "check workspace and history before any further write",
+        audit_incomplete: false,
+    })?;
+    let mut started = true;
+    let mut audit_incomplete = false;
+
+    let tools =
+        ToolCallRecordStore::open(config.tool_calls_path()).map_err(|_| ApplyError::History)?;
+    let mut goal = GoalContract::new(
+        target.goal_id.clone(),
+        target.project_id.clone(),
+        "publish one approved source patch and verify bytes",
+        vec![relative.into()],
+        vec![".steerbox".into()],
+        vec!["source_bytes_verified".into()],
+    );
+    goal.allowed_tools = vec![TOOL.into()];
+    goal.risk_level = RiskLevel::High;
+    goal.rollback_or_compensation_plan = "manual_reconciliation".into();
+    let active = LoopRun::new(
+        target.apply_loop_run_id.clone(),
+        goal.goal_id.clone(),
+        target.root_task_run_id.clone(),
+    );
+    let mut controller = ReadOnlyLoopController::from_started_loop(events, goal, active, task)
+        .with_command_inbox(UserCommandInbox::open(config.commands_path()))
+        .with_approval_store(ApprovalStore::open(config.approvals_path()))
+        .with_tool_call_store(tools)
+        .with_audit_stores(config.traces_path(), config.side_effects_path());
+    controller.bind_workspace_root(publication.root.clone());
+
+    let execution = (|| -> Result<RecordedVerification, LoopControllerError> {
+        let verified = publication.execute_step(
+            &config,
+            &mut controller,
+            &mut started,
+            &mut audit_incomplete,
+        )?;
+        publication.prepare_action(&config, &mut controller, PublicationStage::Completing)?;
+        controller.loop_run.complete();
+        append_loop_event(
+            &mut controller.event_log,
+            &controller.goal,
+            &controller.loop_run,
+            "loop_completed",
+            &format!("{}:completed", controller.loop_run.loop_run_id),
+            json!({"status":"completed"}),
+            Some(target.child_attempt_id.clone()),
+        )?;
+        let events_after = controller.event_log.read_all()?;
+        let mut evidence_refs: Vec<String> = events_after
+            .iter()
+            .filter(|event| {
+                event.loop_run_id.as_deref() == Some(target.apply_loop_run_id.as_str())
+                    && matches!(
+                        event.event_type.as_str(),
+                        "source_patch_authorized"
+                            | "source_patch_started"
+                            | "file_change_recorded"
+                            | "source_bytes_verified"
+                            | "step_completed"
+                            | "loop_completed"
+                    )
+            })
+            .map(|event| event.event_id.clone())
+            .collect();
+        if !evidence_refs.contains(&verified.event_id) {
+            evidence_refs.push(verified.event_id.clone());
+        }
+        controller.task_run.finish_attempt(
+            &target.child_attempt_id,
+            AttemptStatus::Succeeded,
+            "passed",
+            Vec::new(),
+            evidence_refs.clone(),
+        )?;
+        let attempt_finished_id = format!(
+            "{}:source-apply:{}:attempt_finished",
+            target.root_task_run_id, target.child_attempt_no
+        );
+        let mut finished = EventEnvelope::new(
+            "task_run",
+            attempt_finished_id,
+            "attempt_finished",
+            &target.root_task_run_id,
+            &target.apply_loop_run_id,
+            json!({
+                "status":"succeeded",
+                "verification_status":"passed",
+                "artifact_refs":[],
+                "evidence_refs":evidence_refs,
+            }),
+        )?;
+        finished.project_id = Some(target.project_id.clone());
+        finished.goal_id = Some(target.goal_id.clone());
+        finished.task_id = Some(target.task_id.clone());
+        finished.task_run_id = Some(target.root_task_run_id.clone());
+        finished.attempt_id = Some(target.child_attempt_id.clone());
+        finished.loop_run_id = Some(target.apply_loop_run_id.clone());
+        controller.event_log.append(finished)?;
+        Ok(verified)
+    })();
+
+    let projection = (|| -> Result<(), ()> {
+        let events = EventLog::open(config.events_path()).map_err(|_| ())?;
+        let history = events.read_all().map_err(|_| ())?;
+        let state = StateStore::rebuild(&history).map_err(|_| ())?;
+        state.persist(config.state_path()).map_err(|_| ())
+    })();
+    let verified = match execution {
+        Ok(verified) => verified,
+        Err(error) => {
+            audit_incomplete |= matches!(
+                error,
+                LoopControllerError::EventLog(_)
+                    | LoopControllerError::EventEnvelope(_)
+                    | LoopControllerError::ToolCallStore(_)
+                    | LoopControllerError::AuditStore(_)
+                    | LoopControllerError::ApprovalContract(_)
+                    | LoopControllerError::PolicyGate(_)
+                    | LoopControllerError::UserCommandInbox(_)
+            );
+            let state = if started {
+                "check workspace and history before any further write"
+            } else {
+                "not published"
+            };
+            if projection.is_err() {
+                return Err(ApplyError::StoppedProjectionFailed {
+                    reason: error.stop_audit_summary(),
+                    state,
+                    audit_incomplete,
+                });
+            }
+            return Err(ApplyError::Stopped {
+                reason: error.stop_audit_summary(),
+                state,
+                audit_incomplete,
+            });
+        }
+    };
+
+    let mut result = json!({"status":"applied","written":true,"bytes_verified":true,"tests_run":false,
+        "verification_result":verified.result,
+        "verification_event_id":verified.event_id,"verification_sequence":verified.sequence,
+        "before_sha256":publication.before,"after_sha256":publication.patch.after_sha256,
+        "state_projection":if projection.is_ok() {"updated"} else {"failed_or_uncertain"},
+        "loop_run_id":target.apply_loop_run_id,"task_run_id":target.root_task_run_id,
+        "attempt_id":target.child_attempt_id,"parent_attempt_id":target.parent_attempt_id});
+    result["model_feedback"] = feedback_value(
+        publication.relative,
+        publication.before,
+        &publication.patch.after_sha256,
+        &verified.event_id,
+        verified.sequence,
+        &target.apply_loop_run_id,
+        &target.root_task_run_id,
+        &target.child_attempt_id,
+    );
+    result["approval_sha256"] = json!(scope.approval);
+    result["approval_request_id"] = json!(target.approval_request_id);
     attach_source_binding(&mut result, publication.proposal_source.as_ref());
     Ok(result)
 }
@@ -2088,21 +2714,53 @@ impl Publication<'_> {
         if let Some(source) = &self.proposal_source {
             verify_proposal_source(config, source).map_err(|_| rejected())?;
         }
-        let approval_hash = approval_digest(
-            &self.root,
-            self.relative,
-            self.before,
-            &self.patch.after_sha256,
-            self.scope
-                .as_ref()
-                .map(|s| (s.digest.as_str(), c.goal.project_id.as_str(), id.as_str())),
-            self.proposal_source.as_ref().map(|source| &source.verified),
-        )
-        .map_err(|_| rejected())?;
+        let (approval_hash, request_id) = if let Some(target) = &self.in_task {
+            let source = self.proposal_source.as_ref().ok_or_else(rejected)?;
+            let scope = self.scope.as_ref().ok_or_else(rejected)?;
+            let child = c
+                .task_run
+                .attempt(&target.child_attempt_id)
+                .ok_or_else(rejected)?;
+            if target.root_task_run_id != c.loop_run.task_run_id
+                || child.parent_attempt_id.as_deref() != Some(target.parent_attempt_id.as_str())
+                || target.apply_loop_run_id != *id
+                || target.approval_request_id != format!("{id}:{STEP}:{TOOL}:approval")
+                || c.current_attempt_id() != Some(target.child_attempt_id.as_str())
+            {
+                return Err(rejected());
+            }
+            let hash = in_task_approval_digest(
+                target,
+                &self.root,
+                self.relative,
+                self.before,
+                &self.patch.after_sha256,
+                (&scope.digest, &c.goal.project_id),
+                source,
+            )
+            .map_err(|_| rejected())?;
+            if hash != scope.approval {
+                return Err(rejected());
+            }
+            (hash, target.approval_request_id.clone())
+        } else {
+            let hash = approval_digest(
+                &self.root,
+                self.relative,
+                self.before,
+                &self.patch.after_sha256,
+                self.scope
+                    .as_ref()
+                    .map(|s| (s.digest.as_str(), c.goal.project_id.as_str(), id.as_str())),
+                self.proposal_source.as_ref().map(|source| &source.verified),
+            )
+            .map_err(|_| rejected())?;
+            (hash, format!("{id}:{STEP}:{TOOL}:approval"))
+        };
         let intent = approval_hash.strip_prefix("sha256:").ok_or_else(rejected)?;
         let now = chrono::Utc::now();
         let approval = ApprovalRequest::at(
-            format!("{id}:{STEP}:{TOOL}:approval"),
+            request_id,
             request.project_id,
             id.clone(),
             request.task_run_id,
@@ -2140,6 +2798,12 @@ impl Publication<'_> {
         if let Some(scope) = &self.scope {
             authorized["source_set_sha256"] = json!(scope.digest);
             authorized["approval_sha256"] = json!(scope.approval);
+        }
+        if let Some(target) = &self.in_task {
+            authorized["root_task_run_id"] = json!(target.root_task_run_id);
+            authorized["parent_attempt_id"] = json!(target.parent_attempt_id);
+            authorized["child_attempt_id"] = json!(target.child_attempt_id);
+            authorized["apply_loop_run_id"] = json!(target.apply_loop_run_id);
         }
         attach_source_binding(&mut authorized, self.proposal_source.as_ref());
         c.append_model_event("source_patch_authorized", "step-1:authorized", authorized)?;
@@ -2221,6 +2885,7 @@ mod capacity_tests {
             patch,
             scope: None,
             proposal_source: None,
+            in_task: None,
             #[cfg(target_os = "linux")]
             repair: None,
         };

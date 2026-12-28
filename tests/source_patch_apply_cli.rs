@@ -16,7 +16,7 @@ use std::{
 use steerbox::{
     approval_contract::{ApprovalScope, ApprovalStatus, ApprovalStore},
     audit_store::CheckpointStore,
-    domain::{AttemptStatus, EventEnvelope, TaskRunStatus},
+    domain::{AttemptStatus, EventEnvelope, LoopStatus, TaskRunStatus},
     event_log::EventLog,
     loop_controller::source_patch::SourceFeedback,
     model_call_store::ModelCallStore,
@@ -2072,6 +2072,36 @@ fn completed_chat_proposal(
     (_private_root, private, selector)
 }
 
+fn retained_chat_proposal(
+    fixture: &Fixture,
+    raw: &str,
+) -> (tempfile::TempDir, PathBuf, ProposalSourceSelector) {
+    let (_private_root, private) = private_proposal_directory(fixture);
+    let authorization = "synthetic-source-proposal-authorization";
+    let outcome = run_source_proposal(
+        fixture,
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+        raw,
+        Some((&private, authorization)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(outcome.source_proposal_decision(), Some(raw));
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let state = StateStore::rebuild(&events).unwrap();
+    let root = state.task_run("task-propose").unwrap();
+    assert_eq!(root.status, TaskRunStatus::Running);
+    assert_eq!(root.attempts[0].status, AttemptStatus::WaitingHuman);
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "task_run_succeeded"));
+    let selector = proposal_selector(&events, &private, authorization);
+    (_private_root, private, selector)
+}
+
 fn seed_units(root: &Path) {
     let path = root.join(UNITS);
     fs::write(&path, SCALE).unwrap();
@@ -2212,6 +2242,72 @@ impl Fixture {
             }
         );
         approval.to_owned()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_set_in_task(
+        &self,
+        workspace: &Path,
+        root_task_run_id: &str,
+        parent_attempt_id: &str,
+        approval: Option<&str>,
+        proposal_source: &ProposalSourceSelector,
+        sources: &[(&str, &str)],
+        decision: &str,
+    ) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_steerbox"));
+        command
+            .env_clear()
+            .current_dir(self.project.path())
+            .arg("dev");
+        let root = workspace.canonicalize().unwrap();
+        let config = self.config.config_path();
+        if let Some(approval) = approval {
+            command
+                .arg("apply-source-set-in-task")
+                .arg(&config)
+                .arg(root_task_run_id)
+                .arg(parent_attempt_id)
+                .arg(root)
+                .args(["--approve-once", approval]);
+        } else {
+            command
+                .arg("review-source-set-in-task")
+                .arg(&config)
+                .arg(root_task_run_id)
+                .arg(parent_attempt_id)
+                .arg(root);
+        }
+        command
+            .arg("--proposal-source")
+            .arg(&proposal_source.loop_run_id)
+            .arg(&proposal_source.task_run_id)
+            .arg(&proposal_source.attempt_id)
+            .arg(&proposal_source.directory)
+            .arg(&proposal_source.authorization);
+        for &(path, contents) in sources {
+            command.args(["--source", path]).arg(digest(contents));
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let sent = child.stdin.take().unwrap().write_all(decision.as_bytes());
+        let output = child.wait_with_output().unwrap();
+        if let Err(error) = sent {
+            assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+            assert!(!output.status.success());
+        }
+        assert_no_body(&output.stderr);
+        if approval.is_some() {
+            assert_no_body(&output.stdout);
+            for bytes in snapshot(self.project.path()).values().flatten() {
+                assert_no_body(bytes);
+            }
+        }
+        output
     }
 
     fn assert_set_rejected(
@@ -2441,6 +2537,428 @@ fn retained_task_proposal_still_verifies_its_source_binding() {
         state.loop_run("loop-propose").unwrap().status,
         steerbox::domain::LoopStatus::Completed
     );
+}
+
+#[test]
+fn retained_proposal_applies_in_task_as_child_attempt_and_verifies() {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let raw = source_decision(REPLACEMENT);
+    let (_private_root, _private, selector) = retained_chat_proposal(&fixture, &raw);
+    let root = fixture.workspace.path();
+    let before_workspace = snapshot(root);
+    let before_history = snapshot(fixture.project.path());
+
+    let review_output = fixture.run_set_in_task(
+        root,
+        "task-propose",
+        &selector.attempt_id,
+        None,
+        &selector,
+        SOURCES,
+        &raw,
+    );
+    assert!(review_output.status.success(), "{review_output:?}");
+    let review: Value = serde_json::from_slice(&review_output.stdout).unwrap();
+    assert_eq!(review["status"], "proposed");
+    assert_eq!(review["source_binding"], "verified_model_proposal");
+    assert_eq!(review["task_run_id"], "task-propose");
+    assert_eq!(review["parent_attempt_id"], selector.attempt_id);
+    assert_eq!(review["attempt_id"], "task-propose:attempt:2");
+    assert_eq!(review["loop_run_id"], "task-propose-source-apply-2");
+    assert_eq!(
+        review["approval_request_id"],
+        "task-propose-source-apply-2:step-1:edit_source:approval"
+    );
+    assert_eq!(snapshot(root), before_workspace);
+    assert_eq!(snapshot(fixture.project.path()), before_history);
+    assert!(ApprovalStore::inspect(fixture.config.approvals_path())
+        .unwrap()
+        .is_empty());
+    let approval = review["approval_sha256"].as_str().unwrap().to_owned();
+    assert_ne!(approval, digest(CANDIDATE));
+
+    let apply_output = fixture.run_set_in_task(
+        root,
+        "task-propose",
+        &selector.attempt_id,
+        Some(&approval),
+        &selector,
+        SOURCES,
+        &raw,
+    );
+    assert!(apply_output.status.success(), "{apply_output:?}");
+    let receipt: Value = serde_json::from_slice(&apply_output.stdout).unwrap();
+    assert_eq!(receipt["status"], "applied");
+    assert_eq!(receipt["written"], true);
+    assert_eq!(receipt["bytes_verified"], true);
+    assert_eq!(receipt["tests_run"], false);
+    assert_eq!(receipt["approval_sha256"], approval);
+    assert_eq!(receipt["task_run_id"], "task-propose");
+    assert_eq!(receipt["parent_attempt_id"], selector.attempt_id);
+    assert_eq!(receipt["attempt_id"], "task-propose:attempt:2");
+    assert_eq!(receipt["loop_run_id"], "task-propose-source-apply-2");
+    assert_eq!(receipt["source_binding"], "verified_model_proposal");
+    assert_eq!(receipt["before_sha256"], digest(SOURCE));
+    assert_eq!(receipt["after_sha256"], digest(CANDIDATE));
+    assert_eq!(receipt["model_feedback"]["task_run_id"], "task-propose");
+    assert_eq!(
+        receipt["model_feedback"]["attempt_id"],
+        "task-propose:attempt:2"
+    );
+    assert_eq!(
+        receipt["model_feedback"]["loop_run_id"],
+        "task-propose-source-apply-2"
+    );
+    assert_eq!(fs::read(root.join(TARGET)).unwrap(), CANDIDATE.as_bytes());
+    let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].scope, Some(ApprovalScope::Once));
+    assert_eq!(approvals[0].status, ApprovalStatus::Consumed);
+    assert_eq!(
+        approvals[0].request.session_id,
+        "task-propose-source-apply-2"
+    );
+    assert_eq!(approvals[0].request.task_run_id, "task-propose");
+
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.event_type == "task_run_started"
+                    && event.task_run_id.as_deref() == Some("task-propose")
+            })
+            .count(),
+        1
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "task_run_succeeded"));
+    let verification = events
+        .iter()
+        .find(|event| event.event_type == "source_bytes_verified")
+        .unwrap();
+    assert_eq!(
+        verification.loop_run_id.as_deref(),
+        Some("task-propose-source-apply-2")
+    );
+    assert_eq!(
+        verification.attempt_id.as_deref(),
+        Some("task-propose:attempt:2")
+    );
+    assert_eq!(verification.payload["tests_run"], false);
+    let finished = events
+        .iter()
+        .find(|event| {
+            event.event_type == "attempt_finished"
+                && event.attempt_id.as_deref() == Some("task-propose:attempt:2")
+        })
+        .unwrap();
+    assert_eq!(finished.payload["status"], "succeeded");
+    assert_eq!(finished.payload["verification_status"], "passed");
+    assert!(finished.payload["evidence_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value.as_str() == Some(verification.event_id.as_str())));
+    let state = StateStore::rebuild(&events).unwrap();
+    let task = state.task_run("task-propose").unwrap();
+    assert_eq!(task.status, TaskRunStatus::Running);
+    assert_eq!(task.attempts.len(), 2);
+    assert_eq!(task.attempts[0].status, AttemptStatus::WaitingHuman);
+    assert_eq!(task.attempts[1].status, AttemptStatus::Succeeded);
+    assert_eq!(
+        task.attempts[1].parent_attempt_id.as_deref(),
+        Some(selector.attempt_id.as_str())
+    );
+    assert_eq!(task.attempts[1].verification_status, "passed");
+    assert_eq!(
+        state.loop_run("loop-propose").unwrap().status,
+        LoopStatus::Completed
+    );
+    assert_eq!(
+        state
+            .loop_run("task-propose-source-apply-2")
+            .unwrap()
+            .status,
+        LoopStatus::Completed
+    );
+}
+
+#[test]
+fn in_task_review_rejects_wrong_identity_selector_and_stale_bytes_without_writes() {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let raw = source_decision(REPLACEMENT);
+    let (_private_root, _private, selector) = retained_chat_proposal(&fixture, &raw);
+    let root = fixture.workspace.path();
+    let versions = SOURCES
+        .iter()
+        .map(|&(path, contents)| (path.to_owned(), digest(contents)))
+        .collect::<BTreeMap<_, _>>();
+    let call = |root_task: &str,
+                parent: &str,
+                selector: &ProposalSourceSelector,
+                versions: &BTreeMap<String, String>,
+                workspace: &Path| {
+        steerbox::loop_controller::source_patch::review_scoped_in_task(
+            fixture.config.config_path().as_path(),
+            root_task,
+            parent,
+            workspace,
+            versions,
+            selector.clone(),
+            raw.as_bytes(),
+        )
+    };
+    let before_history = snapshot(fixture.project.path());
+    let before_workspace = snapshot(root);
+    assert!(call(
+        "other-task",
+        &selector.attempt_id,
+        &selector,
+        &versions,
+        root
+    )
+    .is_err());
+    assert!(call(
+        "task-propose",
+        "task-propose:attempt:9",
+        &selector,
+        &versions,
+        root
+    )
+    .is_err());
+    let mut wrong_task = selector.clone();
+    wrong_task.task_run_id = "other-task".into();
+    assert!(call(
+        "task-propose",
+        &selector.attempt_id,
+        &wrong_task,
+        &versions,
+        root
+    )
+    .is_err());
+    let mut wrong_attempt = selector.clone();
+    wrong_attempt.attempt_id = "task-propose:attempt:9".into();
+    assert!(call(
+        "task-propose",
+        &selector.attempt_id,
+        &wrong_attempt,
+        &versions,
+        root
+    )
+    .is_err());
+    let other = tempfile::tempdir().unwrap();
+    seed_workspace(other.path());
+    seed_units(other.path());
+    let before_other = snapshot(other.path());
+    assert!(call(
+        "task-propose",
+        &selector.attempt_id,
+        &selector,
+        &versions,
+        other.path()
+    )
+    .is_err());
+    assert_eq!(snapshot(other.path()), before_other);
+
+    fs::write(root.join(TARGET), CANDIDATE).unwrap();
+    let before_stale = snapshot(root);
+    assert!(call(
+        "task-propose",
+        &selector.attempt_id,
+        &selector,
+        &versions,
+        root
+    )
+    .is_err());
+    assert_eq!(snapshot(root), before_stale);
+    assert_eq!(snapshot(fixture.project.path()), before_history);
+    assert!(ApprovalStore::inspect(fixture.config.approvals_path())
+        .unwrap()
+        .is_empty());
+    assert_ne!(snapshot(root), before_workspace);
+}
+
+#[test]
+fn in_task_apply_rejects_wrong_approval_and_duplicate_without_reusing_grant() {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let raw = source_decision(REPLACEMENT);
+    let (_private_root, _private, selector) = retained_chat_proposal(&fixture, &raw);
+    let root = fixture.workspace.path();
+    let versions = SOURCES
+        .iter()
+        .map(|&(path, contents)| (path.to_owned(), digest(contents)))
+        .collect::<BTreeMap<_, _>>();
+    let review = steerbox::loop_controller::source_patch::review_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector.attempt_id,
+        root,
+        &versions,
+        selector.clone(),
+        raw.as_bytes(),
+    )
+    .unwrap();
+    let approval = review["approval_sha256"].as_str().unwrap().to_owned();
+    let wrong = format!("sha256:{}", "0".repeat(64));
+    let before_history = snapshot(fixture.project.path());
+    let before_workspace = snapshot(root);
+    assert!(
+        steerbox::loop_controller::source_patch::apply_scoped_in_task(
+            fixture.config.config_path().as_path(),
+            "task-propose",
+            &selector.attempt_id,
+            root,
+            &versions,
+            selector.clone(),
+            &wrong,
+            raw.as_bytes(),
+        )
+        .is_err()
+    );
+    assert_eq!(snapshot(fixture.project.path()), before_history);
+    assert_eq!(snapshot(root), before_workspace);
+    assert!(ApprovalStore::inspect(fixture.config.approvals_path())
+        .unwrap()
+        .is_empty());
+
+    let output = fixture.run_set_in_task(
+        root,
+        "task-propose",
+        &selector.attempt_id,
+        Some(&approval),
+        &selector,
+        SOURCES,
+        &raw,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let events_after_apply = EventLog::read_existing(fixture.config.events_path())
+        .unwrap()
+        .len();
+    let after_history = snapshot(fixture.project.path());
+    let after_workspace = snapshot(root);
+    let duplicate = fixture.run_set_in_task(
+        root,
+        "task-propose",
+        &selector.attempt_id,
+        Some(&approval),
+        &selector,
+        SOURCES,
+        &raw,
+    );
+    assert!(!duplicate.status.success());
+    assert_eq!(snapshot(fixture.project.path()), after_history);
+    assert_eq!(snapshot(root), after_workspace);
+    assert_eq!(
+        EventLog::read_existing(fixture.config.events_path())
+            .unwrap()
+            .len(),
+        events_after_apply
+    );
+    let approvals = ApprovalStore::inspect(fixture.config.approvals_path()).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].status, ApprovalStatus::Consumed);
+    assert_eq!(
+        approvals[0].request.session_id,
+        "task-propose-source-apply-2"
+    );
+}
+
+#[test]
+fn in_task_apply_rejects_existing_child_attempt_prefix_without_writes() {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let raw = source_decision(REPLACEMENT);
+    let (_private_root, _private, selector) = retained_chat_proposal(&fixture, &raw);
+    let root = fixture.workspace.path();
+    let versions = SOURCES
+        .iter()
+        .map(|&(path, contents)| (path.to_owned(), digest(contents)))
+        .collect::<BTreeMap<_, _>>();
+    let review = steerbox::loop_controller::source_patch::review_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector.attempt_id,
+        root,
+        &versions,
+        selector.clone(),
+        raw.as_bytes(),
+    )
+    .unwrap();
+    let approval = review["approval_sha256"].as_str().unwrap().to_owned();
+    let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+    let origin = events
+        .iter()
+        .find(|event| {
+            event.event_type == "task_run_started"
+                && event.task_run_id.as_deref() == Some("task-propose")
+        })
+        .unwrap();
+    let mut prefix = EventEnvelope::new(
+        "task_run",
+        "task-propose:attempt:2:manual-prefix",
+        "attempt_started",
+        "task-propose",
+        "manual-prefix",
+        json!({"reason":"resume","parent_attempt_id":selector.attempt_id}),
+    )
+    .unwrap();
+    prefix.project_id = origin.project_id.clone();
+    prefix.goal_id = origin.goal_id.clone();
+    prefix.task_id = origin.task_id.clone();
+    prefix.task_run_id = Some("task-propose".into());
+    prefix.attempt_id = Some("task-propose:attempt:2".into());
+    EventLog::open_for_append(fixture.config.events_path())
+        .unwrap()
+        .append(prefix)
+        .unwrap();
+    let state =
+        StateStore::rebuild(&EventLog::read_existing(fixture.config.events_path()).unwrap())
+            .unwrap();
+    let task = state.task_run("task-propose").unwrap();
+    assert_eq!(task.status, TaskRunStatus::Running);
+    assert_eq!(task.attempts.len(), 2);
+    assert_eq!(task.attempts[1].status, AttemptStatus::Running);
+
+    let before_history = snapshot(fixture.project.path());
+    let before_workspace = snapshot(root);
+    assert!(
+        steerbox::loop_controller::source_patch::review_scoped_in_task(
+            fixture.config.config_path().as_path(),
+            "task-propose",
+            &selector.attempt_id,
+            root,
+            &versions,
+            selector.clone(),
+            raw.as_bytes(),
+        )
+        .is_err()
+    );
+    assert!(
+        steerbox::loop_controller::source_patch::apply_scoped_in_task(
+            fixture.config.config_path().as_path(),
+            "task-propose",
+            &selector.attempt_id,
+            root,
+            &versions,
+            selector.clone(),
+            &approval,
+            raw.as_bytes(),
+        )
+        .is_err()
+    );
+    assert_eq!(snapshot(fixture.project.path()), before_history);
+    assert_eq!(snapshot(root), before_workspace);
+    assert!(ApprovalStore::inspect(fixture.config.approvals_path())
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

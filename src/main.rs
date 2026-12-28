@@ -1544,6 +1544,58 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             .ok_or(INVALID)?;
             println!("{result}");
         }
+        (Some("dev"), Some("review-source-set-in-task")) => {
+            const INVALID: &str = "invalid review-source-set-in-task arguments";
+            let config = args.next().ok_or(INVALID)?;
+            let root = args.next().ok_or(INVALID)?;
+            let parent = args.next().ok_or(INVALID)?;
+            let workspace = args.next().ok_or(INVALID)?;
+            let mut args = args.peekable();
+            let proposal_source = proposal_source_selector(&mut args, INVALID)?.ok_or(INVALID)?;
+            if args.next_if(|arg| arg == "--unbound-manual").is_some() {
+                return Err(INVALID.into());
+            }
+            let versions = source_versions(args, INVALID)?;
+            let result = steerbox::loop_controller::source_patch::review_scoped_in_task(
+                config.as_ref(),
+                &root,
+                &parent,
+                workspace.as_ref(),
+                &versions,
+                proposal_source,
+                std::io::stdin().lock(),
+            )?;
+            println!("{result}");
+        }
+        (Some("dev"), Some("apply-source-set-in-task")) => {
+            const INVALID: &str = "invalid apply-source-set-in-task arguments";
+            let config = args.next().ok_or(INVALID)?;
+            let root = args.next().ok_or(INVALID)?;
+            let parent = args.next().ok_or(INVALID)?;
+            let workspace = args.next().ok_or(INVALID)?;
+            let marker = args.next().ok_or(INVALID)?;
+            let approved = args.next().ok_or(INVALID)?;
+            if marker != "--approve-once" {
+                return Err("explicit source approval required".into());
+            }
+            let mut args = args.peekable();
+            let proposal_source = proposal_source_selector(&mut args, INVALID)?.ok_or(INVALID)?;
+            if args.next_if(|arg| arg == "--unbound-manual").is_some() {
+                return Err(INVALID.into());
+            }
+            let versions = source_versions(args, INVALID)?;
+            let result = steerbox::loop_controller::source_patch::apply_scoped_in_task(
+                config.as_ref(),
+                &root,
+                &parent,
+                workspace.as_ref(),
+                &versions,
+                proposal_source,
+                &approved,
+                std::io::stdin().lock(),
+            )?;
+            println!("{result}");
+        }
         (Some("dev"), Some("apply-source")) => {
             let arguments: Vec<_> = args.take(8).collect();
             let [config, key, workspace, relative, before, marker, after] = arguments.as_slice()
@@ -2334,6 +2386,9 @@ fn print_usage() {
     eprintln!("  steerbox dev preview-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < patch.json");
     eprintln!("  steerbox dev apply-source <config.json> <run-key> <absolute-workspace> <relative-path> <before_sha256> --approve-once <after_sha256> < patch.json");
     eprintln!("  steerbox dev verify-source <config.json> <run-key> <absolute-workspace> [--source <relative-path> <before_sha256>]...");
+    eprintln!("  steerbox dev review-source-set-in-task <config.json> <root-task-run-id> <parent-attempt-id> <absolute-workspace> --proposal-source <loop> <task> <attempt> <proposal-dir> <authorization> (--source <relative-path> <sha256:64lowerhex>)... < response.json");
+    eprintln!("  steerbox dev apply-source-set-in-task <config.json> <root-task-run-id> <parent-attempt-id> <absolute-workspace> --approve-once <approval_sha256> --proposal-source <loop> <task> <attempt> <proposal-dir> <authorization> (--source <relative-path> <sha256:64lowerhex>)... < response.json");
+    eprintln!("    Same-root apply requires a retained Running TaskRun whose current Attempt is the WaitingHuman proposal Attempt; the child Attempt leaves the root Running. Feedback is not implemented yet.");
     let empty_sum_args =
         "[--baseline|--reproduce] <config.json> <publication-key|reproduction-key> <absolute-workspace>";
     eprintln!("  steerbox dev preflight-empty-sum {empty_sum_args}");

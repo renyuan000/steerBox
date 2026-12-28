@@ -1,5 +1,23 @@
 # Phase 1 Validation Plan
 
+## 2026-12-28 同 TaskRun 源码 apply 子 Attempt（同任务反馈切片 2）
+
+`review_scoped_in_task` / `apply_scoped_in_task` 及对应 CLI 只接受唯一
+Running root TaskRun 和当前 WaitingHuman proposal parent Attempt；selector 绑定 root/parent。
+apply 新建唯一 apply Loop 和下一个 child Attempt（reason=resume、parent link），沿用 origin
+Project/Goal/Task，不写新 `task_run_started`；先持久追加 attempt/loop claim，再消费一次性审批。
+审批摘要绑定 root/parent/child/apply loop/approval request/selector/source set/before-after/workspace
+root/proposal source；apply 前后重验 proposal source、`workspace_ref`，并检查未使用的
+event/approval/model/tool/checkpoint/side-effect/trace 标识。拒绝错误 root/parent/selector/workspace、
+陈旧字节、已用审批、已有 apply Loop/child Attempt 或部分前缀时，不写入也不消费审批。成功时验证
+事件归 child Attempt，child Attempt 以 `succeeded`/verification `passed`/evidence refs 结束，root
+TaskRun 保持 `Running`，不写 `task_run_succeeded`；回执返回既有 apply result/`model_feedback` 与
+same-root IDs。既有新 run apply API/测试保持不变；独立 same-root verify API/CLI（需重新计算
+same-root 审批摘要并复核完整发布链）、held root 的模型反馈阶段与生产续跑入口均延后。
+验证：`source_patch_apply_cli` 83 passed（含端到端 retained proposal/review/apply 与错误
+身份、selector、workspace、陈旧字节、审批复用/重复 apply、child Attempt 前缀拒绝）；lib 481 passed/1 ignored、bin 200 passed；changed targets 严格 Clippy、rustfmt、diff check 通过。未调用付费模型；不关闭通用
+源码/Bash、live 跨供应商、P5 恢复或完整 P1–P4/Phase 1。
+
 ## 2026-12-28 源码提案 held TaskRun 交接基础（P1-P4 同任务反馈前置）
 
 `--retain-task once` 将 source proposal 的 TaskRun 保留为 Running、Attempt 收尾为
@@ -7,8 +25,8 @@
 `workspace_ref` 与预留继续预算；执行输出从 StateStore 重建校验。StateStore 支持顺序 Loop
 lineage：单活跃 Loop、前序终态、当前 Attempt 终态或 child Attempt、loop_started 显式 Attempt
 匹配当前 Attempt、Loop 与 TaskRun origin 的 Project/Goal/Portfolio 一致、P13 保留 loop 规则
-保留；合同已更新。该切片不包含 held TaskRun 下 apply/feedback、审批消费、源码写入、自动续跑
-或恢复，因此 same-TaskRun 源码反馈仍未关闭。
+保留；合同已更新。该基础切片不包含 held TaskRun 下 apply/feedback、审批消费、源码写入、自动续跑
+或恢复；后续切片已实现 apply 子 Attempt，独立 same-root verify 与 feedback 仍未关闭。
 验证：`task_run_state` 41、`state_store` 17、`readonly_provider_loop` 46、
 `source_proposal_preflight_cli` 14、`source_patch_apply_cli` 79、`recovery_report_cli` 70、
 lib 481 passed/1 ignored、bin 200；changed targets 严格 Clippy、rustfmt、diff check 通过。
