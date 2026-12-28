@@ -21,6 +21,15 @@ bin 206 passed，lib 483 passed/1 ignored；changed targets 严格 Clippy、rust
 独立复验验证的是 apply 链与当前字节，不包含 feedback model call/claim 的逐项复验、live 模型调用或
 审批消费；第二次源码提案与生产续跑仍未实现。
 
+操作手册：[SAME_ROOT_SOURCE_DEVELOPMENT_RUNBOOK.md](SAME_ROOT_SOURCE_DEVELOPMENT_RUNBOOK.md) 给出当前可用的安装/初始化/
+第三方中转配置、source proposal、review/apply、feedback 和独立 verify 命令模板（命令模板不包含
+凭据值，实际真实调用仍需明确费用授权）。
+
+安装验证：在提交 `b73ef2b` 上于隔离 `/tmp` + tmpfs `/temp` 执行
+`bash scripts/verify_local_install.sh --committed`，退出码 0，最终输出 `local_install=passed`
+（日志 `.steerbox/p46-install-verify.log`）。该验证不调用真实模型；包含当前代码路径的离线安装/
+初始化/三协议回环检查。
+
 ## 2026-12-28 同 TaskRun 源码提案→apply→feedback 首次真实 LLM 验收
 
 以提交 `0cf85745adfd795733288f8f141cb415921cbbd6` 的干净 release 二进制（SHA-256

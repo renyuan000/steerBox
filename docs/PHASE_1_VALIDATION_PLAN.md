@@ -15,6 +15,11 @@ changed targets 严格 Clippy、rustfmt、diff check 通过。现有 live apply/
 runtime 上离线复验成功并保存到 `.steerbox/p44-live-same-task/evidence/verify-in-task.json`；
 无付费模型调用。
 
+操作手册：[SAME_ROOT_SOURCE_DEVELOPMENT_RUNBOOK.md](SAME_ROOT_SOURCE_DEVELOPMENT_RUNBOOK.md)。
+提交 `b73ef2b` 上执行 `bash scripts/verify_local_install.sh --committed` 退出 0，
+`local_install=passed`（隔离 `/tmp`+tmpfs `/temp`，不调用真实模型，日志
+`.steerbox/p46-install-verify.log`）。
+
 ## 2026-12-28 同 TaskRun 源码反馈首次真实 LLM 验收
 
 干净提交 `0cf85745...` 的二进制在隔离合成工作区通过第三方 `relay` /
