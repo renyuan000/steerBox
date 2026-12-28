@@ -1,5 +1,30 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 同根两 cycle 独立只读源码复验（同任务反馈切片 6）
+
+新增 `verify_source_in_task_cycles` 与 CLI `dev verify-source-in-task-cycles`，接收最终当前源码 manifest
+与按 cycle1→cycle2 排列的两对 `--apply-result`/`--proposal-source`；只读锁定事件/审批账本与锁文件、
+比较 metadata，不写文件、不消费审批、不调用模型。它验证 root `Succeeded` 且恰好 6 Attempts/6 Loops、
+唯一 `task_run_started`/最终 `task_run_succeeded`、cycle1 apply Attempt 2/approval1 与 held feedback
+Attempt 3（无任务成功）、proposal2 continuation Attempt 4（同 root、无第二 task_run_started、held
+feedback lineage/claim）、cycle2 apply Attempt 5/approval2/bytes、最终 feedback Attempt 6/root success；
+独立重推两个 proposal source、重算两个 approval digest 并核对两条审批记录/目标 Loop 唯一性、两条
+apply 链/policy/step/verification/evidence、两个 feedback 阶段、continuation claim，以及从最终 manifest
++ receipt2 before + receipt1 before 重建的 cycle1/cycle2 before versions 与最终当前 workspace 字节。
+跨 cycle receipt/selector 交换、缺失/替换回执、审批/proposal/feedback/model/evidence 篡改、错误
+parent/Loop ID、额外 Attempts/Loops/事件等均 fail-closed。新增阶段事件白名单与根身份绑定：proposal 阶段只允许只读提案/模型/工具/policy/step/loop/用量/
+evidence/stop 事件并拒绝写入/验证/失败事件；apply 阶段只允许已声明 apply 链事件，拒绝未计入的
+model/tool/verification/write/failure 事件；所有引用已知 Loop/Attempt 或 root TaskRun 的事件要求
+project/goal/task/task_run 与 Aggregate 身份匹配，并按 loop 或 attempt 归属检查。feedback 阶段改为
+显式允许集合与基数（各合法事件 1 次，`task_run_succeeded` 0/1；拒绝未知事件、heartbeat、额外
+quality/evidence、重复允许类型与未知 Loop）。单 cycle `verify_source_in_task` 保持原行为。
+
+验证（隔离 `/tmp`+tmpfs `/temp`）：`source_patch_apply_cli` 90 passed（含完整两 cycle 正例、
+API+CLI 无写入快照、两 cycle receipt/selector/审批/事件/反馈/model/evidence/lineage/额外事件篡改负例、
+最终 manifest/当前字节负例），`source_proposal_preflight_cli` 15 passed，lib 484 passed/1 ignored，
+bin 206 passed；changed targets 严格 Clippy、rustfmt、diff check 通过；未调用付费模型。已有单 cycle
+live 证据仍由只读 verifier 离线复验成功。
+
 ## 2026-12-29 同根两 cycle 源码继续（同任务反馈切片 5）
 
 `--retain-task twice` 为同一 root 预留两 cycle 固定预算（6 Attempts、`2*(limit+2)` Steps、

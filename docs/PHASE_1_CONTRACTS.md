@@ -433,7 +433,46 @@ feedback 后剩余预算可容纳完整下一 cycle，否则预检与执行均�
 `task_run_started`、1 个最终 `task_run_succeeded`、6 Attempts/6 Loops。`verify_source_in_task` 仍只
 验证单 cycle 链，未宣称验证两 cycle root；两 cycle root 会被 fail-closed 拒绝（不部分宣称验证成功）。
 
-源码发布在启动、审批、写入和完成边界检查恢复输入容量。事件预留包含完整写入后同步失败的尾部，
+同根两 cycle 独立只读复验（同任务反馈切片 6）新增 `verify_source_in_task_cycles` 与 CLI
+`dev verify-source-in-task-cycles <config> <root-task-run-id> <absolute-workspace>
+(--source <relative-path> <current_sha256>)... --apply-result <cycle1.json>
+--proposal-source <loop> <task> <attempt> <dir> <authorization> --apply-result <cycle2.json>
+--proposal-source <loop> <task> <attempt> <dir> <authorization>`，按 cycle1→cycle2 顺序只读锁定事件/
+审批账本与锁文件、比较 metadata，不写文件、不消费审批、不调用模型。它要求 root `Succeeded` 且恰好
+6 Attempts/6 Loops、唯一 `task_run_started` 与唯一最终 `task_run_succeeded`，验证 cycle1 apply
+Attempt 2/approval1 与 held feedback Attempt 3（`succeeded`/`not_run`、无任务成功、claim/单模型调用/
+无工具/evidence）、proposal2 continuation Attempt 4（同一 root、无第二个 `task_run_started`、held
+feedback lineage、`source_proposal` claim）、cycle2 apply Attempt 5/approval2/bytes 与最终 feedback
+Attempt 6/root success。独立重推两个 proposal source、重算两个 `in_task_approval_digest` 并核对两条
+审批记录（前一 cycle 已 Consumed 审批可共存，当前目标 Loop/request 唯一且 capability/status/time
+合法）、两条 apply 链/policy/step/verification/evidence、两个 held/final feedback 阶段与 continuation
+claim；由最终 manifest + receipt2 before + receipt1 before 重建 cycle2/cycle1 before versions，并要求
+cycle1 后状态等于 cycle2 前状态，最终 workspace 字节与最终 manifest 匹配。两 cycle 复验还按阶段做
+事件白名单与根身份绑定：proposal loop/Attempt 只允许只读提案事件（`task_run_started`、
+`attempt_started`、`loop_started`、`strategy_selected`、`step_started`、`model_call_started/completed`、
+`model_action_started/verified`、`model_quality_assessed`、`policy_decision`、
+`tool_call_requested/completed`、`task_run_model_step_consumed/settled`、
+`task_run_tool_call_consumed`、`task_run_evidence`、`step_completed`、`loop_completed`、
+`attempt_finished`、`loop_stop_condition`、`resolved_loop_stopped`；工具 ID 仅
+`rg_fixed`/`read_file`/`file_write_verification`），拒绝写入/验证/失败事件；apply loop/Attempt 只允许
+已声明 apply 链及正常生命周期事件（`attempt_started`、`loop_started`、`step_started`、
+`policy_decision`、`source_patch_authorized`、`source_patch_started`、`file_change_recorded`、
+`source_bytes_verified`、`step_completed`、`loop_completed`、`attempt_finished`），拒绝未计入的
+model/tool/verification/goal-alignment/write/failure 事件。引用任一已知 proposal/apply/feedback Loop
+或 Attempt、或 root TaskRun 的事件必须满足 project_id=project、goal_id=goal、task_id 缺省或 root、
+task_run_id=root，并核对 Aggregate 身份（task_run→root、loop_run→该 Loop、loop_step→该 step、
+policy→允许工具），按 Loop 或 Attempt 归属，缺失 Attempt 不绕过。feedback 阶段采用显式允许集合与
+基数：`attempt_started`、`loop_started`、`task_run_model_step_consumed`、`task_run_model_settled`、
+`step_started`、`step_completed`、`model_call_started`、`model_call_completed`、
+`model_quality_assessed`、`loop_stop_condition`、`resolved_loop_stopped`、`loop_completed`、
+`attempt_finished` 各恰好 1 次；`task_run_succeeded` 0 或 1 次（最终 root）；未知事件、
+`task_run_heartbeat`、第二个 `model_quality_assessed`、`task_run_evidence`（当前 feedback 路径不产生）
+或未知 Loop 事件均拒绝。任何跨 cycle receipt/selector
+交换、缺失/替换回执、审批/proposal/feedback/model/evidence 篡改、错误 parent/Loop ID、额外 Attempts/
+Loops/事件或写入均 fail-closed。单 cycle `verify_source_in_task` 保持原行为并拒绝两 cycle root；
+已有单 cycle live 证据仍可离线复验。
+
+源码发布在启动、审批、写入和完成边界检查恢复输入容量。源码发布在启动、审批、写入和完成边界检查恢复输入容量。事件预留包含完整写入后同步失败的尾部，
 命令安全边界检查与消费同一批 pending 快照，新到命令保留待处理。容量不足时拒绝继续，
 已开始运行或已消费审批的事实仍须保留。该检查不构成跨文件、跨独立写入者的原子容量预留。
 

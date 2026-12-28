@@ -209,8 +209,9 @@ proposal 会被拒绝；`once` 预算或非 Running root 也无法继续。
 
 apply 回执可由同一个 root TaskRun 的独立 verifier 复核。`--source` 为当前工作区摘要（apply 后应为
 `after_sha256`）；对有源码集的流程传入全部当前源文件摘要。它不写状态、不消费审批、不调用模型。
-当前 verifier 只验证单 cycle 的闭合 apply/feedback 链；两 cycle root（Attempt 5/6、Loop 5/6）会被
-fail-closed 拒绝，不会被部分宣称验证成功。
+单 cycle root 使用 `verify-source-in-task`；两 cycle root（Attempt 5/6、Loop 5/6）不能由该单 cycle
+命令验证（会 fail-closed 拒绝），应使用独立的 `verify-source-in-task-cycles`。下面的单 cycle 示例保持
+原行为。
 
 ```bash
 export AFTER=$(jq -r .after_sha256 apply.json)
@@ -222,6 +223,26 @@ export AFTER=$(jq -r .after_sha256 apply.json)
 "$BIN" status "$CONFIG"
 ```
 
+两 cycle 链使用独立的只读入口，传入最终当前源码 manifest 与按 cycle1→cycle2 顺序的两对闭合
+apply receipt/proposal selector（源文件摘要为 cycle2 应用后的最终值）：
+
+```bash
+"$BIN" dev verify-source-in-task-cycles "$CONFIG" "$TASK" "$WORKSPACE" \
+  --source src/greeting.rs "$AFTER" \
+  --apply-result "$PWD/cycle1/apply.json" \
+  --proposal-source "$LOOP" "$TASK" "$LOOP:attempt:1" "$PROPOSAL_DIR" "$PROPOSAL_AUTH" \
+  --apply-result "$PWD/cycle2/apply.json" \
+  --proposal-source "$LOOP2" "$TASK" "$TASK:attempt:4" "$PROPOSAL_DIR2" "$PROPOSAL_AUTH2" \
+  > verify-two-cycle.json
+```
+
+该命令同样只读锁定事件/审批并比较 metadata，不消费审批、不写状态、不调用模型；它验证两个 cycle
+的 proposal source、approval digest/记录、apply 链、held feedback Attempt 3、continuation Attempt 4、
+final feedback Attempt 6、root 唯一成功与最终当前字节，并按阶段白名单、根身份/Aggregate 绑定和
+feedback 事件基数拒绝 proposal/apply/feedback loop 与 root 作用域中的额外写入/验证/失败/未知事件。
+当前 feedback 路径不产生 `task_run_evidence`，因此该事件在 feedback 阶段被拒绝；`task_run_succeeded`
+允许 0 或 1 次（仅最终 root）。
+
 ## 6. 费用、安全和证据边界
 
 - 真实中转必须使用明确授权；设置 `reported_token_limit`，默认不要启用 fallback、retry 或额外模型调用。
@@ -232,5 +253,6 @@ export AFTER=$(jq -r .after_sha256 apply.json)
   它不重放真实 provider 响应、不重新计算 prompt_hash，也不证明真实模型身份/计费。
 - 两 cycle 仅支持显式的 feedback 继续模式 + proposal 继续模式；默认 feedback 仍完成 root。当前不支持
   生产自动续跑、通用 Bash/文件工具、功能测试执行、嵌套审批或自动恢复；这些工作仍需新的显式授权和后续实现。
-  单 cycle 独立 verifier 已覆盖 apply/feedback 证据，但尚不验证两 cycle root。
+  单 cycle 与两 cycle root 分别由 `verify-source-in-task` 与 `verify-source-in-task-cycles` 只读验证；
+  两 cycle 命令不验证超过两个 cycle 的链。
 - 已知 live 证据：[LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md](LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md)。

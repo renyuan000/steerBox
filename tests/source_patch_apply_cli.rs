@@ -2092,6 +2092,593 @@ fn completed_chat_proposal(
     (_private_root, private, selector)
 }
 
+fn tamper_feedback_allowlist(
+    mutated: &mut Vec<EventEnvelope>,
+    feedback_loop: &str,
+    feedback_attempt: &str,
+    mutation: usize,
+) {
+    let push =
+        |mutated: &mut Vec<EventEnvelope>, event_type: &str, event_id: &str, payload: Value| {
+            let mut extra = mutated
+                .iter()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some(feedback_loop)
+                        && event.attempt_id.as_deref() == Some(feedback_attempt)
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .clone();
+            let next = mutated
+                .iter()
+                .filter_map(|event| event.sequence_no)
+                .max()
+                .unwrap()
+                + 1;
+            extra.event_type = event_type.into();
+            extra.event_id = event_id.into();
+            extra.sequence_no = Some(next);
+            extra.payload = payload;
+            mutated.push(extra);
+        };
+    match mutation {
+        0 => push(
+            mutated,
+            "task_run_heartbeat",
+            "feedback-extra-heartbeat",
+            json!({}),
+        ),
+        1 => push(
+            mutated,
+            "model_quality_assessed",
+            "feedback-extra-quality",
+            json!({}),
+        ),
+        2 => push(
+            mutated,
+            "task_run_evidence",
+            "feedback-extra-evidence",
+            json!({}),
+        ),
+        3 => push(
+            mutated,
+            "loop_completed",
+            "feedback-extra-loop-completed",
+            json!({"status":"completed"}),
+        ),
+        4 => push(
+            mutated,
+            "resolved_loop_stopped",
+            "feedback-extra-resolved-stop",
+            json!({}),
+        ),
+        5 => push(
+            mutated,
+            "unknown_feedback_event",
+            "feedback-extra-unknown",
+            json!({}),
+        ),
+        6 => {
+            let mut extra = mutated
+                .iter()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some(feedback_loop)
+                        && event.attempt_id.as_deref() == Some(feedback_attempt)
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .clone();
+            let next = mutated
+                .iter()
+                .filter_map(|event| event.sequence_no)
+                .max()
+                .unwrap()
+                + 1;
+            extra.event_type = "task_run_model_settled".into();
+            extra.event_id = "feedback-unknown-loop-settled".into();
+            extra.sequence_no = Some(next);
+            extra.loop_run_id = Some("unknown-loop".into());
+            extra.aggregate_type = "loop_run".into();
+            extra.aggregate_id = "unknown-loop".into();
+            extra.payload = json!({});
+            mutated.push(extra);
+        }
+        _ => push(
+            mutated,
+            "task_run_model_settled",
+            "feedback-extra-settled",
+            json!({}),
+        ),
+    }
+}
+
+fn tamper_cycle_phase_events(mutated: &mut Vec<EventEnvelope>, mutation: usize) {
+    let next_sequence = |mutated: &Vec<EventEnvelope>| {
+        mutated
+            .iter()
+            .filter_map(|event| event.sequence_no)
+            .max()
+            .unwrap()
+            + 1
+    };
+    let push_for = |mutated: &mut Vec<EventEnvelope>,
+                    loop_id: &str,
+                    attempt_id: &str,
+                    event_type: &str,
+                    event_id: &str,
+                    payload: Value| {
+        let mut extra = mutated
+            .iter()
+            .find(|event| {
+                event.loop_run_id.as_deref() == Some(loop_id)
+                    && event.attempt_id.as_deref() == Some(attempt_id)
+                    && event.event_type == "step_started"
+            })
+            .unwrap()
+            .clone();
+        extra.event_type = event_type.into();
+        extra.event_id = event_id.into();
+        extra.sequence_no = Some(next_sequence(mutated));
+        extra.payload = payload;
+        mutated.push(extra);
+    };
+    let push_root = |mutated: &mut Vec<EventEnvelope>, event_type: &str, event_id: &str| {
+        let mut extra = mutated
+            .iter()
+            .find(|event| event.event_type == "task_run_started")
+            .unwrap()
+            .clone();
+        extra.event_type = event_type.into();
+        extra.event_id = event_id.into();
+        extra.sequence_no = Some(next_sequence(mutated));
+        extra.loop_run_id = None;
+        extra.attempt_id = None;
+        extra.aggregate_type = "task_run".into();
+        extra.aggregate_id = "task-propose".into();
+        extra.payload = json!({});
+        mutated.push(extra);
+    };
+    let push_unknown = |mutated: &mut Vec<EventEnvelope>,
+                        event_type: &str,
+                        event_id: &str,
+                        aggregate_type: &str| {
+        let mut extra = mutated
+            .iter()
+            .find(|event| event.event_type == "task_run_started")
+            .unwrap()
+            .clone();
+        extra.event_type = event_type.into();
+        extra.event_id = event_id.into();
+        extra.sequence_no = Some(next_sequence(mutated));
+        extra.loop_run_id = Some("unknown-loop".into());
+        extra.attempt_id = None;
+        extra.aggregate_type = aggregate_type.into();
+        extra.aggregate_id = "unknown-loop".into();
+        extra.payload = json!({});
+        mutated.push(extra);
+    };
+    let proposal_loop = if mutation < 6 {
+        "loop-propose"
+    } else {
+        "loop-propose-2"
+    };
+    let proposal_attempt = if mutation < 6 {
+        "loop-propose:attempt:1"
+    } else {
+        "task-propose:attempt:4"
+    };
+    let apply_loop = if (6..10).contains(&mutation) {
+        "task-propose-source-apply-2"
+    } else {
+        "task-propose-source-apply-5"
+    };
+    let apply_attempt = if (6..10).contains(&mutation) {
+        "task-propose:attempt:2"
+    } else {
+        "task-propose:attempt:5"
+    };
+    match mutation {
+        0 | 3 => push_for(
+            mutated,
+            proposal_loop,
+            proposal_attempt,
+            "file_change_recorded",
+            "phase-extra-proposal-file-change",
+            json!({}),
+        ),
+        1 | 4 => push_for(
+            mutated,
+            proposal_loop,
+            proposal_attempt,
+            "source_patch_authorized",
+            "phase-extra-proposal-authorized",
+            json!({}),
+        ),
+        2 | 5 => push_for(
+            mutated,
+            proposal_loop,
+            proposal_attempt,
+            "source_bytes_verified",
+            "phase-extra-proposal-verified",
+            json!({}),
+        ),
+        6 | 10 => push_for(
+            mutated,
+            apply_loop,
+            apply_attempt,
+            "model_action_started",
+            "phase-extra-apply-action",
+            json!({}),
+        ),
+        7 | 11 => push_for(
+            mutated,
+            apply_loop,
+            apply_attempt,
+            "goal_alignment_checked",
+            "phase-extra-apply-alignment",
+            json!({}),
+        ),
+        8 | 12 => push_for(
+            mutated,
+            apply_loop,
+            apply_attempt,
+            "model_call_started",
+            "phase-extra-apply-model",
+            json!({}),
+        ),
+        9 | 13 => push_for(
+            mutated,
+            apply_loop,
+            apply_attempt,
+            "verification_started",
+            "phase-extra-apply-verification",
+            json!({}),
+        ),
+        14 => push_root(
+            mutated,
+            "file_change_recorded",
+            "phase-extra-root-file-change",
+        ),
+        15 => push_unknown(
+            mutated,
+            "file_change_recorded",
+            "phase-extra-unknown-loop-write",
+            "loop_run",
+        ),
+        16 => push_unknown(
+            mutated,
+            "goal_alignment_checked",
+            "phase-extra-unknown-loop-alignment",
+            "task_run",
+        ),
+        17 => push_for(
+            mutated,
+            proposal_loop,
+            proposal_attempt,
+            "tool_call_requested",
+            "phase-extra-proposal-write-tool",
+            json!({"tool_id":"edit_source"}),
+        ),
+        18 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("loop-propose")
+                        && event.attempt_id.as_deref() == Some("loop-propose:attempt:1")
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .project_id = Some("other-project".into());
+        }
+        19 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("loop-propose-2")
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:4")
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .goal_id = Some("other-goal".into());
+        }
+        20 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("loop-propose")
+                        && event.attempt_id.as_deref() == Some("loop-propose:attempt:1")
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .task_id = Some("other-task".into());
+        }
+        21 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("loop-propose-2")
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:4")
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .task_run_id = Some("other-task".into());
+        }
+        22 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("loop-propose")
+                        && event.attempt_id.as_deref() == Some("loop-propose:attempt:1")
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .aggregate_id = "other-step".into();
+        }
+        23 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("loop-propose-2")
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:4")
+                        && event.event_type == "loop_started"
+                })
+                .unwrap()
+                .aggregate_id = "other-loop".into();
+        }
+        24 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("task-propose-source-apply-2")
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:2")
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .project_id = Some("other-project".into());
+        }
+        25 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("task-propose-source-apply-5")
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:5")
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .goal_id = Some("other-goal".into());
+        }
+        26 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("task-propose-source-apply-2")
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:2")
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .task_id = Some("other-task".into());
+        }
+        27 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("task-propose-source-apply-5")
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:5")
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .task_run_id = Some("other-task".into());
+        }
+        28 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("task-propose-source-apply-2")
+                        && event.event_type == "policy_decision"
+                })
+                .unwrap()
+                .aggregate_id = "read_file".into();
+        }
+        _ => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some("task-propose-source-apply-5")
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:5")
+                        && event.event_type == "step_started"
+                })
+                .unwrap()
+                .aggregate_id = "other-step".into();
+        }
+    }
+}
+
+fn tamper_cycle2_feedback_events(mutated: &mut Vec<EventEnvelope>, mutation: usize) {
+    let feedback_loop = "task-propose-source-feedback-6";
+    let apply_verification_id = mutated
+        .iter()
+        .find(|event| {
+            event.event_type == "source_bytes_verified"
+                && event.loop_run_id.as_deref() == Some("task-propose-source-apply-5")
+        })
+        .unwrap()
+        .event_id
+        .clone();
+    let push = |mutated: &mut Vec<EventEnvelope>, event_type: &str, event_id: &str| {
+        let mut extra = mutated
+            .iter()
+            .find(|event| {
+                event.loop_run_id.as_deref() == Some(feedback_loop)
+                    && event.event_type == "step_started"
+            })
+            .unwrap()
+            .clone();
+        let next = mutated
+            .iter()
+            .filter_map(|event| event.sequence_no)
+            .max()
+            .unwrap()
+            + 1;
+        extra.event_type = event_type.into();
+        extra.event_id = event_id.into();
+        extra.sequence_no = Some(next);
+        extra.payload = json!({});
+        mutated.push(extra);
+    };
+    match mutation {
+        0 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "loop_started"
+                        && event.loop_run_id.as_deref() == Some(feedback_loop)
+                })
+                .unwrap()
+                .payload
+                .as_object_mut()
+                .unwrap()
+                .remove("source_feedback");
+        }
+        1 => {
+            let finished = mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "attempt_finished"
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:6")
+                })
+                .unwrap();
+            finished.payload["evidence_refs"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|reference| reference.as_str() != Some(apply_verification_id.as_str()));
+        }
+        2 => {
+            mutated.retain(|event| {
+                !(event.event_type == "model_call_completed"
+                    && event.loop_run_id.as_deref() == Some(feedback_loop))
+            });
+        }
+        3 => push(
+            mutated,
+            "model_action_started",
+            "cycle2-model-action-started",
+        ),
+        4 => push(
+            mutated,
+            "model_action_verified",
+            "cycle2-model-action-verified",
+        ),
+        5 => push(
+            mutated,
+            "file_change_recorded",
+            "cycle2-file-change-recorded",
+        ),
+        6 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "loop_started"
+                        && event.loop_run_id.as_deref() == Some(feedback_loop)
+                })
+                .unwrap()
+                .payload["source_feedback"]["feedback"]["before_sha256"] = json!(digest(SCALE));
+        }
+        7 => {
+            let finished = mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "attempt_finished"
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:5")
+                })
+                .unwrap();
+            finished.payload["evidence_refs"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|reference| reference.as_str() != Some(apply_verification_id.as_str()));
+        }
+        8 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "attempt_started"
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:5")
+                })
+                .unwrap()
+                .payload["parent_attempt_id"] = json!("task-propose:attempt:2");
+        }
+        9 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "attempt_started"
+                        && event.attempt_id.as_deref() == Some("task-propose:attempt:6")
+                })
+                .unwrap()
+                .payload["parent_attempt_id"] = json!("task-propose:attempt:4");
+        }
+        10 => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "loop_started"
+                        && event.loop_run_id.as_deref() == Some("loop-propose-2")
+                })
+                .unwrap()
+                .payload
+                .as_object_mut()
+                .unwrap()
+                .remove("source_proposal");
+        }
+        11 => {
+            let mut extra = mutated
+                .iter()
+                .find(|event| event.event_type == "task_run_succeeded")
+                .unwrap()
+                .clone();
+            let next = mutated
+                .iter()
+                .filter_map(|event| event.sequence_no)
+                .max()
+                .unwrap()
+                + 1;
+            extra.event_id = "extra-task-run-succeeded".into();
+            extra.sequence_no = Some(next);
+            mutated.push(extra);
+        }
+        12 => {
+            let mut extra = mutated
+                .iter()
+                .find(|event| {
+                    event.event_type == "loop_started"
+                        && event.loop_run_id.as_deref() == Some(feedback_loop)
+                })
+                .unwrap()
+                .clone();
+            let next = mutated
+                .iter()
+                .filter_map(|event| event.sequence_no)
+                .max()
+                .unwrap()
+                + 1;
+            extra.event_id = "extra-loop:started".into();
+            extra.loop_run_id = Some("extra-loop".into());
+            extra.aggregate_id = "extra-loop".into();
+            extra.sequence_no = Some(next);
+            mutated.push(extra);
+        }
+        _ => {
+            mutated
+                .iter_mut()
+                .find(|event| {
+                    event.event_type == "model_call_started"
+                        && event.loop_run_id.as_deref() == Some(feedback_loop)
+                })
+                .unwrap()
+                .aggregate_type = "task_run".into();
+        }
+    }
+}
+
 fn tamper_feedback_events(mutated: &mut Vec<EventEnvelope>, mutation: usize) {
     let feedback_loop = "task-propose-source-feedback-3";
     let push = |mutated: &mut Vec<EventEnvelope>, event_type: &str, event_id: &str| {
@@ -2326,6 +2913,146 @@ fn run_feedback_cycle_with_continue(
         )
         .unwrap();
     target
+}
+
+#[allow(clippy::type_complexity)]
+fn completed_two_cycle_fixture() -> (
+    Fixture,
+    Value,
+    ProposalSourceSelector,
+    tempfile::TempDir,
+    Value,
+    ProposalSourceSelector,
+    tempfile::TempDir,
+    BTreeMap<String, String>,
+) {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let root = fixture.workspace.path();
+    let raw1 = source_decision(REPLACEMENT);
+    let (private_root1, private1) = private_proposal_directory(&fixture);
+    let auth1 = "synthetic-source-proposal-authorization";
+    let outcome1 = run_source_proposal_cycle(
+        &fixture,
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+        &raw1,
+        SOURCE,
+        "values[0]",
+        "values[0]",
+        Some((&private1, auth1)),
+        "loop-propose",
+        2,
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome1.source_proposal_decision(), Some(raw1.as_str()));
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let selector1 = proposal_selector_for_loop(&events, "loop-propose", &private1, auth1);
+    let versions_before1 = SOURCES
+        .iter()
+        .map(|&(path, contents)| (path.to_owned(), digest(contents)))
+        .collect::<BTreeMap<_, _>>();
+    let review1 = steerbox::loop_controller::source_patch::review_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector1.attempt_id,
+        root,
+        &versions_before1,
+        selector1.clone(),
+        raw1.as_bytes(),
+    )
+    .unwrap();
+    let approval1 = review1["approval_sha256"].as_str().unwrap();
+    let receipt1 = steerbox::loop_controller::source_patch::apply_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector1.attempt_id,
+        root,
+        &versions_before1,
+        selector1.clone(),
+        approval1,
+        raw1.as_bytes(),
+    )
+    .unwrap();
+    run_feedback_cycle_with_continue(&fixture, &receipt1, true);
+
+    let raw2 = source_decision_with(CYCLE2_EXPECTED, CYCLE2_REPLACEMENT);
+    let (private_root2, private2) = private_proposal_directory(&fixture);
+    let auth2 = "synthetic-source-proposal-authorization-2";
+    let outcome2 = run_source_proposal_cycle(
+        &fixture,
+        OPENAI_COMPATIBLE_CHAT_PROTOCOL,
+        &raw2,
+        CANDIDATE,
+        "0_i64",
+        "i64::from(0)",
+        Some((&private2, auth2)),
+        "loop-propose-2",
+        0,
+        Some("task-propose:attempt:3"),
+    )
+    .unwrap();
+    assert_eq!(outcome2.source_proposal_decision(), Some(raw2.as_str()));
+    let events = EventLog::open(fixture.config.events_path())
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let selector2 = proposal_selector_for_loop(&events, "loop-propose-2", &private2, auth2);
+    let versions_before2 = SOURCES
+        .iter()
+        .map(|&(path, contents)| {
+            let current = if path == TARGET { CANDIDATE } else { contents };
+            (path.to_owned(), digest(current))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let review2 = steerbox::loop_controller::source_patch::review_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector2.attempt_id,
+        root,
+        &versions_before2,
+        selector2.clone(),
+        raw2.as_bytes(),
+    )
+    .unwrap();
+    let approval2 = review2["approval_sha256"].as_str().unwrap();
+    let receipt2 = steerbox::loop_controller::source_patch::apply_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector2.attempt_id,
+        root,
+        &versions_before2,
+        selector2.clone(),
+        approval2,
+        raw2.as_bytes(),
+    )
+    .unwrap();
+    run_feedback_cycle_with_continue(&fixture, &receipt2, false);
+    let cycle2 = cycle2_candidate();
+    let versions = SOURCES
+        .iter()
+        .map(|&(path, contents)| {
+            let current = if path == TARGET {
+                cycle2.as_str()
+            } else {
+                contents
+            };
+            (path.to_owned(), digest(current))
+        })
+        .collect::<BTreeMap<_, _>>();
+    (
+        fixture,
+        receipt1,
+        selector1,
+        private_root1,
+        receipt2,
+        selector2,
+        private_root2,
+        versions,
+    )
 }
 
 fn applied_cycle_fixture(cycles: u8) -> (Fixture, Value) {
@@ -6420,4 +7147,459 @@ fn feedback_continue_requires_two_cycle_root_and_reserved_remaining_budget() {
         .is_err());
     assert_eq!(snapshot(fixture.project.path()), before_project);
     assert_eq!(snapshot(fixture.workspace.path()), before_workspace);
+}
+
+#[test]
+fn two_cycle_verifier_verifies_complete_chain_and_cli() {
+    let (
+        fixture,
+        receipt1,
+        selector1,
+        _private_root1,
+        receipt2,
+        selector2,
+        _private_root2,
+        versions,
+    ) = completed_two_cycle_fixture();
+    let root = fixture.workspace.path();
+    let before_project = snapshot(fixture.project.path());
+    let before_workspace = snapshot(root);
+    let result = steerbox::loop_controller::source_patch::verify_source_in_task_cycles(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        root,
+        &versions,
+        &[receipt1.clone(), receipt2.clone()],
+        &[selector1.clone(), selector2.clone()],
+    )
+    .unwrap();
+    assert_eq!(result["status"], "verified");
+    assert_eq!(result["bytes_verified"], true);
+    assert_eq!(result["tests_run"], false);
+    assert_eq!(result["root_task_status"], "succeeded");
+    assert_eq!(result["cycles_verified"], 2);
+    assert_eq!(result["cycles"].as_array().unwrap().len(), 2);
+    assert_eq!(result["cycle1"]["proposal_loop_run_id"], "loop-propose");
+    assert_eq!(
+        result["cycle1"]["proposal_attempt_id"],
+        "loop-propose:attempt:1"
+    );
+    assert_eq!(
+        result["cycle1"]["apply_loop_run_id"],
+        "task-propose-source-apply-2"
+    );
+    assert_eq!(
+        result["cycle1"]["apply_attempt_id"],
+        "task-propose:attempt:2"
+    );
+    assert_eq!(
+        result["cycle1"]["feedback_attempt_id"],
+        "task-propose:attempt:3"
+    );
+    assert_eq!(
+        result["cycle1"]["feedback_loop_run_id"],
+        "task-propose-source-feedback-3"
+    );
+    assert_eq!(result["cycle2"]["proposal_loop_run_id"], "loop-propose-2");
+    assert_eq!(
+        result["cycle2"]["proposal_attempt_id"],
+        "task-propose:attempt:4"
+    );
+    assert_eq!(
+        result["cycle2"]["apply_loop_run_id"],
+        "task-propose-source-apply-5"
+    );
+    assert_eq!(
+        result["cycle2"]["apply_attempt_id"],
+        "task-propose:attempt:5"
+    );
+    assert_eq!(
+        result["cycle2"]["feedback_attempt_id"],
+        "task-propose:attempt:6"
+    );
+    assert_eq!(
+        result["cycle2"]["feedback_loop_run_id"],
+        "task-propose-source-feedback-6"
+    );
+    assert_eq!(
+        result["final_feedback_attempt_id"],
+        "task-propose:attempt:6"
+    );
+    assert_eq!(
+        result["final_feedback_loop_run_id"],
+        "task-propose-source-feedback-6"
+    );
+    assert_eq!(
+        result["cycle1"]["approval_sha256"],
+        receipt1["approval_sha256"]
+    );
+    assert_eq!(
+        result["cycle2"]["approval_sha256"],
+        receipt2["approval_sha256"]
+    );
+    assert_eq!(
+        result["cycle1"]["verification_event_id"],
+        receipt1["verification_event_id"]
+    );
+    assert_eq!(
+        result["cycle2"]["verification_event_id"],
+        receipt2["verification_event_id"]
+    );
+    assert_eq!(snapshot(fixture.project.path()), before_project);
+    assert_eq!(snapshot(root), before_workspace);
+
+    let evidence = tempfile::tempdir().unwrap();
+    let cycle1_path = evidence.path().join("cycle1.json");
+    let cycle2_path = evidence.path().join("cycle2.json");
+    fs::write(&cycle1_path, serde_json::to_vec(&receipt1).unwrap()).unwrap();
+    fs::write(&cycle2_path, serde_json::to_vec(&receipt2).unwrap()).unwrap();
+    let before_cli_project = snapshot(fixture.project.path());
+    let before_cli_workspace = snapshot(root);
+    let output = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .current_dir(fixture.project.path())
+        .args(["dev", "verify-source-in-task-cycles"])
+        .arg(fixture.config.config_path())
+        .arg("task-propose")
+        .arg(root.canonicalize().unwrap())
+        .arg("--source")
+        .arg(TARGET)
+        .arg(digest(&cycle2_candidate()))
+        .arg("--source")
+        .arg(UNITS)
+        .arg(digest(SCALE))
+        .arg("--apply-result")
+        .arg(&cycle1_path)
+        .args(["--proposal-source", "loop-propose", "task-propose"])
+        .arg(&selector1.attempt_id)
+        .arg(&selector1.directory)
+        .arg(&selector1.authorization)
+        .arg("--apply-result")
+        .arg(&cycle2_path)
+        .args(["--proposal-source", "loop-propose-2", "task-propose"])
+        .arg(&selector2.attempt_id)
+        .arg(&selector2.directory)
+        .arg(&selector2.authorization)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_no_body(&output.stdout);
+    let cli_result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(cli_result["status"], "verified");
+    assert_eq!(cli_result["cycles_verified"], 2);
+    assert_eq!(
+        cli_result["cycle1"]["approval_sha256"],
+        receipt1["approval_sha256"]
+    );
+    assert_eq!(
+        cli_result["cycle2"]["approval_sha256"],
+        receipt2["approval_sha256"]
+    );
+    assert_eq!(
+        cli_result["cycle2"]["verification_event_id"],
+        receipt2["verification_event_id"]
+    );
+    assert_eq!(snapshot(fixture.project.path()), before_cli_project);
+    assert_eq!(snapshot(root), before_cli_workspace);
+}
+
+#[test]
+fn two_cycle_verifier_rejects_tampering_without_writing() {
+    let (
+        fixture,
+        receipt1,
+        selector1,
+        _private_root1,
+        receipt2,
+        selector2,
+        _private_root2,
+        versions,
+    ) = completed_two_cycle_fixture();
+    let root = fixture.workspace.path();
+    let baseline_project = snapshot(fixture.project.path());
+    let baseline_workspace = snapshot(root);
+    let verify = |receipts: &[Value],
+                  selectors: &[ProposalSourceSelector],
+                  versions: &BTreeMap<String, String>| {
+        let before_project = snapshot(fixture.project.path());
+        let before_workspace = snapshot(root);
+        let result = steerbox::loop_controller::source_patch::verify_source_in_task_cycles(
+            fixture.config.config_path().as_path(),
+            "task-propose",
+            root,
+            versions,
+            receipts,
+            selectors,
+        );
+        assert!(result.is_none());
+        assert_eq!(snapshot(fixture.project.path()), before_project);
+        assert_eq!(snapshot(root), before_workspace);
+    };
+
+    verify(
+        &[receipt2.clone(), receipt1.clone()],
+        &[selector1.clone(), selector2.clone()],
+        &versions,
+    );
+    verify(
+        &[receipt1.clone(), receipt2.clone()],
+        &[selector2.clone(), selector1.clone()],
+        &versions,
+    );
+    verify(
+        std::slice::from_ref(&receipt1),
+        std::slice::from_ref(&selector1),
+        &versions,
+    );
+    verify(
+        &[receipt1.clone(), receipt2.clone(), receipt2.clone()],
+        &[selector1.clone(), selector2.clone()],
+        &versions,
+    );
+    let mut bad = receipt1.clone();
+    bad["status"] = json!("proposed");
+    verify(
+        &[bad, receipt2.clone()],
+        &[selector1.clone(), selector2.clone()],
+        &versions,
+    );
+    let mut bad = receipt1.clone();
+    bad["approval_sha256"] =
+        json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+    verify(
+        &[bad, receipt2.clone()],
+        &[selector1.clone(), selector2.clone()],
+        &versions,
+    );
+    let mut bad = receipt2.clone();
+    bad["after_sha256"] =
+        json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+    verify(
+        &[receipt1.clone(), bad],
+        &[selector1.clone(), selector2.clone()],
+        &versions,
+    );
+    let mut bad = receipt2.clone();
+    bad["verification_event_id"] = json!("other-verification");
+    verify(
+        &[receipt1.clone(), bad],
+        &[selector1.clone(), selector2.clone()],
+        &versions,
+    );
+    let mut bad_selector = selector1.clone();
+    bad_selector.authorization = "wrong-authorization".into();
+    verify(
+        &[receipt1.clone(), receipt2.clone()],
+        &[bad_selector, selector2.clone()],
+        &versions,
+    );
+    let mut bad_selector = selector2.clone();
+    bad_selector.loop_run_id = "loop-propose".into();
+    verify(
+        &[receipt1.clone(), receipt2.clone()],
+        &[selector1.clone(), bad_selector],
+        &versions,
+    );
+    let mut bad_versions = versions.clone();
+    bad_versions.insert(TARGET.into(), digest(SOURCE));
+    verify(
+        &[receipt1.clone(), receipt2.clone()],
+        &[selector1.clone(), selector2.clone()],
+        &bad_versions,
+    );
+    let mut bad_versions = versions.clone();
+    bad_versions.remove(UNITS);
+    verify(
+        &[receipt1.clone(), receipt2.clone()],
+        &[selector1.clone(), selector2.clone()],
+        &bad_versions,
+    );
+
+    let original_target = fs::read(root.join(TARGET)).unwrap();
+    fs::write(root.join(TARGET), SOURCE).unwrap();
+    verify(
+        &[receipt1.clone(), receipt2.clone()],
+        &[selector1.clone(), selector2.clone()],
+        &versions,
+    );
+    fs::write(root.join(TARGET), original_target).unwrap();
+
+    let original_events = fs::read(fixture.config.events_path()).unwrap();
+    for mutation in 0..12 {
+        let mut mutated = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        tamper_feedback_events(&mut mutated, mutation);
+        write_events(&fixture, &mutated);
+        let before_project = snapshot(fixture.project.path());
+        let before_workspace = snapshot(root);
+        assert!(
+            steerbox::loop_controller::source_patch::verify_source_in_task_cycles(
+                fixture.config.config_path().as_path(),
+                "task-propose",
+                root,
+                &versions,
+                &[receipt1.clone(), receipt2.clone()],
+                &[selector1.clone(), selector2.clone()],
+            )
+            .is_none(),
+            "accepted cycle1 event mutation {mutation}"
+        );
+        assert_eq!(snapshot(fixture.project.path()), before_project);
+        assert_eq!(snapshot(root), before_workspace);
+        fs::write(fixture.config.events_path(), &original_events).unwrap();
+    }
+    for mutation in 0..14 {
+        let mut mutated = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        tamper_cycle2_feedback_events(&mut mutated, mutation);
+        write_events(&fixture, &mutated);
+        let before_project = snapshot(fixture.project.path());
+        let before_workspace = snapshot(root);
+        assert!(
+            steerbox::loop_controller::source_patch::verify_source_in_task_cycles(
+                fixture.config.config_path().as_path(),
+                "task-propose",
+                root,
+                &versions,
+                &[receipt1.clone(), receipt2.clone()],
+                &[selector1.clone(), selector2.clone()],
+            )
+            .is_none(),
+            "accepted cycle2 event mutation {mutation}"
+        );
+        assert_eq!(snapshot(fixture.project.path()), before_project);
+        assert_eq!(snapshot(root), before_workspace);
+        fs::write(fixture.config.events_path(), &original_events).unwrap();
+    }
+
+    for mutation in 0..30 {
+        let mut mutated = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        tamper_cycle_phase_events(&mut mutated, mutation);
+        write_events(&fixture, &mutated);
+        let before_project = snapshot(fixture.project.path());
+        let before_workspace = snapshot(root);
+        assert!(
+            steerbox::loop_controller::source_patch::verify_source_in_task_cycles(
+                fixture.config.config_path().as_path(),
+                "task-propose",
+                root,
+                &versions,
+                &[receipt1.clone(), receipt2.clone()],
+                &[selector1.clone(), selector2.clone()],
+            )
+            .is_none(),
+            "accepted phase event mutation {mutation}"
+        );
+        assert_eq!(snapshot(fixture.project.path()), before_project);
+        assert_eq!(snapshot(root), before_workspace);
+        fs::write(fixture.config.events_path(), &original_events).unwrap();
+    }
+
+    for (feedback_loop, feedback_attempt) in [
+        ("task-propose-source-feedback-3", "task-propose:attempt:3"),
+        ("task-propose-source-feedback-6", "task-propose:attempt:6"),
+    ] {
+        for mutation in 0..8 {
+            let mut mutated = EventLog::open(fixture.config.events_path())
+                .unwrap()
+                .read_all()
+                .unwrap();
+            tamper_feedback_allowlist(&mut mutated, feedback_loop, feedback_attempt, mutation);
+            write_events(&fixture, &mutated);
+            let before_project = snapshot(fixture.project.path());
+            let before_workspace = snapshot(root);
+            assert!(
+                steerbox::loop_controller::source_patch::verify_source_in_task_cycles(
+                    fixture.config.config_path().as_path(),
+                    "task-propose",
+                    root,
+                    &versions,
+                    &[receipt1.clone(), receipt2.clone()],
+                    &[selector1.clone(), selector2.clone()],
+                )
+                .is_none(),
+                "accepted feedback allowlist mutation {feedback_loop} {mutation}"
+            );
+            assert_eq!(snapshot(fixture.project.path()), before_project);
+            assert_eq!(snapshot(root), before_workspace);
+            fs::write(fixture.config.events_path(), &original_events).unwrap();
+        }
+    }
+
+    let original_approvals = fs::read(fixture.config.approvals_path()).unwrap();
+    let approval_lines: Vec<Value> = original_approvals
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let mut request_ids = Vec::new();
+    for line in &approval_lines {
+        let id = line["request"]["request_id"].as_str().unwrap().to_owned();
+        if !request_ids.contains(&id) {
+            request_ids.push(id);
+        }
+    }
+    assert_eq!(request_ids.len(), 2);
+    let second_request_id = request_ids[1].clone();
+    for mutation in 0..4 {
+        let mut lines = approval_lines.clone();
+        match mutation {
+            0 => {
+                for line in &mut lines {
+                    if line["request"]["request_id"].as_str() == Some(second_request_id.as_str()) {
+                        line["request"]["capability"] = json!("source-edit:wrong");
+                    }
+                }
+            }
+            1 => {
+                for line in &mut lines {
+                    if line["request"]["request_id"].as_str() == Some(second_request_id.as_str()) {
+                        line["status"] = json!("approved");
+                    }
+                }
+            }
+            2 => {
+                for line in &mut lines {
+                    if line["request"]["request_id"].as_str() == Some(second_request_id.as_str()) {
+                        line["request"]["request_id"] = json!("other-request");
+                    }
+                }
+            }
+            _ => lines.retain(|line| {
+                line["request"]["request_id"].as_str() != Some(second_request_id.as_str())
+            }),
+        }
+        let mut bytes = Vec::new();
+        for line in &lines {
+            bytes.extend(serde_json::to_vec(line).unwrap());
+            bytes.push(b'\n');
+        }
+        fs::write(fixture.config.approvals_path(), bytes).unwrap();
+        let before_project = snapshot(fixture.project.path());
+        let before_workspace = snapshot(root);
+        assert!(
+            steerbox::loop_controller::source_patch::verify_source_in_task_cycles(
+                fixture.config.config_path().as_path(),
+                "task-propose",
+                root,
+                &versions,
+                &[receipt1.clone(), receipt2.clone()],
+                &[selector1.clone(), selector2.clone()],
+            )
+            .is_none(),
+            "accepted approval mutation {mutation}"
+        );
+        assert_eq!(snapshot(fixture.project.path()), before_project);
+        assert_eq!(snapshot(root), before_workspace);
+        fs::write(fixture.config.approvals_path(), &original_approvals).unwrap();
+    }
+    assert_eq!(snapshot(fixture.project.path()), baseline_project);
+    assert_eq!(snapshot(root), baseline_workspace);
 }

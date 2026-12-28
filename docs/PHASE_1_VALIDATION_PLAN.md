@@ -1,5 +1,22 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 同根两 cycle 独立只读源码复验（同任务反馈切片 6）
+
+验证 `verify_source_in_task_cycles` / `dev verify-source-in-task-cycles`：固定事件/审批句柄与锁、
+metadata 前后比较、无写入/审批消费/模型调用；要求 root Succeeded、6 Attempts/6 Loops、唯一
+`task_run_started`/最终 `task_run_succeeded`；验证两个 proposal source、两个 approval digest/记录、
+两条 apply 链/policy/step/verification/evidence、cycle1 held feedback Attempt 3、proposal2
+continuation Attempt 4、cycle2 apply Attempt 5 与 final feedback Attempt 6；由最终 manifest 重建
+cycle1/cycle2 before versions 并校验最终 workspace 字节。测试覆盖完整两 cycle API+CLI 成功与无写入
+快照、跨 cycle receipt/selector 交换、缺失/替换 receipt、审批/事件/claim/model/evidence/parent/Loop/
+额外事件篡改、版本/当前字节漂移；阶段白名单/根身份/Aggregate 绑定/未知 Loop/root 写入事件篡改覆盖两个 cycle 的 proposal/apply
+loop 与 root 作用域；feedback 未知事件、heartbeat、额外 quality/evidence、重复允许类型与未知 Loop
+篡改覆盖 held/final feedback；单 cycle verifier 原测试和 live 证据保持通过。
+
+验证：`source_patch_apply_cli` 90 passed、`source_proposal_preflight_cli` 15 passed、lib 484
+passed/1 ignored、bin 206 passed；changed targets 严格 Clippy、rustfmt、diff check 通过；无付费模型
+调用。
+
 ## 2026-12-29 同根两 cycle 源码继续（同任务反馈切片 5）
 
 验证 `--retain-task twice` 预留两 cycle 预算并保持 once 摘要/预检不变；feedback `--continue-task once`

@@ -241,6 +241,14 @@ steerbox loop provider-source-proposal "${scope[@]}" \
 真正的模型提出、人工审查和写入仍由现有独立步骤完成（见[源码提案合同](docs/PHASE_1_CONTRACTS.md)）。
 当前这是把验证结果返回下一次有界提案的输入通道，不是同一 TaskRun/Attempt 的自动闭环，完整反馈闭环仍待接线。
 
+### 只读复验两 cycle 同根链
+
+两 cycle（proposal1→apply1→held feedback3→proposal4→apply5→final feedback6）使用独立只读命令
+`dev verify-source-in-task-cycles`：按 cycle1→cycle2 顺序传入最终源码 manifest 与两对
+`--apply-result`/`--proposal-source`，验证两个 proposal source、两个审批摘要/记录、两条 apply 链、
+held/final feedback、continuation claim、唯一 root 成功和最终当前字节；同样不写文件、不消费审批、
+不调用模型。单 cycle 仍使用 `verify-source-in-task`。
+
 ### 只读复验已发布的源码
 
 发布成功后，沿用原项目配置、运行键和同一个绝对工作区。复验不需要补丁、决策或再次批准。

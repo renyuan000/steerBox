@@ -2016,6 +2016,1112 @@ fn verify_in_task_with_inputs(
     Some(result)
 }
 
+struct ParsedInTaskReceipt {
+    feedback: SourceFeedback,
+    verification_result: VerificationResult,
+    proposal_source: VerifiedProposalSource,
+}
+
+fn parse_in_task_receipt(
+    config: &RuntimeConfig,
+    root_task_run_id: &str,
+    apply_result: &serde_json::Value,
+) -> Option<ParsedInTaskReceipt> {
+    let receipt = apply_result.as_object()?;
+    if receipt
+        .keys()
+        .any(|key| !IN_TASK_APPLY_KEYS.contains(&key.as_str()))
+    {
+        return None;
+    }
+    let feedback = SourceFeedback::from_result(apply_result)?;
+    let verification_result: VerificationResult =
+        serde_json::from_value(apply_result.get("verification_result")?.clone()).ok()?;
+    let proposal_source: VerifiedProposalSource =
+        serde_json::from_value(apply_result.get("proposal_source")?.clone()).ok()?;
+    let text = |field: &str| apply_result.get(field).and_then(serde_json::Value::as_str);
+    if text("status")? != "applied"
+        || apply_result.get("written") != Some(&json!(true))
+        || apply_result.get("bytes_verified") != Some(&json!(true))
+        || apply_result.get("tests_run") != Some(&json!(false))
+        || text("state_projection")? != "updated"
+        || text("source_binding")? != "verified_model_proposal"
+        || text("task_run_id")? != root_task_run_id
+        || text("loop_run_id")? != feedback.loop_run_id
+        || text("task_run_id")? != feedback.task_run_id
+        || text("attempt_id")? != feedback.attempt_id
+        || text("before_sha256")? != feedback.before_sha256
+        || text("after_sha256")? != feedback.after_sha256
+        || text("verification_event_id")? != feedback.verification_event_id
+        || apply_result
+            .get("verification_sequence")
+            .and_then(serde_json::Value::as_u64)
+            != Some(feedback.verification_sequence)
+        || text("parent_attempt_id")?.trim().is_empty()
+        || text("approval_sha256")?.trim().is_empty()
+        || text("approval_request_id")?.trim().is_empty()
+        || proposal_source.task_run_id != root_task_run_id
+        || proposal_source.project_id != config.project_ref
+        || verification_result.status != VerificationStatus::Passed
+        || verification_result.verification_id
+            != format!("{}:{STEP}:source_bytes", feedback.loop_run_id)
+        || verification_result.task_run_id != feedback.task_run_id
+        || verification_result.attempt_id != feedback.attempt_id
+        || verification_result.check_type != "source_bytes"
+        || verification_result.command_or_evaluator_ref != "source_readback_v1"
+        || !verification_result
+            .artifact_refs
+            .iter()
+            .any(|reference| reference == &feedback.after_sha256)
+    {
+        return None;
+    }
+    Some(ParsedInTaskReceipt {
+        feedback,
+        verification_result,
+        proposal_source,
+    })
+}
+
+struct VerifiedApplyCycle {
+    path: String,
+    before: String,
+    after: String,
+    set_digest: String,
+    workspace_root_hash: String,
+    feedback: SourceFeedback,
+    verification_event_id: String,
+    verification_sequence: u64,
+    verification_result: serde_json::Value,
+    expected_source: serde_json::Value,
+    approval_request_id: String,
+    approval_sha256: String,
+    proposal_loop_id: String,
+    proposal_attempt_id: String,
+    apply_loop_id: String,
+    apply_attempt_id: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_in_task_apply_cycle(
+    config: &RuntimeConfig,
+    workspace: &Path,
+    workspace_root: &str,
+    root_task_run_id: &str,
+    project_id: &str,
+    goal_id: &str,
+    task_id: &str,
+    events: &[EventEnvelope],
+    records: &BTreeMap<String, crate::approval_contract::ApprovalRecord>,
+    apply_result: &serde_json::Value,
+    parsed: &ParsedInTaskReceipt,
+    proposal_selector: ProposalSourceSelector,
+    proposal_loop_id: &str,
+    proposal_attempt_id: &str,
+    apply_loop_id: &str,
+    apply_attempt_id: &str,
+    before_versions: &BTreeMap<String, String>,
+    apply_attempt_evidence: &[String],
+) -> Option<VerifiedApplyCycle> {
+    use crate::approval_contract::{ApprovalScope, ApprovalStatus};
+
+    let feedback = &parsed.feedback;
+    let verification_result = &parsed.verification_result;
+    let proposal_source = &parsed.proposal_source;
+    let text = |field: &str| apply_result.get(field).and_then(serde_json::Value::as_str);
+    if feedback.loop_run_id != apply_loop_id
+        || feedback.attempt_id != apply_attempt_id
+        || feedback.task_run_id != root_task_run_id
+        || text("loop_run_id")? != apply_loop_id
+        || text("attempt_id")? != apply_attempt_id
+        || text("task_run_id")? != root_task_run_id
+        || text("parent_attempt_id")? != proposal_attempt_id
+    {
+        return None;
+    }
+    let path = feedback.path.clone();
+    let before = feedback.before_sha256.clone();
+    let after = feedback.after_sha256.clone();
+    if before_versions.get(&path) != Some(&before)
+        || before_versions.values().any(|value| !feedback_hash(value))
+        || !feedback_hash(&before)
+    {
+        return None;
+    }
+    crate::tool_executor::source_patch::validate_proposal_scope(workspace, before_versions).ok()?;
+    let set_digest = set_digest(before_versions).ok()?;
+    if let Some(value) = apply_result.get("source_set_sha256") {
+        if value.as_str() != Some(set_digest.as_str()) {
+            return None;
+        }
+    }
+    if proposal_selector.loop_run_id != proposal_loop_id
+        || proposal_selector.task_run_id != root_task_run_id
+        || proposal_selector.attempt_id != proposal_attempt_id
+    {
+        return None;
+    }
+    let proposal_selector = ProposalSourceSelector {
+        directory: proposal_selector.directory.canonicalize().ok()?,
+        ..proposal_selector
+    };
+    let proposal_dir_meta = std::fs::metadata(&proposal_selector.directory).ok()?;
+    let proposal_file = proposal_selector.directory.join("proposal.json");
+    let proposal_file_meta = std::fs::metadata(&proposal_file).ok()?;
+    let verified_source = verify_completed_proposal(
+        &config.events_path(),
+        &config.project_ref,
+        &proposal_selector,
+    )
+    .ok()?;
+    let pinned_source = crate::recovery_input::proposal::completed_proposal_history(
+        events,
+        proposal_loop_id,
+        root_task_run_id,
+    )
+    .ok()?;
+    if verified_source != pinned_source
+        || verified_source != *proposal_source
+        || verified_source.project_id != project_id
+        || verified_source.task_run_id != root_task_run_id
+        || verified_source.attempt_id != proposal_attempt_id
+        || verified_source.loop_run_id != proposal_loop_id
+        || crate::recovery_inspector::metadata_changed(
+            &proposal_dir_meta,
+            &std::fs::metadata(&proposal_selector.directory).ok()?,
+        )
+        || crate::recovery_inspector::metadata_changed(
+            &proposal_file_meta,
+            &std::fs::metadata(&proposal_file).ok()?,
+        )
+    {
+        return None;
+    }
+    let target = InTaskTarget {
+        root_task_run_id: root_task_run_id.to_owned(),
+        parent_attempt_id: proposal_attempt_id.to_owned(),
+        child_attempt_id: apply_attempt_id.to_owned(),
+        child_attempt_no: if apply_attempt_id.ends_with(":2") {
+            2
+        } else {
+            5
+        },
+        apply_loop_run_id: apply_loop_id.to_owned(),
+        approval_request_id: format!("{apply_loop_id}:{STEP}:{TOOL}:approval"),
+        project_id: project_id.to_owned(),
+        goal_id: goal_id.to_owned(),
+        task_id: task_id.to_owned(),
+    };
+    let proposal_binding = ProposalSourceBinding {
+        selector: proposal_selector,
+        verified: verified_source.clone(),
+    };
+    let approval = in_task_approval_digest(
+        &target,
+        workspace_root,
+        &path,
+        &before,
+        &after,
+        (&set_digest, &config.project_ref),
+        &proposal_binding,
+    )
+    .ok()?;
+    let approval_intent = approval.strip_prefix("sha256:")?;
+    if feedback_hash(&approval)
+        && text("approval_request_id")? == target.approval_request_id
+        && text("approval_sha256")? == approval
+    {
+    } else {
+        return None;
+    }
+    let expected_source = serde_json::to_value(&verified_source).ok()?;
+    if apply_result
+        .get("proposal_source")
+        .is_none_or(|value| value != &expected_source)
+    {
+        return None;
+    }
+    let matching_approvals: Vec<_> = records
+        .values()
+        .filter(|record| {
+            record.request.request_id == target.approval_request_id
+                || record.request.session_id == target.apply_loop_run_id
+        })
+        .collect();
+    let [grant] = matching_approvals.as_slice() else {
+        return None;
+    };
+    let resolved = grant.resolved_at?;
+    if grant.request.request_id != target.approval_request_id
+        || grant.request.project_id != config.project_ref
+        || grant.request.session_id != target.apply_loop_run_id
+        || grant.request.task_run_id != root_task_run_id
+        || grant.request.tool_id != TOOL
+        || grant.request.capability != format!("source-edit:{approval_intent}")
+        || grant.request.data_class != "metadata_only"
+        || grant.request.summary != "local operator approved one version-bound source edit"
+        || grant.request.created_at >= grant.request.expires_at
+        || resolved < grant.request.created_at
+        || resolved >= grant.request.expires_at
+        || grant.status != ApprovalStatus::Consumed
+        || grant.scope != Some(ApprovalScope::Once)
+    {
+        return None;
+    }
+    let scope = |event: &EventEnvelope| {
+        event.project_id.as_deref() == Some(project_id)
+            && event.goal_id.as_deref() == Some(goal_id)
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.loop_run_id.as_deref() == Some(apply_loop_id)
+            && event.task_id.as_deref().is_none_or(|id| id == task_id)
+    };
+    let unique = |event_type: &str, attempt: Option<&str>| -> Option<&EventEnvelope> {
+        let mut matches = events.iter().filter(|event| {
+            event.event_type == event_type
+                && scope(event)
+                && attempt.is_none_or(|expected| event.attempt_id.as_deref() == Some(expected))
+        });
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    };
+    let attempt_started = events.iter().find(|event| {
+        event.event_type == "attempt_started"
+            && event.project_id.as_deref() == Some(project_id)
+            && event.goal_id.as_deref() == Some(goal_id)
+            && event.task_id.as_deref() == Some(task_id)
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.attempt_id.as_deref() == Some(apply_attempt_id)
+            && event.loop_run_id.as_deref() == Some(apply_loop_id)
+    })?;
+    let apply_loop_started = unique("loop_started", Some(apply_attempt_id))?;
+    let step_started = unique("step_started", Some(apply_attempt_id))?;
+    let policy = unique("policy_decision", None)?;
+    let authorized = unique("source_patch_authorized", Some(apply_attempt_id))?;
+    let authorized_at = chrono::DateTime::parse_from_rfc3339(&authorized.occurred_at)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    if grant.request.created_at > resolved
+        || resolved > authorized_at
+        || authorized_at >= grant.request.expires_at
+    {
+        return None;
+    }
+    let started = unique("source_patch_started", Some(apply_attempt_id))?;
+    let changed = unique("file_change_recorded", Some(apply_attempt_id))?;
+    let verified = unique("source_bytes_verified", Some(apply_attempt_id))?;
+    let step_completed = unique("step_completed", Some(apply_attempt_id))?;
+    let loop_completed = unique("loop_completed", Some(apply_attempt_id))?;
+    let attempt_finished = events.iter().find(|event| {
+        event.event_type == "attempt_finished"
+            && event.project_id.as_deref() == Some(project_id)
+            && event.goal_id.as_deref() == Some(goal_id)
+            && event.task_id.as_deref() == Some(task_id)
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.attempt_id.as_deref() == Some(apply_attempt_id)
+            && event.loop_run_id.as_deref() == Some(apply_loop_id)
+    })?;
+    if attempt_started.payload["reason"].as_str() != Some("resume")
+        || attempt_started.payload["parent_attempt_id"].as_str() != Some(proposal_attempt_id)
+        || apply_loop_started.payload["status"].as_str() != Some("running")
+        || apply_loop_started.attempt_id.as_deref() != Some(apply_attempt_id)
+        || step_started.step_id.as_deref() != Some(STEP)
+        || step_started.payload["phase"].as_str() != Some("act")
+        || step_started.payload["step_no"].as_u64() != Some(1)
+        || policy.step_id.as_deref() != Some(STEP)
+        || policy.aggregate_type != "policy"
+        || policy.aggregate_id != TOOL
+        || policy.payload["tool_id"].as_str() != Some(TOOL)
+        || policy.payload["decision"].as_str() != Some("require_human_approval")
+        || policy.payload["side_effect_class"].as_str() != Some("workspace_write")
+        || policy.payload["risk_level"].as_str() != Some("high")
+        || step_completed.step_id.as_deref() != Some(STEP)
+        || step_completed.aggregate_type != "loop_step"
+        || step_completed.aggregate_id != STEP
+        || step_completed.payload["summary"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        || loop_completed.aggregate_type != "loop_run"
+        || loop_completed.aggregate_id != apply_loop_id
+        || loop_completed.payload["status"].as_str() != Some("completed")
+        || attempt_finished.aggregate_type != "task_run"
+        || attempt_finished.aggregate_id != root_task_run_id
+        || attempt_finished.payload["status"].as_str() != Some("succeeded")
+        || attempt_finished.payload["verification_status"].as_str() != Some("passed")
+        || verified.event_id != feedback.verification_event_id
+        || verified.payload["path"].as_str() != Some(path.as_str())
+        || verified.payload["after_sha256"].as_str() != Some(after.as_str())
+        || verified.payload["workspace_root_hash"].as_str() != Some(workspace_root)
+        || verified.payload["tests_run"] != false
+        || verified.payload["tool_id"].as_str() != Some(TOOL)
+        || verified.payload["verification_result"] != apply_result["verification_result"]
+        || authorized.payload["path"].as_str() != Some(path.as_str())
+        || authorized.payload["before_sha256"].as_str() != Some(before.as_str())
+        || authorized.payload["after_sha256"].as_str() != Some(after.as_str())
+        || authorized.payload["workspace_root_hash"].as_str() != Some(workspace_root)
+        || authorized.payload["verification_required"].as_str() != Some("source_readback_v1")
+        || authorized.payload["approval_request_id"].as_str()
+            != Some(target.approval_request_id.as_str())
+        || authorized.payload["approval_sha256"].as_str() != Some(approval.as_str())
+        || authorized.payload["source_set_sha256"].as_str() != Some(set_digest.as_str())
+        || authorized.payload["root_task_run_id"].as_str() != Some(root_task_run_id)
+        || authorized.payload["parent_attempt_id"].as_str() != Some(proposal_attempt_id)
+        || authorized.payload["child_attempt_id"].as_str() != Some(apply_attempt_id)
+        || authorized.payload["apply_loop_run_id"].as_str() != Some(apply_loop_id)
+        || started.payload["path"].as_str() != Some(path.as_str())
+        || started.payload["workspace_root_hash"].as_str() != Some(workspace_root)
+        || started.payload["tool_id"].as_str() != Some(TOOL)
+        || started.payload["action_id"].as_str() != Some("source-step-1")
+        || started.payload["side_effect_class"].as_str() != Some("workspace_write")
+        || changed.payload["path"].as_str() != Some(path.as_str())
+        || changed.payload["workspace_root_hash"].as_str() != Some(workspace_root)
+        || changed.payload["tool_id"].as_str() != Some(TOOL)
+        || changed.payload["action_id"].as_str() != Some("source-step-1")
+        || changed.payload["recipe_ref"].as_str() != Some("source-patch-workspace")
+    {
+        return None;
+    }
+    for event in [authorized, started, changed, verified] {
+        if event.payload["source_binding"].as_str() != Some("verified_model_proposal")
+            || event.payload["proposal_source"] != expected_source
+        {
+            return None;
+        }
+    }
+    let claim = apply_loop_started
+        .payload
+        .get("source_apply")
+        .and_then(serde_json::Value::as_object)?;
+    if claim.get("schema").and_then(serde_json::Value::as_str)
+        != Some("source-feedback-v1:apply-start:1")
+        || claim
+            .get("root_task_run_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(root_task_run_id)
+        || claim
+            .get("parent_attempt_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(proposal_attempt_id)
+        || claim
+            .get("child_attempt_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(apply_attempt_id)
+        || claim
+            .get("apply_loop_run_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(apply_loop_id)
+        || claim
+            .get("approval_request_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(target.approval_request_id.as_str())
+        || claim
+            .get("approval_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(approval.as_str())
+        || claim
+            .get("source_set_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(set_digest.as_str())
+        || claim.get("proposal_source") != Some(&expected_source)
+    {
+        return None;
+    }
+    if verification_result.task_id != task_id
+        || apply_attempt_evidence
+            .iter()
+            .all(|reference| reference != &verified.event_id)
+    {
+        return None;
+    }
+    let evidence = attempt_finished.payload["evidence_refs"].as_array()?;
+    for event in [
+        authorized,
+        started,
+        changed,
+        verified,
+        step_completed,
+        loop_completed,
+    ] {
+        if !evidence
+            .iter()
+            .any(|reference| reference.as_str() == Some(event.event_id.as_str()))
+        {
+            return None;
+        }
+    }
+    let sequence = |event: &EventEnvelope| event.sequence_no.filter(|sequence| *sequence > 0);
+    let (
+        Some(attempt_started_seq),
+        Some(loop_started_seq),
+        Some(step_started_seq),
+        Some(policy_seq),
+        Some(authorized_seq),
+        Some(started_seq),
+        Some(changed_seq),
+        Some(verified_seq),
+        Some(step_completed_seq),
+        Some(loop_completed_seq),
+        Some(attempt_finished_seq),
+    ) = (
+        sequence(attempt_started),
+        sequence(apply_loop_started),
+        sequence(step_started),
+        sequence(policy),
+        sequence(authorized),
+        sequence(started),
+        sequence(changed),
+        sequence(verified),
+        sequence(step_completed),
+        sequence(loop_completed),
+        sequence(attempt_finished),
+    )
+    else {
+        return None;
+    };
+    if !(attempt_started_seq < loop_started_seq
+        && loop_started_seq < step_started_seq
+        && step_started_seq < policy_seq
+        && policy_seq < authorized_seq
+        && authorized_seq < started_seq
+        && started_seq < changed_seq
+        && changed_seq < verified_seq
+        && verified_seq < step_completed_seq
+        && step_completed_seq < loop_completed_seq
+        && loop_completed_seq < attempt_finished_seq)
+        || !feedback.matches_history_in_workspace_for_task(
+            events,
+            &config.project_ref,
+            workspace,
+            task_id,
+        )
+    {
+        return None;
+    }
+    Some(VerifiedApplyCycle {
+        path,
+        before,
+        after,
+        set_digest,
+        workspace_root_hash: workspace_root.to_owned(),
+        feedback: feedback.clone(),
+        verification_event_id: verified.event_id.clone(),
+        verification_sequence: feedback.verification_sequence,
+        verification_result: apply_result["verification_result"].clone(),
+        expected_source,
+        approval_request_id: target.approval_request_id,
+        approval_sha256: approval,
+        proposal_loop_id: proposal_loop_id.to_owned(),
+        proposal_attempt_id: proposal_attempt_id.to_owned(),
+        apply_loop_id: apply_loop_id.to_owned(),
+        apply_attempt_id: apply_attempt_id.to_owned(),
+    })
+}
+
+const PROPOSAL_PHASE_EVENT_TYPES: &[&str] = &[
+    "task_run_started",
+    "attempt_started",
+    "loop_started",
+    "strategy_selected",
+    "task_run_model_step_consumed",
+    "task_run_model_settled",
+    "task_run_tool_call_consumed",
+    "step_started",
+    "model_call_started",
+    "model_action_started",
+    "policy_decision",
+    "tool_call_requested",
+    "tool_call_completed",
+    "model_action_verified",
+    "model_quality_assessed",
+    "model_call_completed",
+    "step_completed",
+    "task_run_evidence",
+    "loop_completed",
+    "attempt_finished",
+    "loop_stop_condition",
+    "resolved_loop_stopped",
+];
+
+const PROPOSAL_READ_ONLY_TOOLS: &[&str] = &["rg_fixed", "read_file", "file_write_verification"];
+
+const APPLY_PHASE_EVENT_TYPES: &[&str] = &[
+    "attempt_started",
+    "loop_started",
+    "step_started",
+    "policy_decision",
+    "source_patch_authorized",
+    "source_patch_started",
+    "file_change_recorded",
+    "source_bytes_verified",
+    "step_completed",
+    "loop_completed",
+    "attempt_finished",
+];
+
+fn proposal_phase_event_allowed(event: &EventEnvelope, proposal_attempt_id: &str) -> bool {
+    if !PROPOSAL_PHASE_EVENT_TYPES.contains(&event.event_type.as_str()) {
+        return false;
+    }
+    if !matches!(
+        event.event_type.as_str(),
+        "task_run_started" | "policy_decision"
+    ) && event.attempt_id.as_deref() != Some(proposal_attempt_id)
+    {
+        return false;
+    }
+    if matches!(
+        event.event_type.as_str(),
+        "model_action_started"
+            | "model_action_verified"
+            | "policy_decision"
+            | "tool_call_requested"
+            | "tool_call_completed"
+    ) {
+        let Some(tool) = event.payload["tool_id"].as_str() else {
+            return false;
+        };
+        if !PROPOSAL_READ_ONLY_TOOLS.contains(&tool) {
+            return false;
+        }
+        if event.event_type == "policy_decision"
+            && (event.aggregate_type != "policy" || event.aggregate_id != tool)
+        {
+            return false;
+        }
+        if let Some(verifier) = event.payload["verifier_tool_id"].as_str() {
+            if !PROPOSAL_READ_ONLY_TOOLS.contains(&verifier) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn apply_phase_event_allowed(event: &EventEnvelope, apply_attempt_id: &str) -> bool {
+    if !APPLY_PHASE_EVENT_TYPES.contains(&event.event_type.as_str()) {
+        return false;
+    }
+    if event.event_type == "policy_decision" {
+        let Some(tool) = event.payload["tool_id"].as_str() else {
+            return false;
+        };
+        return tool == "edit_source"
+            && event.aggregate_type == "policy"
+            && event.aggregate_id == tool;
+    }
+    event.attempt_id.as_deref() == Some(apply_attempt_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_in_task_cycles_event_phases(
+    events: &[EventEnvelope],
+    project_id: &str,
+    goal_id: &str,
+    task_id: &str,
+    root_task_run_id: &str,
+    known_pairs: [(&str, &str); 6],
+    proposal_pairs: [(&str, &str); 2],
+    apply_pairs: [(&str, &str); 2],
+) -> Option<()> {
+    let allowed_policy_tools = [
+        "rg_fixed",
+        "read_file",
+        "file_write_verification",
+        "edit_source",
+    ];
+    for event in events {
+        let references_known = event.task_run_id.as_deref() == Some(root_task_run_id)
+            || event
+                .loop_run_id
+                .as_deref()
+                .is_some_and(|id| known_pairs.iter().any(|(loop_id, _)| *loop_id == id))
+            || event
+                .attempt_id
+                .as_deref()
+                .is_some_and(|id| known_pairs.iter().any(|(_, attempt_id)| *attempt_id == id))
+            || (event.aggregate_type == "loop_run"
+                && known_pairs
+                    .iter()
+                    .any(|(loop_id, _)| *loop_id == event.aggregate_id))
+            || (event.aggregate_type == "task_run" && event.aggregate_id == root_task_run_id);
+        if !references_known {
+            continue;
+        }
+        if event.project_id.as_deref() != Some(project_id)
+            || event.goal_id.as_deref() != Some(goal_id)
+            || event.task_id.as_deref().is_some_and(|id| id != task_id)
+            || event.task_run_id.as_deref() != Some(root_task_run_id)
+        {
+            return None;
+        }
+        let loop_id = event.loop_run_id.as_deref()?;
+        let (_, associated_attempt) = known_pairs
+            .iter()
+            .find(|(known_loop, _)| *known_loop == loop_id)?;
+        if event
+            .attempt_id
+            .as_deref()
+            .is_some_and(|id| id != *associated_attempt)
+        {
+            return None;
+        }
+        let aggregate_ok = match event.aggregate_type.as_str() {
+            "task_run" => event.aggregate_id == root_task_run_id,
+            "loop_run" => event.aggregate_id == loop_id,
+            "loop_step" => event
+                .step_id
+                .as_deref()
+                .is_some_and(|step_id| !step_id.is_empty() && event.aggregate_id == step_id),
+            "policy" => event.payload["tool_id"].as_str().is_some_and(|tool| {
+                allowed_policy_tools.contains(&tool) && event.aggregate_id == tool
+            }),
+            _ => false,
+        };
+        if !aggregate_ok {
+            return None;
+        }
+    }
+    for event in events {
+        for (loop_id, attempt_id) in proposal_pairs {
+            if (event.loop_run_id.as_deref() == Some(loop_id)
+                || event.attempt_id.as_deref() == Some(attempt_id)
+                || (event.aggregate_type == "loop_run" && event.aggregate_id == loop_id))
+                && !proposal_phase_event_allowed(event, attempt_id)
+            {
+                return None;
+            }
+        }
+        for (loop_id, attempt_id) in apply_pairs {
+            if (event.loop_run_id.as_deref() == Some(loop_id)
+                || event.attempt_id.as_deref() == Some(attempt_id)
+                || (event.aggregate_type == "loop_run" && event.aggregate_id == loop_id))
+                && !apply_phase_event_allowed(event, attempt_id)
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Independently verify the complete two-cycle same-root chain from pinned
+/// read-only event/approval ledgers and the final current source manifest.
+/// The two apply receipts and proposal selectors are ordered cycle1 then cycle2.
+/// No store is created, no approval is consumed and no event is written.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_source_in_task_cycles(
+    config_path: &Path,
+    root_task_run_id: &str,
+    workspace: &Path,
+    versions: &BTreeMap<String, String>,
+    apply_results: &[serde_json::Value],
+    proposal_selectors: &[ProposalSourceSelector],
+) -> Option<serde_json::Value> {
+    use crate::audit_store::AuditParent;
+    use crate::workspace_read::{
+        read_single_link_regular_bounded, MAX_WORKSPACE_VERIFICATION_BYTES,
+    };
+
+    if root_task_run_id.trim().is_empty()
+        || versions.is_empty()
+        || apply_results.len() != 2
+        || proposal_selectors.len() != 2
+    {
+        return None;
+    }
+    let bytes =
+        read_single_link_regular_bounded(config_path, MAX_WORKSPACE_VERIFICATION_BYTES).ok()?;
+    let config = RuntimeConfig::from_json_str(std::str::from_utf8(&bytes).ok()?).ok()?;
+    let root = identity(&config, workspace).ok()?;
+    let open = |path: &Path| AuditParent::open(path, false).ok()??.open_read().ok()?;
+    let mut event_file = open(&config.events_path())?;
+    event_file.try_lock().ok()?;
+    let event_meta = event_file.metadata().ok()?;
+    let events = crate::recovery_input::read_memory_events(&mut event_file).ok()?;
+    let mut lock_name = config.approvals_path().into_os_string();
+    lock_name.push(".lock");
+    let lock_path = Path::new(&lock_name);
+    let lock = open(lock_path)?;
+    lock.try_lock().ok()?;
+    let lock_meta = lock.metadata().ok()?;
+    let approval_parent = AuditParent::open(&config.approvals_path(), false).ok()??;
+    let mut approval_file = approval_parent.open_read().ok()??;
+    let approval_meta = approval_file.metadata().ok()?;
+    let (_raw_lines, records) =
+        crate::recovery_input::read_pinned_approvals(&mut approval_file).ok()?;
+    let changed = |path: &Path, before: &std::fs::Metadata| -> Option<bool> {
+        Some(crate::recovery_inspector::metadata_changed(
+            before,
+            &open(path)?.metadata().ok()?,
+        ))
+    };
+    if identity(&config, workspace).ok()? != root
+        || changed(&config.events_path(), &event_meta)?
+        || changed(&config.approvals_path(), &approval_meta)?
+        || changed(lock_path, &lock_meta)?
+    {
+        return None;
+    }
+    let verified = verify_in_task_cycles_with_inputs(
+        &config,
+        workspace,
+        &root,
+        root_task_run_id,
+        &events,
+        &records,
+        versions,
+        apply_results,
+        proposal_selectors,
+    )?;
+    if identity(&config, workspace).ok()? != root
+        || changed(&config.events_path(), &event_meta)?
+        || changed(&config.approvals_path(), &approval_meta)?
+        || changed(lock_path, &lock_meta)?
+    {
+        return None;
+    }
+    Some(verified)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_in_task_cycles_with_inputs(
+    config: &RuntimeConfig,
+    workspace: &Path,
+    workspace_root: &str,
+    root_task_run_id: &str,
+    events: &[EventEnvelope],
+    records: &BTreeMap<String, crate::approval_contract::ApprovalRecord>,
+    versions: &BTreeMap<String, String>,
+    apply_results: &[serde_json::Value],
+    proposal_selectors: &[ProposalSourceSelector],
+) -> Option<serde_json::Value> {
+    use crate::domain::TaskRunStatus;
+
+    if apply_results.len() != 2 || proposal_selectors.len() != 2 {
+        return None;
+    }
+    let state = StateStore::rebuild(events).ok()?;
+    let task = state.task_run(root_task_run_id)?;
+    if task.status != TaskRunStatus::Succeeded
+        || task.workspace_ref.as_deref() != Some(workspace_root)
+        || task.attempts.len() != 6
+        || task.verification_status != "not_run"
+    {
+        return None;
+    }
+    let mut origins = events.iter().filter(|event| {
+        event.event_type == "task_run_started"
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+    });
+    let origin = origins.next()?;
+    if origins.next().is_some() {
+        return None;
+    }
+    let project_id = origin.project_id.clone()?;
+    let goal_id = origin.goal_id.clone()?;
+    let task_id = origin.task_id.clone()?;
+    if project_id != config.project_ref || task.task_id != task_id || origin.portfolio_id.is_some()
+    {
+        return None;
+    }
+    if events.iter().any(|event| {
+        event.task_run_id.as_deref() == Some(root_task_run_id)
+            && matches!(
+                event.event_type.as_str(),
+                "task_run_failed" | "task_run_cancelled" | "task_run_waiting"
+            )
+    }) {
+        return None;
+    }
+    crate::provider_runner::validate_source_cycle_lineage(
+        &state,
+        events,
+        root_task_run_id,
+        &project_id,
+        &goal_id,
+        &task_id,
+        workspace_root,
+    )
+    .ok()?;
+    let proposal1_attempt_id = task.attempts[0].attempt_id.clone();
+    let apply1_attempt_id = format!("{root_task_run_id}:attempt:2");
+    let feedback1_attempt_id = format!("{root_task_run_id}:attempt:3");
+    let proposal2_attempt_id = format!("{root_task_run_id}:attempt:4");
+    let apply2_attempt_id = format!("{root_task_run_id}:attempt:5");
+    let feedback2_attempt_id = format!("{root_task_run_id}:attempt:6");
+    if task.current_attempt_id.as_deref() != Some(feedback2_attempt_id.as_str()) {
+        return None;
+    }
+    let proposal1_loop = state.loops().find(|loop_state| {
+        loop_state.task_run_id == root_task_run_id
+            && loop_state.start_attempt_id.as_deref() == Some(proposal1_attempt_id.as_str())
+    })?;
+    let proposal2_loop = state.loops().find(|loop_state| {
+        loop_state.task_run_id == root_task_run_id
+            && loop_state.start_attempt_id.as_deref() == Some(proposal2_attempt_id.as_str())
+    })?;
+    if proposal1_loop.loop_run_id == proposal2_loop.loop_run_id
+        || proposal_selectors[0].loop_run_id != proposal1_loop.loop_run_id
+        || proposal_selectors[0].attempt_id != proposal1_attempt_id
+        || proposal_selectors[0].task_run_id != root_task_run_id
+        || proposal_selectors[1].loop_run_id != proposal2_loop.loop_run_id
+        || proposal_selectors[1].attempt_id != proposal2_attempt_id
+        || proposal_selectors[1].task_run_id != root_task_run_id
+    {
+        return None;
+    }
+    let apply1_loop_id = format!("{root_task_run_id}-source-apply-2");
+    let feedback1_loop_id = format!("{root_task_run_id}-source-feedback-3");
+    let apply2_loop_id = format!("{root_task_run_id}-source-apply-5");
+    let feedback2_loop_id = format!("{root_task_run_id}-source-feedback-6");
+    validate_in_task_cycles_event_phases(
+        events,
+        &project_id,
+        &goal_id,
+        &task_id,
+        root_task_run_id,
+        [
+            (
+                proposal1_loop.loop_run_id.as_str(),
+                proposal1_attempt_id.as_str(),
+            ),
+            (apply1_loop_id.as_str(), apply1_attempt_id.as_str()),
+            (feedback1_loop_id.as_str(), feedback1_attempt_id.as_str()),
+            (
+                proposal2_loop.loop_run_id.as_str(),
+                proposal2_attempt_id.as_str(),
+            ),
+            (apply2_loop_id.as_str(), apply2_attempt_id.as_str()),
+            (feedback2_loop_id.as_str(), feedback2_attempt_id.as_str()),
+        ],
+        [
+            (
+                proposal1_loop.loop_run_id.as_str(),
+                proposal1_attempt_id.as_str(),
+            ),
+            (
+                proposal2_loop.loop_run_id.as_str(),
+                proposal2_attempt_id.as_str(),
+            ),
+        ],
+        [
+            (apply1_loop_id.as_str(), apply1_attempt_id.as_str()),
+            (apply2_loop_id.as_str(), apply2_attempt_id.as_str()),
+        ],
+    )?;
+    let parsed1 = parse_in_task_receipt(config, root_task_run_id, &apply_results[0])?;
+    let parsed2 = parse_in_task_receipt(config, root_task_run_id, &apply_results[1])?;
+    if parsed1.feedback.loop_run_id != apply1_loop_id
+        || parsed1.feedback.attempt_id != apply1_attempt_id
+        || parsed2.feedback.loop_run_id != apply2_loop_id
+        || parsed2.feedback.attempt_id != apply2_attempt_id
+    {
+        return None;
+    }
+    let path1 = parsed1.feedback.path.clone();
+    let before1 = parsed1.feedback.before_sha256.clone();
+    let after1 = parsed1.feedback.after_sha256.clone();
+    let path2 = parsed2.feedback.path.clone();
+    let before2 = parsed2.feedback.before_sha256.clone();
+    let after2 = parsed2.feedback.after_sha256.clone();
+    final_versions_target(versions, &path2, &after2)?;
+    let mut cycle2_before = versions.clone();
+    cycle2_before.insert(path2.clone(), before2);
+    let mut cycle1_before = cycle2_before.clone();
+    cycle1_before.insert(path1.clone(), before1);
+    let mut cycle1_after = cycle1_before.clone();
+    cycle1_after.insert(path1.clone(), after1);
+    if cycle1_after != cycle2_before
+        || crate::tool_executor::source_patch::validate_proposal_scope(workspace, &cycle1_before)
+            .is_err()
+        || crate::tool_executor::source_patch::validate_proposal_scope(workspace, &cycle2_before)
+            .is_err()
+        || crate::tool_executor::source_patch::validate_proposal_scope(workspace, versions).is_err()
+    {
+        return None;
+    }
+    let cycle1 = verify_in_task_apply_cycle(
+        config,
+        workspace,
+        workspace_root,
+        root_task_run_id,
+        &project_id,
+        &goal_id,
+        &task_id,
+        events,
+        records,
+        &apply_results[0],
+        &parsed1,
+        proposal_selectors[0].clone(),
+        &proposal1_loop.loop_run_id,
+        &proposal1_attempt_id,
+        &apply1_loop_id,
+        &apply1_attempt_id,
+        &cycle1_before,
+        &task.attempts[1].evidence_refs,
+    )?;
+    let cycle2 = verify_in_task_apply_cycle(
+        config,
+        workspace,
+        workspace_root,
+        root_task_run_id,
+        &project_id,
+        &goal_id,
+        &task_id,
+        events,
+        records,
+        &apply_results[1],
+        &parsed2,
+        proposal_selectors[1].clone(),
+        &proposal2_loop.loop_run_id,
+        &proposal2_attempt_id,
+        &apply2_loop_id,
+        &apply2_attempt_id,
+        &cycle2_before,
+        &task.attempts[4].evidence_refs,
+    )?;
+    if cycle1.approval_request_id == cycle2.approval_request_id
+        || cycle1.approval_sha256 == cycle2.approval_sha256
+    {
+        return None;
+    }
+    let mut terminals = events.iter().filter(|event| {
+        event.event_type == "task_run_succeeded"
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+    });
+    let terminal = terminals.next()?;
+    if terminals.next().is_some()
+        || terminal.project_id.as_deref() != Some(project_id.as_str())
+        || terminal.goal_id.as_deref() != Some(goal_id.as_str())
+        || terminal.task_id.as_deref() != Some(task_id.as_str())
+        || terminal.loop_run_id.as_deref() != Some(feedback2_loop_id.as_str())
+        || terminal.attempt_id.as_deref() != Some(feedback2_attempt_id.as_str())
+        || terminal.aggregate_type != "task_run"
+        || terminal.aggregate_id != root_task_run_id
+    {
+        return None;
+    }
+    let feedback2_finished = events.iter().find(|event| {
+        event.event_type == "attempt_finished"
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.attempt_id.as_deref() == Some(feedback2_attempt_id.as_str())
+    })?;
+    let terminal_seq = terminal.sequence_no.filter(|sequence| *sequence > 0)?;
+    let finished_seq = feedback2_finished
+        .sequence_no
+        .filter(|sequence| *sequence > 0)?;
+    if terminal_seq <= finished_seq {
+        return None;
+    }
+    for verification_event_id in [&cycle1.verification_event_id, &cycle2.verification_event_id] {
+        if task
+            .evidence_refs
+            .iter()
+            .all(|reference| reference != verification_event_id)
+        {
+            return None;
+        }
+    }
+    if !crate::workspace_read::verify_published_files(
+        workspace,
+        &path2,
+        &cycle2.after,
+        Some(versions),
+        workspace_root,
+    ) {
+        return None;
+    }
+    let cycle_value = |cycle: &VerifiedApplyCycle,
+                       number: u32,
+                       feedback_attempt_id: &str,
+                       feedback_loop_id: &str,
+                       root_status: &str| {
+        json!({
+            "cycle":number,
+            "status":"verified",
+            "bytes_verified":true,
+            "tests_run":false,
+            "root_task_run_id":root_task_run_id,
+            "root_task_status":root_status,
+            "proposal_loop_run_id":cycle.proposal_loop_id,
+            "proposal_attempt_id":cycle.proposal_attempt_id,
+            "apply_loop_run_id":cycle.apply_loop_id,
+            "apply_attempt_id":cycle.apply_attempt_id,
+            "feedback_loop_run_id":feedback_loop_id,
+            "feedback_attempt_id":feedback_attempt_id,
+            "path":cycle.path,
+            "before_sha256":cycle.before,
+            "after_sha256":cycle.after,
+            "source_set_sha256":cycle.set_digest,
+            "workspace_root_hash":cycle.workspace_root_hash,
+            "approval_request_id":cycle.approval_request_id,
+            "approval_sha256":cycle.approval_sha256,
+            "verification_event_id":cycle.verification_event_id,
+            "verification_sequence":cycle.verification_sequence,
+            "verification_result":cycle.verification_result,
+            "source_binding":"verified_model_proposal",
+            "proposal_source":cycle.expected_source,
+            "model_feedback":cycle.feedback,
+        })
+    };
+    let cycle1_value = cycle_value(
+        &cycle1,
+        1,
+        &feedback1_attempt_id,
+        &feedback1_loop_id,
+        "running",
+    );
+    let cycle2_value = cycle_value(
+        &cycle2,
+        2,
+        &feedback2_attempt_id,
+        &feedback2_loop_id,
+        "succeeded",
+    );
+    Some(json!({
+        "status":"verified",
+        "bytes_verified":true,
+        "tests_run":false,
+        "project_id":project_id,
+        "goal_id":goal_id,
+        "task_id":task_id,
+        "root_task_run_id":root_task_run_id,
+        "task_run_id":root_task_run_id,
+        "root_task_status":task.status,
+        "feedback_attempt_id":feedback2_attempt_id,
+        "feedback_loop_run_id":feedback2_loop_id,
+        "final_feedback_attempt_id":feedback2_attempt_id,
+        "final_feedback_loop_run_id":feedback2_loop_id,
+        "path":cycle2.path,
+        "before_sha256":cycle2.before,
+        "after_sha256":cycle2.after,
+        "workspace_root_hash":cycle2.workspace_root_hash,
+        "approval_request_id":cycle2.approval_request_id,
+        "approval_sha256":cycle2.approval_sha256,
+        "verification_event_id":cycle2.verification_event_id,
+        "verification_sequence":cycle2.verification_sequence,
+        "verification_result":cycle2.verification_result,
+        "source_binding":"verified_model_proposal",
+        "proposal_source":cycle2.expected_source,
+        "model_feedback":cycle2.feedback,
+        "cycles_verified":2,
+        "cycles":[cycle1_value, cycle2_value],
+        "cycle1":cycle1_value,
+        "cycle2":cycle2_value,
+    }))
+}
+
+fn final_versions_target<'a>(
+    versions: &'a BTreeMap<String, String>,
+    path: &str,
+    after: &str,
+) -> Option<&'a String> {
+    if versions.values().any(|value| !feedback_hash(value)) {
+        return None;
+    }
+    let value = versions.get(path)?;
+    (value == after).then_some(value)
+}
+
 /// Recheck a completed publication against current bytes. No store is created
 /// and no verification event is appended to the finished attempt.
 pub fn verify_source(

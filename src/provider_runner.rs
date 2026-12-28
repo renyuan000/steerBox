@@ -2294,7 +2294,7 @@ fn valid_continuation_hash(value: &str) -> bool {
 /// The initial proposal Attempt is owned by its proposal Loop (`<loop>:attempt:1`);
 /// every later child Attempt uses `<root>:attempt:<ordinal>` and has the
 /// immediately preceding Attempt as its parent.
-fn validate_source_cycle_lineage(
+pub(crate) fn validate_source_cycle_lineage(
     state: &crate::state_store::StateStore,
     events: &[crate::domain::EventEnvelope],
     root_task_run_id: &str,
@@ -2447,7 +2447,7 @@ fn validate_source_cycle_lineage(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn validate_completed_source_feedback_phase(
+pub(crate) fn validate_completed_source_feedback_phase(
     events: &[crate::domain::EventEnvelope],
     root_task_run_id: &str,
     project_id: &str,
@@ -2468,6 +2468,75 @@ fn validate_completed_source_feedback_phase(
             && event.attempt_id.as_deref() == Some(feedback_attempt_id)
             && event.task_id.as_deref().is_none_or(|id| id == task_id)
     };
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for event in events {
+        let references_feedback = event.loop_run_id.as_deref() == Some(feedback_loop_id)
+            || event.attempt_id.as_deref() == Some(feedback_attempt_id);
+        if !references_feedback {
+            continue;
+        }
+        if event.project_id.as_deref() != Some(project_id)
+            || event.goal_id.as_deref() != Some(goal_id)
+            || event.task_id.as_deref().is_some_and(|id| id != task_id)
+            || event.task_run_id.as_deref() != Some(root_task_run_id)
+            || event.loop_run_id.as_deref() != Some(feedback_loop_id)
+            || event.attempt_id.as_deref() != Some(feedback_attempt_id)
+            || !matches!(
+                event.event_type.as_str(),
+                "attempt_started"
+                    | "loop_started"
+                    | "task_run_model_step_consumed"
+                    | "task_run_model_settled"
+                    | "step_started"
+                    | "step_completed"
+                    | "model_call_started"
+                    | "model_call_completed"
+                    | "model_quality_assessed"
+                    | "loop_stop_condition"
+                    | "resolved_loop_stopped"
+                    | "loop_completed"
+                    | "attempt_finished"
+                    | "task_run_succeeded"
+            )
+        {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        let aggregate_ok = match event.aggregate_type.as_str() {
+            "task_run" => event.aggregate_id == root_task_run_id,
+            "loop_run" => event.aggregate_id == feedback_loop_id,
+            "loop_step" => event
+                .step_id
+                .as_deref()
+                .is_some_and(|step_id| !step_id.is_empty() && event.aggregate_id == step_id),
+            _ => false,
+        };
+        if !aggregate_ok {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+        *counts.entry(event.event_type.as_str()).or_insert(0) += 1;
+    }
+    for required in [
+        "attempt_started",
+        "loop_started",
+        "task_run_model_step_consumed",
+        "task_run_model_settled",
+        "step_started",
+        "step_completed",
+        "model_call_started",
+        "model_call_completed",
+        "model_quality_assessed",
+        "loop_stop_condition",
+        "resolved_loop_stopped",
+        "loop_completed",
+        "attempt_finished",
+    ] {
+        if counts.get(required).copied().unwrap_or(0) != 1 {
+            return Err(ProviderRunError::InvalidRequest);
+        }
+    }
+    if counts.get("task_run_succeeded").copied().unwrap_or(0) > 1 {
+        return Err(ProviderRunError::InvalidRequest);
+    }
     let mut feedback_starts = events.iter().filter(|event| {
         event.event_type == "loop_started" && event.loop_run_id.as_deref() == Some(feedback_loop_id)
     });
