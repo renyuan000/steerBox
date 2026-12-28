@@ -1550,6 +1550,82 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             .ok_or(INVALID)?;
             println!("{result}");
         }
+        (Some("dev"), Some("verify-source-in-task")) => {
+            use std::collections::BTreeMap;
+            use std::io::Read;
+            use std::path::PathBuf;
+            const INVALID: &str = "source publication could not be verified in task";
+            let config = args.next().ok_or(INVALID)?;
+            let root = args.next().ok_or(INVALID)?;
+            let workspace = args.next().ok_or(INVALID)?;
+            if root.trim().is_empty()
+                || workspace.is_empty()
+                || !std::path::Path::new(&workspace).is_absolute()
+            {
+                return Err(INVALID.into());
+            }
+            let mut apply_result: Option<PathBuf> = None;
+            let mut proposal_source: Option<
+                steerbox::recovery_input::proposal::ProposalSourceSelector,
+            > = None;
+            let mut versions = BTreeMap::new();
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--apply-result" if apply_result.is_none() => {
+                        apply_result = Some(PathBuf::from(args.next().ok_or(INVALID)?));
+                    }
+                    "--proposal-source" if proposal_source.is_none() => {
+                        proposal_source =
+                            Some(steerbox::recovery_input::proposal::ProposalSourceSelector {
+                                loop_run_id: args.next().ok_or(INVALID)?,
+                                task_run_id: args.next().ok_or(INVALID)?,
+                                attempt_id: args.next().ok_or(INVALID)?,
+                                directory: args.next().ok_or(INVALID)?.into(),
+                                authorization: args.next().ok_or(INVALID)?,
+                            });
+                    }
+                    "--source" if versions.len() < 8 => {
+                        let path = args.next().ok_or(INVALID)?;
+                        let value = args.next().ok_or(INVALID)?;
+                        let hex = value.strip_prefix("sha256:").unwrap_or(&value);
+                        if path.is_empty() || path.starts_with("--") {
+                            return Err(INVALID.into());
+                        }
+                        if hex.len() != 64
+                            || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        {
+                            return Err(INVALID.into());
+                        }
+                        let digest = format!("sha256:{hex}");
+                        if versions.insert(path, digest).is_some() {
+                            return Err(INVALID.into());
+                        }
+                    }
+                    _ => return Err(INVALID.into()),
+                }
+            }
+            let apply_result = apply_result.ok_or(INVALID)?;
+            let proposal_source = proposal_source.ok_or(INVALID)?;
+            let file = std::fs::File::open(&apply_result).map_err(|_| INVALID)?;
+            let mut bytes = Vec::new();
+            file.take(64 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| INVALID)?;
+            if bytes.len() > 64 * 1024 {
+                return Err(INVALID.into());
+            }
+            let apply_result: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+            let result = steerbox::loop_controller::source_patch::verify_source_in_task(
+                config.as_ref(),
+                &root,
+                workspace.as_ref(),
+                &versions,
+                &apply_result,
+                proposal_source,
+            )
+            .ok_or(INVALID)?;
+            println!("{result}");
+        }
         (Some("dev"), Some("review-source-set-in-task")) => {
             const INVALID: &str = "invalid review-source-set-in-task arguments";
             let config = args.next().ok_or(INVALID)?;
@@ -2395,6 +2471,7 @@ fn print_usage() {
     eprintln!("  steerbox dev preview-source <absolute-workspace> <relative-path> <sha256:64lowerhex> < patch.json");
     eprintln!("  steerbox dev apply-source <config.json> <run-key> <absolute-workspace> <relative-path> <before_sha256> --approve-once <after_sha256> < patch.json");
     eprintln!("  steerbox dev verify-source <config.json> <run-key> <absolute-workspace> [--source <relative-path> <before_sha256>]...");
+    eprintln!("  steerbox dev verify-source-in-task <config.json> <root-task-run-id> <absolute-workspace> --apply-result <apply-result.json> --proposal-source <loop> <task> <attempt> <proposal-dir> <authorization> (--source <relative-path> <current_sha256>)...");
     eprintln!("  steerbox dev review-source-set-in-task <config.json> <root-task-run-id> <parent-attempt-id> <absolute-workspace> --proposal-source <loop> <task> <attempt> <proposal-dir> <authorization> (--source <relative-path> <sha256:64lowerhex>)... < response.json");
     eprintln!("  steerbox dev apply-source-set-in-task <config.json> <root-task-run-id> <parent-attempt-id> <absolute-workspace> --approve-once <approval_sha256> --proposal-source <loop> <task> <attempt> <proposal-dir> <authorization> (--source <relative-path> <sha256:64lowerhex>)... < response.json");
     eprintln!("    Same-root apply requires a retained Running TaskRun whose current Attempt is the WaitingHuman proposal Attempt; the child Attempt leaves the root Running and can be followed by the tool-free feedback command.");

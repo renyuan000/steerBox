@@ -306,7 +306,8 @@ Attempt 或部分前缀均拒绝，且拒绝时不得写入或消费审批。成
 `Running` 且不写 `task_run_succeeded`；回执返回既有 apply result 与 `model_feedback`，并携带
 same-root IDs。新 run 的 `review_scoped`/`apply_scoped_once`/`verify_source` 保持不变。该切片仍不提供
 独立的 same-root verify API/CLI（需重新计算 same-root 审批摘要并复核完整发布链，当前不以弱校验入口代替），
-也未包含 held root 的模型反馈阶段或生产续跑入口；独立 same-root verify 与模型反馈延后。
+该切片本身未包含 held root 的模型反馈阶段或生产续跑入口；后续切片已实现工具自由模型反馈与独立只读
+same-root verify（见下节），生产续跑仍未实现。
 
 同 TaskRun 无工具模型反馈（Commit 3 切片）新增 `ForegroundProviderRun::prepare_source_feedback`、
 `source_feedback_target`、`BoundedSourceFeedbackProviderRun` 与 CLI
@@ -343,10 +344,36 @@ prompt 仅包含闭合 SourceFeedback 元数据与调用方 objective/observatio
 结束，root TaskRun 以 `succeeded` 与同一 `not_run` 结束，累计 evidence 仍包含已验证 apply 的
 verification event；`completion_matches` 还要求最终 Attempt 与 TaskRun evidence 包含该 apply
 verification event。feedback 阶段本身不运行 verifier，不伪造 `passed`。失败、取消、预算/token 门槛、
-provider/action 失败或历史不一致时不得写 `task_run_succeeded`，也不得重复调用模型。该切片没有
-人类审批（无写入），没有独立 same-root verify，不自动发起第二次源码提案，也不改变
-recovery `resume_authorized`。独立 same-root verify 需重新计算完整 same-root 审批摘要并复核完整发布链，
-仍延后。
+provider/action 失败或历史不一致时不得写 `task_run_succeeded`，也不得重复调用模型。该切片没有人类审批（无写入），不自动发起第二次源码提案，也不改变 recovery `resume_authorized`。
+独立 same-root verify 由后续切片实现：它不增加模型调用，只读事件/审批账本快照与工作区字节。
+
+独立只读 same-root verify（同任务反馈切片 4）新增 `verify_source_in_task` 与 CLI
+`dev verify-source-in-task <config> <root-task-run-id> <absolute-workspace> --apply-result <json>
+--proposal-source <loop> <task> <attempt> <proposal-dir> <authorization>
+(--source <relative-path> <current_sha256>)...`。事件与审批账本及锁文件以只读句柄取得并加锁，验证结束前后
+比较文件/锁 metadata 与工作区 root；不创建或修改事件、审批、状态、工作区，不消费审批、不调用模型。
+重构 StateStore 要求唯一 root origin Project/Goal/Task、project=`config.project_ref`、
+`workspace_ref` 匹配；允许 root `Running`（仅 proposal+apply 两个 Completed Loop）或 feedback 后
+`Succeeded`（仅再增加确定性 feedback Completed Loop，当前 Attempt 3），apply Attempt/Loop 在两种状态下
+均须验证。apply 回执必须是闭合字段（`status=applied`、`written`/`bytes_verified`、`tests_run=false`、
+`state_projection=updated`、`source_binding=verified_model_proposal`、root/parent/apply/loop/path/
+before/after、SourceFeedback、verification_result identity、proposal_source、approval request/digest；
+回执 parent Attempt 必须等于 proposal Attempt，可选 `source_set_sha256` 仅允许缺省或等于重算摘要，
+null/其他类型拒绝）。
+从调用方 ProposalSourceSelector（目录规范化）与独立 `verify_completed_proposal` 重新推导 proposal
+source，并与 pinned history、回执、claim、authorized 事件比对；由当前源码版本恢复 apply 前 source set，
+重算 `in_task_approval_digest`，并核对回执、apply `source_apply` claim、source_patch_authorized 的
+approval request/digest/source set；apply Loop/Attempt 的 claim、source_patch_authorized/started/
+file_change/bytes_verified 链及 source_binding/proposal_source、verification_result identity、policy_decision/
+step_started/step_completed/loop_completed/attempt_finished 证据与顺序必须唯一且一致，且 apply Attempt
+evidence 必须包含 verification event。审批账本要求恰好一个匹配记录：request/status=Consumed/scope=Once、
+project/session/task/tool/capability 绑定重新计算的审批摘要及其他关键字段一致，且审批记录的
+`resolved_at` 必须满足 `request.created_at <= resolved_at <= source_patch_authorized.occurred_at < expires_at`；
+工作区用
+`verify_published_files` 对照 supplied 当前版本验证 target 当前摘要等于 after。任何不匹配 fail-closed；
+`Succeeded` 分支只验证 feedback Loop/Attempt 的确定性 ID、start Attempt、终态与前驱关系及 root 形状，
+不复核 feedback model call/claim/evidence；独立 verify 的对象仍是 apply 链。成功输出 `status=verified`、`bytes_verified=true`、`tests_run=false`、IDs、审批摘要、验证事件/序列、
+source set/workspace root 与 `source_binding`。
 
 源码发布在启动、审批、写入和完成边界检查恢复输入容量。事件预留包含完整写入后同步失败的尾部，
 命令安全边界检查与消费同一批 pending 快照，新到命令保留待处理。容量不足时拒绝继续，

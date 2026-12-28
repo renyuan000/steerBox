@@ -1,5 +1,20 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 同 TaskRun 独立只读源码复验（同任务反馈切片 4）
+
+`verify_source_in_task` / `dev verify-source-in-task` 以只读锁持有事件/审批账本及锁文件，重建
+StateStore，允许 root Running（两 Completed Loop）或 feedback 后 Succeeded（第三 Completed
+feedback Loop 与 Attempt 3），但独立验证 apply Attempt/Loop、闭合 apply 回执、调用方 selector
+独立推导的 proposal source、重算 same-root approval digest、apply claim/source chain/policy/step/
+loop/attempt evidence、唯一 Consumed/Once 审批和当前工作区字节；无写入、无审批消费、无模型调用。
+失败 fail-closed；成功返回 verified 回执与 IDs/摘要/verification 事件序列。
+验证：`source_patch_apply_cli` 84 passed（root Running 与 Succeeded 正例、CLI、无写入与 selector/auth/
+approval/capability/result/current bytes/origin/claim/verification/policy/step/extra loop/missing
+approval 负例），`source_proposal_preflight_cli` 14 passed，bin 206 passed，lib 483 passed/1 ignored；
+changed targets 严格 Clippy、rustfmt、diff check 通过。现有 live apply/feedback 证据链在恢复
+runtime 上离线复验成功并保存到 `.steerbox/p44-live-same-task/evidence/verify-in-task.json`；
+无付费模型调用。
+
 ## 2026-12-28 同 TaskRun 源码反馈首次真实 LLM 验收
 
 干净提交 `0cf85745...` 的二进制在隔离合成工作区通过第三方 `relay` /
@@ -12,9 +27,9 @@ root TaskRun `task-propose` 1 个 task_run_started、1 个 task_run_succeeded，
 授权上限 6 次；此前 2 次错误模型组凭据尝试在 provider invocation 失败（无成功模型调用；第二个失败
 runtime 保留，第一个未保留），即使计入仍不超过上限。凭据值未记录，扫描未发现泄露。详细证据见
 [LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md](LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md)。
-结论：同 TaskRun 提案→apply→feedback 的真实 LLM 单文件合成任务路径打通；独立 same-root verify、
-第二次提案、生产续跑、功能测试、真实人工审批、通用源码/Bash、fallback/账单与完整 P1-P4/Phase 1
-仍未验收。
+结论：同 TaskRun 提案→apply→feedback 的真实 LLM 单文件合成任务路径打通；独立 same-root verify
+由随后只读复验关闭（见上节）；第二次提案、生产续跑、功能测试、真实人工审批、通用源码/Bash、
+fallback/账单与完整 P1-P4/Phase 1 仍未验收。
 
 ## 2026-12-28 同 TaskRun 无工具模型反馈子 Attempt（同任务反馈切片 3）
 
@@ -34,7 +49,7 @@ action/non-complete/provider/cancel）；`source_proposal_preflight_cli` 14 pass
 （loopback HTTP CLI preflight/provider 成功、授权/credential/action/provider/cancel/token 负例）；
 lib 483 passed/1 ignored（含 token budget match/mismatch/exhaustion helper tests 与 SourceFeedback
 synthetic identity tests）；changed targets 严格 Clippy、rustfmt、diff check 通过。未调用付费模型。
-独立 same-root verify、第二次源码提案、生产续跑和 live 付费验收仍未完成。
+独立 same-root verify 见切片 4；第二次源码提案、生产续跑和 live 付费验收仍未完成。
 
 ## 2026-12-28 同 TaskRun 源码 apply 子 Attempt（同任务反馈切片 2）
 
@@ -48,8 +63,8 @@ event/approval/model/tool/checkpoint/side-effect/trace 标识。拒绝错误 roo
 陈旧字节、已用审批、已有 apply Loop/child Attempt 或部分前缀时，不写入也不消费审批。成功时验证
 事件归 child Attempt，child Attempt 以 `succeeded`/verification `passed`/evidence refs 结束，root
 TaskRun 保持 `Running`，不写 `task_run_succeeded`；回执返回既有 apply result/`model_feedback` 与
-same-root IDs。既有新 run apply API/测试保持不变；独立 same-root verify API/CLI（需重新计算
-same-root 审批摘要并复核完整发布链）、held root 的模型反馈阶段与生产续跑入口均延后。
+same-root IDs。既有新 run apply API/测试保持不变；后续切片已实现模型反馈与独立只读 same-root
+verify（需重新计算 same-root 审批摘要并复核完整发布链），生产续跑入口仍延后。
 验证：`source_patch_apply_cli` 83 passed（含端到端 retained proposal/review/apply 与错误
 身份、selector、workspace、陈旧字节、审批复用/重复 apply、child Attempt 前缀拒绝）；lib 481 passed/1 ignored、bin 200 passed；changed targets 严格 Clippy、rustfmt、diff check 通过。未调用付费模型；不关闭通用
 源码/Bash、live 跨供应商、P5 恢复或完整 P1–P4/Phase 1。

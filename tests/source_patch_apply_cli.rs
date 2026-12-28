@@ -2102,6 +2102,63 @@ fn retained_chat_proposal(
     (_private_root, private, selector)
 }
 
+fn applied_retained_fixture() -> (
+    Fixture,
+    Value,
+    ProposalSourceSelector,
+    tempfile::TempDir,
+    BTreeMap<String, String>,
+) {
+    let fixture = Fixture::new();
+    seed_units(fixture.workspace.path());
+    let raw = source_decision(REPLACEMENT);
+    let (private_root, private_dir, selector) = retained_chat_proposal(&fixture, &raw);
+    let versions_before = SOURCES
+        .iter()
+        .map(|&(path, contents)| (path.to_owned(), digest(contents)))
+        .collect::<BTreeMap<_, _>>();
+    let review = steerbox::loop_controller::source_patch::review_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector.attempt_id,
+        fixture.workspace.path(),
+        &versions_before,
+        selector.clone(),
+        raw.as_bytes(),
+    )
+    .unwrap();
+    let approval = review["approval_sha256"].as_str().unwrap().to_owned();
+    let receipt = steerbox::loop_controller::source_patch::apply_scoped_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        &selector.attempt_id,
+        fixture.workspace.path(),
+        &versions_before,
+        selector.clone(),
+        &approval,
+        raw.as_bytes(),
+    )
+    .unwrap();
+    let versions_current = SOURCES
+        .iter()
+        .map(|&(path, contents)| {
+            let current = if path == TARGET { CANDIDATE } else { contents };
+            (path.to_owned(), digest(current))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let _ = private_dir;
+    (fixture, receipt, selector, private_root, versions_current)
+}
+
+fn write_events(fixture: &Fixture, events: &[EventEnvelope]) {
+    let mut bytes = Vec::new();
+    for event in events {
+        serde_json::to_writer(&mut bytes, event).unwrap();
+        bytes.push(b'\n');
+    }
+    fs::write(fixture.config.events_path(), bytes).unwrap();
+}
+
 fn seed_units(root: &Path) {
     let path = root.join(UNITS);
     fs::write(&path, SCALE).unwrap();
@@ -2705,6 +2762,50 @@ fn retained_proposal_applies_in_task_then_feedback_completes_root() {
             .status,
         LoopStatus::Completed
     );
+    let versions_current = SOURCES
+        .iter()
+        .map(|&(path, contents)| {
+            let current = if path == TARGET { CANDIDATE } else { contents };
+            (path.to_owned(), digest(current))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let before_verify = snapshot(fixture.project.path());
+    let before_verify_workspace = snapshot(root);
+    let running_verification = steerbox::loop_controller::source_patch::verify_source_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        root,
+        &versions_current,
+        &receipt,
+        selector.clone(),
+    )
+    .unwrap();
+    assert_eq!(running_verification["status"], "verified");
+    assert_eq!(running_verification["bytes_verified"], true);
+    assert_eq!(running_verification["tests_run"], false);
+    assert_eq!(running_verification["root_task_status"], "running");
+    assert_eq!(running_verification["task_run_id"], "task-propose");
+    assert_eq!(running_verification["task_id"], "task-propose");
+    assert_eq!(
+        running_verification["loop_run_id"],
+        "task-propose-source-apply-2"
+    );
+    assert_eq!(running_verification["attempt_id"], "task-propose:attempt:2");
+    assert!(running_verification.get("feedback_loop_run_id").is_none());
+    assert_eq!(
+        running_verification["source_binding"],
+        "verified_model_proposal"
+    );
+    assert_eq!(running_verification["after_sha256"], digest(CANDIDATE));
+    assert_eq!(
+        running_verification["source_set_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        71
+    );
+    assert_eq!(snapshot(fixture.project.path()), before_verify);
+    assert_eq!(snapshot(root), before_verify_workspace);
 
     let feedback_config = RuntimeConfig::from_json_str(
         &json!({
@@ -2974,6 +3075,304 @@ fn retained_proposal_applies_in_task_then_feedback_completes_root() {
     assert!(!events
         .iter()
         .any(|event| event.event_type == "task_run_failed"));
+
+    let before_success_verify = snapshot(fixture.project.path());
+    let before_success_workspace = snapshot(root);
+    let succeeded_verification = steerbox::loop_controller::source_patch::verify_source_in_task(
+        fixture.config.config_path().as_path(),
+        "task-propose",
+        root,
+        &versions_current,
+        &receipt,
+        selector.clone(),
+    )
+    .unwrap();
+    assert_eq!(succeeded_verification["status"], "verified");
+    assert_eq!(succeeded_verification["root_task_status"], "succeeded");
+    assert_eq!(
+        succeeded_verification["feedback_attempt_id"],
+        "task-propose:attempt:3"
+    );
+    assert_eq!(
+        succeeded_verification["feedback_loop_run_id"],
+        "task-propose-source-feedback-3"
+    );
+    assert_eq!(
+        succeeded_verification["source_binding"],
+        "verified_model_proposal"
+    );
+    assert_eq!(
+        succeeded_verification["verification_event_id"],
+        feedback.verification_event_id
+    );
+    assert_eq!(snapshot(fixture.project.path()), before_success_verify);
+    assert_eq!(snapshot(root), before_success_workspace);
+
+    let cli_before = snapshot(fixture.project.path());
+    let cli_workspace_before = snapshot(root);
+    let cli = Command::new(env!("CARGO_BIN_EXE_steerbox"))
+        .env_clear()
+        .current_dir(fixture.project.path())
+        .args(["dev", "verify-source-in-task"])
+        .arg(fixture.config.config_path())
+        .arg("task-propose")
+        .arg(root.canonicalize().unwrap())
+        .arg("--apply-result")
+        .arg(&apply_result_path)
+        .args(["--proposal-source", "loop-propose", "task-propose"])
+        .arg(&selector.attempt_id)
+        .arg(&selector.directory)
+        .arg(&selector.authorization)
+        .arg("--source")
+        .arg(TARGET)
+        .arg(digest(CANDIDATE))
+        .arg("--source")
+        .arg(UNITS)
+        .arg(digest(SCALE))
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{cli:?}");
+    assert_no_body(&cli.stdout);
+    let cli_result: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(cli_result["status"], "verified");
+    assert_eq!(cli_result["bytes_verified"], true);
+    assert_eq!(cli_result["tests_run"], false);
+    assert_eq!(cli_result["root_task_status"], "succeeded");
+    assert_eq!(cli_result["approval_sha256"], receipt["approval_sha256"]);
+    assert_eq!(
+        cli_result["approval_request_id"],
+        receipt["approval_request_id"]
+    );
+    assert_eq!(
+        cli_result["verification_event_id"],
+        feedback.verification_event_id
+    );
+    assert_eq!(
+        cli_result["verification_sequence"],
+        feedback.verification_sequence
+    );
+    assert_eq!(cli_result["proposal_source"], receipt["proposal_source"]);
+    assert_eq!(cli_result["source_binding"], "verified_model_proposal");
+    assert_eq!(snapshot(fixture.project.path()), cli_before);
+    assert_eq!(snapshot(root), cli_workspace_before);
+}
+
+#[test]
+fn in_task_verifier_rejects_tampering_without_writing() {
+    for case in 0..23 {
+        let (fixture, mut receipt, mut selector, _private_root, mut versions) =
+            applied_retained_fixture();
+        let mut root = "task-propose".to_owned();
+        match case {
+            0 => root = "other-task".into(),
+            1 => selector.authorization = "wrong-authorization".into(),
+            2 => selector.loop_run_id = "other-loop".into(),
+            3 => selector.attempt_id = "other-attempt".into(),
+            4 => {
+                receipt["approval_sha256"] =
+                    json!("sha256:0000000000000000000000000000000000000000000000000000000000000000")
+            }
+            5 => receipt["approval_request_id"] = json!("other-request"),
+            6 => receipt["status"] = json!("proposed"),
+            7 => receipt["verification_result"]["verification_id"] = json!("other-verification"),
+            8 => {
+                versions.insert(TARGET.to_owned(), digest(SOURCE));
+            }
+            9 => {
+                fs::write(fixture.workspace.path().join(TARGET), SOURCE).unwrap();
+            }
+            10 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let origin = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "task_run_started"
+                            && event.task_run_id.as_deref() == Some("task-propose")
+                    })
+                    .unwrap();
+                origin.goal_id = Some("other-goal".into());
+                write_events(&fixture, &events);
+            }
+            11 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let started = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "loop_started"
+                            && event.loop_run_id.as_deref() == Some("task-propose-source-apply-2")
+                    })
+                    .unwrap();
+                started.payload["source_apply"]["child_attempt_id"] = json!("other-attempt");
+                write_events(&fixture, &events);
+            }
+            12 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let verified = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "source_bytes_verified"
+                            && event.loop_run_id.as_deref() == Some("task-propose-source-apply-2")
+                    })
+                    .unwrap();
+                verified.payload["verification_result"]["task_id"] = json!("other-task");
+                write_events(&fixture, &events);
+            }
+            13 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let policy = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "policy_decision"
+                            && event.loop_run_id.as_deref() == Some("task-propose-source-apply-2")
+                    })
+                    .unwrap();
+                policy.payload["decision"] = json!("allow");
+                write_events(&fixture, &events);
+            }
+            14 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let completed = events
+                    .iter_mut()
+                    .find(|event| {
+                        event.event_type == "step_completed"
+                            && event.loop_run_id.as_deref() == Some("task-propose-source-apply-2")
+                    })
+                    .unwrap();
+                completed.payload["summary"] = json!("");
+                write_events(&fixture, &events);
+            }
+            15 => {
+                let mut events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let next = events
+                    .iter()
+                    .filter_map(|event| event.sequence_no)
+                    .max()
+                    .unwrap()
+                    + 1;
+                let started = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "loop_started"
+                            && event.loop_run_id.as_deref() == Some("task-propose-source-apply-2")
+                    })
+                    .unwrap()
+                    .clone();
+                let completed = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "loop_completed"
+                            && event.loop_run_id.as_deref() == Some("task-propose-source-apply-2")
+                    })
+                    .unwrap()
+                    .clone();
+                let mut extra_start = started;
+                extra_start.event_id = "extra-loop:started".into();
+                extra_start.aggregate_id = "extra-loop".into();
+                extra_start.correlation_id = "extra-loop".into();
+                extra_start.loop_run_id = Some("extra-loop".into());
+                extra_start.sequence_no = Some(next);
+                extra_start.payload = json!({"status":"running"});
+                let mut extra_completed = completed;
+                extra_completed.event_id = "extra-loop:completed".into();
+                extra_completed.aggregate_id = "extra-loop".into();
+                extra_completed.correlation_id = "extra-loop".into();
+                extra_completed.loop_run_id = Some("extra-loop".into());
+                extra_completed.sequence_no = Some(next + 1);
+                extra_completed.payload = json!({"status":"completed"});
+                events.push(extra_start);
+                events.push(extra_completed);
+                write_events(&fixture, &events);
+            }
+            16 => {
+                fs::remove_file(fixture.config.approvals_path()).unwrap();
+            }
+            17 => {
+                let path = fixture.config.approvals_path();
+                let text = fs::read_to_string(&path).unwrap();
+                let mut rewritten = String::new();
+                for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                    let mut record: Value = serde_json::from_str(line).unwrap();
+                    record["request"]["capability"] = json!("source-edit:other");
+                    rewritten.push_str(&serde_json::to_string(&record).unwrap());
+                    rewritten.push('\n');
+                }
+                fs::write(&path, rewritten).unwrap();
+            }
+            19 => receipt["parent_attempt_id"] = json!("other-parent"),
+            20 => {
+                receipt["source_set_sha256"] =
+                    json!("sha256:0000000000000000000000000000000000000000000000000000000000000000")
+            }
+            21 => receipt["source_set_sha256"] = json!(null),
+            22 => {
+                let events = EventLog::read_existing(fixture.config.events_path()).unwrap();
+                let authorized = events
+                    .iter()
+                    .find(|event| {
+                        event.event_type == "source_patch_authorized"
+                            && event.loop_run_id.as_deref() == Some("task-propose-source-apply-2")
+                    })
+                    .unwrap();
+                let authorized_at = chrono::DateTime::parse_from_rfc3339(&authorized.occurred_at)
+                    .unwrap()
+                    .with_timezone(&chrono::Utc);
+                let path = fixture.config.approvals_path();
+                let text = fs::read_to_string(&path).unwrap();
+                let mut lines: Vec<Value> = text
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                let last = lines.last_mut().unwrap();
+                last["resolved_at"] =
+                    json!((authorized_at + chrono::Duration::seconds(1)).to_rfc3339());
+                let mut rewritten = String::new();
+                for record in lines {
+                    rewritten.push_str(&serde_json::to_string(&record).unwrap());
+                    rewritten.push('\n');
+                }
+                fs::write(&path, rewritten).unwrap();
+            }
+            _ => {
+                let path = fixture.config.approvals_path();
+                let text = fs::read_to_string(&path).unwrap();
+                let mut lines: Vec<Value> = text
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                let last = lines.last_mut().unwrap();
+                last["status"] = json!("approved");
+                let mut rewritten = String::new();
+                for record in lines {
+                    rewritten.push_str(&serde_json::to_string(&record).unwrap());
+                    rewritten.push('\n');
+                }
+                fs::write(&path, rewritten).unwrap();
+            }
+        }
+        let before_project = snapshot(fixture.project.path());
+        let before_workspace = snapshot(fixture.workspace.path());
+        let verified = steerbox::loop_controller::source_patch::verify_source_in_task(
+            fixture.config.config_path().as_path(),
+            &root,
+            fixture.workspace.path(),
+            &versions,
+            &receipt,
+            selector.clone(),
+        );
+        assert!(verified.is_none(), "accepted tampering case {case}");
+        assert_eq!(
+            snapshot(fixture.project.path()),
+            before_project,
+            "verifier wrote project state for case {case}"
+        );
+        assert_eq!(
+            snapshot(fixture.workspace.path()),
+            before_workspace,
+            "verifier wrote workspace for case {case}"
+        );
+    }
 }
 
 #[test]
