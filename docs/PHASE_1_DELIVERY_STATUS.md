@@ -14,10 +14,10 @@ StateStore 重放现按 TaskRun 记录已被接受的正式 `goal_revision_creat
 `task_run_state` 36、`plan_revision_projection` 9、`recovery_input` 60、lib 481 passed/
 1 ignored、bin 194 passed；lib/bin 与改动测试目标严格 Clippy、rustfmt、diff check 通过。
 
-## 2026-12-28 当前 HEAD 安装脚本复验（f74d6fb）
+## 2026-12-28 f74d6fb 安装脚本复验
 
 在隔离 `/tmp` 与 `/temp` 的 mount namespace 中运行 `bash scripts/verify_local_install.sh --committed`，
-安装源 `install_source=committed sha=f74d6fbc38c06e4dc1d6a067abd7b799d572be2b`，退出码 0，最终
+安装源 `install_source=committed sha=f74d6fbc38c06e4dc1d6a067abd7b799d572be2b`（该提交当时为 HEAD），退出码 0，最终
 `local_install=passed`。脚本从该提交的 git archive 离线构建并安装二进制，未使用真实外部模型或真实
 凭据；控制台记录包含 `installed_draft_delivery=passed`、`installed_inflight_cancel=passed`、
 `installed_post_write_failure=passed`、三协议 `installed_append_success`/
