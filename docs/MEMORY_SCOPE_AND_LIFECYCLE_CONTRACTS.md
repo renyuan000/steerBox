@@ -353,6 +353,33 @@ object_version/reason；事件 ID 以 project+page 派生（按项目隔离）�
 读取时把该页视为 `page_revoked` 并记录 stale 审计。host 仍负责提供经过授权的发布快照；
 该 API 只记录宿主声明，不证明页面或修订存在于权威发布存储。
 
+### 受信发布快照存储与只读 host 适配（2026-12-29）
+
+`wiki::WikiPublicationStore` 是 host-owned 的 append-only JSONL 发布快照存储：`open`、`append`、
+`read_all`、`current_publications`。它只接受 `MemoryRecordScope::Project`、
+`WikiLifecycle::Published`、`publish_decision=Published` 的完整宿主快照，并用现有
+`WikiPage::validate` 校验 page/revision/packs；同一项目/页面首条必须是 `object_version=1` 且
+`parent_revision_id=None`，后续必须 `object_version=previous+1` 且
+`parent_revision_id=previous.revision_id`。重复 revision、重复 object_version、缺失或乱序 revision
+链、覆盖旧快照、畸形/未知字段记录和不安全文件均 fail-closed。存储使用 pinned parent、owner-only/
+单链接校验和锁，读写失败返回专用 `WikiStoreError`，不把部分或损坏记录当作成功。
+`read_all` 返回完整历史，`current_publications` 每个页面只返回最新快照。每条记录必须以换行结束：
+`read_all`/`append` 对非空且末字节不是 `\n` 的 store（包括只有未终止空白尾部的文件）以及空行/
+仅空白行（首行、记录间、末尾换行后的空白行）或前后缀损坏的 JSON 一律 fail-closed；append 在读取/
+历史校验失败前不写数据。`open` 只做叶路径预检查
+和必要的父目录创建，不获取锁或校验已有历史；`append`/读取才获取锁、校验 pinned parent、owner-only
+单链接文件和历史。当前实现要求 `revision_id` 在整个 store 全局唯一（强于仅按 page 唯一；如果合同后续
+明确为 per-page，应另行调整）。append 不是事务性日志：若宿主写入/同步在物理层失败，可能留下损坏尾部，
+后续读取按 `InvalidJson`/`RevisionConflict`/`UnterminatedRecord` fail-closed 拒绝，不自动截断或修复。
+
+`WikiPublicationStoreHost` 在构造时加载一次 store current publications 快照，之后追加不会自动可见；
+其父目录必须是可信私有（owner-only）host 目录。它只把该快照提供给既有 `query_project_wiki`；
+`authorized_scope`、`now_utc`、`source` 仍委托给单独提供的可信 authority host。store 不授予授权、
+不认证来源、不判断 freshness；现有 query 的过期/低置信度导航、来源 changed/revoked/unavailable 和
+`wiki_page_revalidated`/`wiki_page_staled` 审计语义保持。该切片不自动发布、不生成 revision、不消费
+发布审批，也不写入 `wiki_revision_generated`/`wiki_revision_published`/`wiki_revision_rejected`
+等 EventLog 发布审计；默认 wiki-first、低风险项目页自动发布和完整 publication 生命周期仍未完成。
+
 ## 六、Promotion Gate
 
 ### Run -> Project

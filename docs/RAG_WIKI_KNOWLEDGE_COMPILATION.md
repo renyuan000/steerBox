@@ -243,12 +243,17 @@ Phase 1 可以做轻量版本：
 - 支持低风险项目页自动发布，global/cross-project 页只生成 candidate；
 - 把编译、发布、撤销和过期写入 EventLog。
 
-当前实现状态（2026-12-28）：已有 `wiki` schema、source-readback candidate 和
-`query_project_wiki` 可信宿主查询，以及显式 `ReadOnlyLoopController::retrieve_project_wiki`
-的 host-only PolicyGate 入口；策略允许后会记录含授权 scope 的 run-bound `wiki_retrieval_requested`，
-控制器路径并在 wiki 复核/失效事件上绑定当前 loop/task_run/attempt 和 retrieval/policy 引用。
-这些切片不建立默认 wiki-first、可信发布目录/持久化存储、自动发布或 promotion，也不等同于本节
-的完整 Phase 1 进入方式。
+当前实现状态（2026-12-29）：已有 `wiki` schema、source-readback candidate 和
+`query_project_wiki` 可信宿主查询，显式 `ReadOnlyLoopController::retrieve_project_wiki`
+的 host-only PolicyGate 入口，以及 `WikiPublicationStore` append-only 发布快照存储和
+`WikiPublicationStoreHost` 只读 host 适配；策略允许后会记录含授权 scope 的 run-bound
+`wiki_retrieval_requested`，控制器路径并在 wiki 复核/失效事件上绑定当前 loop/task_run/attempt
+和 retrieval/policy 引用。`WikiPublicationStore` 只接受宿主提供的完整 Published/
+Published 项目快照，校验 revision 链、重复/覆盖、换行终止/空白行和文件安全，不生成 revision、不自动发布、不消费
+审批、不写 EventLog 发布审计；store host 在构造时加载一次快照（后续 append 不自动可见），
+并把授权、来源状态和时钟委托给可信 authority host；store 父目录须为可信私有 host 目录。
+这些切片仍不建立默认 wiki-first、低风险项目页自动发布、revision 自动生成/发布审批或 promotion，
+也不等同于本节的完整 Phase 1 进入方式。
 
 Phase 1 不做：
 

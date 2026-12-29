@@ -1,5 +1,27 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 受信 Wiki 发布快照存储与只读 host 适配（P6 窄切片）
+
+验证 `wiki::WikiPublicationStore`：`open` 只预检查叶路径；append/read/current 获取锁并使用安全
+owner-only 单链接 pinned-parent I/O；只接受 Project Published/Published 完整快照并调用
+`WikiPage::validate`；首条 object_version=1/parent=None，后续 previous+1/parent=previous.revision_id；
+拒绝重复 revision/object_version（revision_id 当前全局唯一）、覆盖、缺链/乱序、畸形/未知字段、
+不安全文件和非换行终止记录；full history 与每页 latest 可读。验证 `WikiPublicationStoreHost` 在
+构造时快照 store current publications，父目录为可信私有 host 目录，`authorized_scope`/`now_utc`/
+`source` 委托 authority host，复用 `query_project_wiki`；验证授权缺失、来源撤销、过期、低置信度
+仍按原规则处理且不读取 authority publications。
+
+测试覆盖：store roundtrip+host query、revision 链正负例、重复/跳号/覆盖/乱序、畸形/未知字段、
+不安全权限/符号链接、非法 append 无半条记录、换行终止/未终止空白尾部、空行/仅空白行及 append 不改写、
+authorization/source/expiry/low-confidence；未自动发布、未生成 revision、未消费发布审批、未写任何
+EventLog 发布审计事件。
+
+验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`wiki_contracts` 36 passed；lib 484 passed/
+1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
+
+边界：默认 wiki-first、低风险自动发布、revision 自动生成/发布审批、EventLog 发布审计和完整
+publication 生命周期仍未完成；append 物理损坏尾部按读取错误 fail-closed，不自动修复。
+
 ## 2026-12-29 项目记忆 local_recipe observed-only 效果（P6 窄切片）
 
 验证 `ReadOnlyLoopController::record_project_memory_effect` 对 `local_recipe` 历史采用的
@@ -24,8 +46,9 @@ effect validation 失败时拒绝且不追加 `memory_effect_evaluated`；均保
 
 信任边界：校验只证明可信宿主 EventLog、当前 Goal、policy 与附加 ToolCallRecordStore 相互一致，
 不能独立证明工具实际执行或 recipe 实际使用记忆。custom verified recipe candidate/registry 或
-recipe promotion、`compared`/baseline effect、版本替代/再验证、来源自动检测、受信 Wiki 发布
-存储、promotion materialization 和 WorkingMemory 持续闭环仍未交付。
+recipe promotion、`compared`/baseline effect、版本替代/再验证、来源自动检测、默认 wiki-first/
+自动发布、promotion materialization 和 WorkingMemory 持续闭环仍未交付（受信 Wiki 快照存储已由
+后续 2026-12-29 切片补齐，见顶部）。
 
 ## 2026-12-29 项目记忆 local_recipe 基线只读采用（P6 窄切片）
 
@@ -61,8 +84,9 @@ forbidden/not-allowed、检索前事件、policy deny、已撤销/过期 active 
 信任边界：校验只证明可信宿主 EventLog、当前 Goal、policy 与附加 ToolCallRecordStore 相互一致，
 不能独立证明工具实际执行或 recipe 实际使用记忆。该 adoption 切片本身未扩展效果；2026-12-29
 后续 observed-only local_recipe effect 切片已补，见顶部。verified custom recipe candidate/registry
-或 recipe promotion、`compared` 效果、版本替代/再验证、来源自动检测、受信 Wiki 发布存储、
-promotion materialization 和 WorkingMemory 持续闭环仍未交付。
+或 recipe promotion、`compared` 效果、版本替代/再验证、来源自动检测、默认 wiki-first/自动发布、
+promotion materialization 和 WorkingMemory 持续闭环仍未交付（受信 Wiki 快照存储已由后续
+2026-12-29 切片补齐，见顶部）。
 
 ## 2026-12-29 同根两 cycle 独立只读源码复验（同任务反馈切片 6）
 

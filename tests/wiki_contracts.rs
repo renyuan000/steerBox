@@ -378,6 +378,9 @@ fn scoped_event_ids_are_preserved_only_in_citations() {
 
 mod query {
     use super::*;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use steerbox::domain::{AttemptReason, EventEnvelope, GoalContract, LoopBudget, TaskRun};
     use steerbox::event_log::EventLog;
     use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
@@ -386,11 +389,23 @@ mod query {
     use steerbox::recovery_input::{RecoveryInputPaths, RecoveryVerdict};
     use steerbox::tool_registry::PROJECT_WIKI_RETRIEVAL_TOOL;
     use steerbox::wiki::{
-        query_project_wiki, revoke_project_wiki_page, WikiPublication, WikiReadHost,
-        WikiSourceState,
+        query_project_wiki, revoke_project_wiki_page, WikiPublication, WikiPublicationStore,
+        WikiPublicationStoreHost, WikiReadHost, WikiSourceState, WikiStoreError,
     };
 
     const TOPIC: &str = "build-check";
+
+    fn next_revision(previous: &WikiPublication) -> WikiPublication {
+        let mut next = previous.clone();
+        next.page.object_version = 2;
+        next.page.current_revision_id = "revision-2".into();
+        next.page.updated_at = "2026-12-18T10:04:00Z".into();
+        next.revision.object_version = 2;
+        next.revision.revision_id = "revision-2".into();
+        next.revision.parent_revision_id = Some(previous.revision.revision_id.clone());
+        next.revision.created_at = "2026-12-18T10:03:00Z".into();
+        next
+    }
 
     struct Host {
         scope: Option<MemoryQuery>,
@@ -1008,5 +1023,348 @@ mod query {
             revoke_project_wiki_page(&other, &mut log, as_of).unwrap(),
             second
         );
+    }
+
+    #[test]
+    fn publication_store_roundtrips_and_store_host_query_uses_snapshot() {
+        let (dir, mut log, host) = fixture();
+        let store_path = dir.path().join("wiki-publications.jsonl");
+        let store = WikiPublicationStore::open(&store_path).unwrap();
+        let publication = host.pages[0].clone();
+        assert_eq!(store.append(&publication).unwrap(), 1);
+        assert_eq!(store.read_all().unwrap(), vec![publication.clone()]);
+        assert_eq!(
+            store.current_publications().unwrap(),
+            vec![publication.clone()]
+        );
+        let store_host = WikiPublicationStoreHost::new(&store, &host).unwrap();
+        let hit = query_project_wiki(&store_host, &mut log, TOPIC)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.revision_id, "revision-1");
+        assert_eq!(hit.claims.unwrap(), publication.revision.structured_claims);
+        assert_eq!(hit.citations.len(), 2);
+        let events = log.read_all().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "wiki_page_revalidated");
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type.starts_with("wiki_revision_")));
+        assert_eq!(host.publication_reads.get(), 0);
+        assert_eq!(host.scope_reads.get(), 1);
+        assert_eq!(store.read_all().unwrap(), vec![publication]);
+    }
+
+    #[test]
+    fn publication_store_enforces_revision_chain_and_no_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let (page, revision, packs) = published();
+        let first = WikiPublication {
+            page,
+            revision,
+            packs,
+        };
+        let second = next_revision(&first);
+        let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+        assert_eq!(store.append(&first).unwrap(), 1);
+        assert_eq!(store.append(&second).unwrap(), 2);
+        assert_eq!(
+            store.read_all().unwrap(),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(store.current_publications().unwrap(), vec![second.clone()]);
+
+        // Duplicate revision/object version and rewrites are rejected.
+        assert!(matches!(
+            store.append(&first),
+            Err(WikiStoreError::DuplicateRevision)
+        ));
+        assert_eq!(store.read_all().unwrap().len(), 2);
+        let mut duplicate = first.clone();
+        duplicate.page.object_version = 2;
+        duplicate.page.current_revision_id = "revision-dup".into();
+        duplicate.page.updated_at = "2026-12-18T10:04:00Z".into();
+        duplicate.revision.object_version = 2;
+        duplicate.revision.revision_id = "revision-dup".into();
+        duplicate.revision.parent_revision_id = Some("revision-1".into());
+        duplicate.revision.created_at = "2026-12-18T10:03:00Z".into();
+        assert!(store.append(&duplicate).is_err());
+
+        // A fresh chain must start at version 1 and advance without gaps.
+        let fresh = WikiPublicationStore::open(dir.path().join("fresh.jsonl")).unwrap();
+        assert!(fresh.append(&second).is_err());
+        assert_eq!(fresh.read_all().unwrap().len(), 0);
+        assert_eq!(fresh.append(&first).unwrap(), 1);
+        let mut gap = second.clone();
+        gap.page.object_version = 3;
+        gap.page.current_revision_id = "revision-3".into();
+        gap.page.updated_at = "2026-12-18T10:05:00Z".into();
+        gap.revision.object_version = 3;
+        gap.revision.revision_id = "revision-3".into();
+        gap.revision.parent_revision_id = Some("revision-1".into());
+        gap.revision.created_at = "2026-12-18T10:04:00Z".into();
+        assert!(matches!(
+            fresh.append(&gap),
+            Err(WikiStoreError::RevisionConflict)
+        ));
+        let mut wrong_parent = second.clone();
+        wrong_parent.revision.parent_revision_id = Some("revision-0".into());
+        assert!(fresh.append(&wrong_parent).is_err());
+
+        // Reordered/missing history is rejected on read.
+        let ordered = fs::read_to_string(dir.path().join("store.jsonl")).unwrap();
+        let mut lines: Vec<&str> = ordered.lines().collect();
+        lines.reverse();
+        fs::write(
+            dir.path().join("store.jsonl"),
+            format!("{}\n", lines.join("\n")),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.read_all(),
+            Err(WikiStoreError::RevisionConflict)
+        ));
+    }
+
+    #[test]
+    fn publication_store_rejects_invalid_malformed_and_unsafe_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.jsonl");
+        let store = WikiPublicationStore::open(&path).unwrap();
+        let (mut page, mut revision, packs) = published();
+        page.lifecycle_state = WikiLifecycle::Draft;
+        revision.verification_status = WikiVerification::Pending;
+        revision.publish_decision = WikiDecision::Pending;
+        let invalid = WikiPublication {
+            page,
+            revision,
+            packs,
+        };
+        assert!(store.append(&invalid).is_err());
+        assert_eq!(store.read_all().unwrap().len(), 0);
+
+        let (page, revision, packs) = published();
+        let valid = WikiPublication {
+            page,
+            revision,
+            packs,
+        };
+        assert_eq!(store.append(&valid).unwrap(), 1);
+        let original = fs::read_to_string(&path).unwrap();
+        let original_lines = original.lines().count();
+
+        let mut payload = serde_json::to_value(&valid).unwrap();
+        payload["body"] = "raw publication body".into();
+        fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&payload).unwrap()),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.read_all(),
+            Err(WikiStoreError::InvalidJson { .. })
+        ));
+        fs::write(&path, format!("{original}\nnot-json\n")).unwrap();
+        assert!(matches!(
+            store.read_all(),
+            Err(WikiStoreError::InvalidJson { .. })
+        ));
+        fs::write(&path, &original).unwrap();
+        assert_eq!(store.read_all().unwrap().len(), original_lines);
+
+        let malformed = dir.path().join("malformed.jsonl");
+        fs::write(&malformed, "{}\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&malformed, fs::Permissions::from_mode(0o600)).unwrap();
+        let malformed_store = WikiPublicationStore::open(&malformed).unwrap();
+        assert!(matches!(
+            malformed_store.read_all(),
+            Err(WikiStoreError::InvalidJson { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            let world_readable = dir.path().join("world-readable.jsonl");
+            fs::write(&world_readable, &original).unwrap();
+            fs::set_permissions(&world_readable, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                WikiPublicationStore::open(&world_readable),
+                Err(WikiStoreError::UnsafePermissions)
+            ));
+            let link = dir.path().join("linked.jsonl");
+            symlink(&path, &link).unwrap();
+            assert!(matches!(
+                WikiPublicationStore::open(&link),
+                Err(WikiStoreError::UnsafePath)
+            ));
+        }
+    }
+
+    #[test]
+    fn publication_store_host_keeps_authority_source_expiry_and_low_confidence_rules() {
+        let (dir, mut log, mut host) = fixture();
+        let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+        let publication = host.pages[0].clone();
+        store.append(&publication).unwrap();
+
+        let saved_scope = host.scope.take();
+        let store_host = WikiPublicationStoreHost::new(&store, &host).unwrap();
+        assert!(query_project_wiki(&store_host, &mut log, TOPIC).is_err());
+        host.scope = saved_scope;
+        assert_eq!(host.publication_reads.get(), 0);
+
+        host.revoked = true;
+        let store_host = WikiPublicationStoreHost::new(&store, &host).unwrap();
+        assert!(query_project_wiki(&store_host, &mut log, TOPIC)
+            .unwrap()
+            .is_none());
+        let events = log.read_all().unwrap();
+        assert_eq!(events.last().unwrap().event_type, "wiki_page_staled");
+        assert_eq!(events.last().unwrap().payload["reason"], "source_revoked");
+        assert_eq!(host.publication_reads.get(), 0);
+        host.revoked = false;
+
+        host.now = "2026-12-19T10:00:00Z";
+        let store_host = WikiPublicationStoreHost::new(&store, &host).unwrap();
+        let hit = query_project_wiki(&store_host, &mut log, TOPIC)
+            .unwrap()
+            .unwrap();
+        assert!(hit.claims.is_none());
+        let events = log.read_all().unwrap();
+        assert_eq!(events.last().unwrap().payload["reason"], "expired");
+        assert_eq!(host.publication_reads.get(), 0);
+
+        let (low_dir, mut low_log, low_host) = fixture();
+        let low_store = WikiPublicationStore::open(low_dir.path().join("store.jsonl")).unwrap();
+        let (mut low_page, low_revision, low_packs) = published();
+        low_page.confidence = MemoryRecordConfidence::Low;
+        low_store
+            .append(&WikiPublication {
+                page: low_page,
+                revision: low_revision,
+                packs: low_packs,
+            })
+            .unwrap();
+        let low_store_host = WikiPublicationStoreHost::new(&low_store, &low_host).unwrap();
+        let low_hit = query_project_wiki(&low_store_host, &mut low_log, TOPIC)
+            .unwrap()
+            .unwrap();
+        assert!(low_hit.claims.is_none());
+        let low_events = low_log.read_all().unwrap();
+        assert_eq!(
+            low_events.last().unwrap().payload["reason"],
+            "low_confidence"
+        );
+        assert_eq!(low_host.publication_reads.get(), 0);
+    }
+
+    #[test]
+    fn publication_store_requires_newline_terminated_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let (page, revision, packs) = published();
+        let first = WikiPublication {
+            page,
+            revision,
+            packs,
+        };
+        let second = next_revision(&first);
+        let path = dir.path().join("store.jsonl");
+        let store = WikiPublicationStore::open(&path).unwrap();
+        store.append(&first).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert_eq!(original.last(), Some(&b'\n'));
+
+        // A valid JSON record without its final newline is not a complete store.
+        fs::write(&path, &original[..original.len() - 1]).unwrap();
+        assert!(matches!(
+            store.read_all(),
+            Err(WikiStoreError::UnterminatedRecord)
+        ));
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            store.append(&second),
+            Err(WikiStoreError::UnterminatedRecord)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // Restoring the newline restores normal read/append behavior.
+        fs::write(&path, &original).unwrap();
+        assert_eq!(store.read_all().unwrap(), vec![first.clone()]);
+        assert_eq!(store.append(&second).unwrap(), 2);
+        assert_eq!(
+            store.read_all().unwrap(),
+            vec![first.clone(), second.clone()]
+        );
+
+        // Unterminated whitespace after a valid record fails closed and is not
+        // modified by append.
+        fs::write(&path, &original).unwrap();
+        let mut whitespace_tail = original.clone();
+        whitespace_tail.extend_from_slice(b"   ");
+        fs::write(&path, &whitespace_tail).unwrap();
+        assert!(matches!(
+            store.read_all(),
+            Err(WikiStoreError::UnterminatedRecord)
+        ));
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            store.append(&second),
+            Err(WikiStoreError::UnterminatedRecord)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn publication_store_rejects_blank_or_whitespace_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let (page, revision, packs) = published();
+        let first = WikiPublication {
+            page,
+            revision,
+            packs,
+        };
+        let path = dir.path().join("store.jsonl");
+        let store = WikiPublicationStore::open(&path).unwrap();
+        store.append(&first).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert_eq!(original.last(), Some(&b'\n'));
+
+        for (label, tail) in [
+            ("interior empty line", b"\n".as_slice()),
+            ("interior whitespace line", b"   \n".as_slice()),
+        ] {
+            let mut bytes = original.clone();
+            bytes.extend_from_slice(tail);
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                matches!(store.read_all(), Err(WikiStoreError::InvalidJson { .. })),
+                "{label}"
+            );
+            let before = fs::read(&path).unwrap();
+            let second = next_revision(&first);
+            assert!(
+                matches!(
+                    store.append(&second),
+                    Err(WikiStoreError::InvalidJson { .. })
+                ),
+                "{label}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), before, "{label}");
+        }
+
+        // A leading blank line is also invalid; a whitespace-only file without
+        // any record is rejected rather than treated as an empty store.
+        let mut leading = b"\n".to_vec();
+        leading.extend_from_slice(&original);
+        fs::write(&path, leading).unwrap();
+        assert!(matches!(
+            store.read_all(),
+            Err(WikiStoreError::InvalidJson { .. })
+        ));
+        fs::write(&path, b"   \n").unwrap();
+        assert!(matches!(
+            store.read_all(),
+            Err(WikiStoreError::InvalidJson { .. })
+        ));
     }
 }

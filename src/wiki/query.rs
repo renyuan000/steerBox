@@ -2,6 +2,8 @@ use super::*;
 use crate::{domain::EventEnvelope, event_log::EventLog, memory::MemoryQuery};
 use serde_json::json;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WikiPublication {
     pub page: WikiPage,
     pub revision: WikiRevision,
