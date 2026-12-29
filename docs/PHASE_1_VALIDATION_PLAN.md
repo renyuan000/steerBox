@@ -24,7 +24,7 @@ as_of、store 冲突、audit 冲突、published-before-generated 顺序拒绝、
 副作用和无正文泄露；既有 store/query/revision/rejection/controller 测试保持通过。
 
 验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`wiki_contracts` 62 passed；lib 486 passed/
-1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
+1 ignored（工作树包含预先存在的未提交 `src/approval_clock.rs` 4 个测试；干净提交为 482 passed/1 ignored）；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
 
 边界：发布策略门禁（若有）、低风险自动发布、默认 wiki-first、多 EvidencePack/策略驱动生成、完整
 published/rejected 生命周期和发布 candidate 工作流仍开放。

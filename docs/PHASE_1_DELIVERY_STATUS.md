@@ -23,7 +23,7 @@ store 字节。随后 store 当前缺失则 append、等于快照则跳过、不
 工作流或政策/授权授予。
 
 验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`wiki_contracts` 62 passed；lib 486 passed/
-1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。测试覆盖
+1 ignored（工作树包含预先存在的未提交 `src/approval_clock.rs` 4 个测试；干净提交为 482 passed/1 ignored）；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。测试覆盖
 positive approval+store+audit、store-only/audit-only 同 as_of partial replay、空 store+冲突 audit/
 unsealed log 保持 store 不变、store-only/audit-only 改 as_of 双方向拒绝、缺失/错 project/tool/
 capability/scope/status/过期/未来 resolved 审批、篡改 draft/candidate、早 as_of、store 冲突、audit
