@@ -1,5 +1,32 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 项目记忆 local_recipe observed-only 效果（P6 窄切片）
+
+验证 `ReadOnlyLoopController::record_project_memory_effect` 对 `local_recipe` 历史采用的
+observed-only/count 效果：复用 adoption recording 的严格 provenance helper，要求完整
+`tool_call_completed` payload、latest 同 scope/attempt `tool_call_requested` 的
+`tool_call_identity` 绑定、请求前 latest step/tool `policy_decision` allow 与 aggregate identity、
+当前 Goal `allowed_tools`/`forbidden_tools`、附加 `ToolCallRecordStore` completed 记录、完整
+检索链、retrieval-used 摘要匹配和 adoption policy allow；adoption 事件 step 必须匹配已验证 payload
+step；并强制所有 in-scope adoption 的 `(consumer_event_ref, memory_id, object_version)` 到唯一
+`adoption_id`。`model_input` 历史校验保持原行为；`compared`/baseline 固定 unsupported，无
+prompt/记忆变更。
+
+测试覆盖：真实 `git_status` producer 的 local_recipe adoption observed effect、model_input+
+local_recipe 混合 adoption group、同键 replay 与 baseline unsupported；负例覆盖重复
+(adoption) 幂等键（两个 adoption ID 共享 consumer/memory/version）、effect-time Goal allowed/
+forbidden 违反、adoption step 不匹配、缺失/拒绝 adopt_project_memory policy、forged/missing/
+mismatched consumer、missing attached store/record、wrong recipe/scope/policy，以及历史采用在
+effect validation 失败时拒绝且不追加 `memory_effect_evaluated`；均保留 `model_input` 回归。
+
+验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`memory_store` 58 passed；lib 484 passed/
+1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
+
+信任边界：校验只证明可信宿主 EventLog、当前 Goal、policy 与附加 ToolCallRecordStore 相互一致，
+不能独立证明工具实际执行或 recipe 实际使用记忆。custom verified recipe candidate/registry 或
+recipe promotion、`compared`/baseline effect、版本替代/再验证、来源自动检测、受信 Wiki 发布
+存储、promotion materialization 和 WorkingMemory 持续闭环仍未交付。
+
 ## 2026-12-29 项目记忆 local_recipe 基线只读采用（P6 窄切片）
 
 验证 `ReadOnlyLoopController::record_project_memory_adoption` 的 `LocalRecipe` 分支：consumer
@@ -32,10 +59,10 @@ forbidden/not-allowed、检索前事件、policy deny、已撤销/过期 active 
 1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
 
 信任边界：校验只证明可信宿主 EventLog、当前 Goal、policy 与附加 ToolCallRecordStore 相互一致，
-不能独立证明工具实际执行或 recipe 实际使用记忆。本切片不扩展 `memory_effect_evaluated` 对
-`local_recipe` 的历史采用校验（仍只接受 `model_input`），也不关闭 verified custom recipe
-candidate/registry 或 recipe promotion；`compared` 效果、版本替代/再验证、来源自动检测、受信
-Wiki 发布存储、promotion materialization 和 WorkingMemory 持续闭环仍未交付。
+不能独立证明工具实际执行或 recipe 实际使用记忆。该 adoption 切片本身未扩展效果；2026-12-29
+后续 observed-only local_recipe effect 切片已补，见顶部。verified custom recipe candidate/registry
+或 recipe promotion、`compared` 效果、版本替代/再验证、来源自动检测、受信 Wiki 发布存储、
+promotion materialization 和 WorkingMemory 持续闭环仍未交付。
 
 ## 2026-12-29 同根两 cycle 独立只读源码复验（同任务反馈切片 6）
 

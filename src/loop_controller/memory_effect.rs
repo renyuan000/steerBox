@@ -1,3 +1,4 @@
+use super::project_memory::{validate_local_recipe_consumer, LocalRecipeScope};
 use super::*;
 use crate::tool_registry::{PROJECT_MEMORY_ADOPTION_TOOL, PROJECT_MEMORY_RETRIEVAL_TOOL};
 use chrono::{DateTime, Duration, Utc};
@@ -365,11 +366,58 @@ fn parse_frozen_metric_spec(
     })
 }
 
+fn validate_adoption_key_uniqueness(
+    events: &[EventEnvelope],
+    scope: &EffectScope<'_>,
+) -> Result<(), LoopControllerError> {
+    use LoopControllerError::ProjectMemoryEffectUnavailable as Unavailable;
+    let mut adoption_ids = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    for event in events {
+        if event.event_type != "memory_adopted" || !scope.matches_loop_event(event) {
+            continue;
+        }
+        let payload = event.payload.as_object().ok_or(Unavailable)?;
+        let adoption_id = payload
+            .get("adoption_id")
+            .and_then(Value::as_str)
+            .filter(|value| crate::memory_store::valid_memory_id(value))
+            .ok_or(Unavailable)?;
+        let consumer_event_ref = payload
+            .get("consumer_event_ref")
+            .and_then(Value::as_str)
+            .filter(|value| valid_effect_ref(value))
+            .ok_or(Unavailable)?;
+        let memory_id = payload
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .filter(|value| crate::memory_store::valid_memory_id(value))
+            .ok_or(Unavailable)?;
+        let object_version = payload
+            .get("object_version")
+            .and_then(Value::as_u64)
+            .ok_or(Unavailable)?;
+        if !adoption_ids.insert(adoption_id.to_owned()) {
+            return Err(Unavailable);
+        }
+        if !keys.insert((
+            consumer_event_ref.to_owned(),
+            memory_id.to_owned(),
+            object_version,
+        )) {
+            return Err(Unavailable);
+        }
+    }
+    Ok(())
+}
+
 fn validate_historical_adoption(
     events: &[EventEnvelope],
     scope: &EffectScope<'_>,
     adoption_id: &str,
     adoption: &EventEnvelope,
+    goal: &crate::domain::GoalContract,
+    tool_call_store: Option<&crate::tool_call_store::ToolCallRecordStore>,
 ) -> Result<(), LoopControllerError> {
     use LoopControllerError::ProjectMemoryEffectUnavailable as Unavailable;
     let adoption_seq = adoption.sequence_no.ok_or(Unavailable)?;
@@ -399,7 +447,11 @@ fn validate_historical_adoption(
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or(Unavailable)?;
-    if payload.get("consumer_kind").and_then(Value::as_str) != Some("model_input") {
+    let consumer_kind = payload
+        .get("consumer_kind")
+        .and_then(Value::as_str)
+        .ok_or(Unavailable)?;
+    if !matches!(consumer_kind, "model_input" | "local_recipe") {
         return Err(Unavailable);
     }
     let consumer_event_ref = payload
@@ -476,25 +528,53 @@ fn validate_historical_adoption(
 
     let consumer = find_unique_event(events, consumer_event_ref)?;
     let consumer_seq = consumer.sequence_no.ok_or(Unavailable)?;
-    if consumer.event_type != "model_call_started"
-        || !scope.matches_loop_event(consumer)
-        || consumer_seq <= used_seq
-        || [
-            "model_call_id",
-            "model_id",
-            "route_decision_id",
-            "resolved_prompt_pack_id",
-        ]
-        .iter()
-        .any(|field| {
-            consumer
-                .payload
-                .get(*field)
-                .and_then(Value::as_str)
-                .is_none_or(|value| value.trim().is_empty())
-        })
-    {
-        return Err(Unavailable);
+    match consumer_kind {
+        "model_input" => {
+            if consumer.event_type != "model_call_started"
+                || !scope.matches_loop_event(consumer)
+                || consumer_seq <= used_seq
+                || [
+                    "model_call_id",
+                    "model_id",
+                    "route_decision_id",
+                    "resolved_prompt_pack_id",
+                ]
+                .iter()
+                .any(|field| {
+                    consumer
+                        .payload
+                        .get(*field)
+                        .and_then(Value::as_str)
+                        .is_none_or(|value| value.trim().is_empty())
+                })
+            {
+                return Err(Unavailable);
+            }
+        }
+        "local_recipe" => {
+            if consumer_seq <= used_seq {
+                return Err(Unavailable);
+            }
+            let provenance_scope = LocalRecipeScope {
+                project_id: scope.project,
+                goal_id: scope.goal,
+                task_run_id: scope.task_run,
+                loop_run_id: scope.loop_run,
+                attempt_id: scope.attempt,
+            };
+            let step_id = validate_local_recipe_consumer(
+                events,
+                &provenance_scope,
+                consumer,
+                goal,
+                tool_call_store,
+            )
+            .map_err(|_| Unavailable)?;
+            if adoption.step_id.as_deref() != Some(step_id.as_str()) {
+                return Err(Unavailable);
+            }
+        }
+        _ => return Err(Unavailable),
     }
     if adoption_seq <= consumer_seq {
         return Err(Unavailable);
@@ -764,6 +844,7 @@ impl ReadOnlyLoopController {
         let spec_event = spec_events[0];
         let spec = parse_frozen_metric_spec(spec_event)?;
         let spec_seq = spec_event.sequence_no.ok_or(Unavailable)?;
+        validate_adoption_key_uniqueness(&events, &scope)?;
 
         let mut max_adoption_seq = 0_u64;
         let mut anchor_time = None;
@@ -781,7 +862,14 @@ impl ReadOnlyLoopController {
                 }
             }
             let adoption = found.ok_or(Unavailable)?;
-            validate_historical_adoption(&events, &scope, adoption_id, adoption)?;
+            validate_historical_adoption(
+                &events,
+                &scope,
+                adoption_id,
+                adoption,
+                &self.goal,
+                self.tool_call_store.as_ref(),
+            )?;
             let adoption_seq = adoption.sequence_no.ok_or(Unavailable)?;
             if spec_seq >= adoption_seq {
                 return Err(Unavailable);

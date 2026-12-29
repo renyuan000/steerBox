@@ -1,5 +1,31 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 项目记忆 local_recipe observed-only 效果（P6 窄切片）
+
+`ReadOnlyLoopController::record_project_memory_effect` 现在同时接受 `model_input` 与基线只读
+`local_recipe` 的历史采用；仍保持 observed-only/count、无 baseline/compared、无 prompt 注入、
+无记忆变更、无授权。`local_recipe` 历史采用复用 adoption recording 的严格 provenance helper：
+完整 `tool_call_completed` payload、latest 同 scope/attempt `tool_call_requested` 的
+`tool_call_identity` 绑定、请求前 latest step/tool `policy_decision` allow 与 aggregate identity、
+当前 Goal `allowed_tools`/`forbidden_tools`、附加 `ToolCallRecordStore` 的 completed 记录，以及
+完整检索链、retrieval-used 摘要匹配和 adoption policy allow；adoption 事件 step 必须匹配已验证
+payload step；effect 在采用校验前对所有 in-scope adoption 强制
+`(consumer_event_ref, memory_id, object_version)` 到唯一 `adoption_id`，重复键拒绝。
+`model_input` 历史校验保持原行为。缺少 store/record、伪造/mismatched consumer、
+错误 recipe/scope/policy、baseline/compared 均 fail-closed；`compared`/baseline effect、verified
+custom recipe candidate/registry/promotion、版本替代/再验证、来源自动检测、Wiki 发布存储、
+promotion materialization 与 WorkingMemory 持续闭环仍未交付。
+
+验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`memory_store` 58 passed；lib 484 passed/
+1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。新增覆盖
+真实 `git_status` producer 的 local_recipe effect、model_input+local_recipe 混合 adoption group、
+replay/idempotency、重复 adoption 幂等键拒绝、effect-time Goal allowed/forbidden、adoption step
+不匹配、缺失/拒绝 adopt_project_memory policy、forged/missing/mismatched consumer、missing
+store/record、wrong recipe/scope/policy、baseline unsupported，并保留 `model_input` 回归。
+
+信任边界：效果校验仅证明可信宿主 EventLog、当前 Goal、policy 事件与附加 ToolCallRecordStore
+彼此一致；宿主仍可伪造一致的日志/记录，API 不能证明工具实际执行或 recipe 实际使用记忆。
+
 ## 2026-12-29 项目记忆 local_recipe 基线只读采用（P6 窄切片）
 
 `ReadOnlyLoopController::record_project_memory_adoption` 现在同时支持
@@ -29,10 +55,10 @@ PolicyGate 与幂等规则不变；`model_input` 路径不要求 ToolCallRecordS
 
 信任边界：校验只证明可信宿主提交的 EventLog、控制器当前 Goal、policy 事件与附加
 ToolCallRecordStore 彼此一致；宿主仍可伪造彼此一致的日志/记录，API 不能独立证明工具实际执行、
-不能证明 recipe 实际使用了记忆，不注入 prompt、不授予权限、不产生效果事件。本切片仍不实现
-`memory_effect_evaluated` 对 `local_recipe` 的历史采用校验（仍只接受 `model_input`），也不补齐
-verified custom recipe candidate/registry 或 recipe promotion；`compared` 效果、版本替代/再验证、
-来源自动检测、可信 Wiki 发布存储、promotion materialization 与 WorkingMemory 持续闭环仍未交付。
+不能证明 recipe 实际使用了记忆，不注入 prompt、不授予权限、不产生效果事件。该 adoption 切片
+本身未扩展效果；2026-12-29 后续 observed-only local_recipe effect 切片已补，见顶部。verified
+custom recipe candidate/registry 或 recipe promotion、compared 效果、版本替代/再验证、来源自动
+检测、可信 Wiki 发布存储、promotion materialization 与 WorkingMemory 持续闭环仍未交付。
 
 验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`memory_store` 54 passed；lib 484 passed/
 1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。新增/更新
@@ -1829,7 +1855,7 @@ CLI 的任务、尝试与产物摘要。回读通过只适用于 `source_bytes`�
 | 审批与干预（包 4–5） | 可指定审批模型、查询审批状态、提交控制命令，在安全边界处理 | 审批意见不代替人工授权。仍需在途干预和常驻接收命令的联调 |
 | 审计与恢复（包 5） | 任务与步骤记录、看板投影、检查点、执行摘要、状态重建 | 能重建状态。中断后仍需核对副作用、授权、预算与计划，不能直接继续执行 |
 | 代理协作（包 5 及后续） | 委托跟踪、心跳、批量通知、按任务和尝试查询结果 ID | 宿主提供唤醒回调。独立工作进程、自动调度、跨主机接管和外部消息投递待实现 |
-| 项目知识（包 6） | 记忆候选、范围过滤、来源回链、审批发布、显式 revoke/expire、来源撤销、Wiki 页面撤销生产、model_input 与基线只读 local_recipe 采用审计及 observed-only memory effect（count） | 失效/采用/观测效果/显式 Wiki 撤销生产已补；compared/完整 memory effect、local_recipe 效果评估、版本替代、来源变化自动检测/再验证、受信 Wiki 发布/检索闭环仍未完成。自主进化留到后续阶段 |
+| 项目知识（包 6） | 记忆候选、范围过滤、来源回链、审批发布、显式 revoke/expire、来源撤销、Wiki 页面撤销生产、model_input 与基线只读 local_recipe 采用审计及 observed-only memory effect（count，含 local_recipe） | 失效/采用/观测效果/显式 Wiki 撤销生产已补；compared/完整 memory effect、版本替代、来源变化自动检测/再验证、受信 Wiki 发布/检索闭环仍未完成。自主进化留到后续阶段 |
 
 ### 普通源码任务还差什么
 
@@ -1966,7 +1992,7 @@ steerbox recovery rebuild-state "$config" --apply
 | 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)及 2026-12-28 干净 HEAD 真实 Chat 写入/验证；2026-12-28 源码提案 2 次 live 调用及隔离审查/apply/字节验证（`tests_run=false`）；单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归；源码提案 `--retain-task` held TaskRun/Attempt、顺序 Loop lineage、同 TaskRun review/apply 子 Attempt、无工具模型反馈子 Attempt（2026-12-28 真实 Chat relay 单文件合成任务 live：`p44live-20261228-154339`；3 次成功模型调用，root 1 个 task_run_started/succeeded，3 Attempt/3 Loop）与独立只读 same-root verify（基于该 live 事件链离线复验成功） | 第二次源码提案与生产续跑入口、通用源码/文件写入和 Bash、写后修正跨进程故障验收、双调用真实服务验收及通用/跨进程真实任务的产物复验 |
 | 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账；2026-12-28 clean HEAD Markdown 与在途取消成功，Responses 与 Messages 受限纯观察 live 成功；只读 `status` 快照；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径；同 TaskRun review/apply 与工具自由 feedback CLI（2026-12-28 真实 Chat relay 单文件合成任务 live 完成）；Markdown 显式单备用 fallback 的 CLI/preflight 接线（合成） | 远程安装、通用受限 Agent 的成功/失败/取消端到端复盘、第二次源码提案/生产续跑、常驻控制与 streaming、Messages 原生工具/SSE、Responses 原生工具/SSE、live 跨供应商 fallback 与账单、status 到常驻 live 控制面的接线 |
 | 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒；2026-12-28 正式 `goal_revision_created`、立即 `task_run_evidence` 边界、RecoveryInput plan revision/预算对账及正式 goal revision object version 单调性校验；2026-12-29 正式 `plan_invalidated` 生产者/StateStore 验证 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预；controller resume 与跨进程恢复仍缺 |
-| 6 项目知识 | 候选、审核、授权发布、接受证据重建、显式 revoke/expire、来源撤销、Wiki 页面撤销生产、model_input 与基线只读 local_recipe 采用审计及 observed-only memory effect（count） | 运行期记忆、compared/完整效果归因、local_recipe 效果评估、版本替代、来源变化自动检测/再验证、已验证的本地 recipe、受信 Wiki 来源/发布/检索 |
+| 6 项目知识 | 候选、审核、授权发布、接受证据重建、显式 revoke/expire、来源撤销、Wiki 页面撤销生产、model_input 与基线只读 local_recipe 采用审计及 observed-only memory effect（count，含 local_recipe） | 运行期记忆、compared/完整效果归因、版本替代、来源变化自动检测/再验证、已验证的本地 recipe、受信 Wiki 来源/发布/检索 |
 
 先联合验收包 1–4，启用自动切换前须满足包 5 的父链和总预算要求。完整 Phase 1 还需包 5–6 及适用的[验证计划](PHASE_1_VALIDATION_PLAN.md)。
 真实服务验收应明确供应商、模型与费用上限。未获授权时继续离线验证，保留真实服务待验收标记。
@@ -2004,7 +2030,7 @@ steerbox recovery rebuild-state "$config" --apply
 | [用户取消](BOUNDED_READONLY_PROVIDER_CLI.md#查询与取消) | 只读循环、[单次观察和一次恢复](PROVIDER_OBSERVATION_CLI.md#取消纯观察任务)、[受限 Markdown 编辑](BOUNDED_MARKDOWN_EXECUTION_CLI.md#动作验证与结果)在安全边界处理排队命令 | HTTP 等待期间的即时响应、进程退出后的命令处理、跨文件崩溃一致性 |
 | [写入核对](RECOVERY_INPUT_CONTRACT.md#markdown-write-comparison) | `recovery compare-markdown` 用明确指定的工作区和文件核对写前哈希与预期哈希，结果始终保留 `resume_authorized: false` | 关联审批和副作用历史、跨进程续跑 |
 | 计划修订 | 宿主调用 `revise_plan_objective` 校验目标和计划版本，保留累计预算和原工作区范围。审计成功后进入新规划阶段。已解析请求引用旧目标时在发送前拒绝 | 从用户指令判断是否属于原任务、自动分流和重排、跨进程恢复计划 |
-| 项目记忆 | 显式审核、一次性审批、三库证据重建、项目版本 1 激活、当前策略约束下的元数据检索、显式 revoke/expire、来源撤销生产、`model_input` 与基线只读 `local_recipe` 采用审计及 observed-only memory effect（count） | 新版本再验证、compared/完整 memory effect、local_recipe 效果评估、来源自动检测、Wiki 和配套验证 |
+| 项目记忆 | 显式审核、一次性审批、三库证据重建、项目版本 1 激活、当前策略约束下的元数据检索、显式 revoke/expire、来源撤销生产、`model_input` 与基线只读 `local_recipe` 采用审计及 observed-only memory effect（count，含 local_recipe） | 新版本再验证、compared/完整 memory effect、来源自动检测、Wiki 和配套验证 |
 
 宿主使用 `begin_markdown_plan` 后，先进入 `Executing`，再调用
 `begin_markdown_verification(expected_content)` 进入验证阶段。原先直接调用
@@ -2395,7 +2421,7 @@ HTTP）；2026-12-28 clean HEAD 取消已关闭，Responses 与 Messages 均取�
 | 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；2026-12-28 干净 HEAD 已用真实 Chat 完成一次 bounded Markdown 编辑/验证及一次源码提案+独立 operator 隔离审查/apply/字节验证；写后修正跨进程故障验收、双调用真实服务验收、同一 TaskRun 源码反馈、通用源码/文件写入、Bash 或多步 coding loop 仍未交付 |
 | 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、独立进程 `command listen` 和 `loop provider`/`loop provider-markdown` 的 `--stdin-commands once` 进程内 stdin 已有；2026-12-28 已取得一次干净 HEAD 受控 Markdown 追加 live 证据，另有 clean HEAD 在途取消、Responses 与 Messages 受限纯观察 live 成功（Messages 复验）；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径成功；仍缺通用/常驻受限 Agent 入口、同一 TaskRun 源码闭环、通用源码/Bash E2E、streaming、Messages/Responses 原生工具/SSE、fallback、账单 |
 | 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧；严格只读 goal/plan revision 投影已接入 Markdown summary 防误报，RecoveryState 可捕获 plan 元数据并由 assess 对账；2026-12-28 新增正式 `goal_revision_created` 事实与 StateStore 对修订预算、心跳、对象版本的重放（含 causation/plan_id/内部计划字段核对和失败前缀对账），并补齐观察修订后立即提交 `task_run_evidence` 与 RecoveryInput 的 plan revision/预算对账；2026-12-29 补齐独立 `plan_invalidated` 生产者与 StateStore 验证；controller 恢复、跨进程 resume 和完整残留历史迁移仍未交付 |
-| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、成功工具事件的显式调用 identity、MemoryCandidate/Catalog、JSONL store、scoped retrieval、promotion decision 的 project/policy 锚定、host-only `memory_revoked`/`memory_expired`/`memory_source_revoked` 生产、`model_input` 及基线只读 `local_recipe` `memory_adopted` 审计、observed-only `memory_effect_evaluated`（count）生产、显式 `wiki_page_revoked` 生产、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口及 WorkingMemory 当前计划元数据投影已交付局部切片；compared/完整 memory effect、`local_recipe` 效果评估、版本替代、来源变化自动检测/再验证、verified custom recipe／registry、完整 promotion materialization、默认 wiki-first retrieval、可信发布存储、低风险发布及 WorkingMemory 持续闭环仍未交付 |
+| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、成功工具事件的显式调用 identity、MemoryCandidate/Catalog、JSONL store、scoped retrieval、promotion decision 的 project/policy 锚定、host-only `memory_revoked`/`memory_expired`/`memory_source_revoked` 生产、`model_input` 及基线只读 `local_recipe` `memory_adopted` 审计、observed-only `memory_effect_evaluated`（count，含 local_recipe）生产、显式 `wiki_page_revoked` 生产、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口及 WorkingMemory 当前计划元数据投影已交付局部切片；compared/完整 memory effect、版本替代、来源变化自动检测/再验证、verified custom recipe／registry、完整 promotion materialization、默认 wiki-first retrieval、可信发布存储、低风险发布及 WorkingMemory 持续闭环仍未交付 |
 
 包 1–4 必须共同通过，才能称为“首个受限可用、连接真实模型的开发 Agent”；该版本只承诺经过验收的工具和任务范围，不承诺任意代码任务。包 5–6 和正式规范中的其余适用验收一并通过后，才可称完整 Phase 1。受限版本仍必须遵守现有 Contracts，不得以分包为理由取消授权、预算、证据或副作用边界。
 
@@ -2531,13 +2557,13 @@ HTTP）；2026-12-28 clean HEAD 取消已关闭，Responses 与 Messages 均取�
 - Wiki schema 子集和 source byte-readback -> 项目 `WikiPageCandidate` 的事件接线已通过本轮离线定向测试：证据包绑定完整指纹，来源被撤销、workspace 漂移、审计锁不可用、候选事件被篡改及候选早于 loop completion 均拒绝；独立运行的 `@loop:` 事件引用可回放。候选只证明批准的变更字节已回读，未运行目标功能测试，也不代表来源认证、PolicyGate、wiki-first 检索、低风险自动发布或完整 memory/wiki 闭环。
 - WorkingMemory 当前计划元数据（阶段、目标/计划修订版本、对象版本及终态/验证序号）已通过严格只读计划投影接入；视图不返回 ID、正文或项目候选，非法计划历史 fail-closed。该扩展不构成本地 recipe/promotion、默认 wiki-first 或完整持续 WorkingMemory 闭环。
 - 2026-12-28 增加 host-only `MemoryStore::revoke_project_memory` / `expire_project_memory`：校验激活状态、项目作用域、时间边界，追加既有 `memory_revoked` / `memory_expired` metadata 事件，不消费审批或写正文；读取不自动追加过期事件，失效后检索隐藏但接受历史仍可重建。
-- 2026-12-29 更新 host-only `memory_adopted` 生产：`record_project_memory_adoption` 保留 `model_input` 检索链/`model_call_started` consumer/PolicyGate/active record 校验，并新增基线只读 `local_recipe` 采用：要求 `tool_call_completed` 的完整 payload、latest 同 scope `tool_call_requested` 的 identity 绑定、请求前 step/tool policy allow 与最新 block 优先、当前 Goal 允许/禁止语义与附加 `ToolCallRecordStore` 的 completed 记录，并把已验证 payload step 复制到事件；缺失/错配 provenance 均 fail-closed。事件不含摘要，不注入 prompt、不授予权限；`local_recipe` 效果评估与 verified custom recipe/registry 仍未支持。
+- 2026-12-29 更新 host-only `memory_adopted` 生产：`record_project_memory_adoption` 保留 `model_input` 检索链/`model_call_started` consumer/PolicyGate/active record 校验，并新增基线只读 `local_recipe` 采用：要求 `tool_call_completed` 的完整 payload、latest 同 scope `tool_call_requested` 的 identity 绑定、请求前 step/tool policy allow 与最新 block 优先、当前 Goal 允许/禁止语义与附加 `ToolCallRecordStore` 的 completed 记录，并把已验证 payload step 复制到事件；缺失/错配 provenance 均 fail-closed。事件不含摘要，不注入 prompt、不授予权限。2026-12-29 后续 observed-only effect 切片已支持 `local_recipe` 历史采用；compared/baseline 与 verified custom recipe/registry 仍未支持。
 - 显式可信宿主 Wiki 检索已接入 controller：调用方提供已授权 scope、已发布页面快照和来源状态，host-only `retrieve_project_wiki` 经 PolicyGate 后先记录含授权 scope 的 run-bound `wiki_retrieval_requested`，再复用 `query_project_wiki`。它不是默认检索路径，不包含可信发布目录、自动发布、promotion 或 prompt 注入；控制器路径的 wiki 复核/失效事件已绑定 loop/task_run/attempt 与 retrieval/policy 引用，直接查询仍保持项目范围无运行绑定。
 
 剩余：
 
 - 实现 baseline recipes 及 `ToolUseErrorEvent → LessonCandidate → verified local recipe` 的候选链；tool call 能关联 recipe ID，提升有验证、版本和回滚引用，不自动修改全局 policy。
-- 在显式 revoke/expire、来源撤销、`model_input` 与基线只读 `local_recipe` 采用及 observed-only 效果生产已补的基础上，继续补齐 compared/完整 memory effect、`local_recipe` 效果评估、版本替代/再验证、来源自动检测、工作内容、PolicyGate、发布与检索激活的完整闭环；检索不应自动改变信任或访问权限。
+- 在显式 revoke/expire、来源撤销、`model_input` 与基线只读 `local_recipe` 采用及 observed-only（含 `local_recipe`）效果生产已补的基础上，继续补齐 compared/完整 memory effect、版本替代/再验证、来源自动检测、工作内容、PolicyGate、发布与检索激活的完整闭环；检索不应自动改变信任或访问权限。
 - 在显式可信宿主查询基础上补齐默认 wiki-first 优先路径、可信发布目录/快照、有效期/as-of 门禁、来源改变后的 revalidation/stale/revoked 事件、可信 Risk/PolicyGate 发布授权、父修订冲突检查，以及低风险项目页发布与默认查询的事件闭环。高风险、global、cross-project 只产生候选，不自动提升。
 
 可复现验收入口：`cargo test --test memory --test memory_store --test loop_controller --test tool_policy` 覆盖候选 metadata、catalog 加载、scoped retrieval 审计和失败来源/registry 边界。完整验收仍需从失败生成并验证 local recipe，从验证形成项目 memory/wiki 候选并反查 EvidencePack，验收 PolicyGate、expiry/revalidation 和 promotion 事件；当前不能称为 memory/wiki 完整通过。

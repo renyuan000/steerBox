@@ -40,6 +40,15 @@ pub struct ProjectMemoryAdoption<'a> {
     pub consumer_kind: MemoryConsumerKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalRecipeScope<'a> {
+    pub project_id: &'a str,
+    pub goal_id: &'a str,
+    pub task_run_id: &'a str,
+    pub loop_run_id: &'a str,
+    pub attempt_id: &'a str,
+}
+
 impl ReadOnlyLoopController {
     /// Trusted host only. The publishing goal proves historical approval, never
     /// the current reader's authority. Results are not injected into a prompt.
@@ -364,150 +373,22 @@ impl ReadOnlyLoopController {
                 }
             }
             MemoryConsumerKind::LocalRecipe => {
-                // Only a committed, fully attributed baseline read-only recipe
-                // completion plus its request, policy allow, and audit record
-                // can attest this consumer. Workspace-writing recipes are
-                // excluded: their mutation path has a different approval and
-                // evidence chain and does not emit this completed-tool record.
-                if consumer.event_type != "tool_call_completed" {
-                    return Err(ProjectMemoryUnavailable);
-                }
-                let required_text = |field: &str| -> Result<&str, LoopControllerError> {
-                    consumer
-                        .payload
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.trim().is_empty())
-                        .ok_or(ProjectMemoryUnavailable)
+                let scope = LocalRecipeScope {
+                    project_id: &project,
+                    goal_id: &goal,
+                    task_run_id: &task_run,
+                    loop_run_id: &loop_run,
+                    attempt_id: &attempt,
                 };
-                let step_id = required_text("step_id")?;
-                let tool_call_id = required_text("tool_call_id")?;
-                let tool_id = required_text("tool_id")?;
-                let recipe_ref = required_text("recipe_ref")?;
-                if consumer.payload.get("executed").and_then(Value::as_bool) != Some(true)
-                    || consumer
-                        .payload
-                        .get("output_redacted")
-                        .and_then(Value::as_bool)
-                        != Some(true)
-                {
-                    return Err(ProjectMemoryUnavailable);
-                }
-                if consumer
-                    .step_id
-                    .as_deref()
-                    .is_some_and(|envelope_step| envelope_step != step_id)
-                {
-                    return Err(ProjectMemoryUnavailable);
-                }
-                let registry = ToolRegistry::baseline().map_err(|_| ProjectMemoryUnavailable)?;
-                let profile = registry.get(tool_id).ok_or(ProjectMemoryUnavailable)?;
-                if profile.side_effect_class != SideEffectClass::None
-                    || profile.recipe_ref.as_deref() != Some(recipe_ref)
-                {
-                    return Err(ProjectMemoryUnavailable);
-                }
-
-                if self
-                    .goal
-                    .forbidden_tools
-                    .iter()
-                    .any(|forbidden| forbidden == tool_id)
-                    || (!self.goal.allowed_tools.is_empty()
-                        && !self
-                            .goal
-                            .allowed_tools
-                            .iter()
-                            .any(|allowed| allowed == tool_id))
-                {
-                    return Err(ProjectMemoryUnavailable);
-                }
-
-                // Resolve the latest matching request before this completion.
-                // Repeating the same step/tool/recipe is legitimate; the
-                // completion identity must bind to the resolved request.
-                let mut request = None;
-                for event in &events {
-                    if event.event_type != "tool_call_requested" || !same_scope(event) {
-                        continue;
-                    }
-                    if event.payload.get("step_id").and_then(Value::as_str) != Some(step_id)
-                        || event.payload.get("tool_id").and_then(Value::as_str) != Some(tool_id)
-                        || event.payload.get("recipe_ref").and_then(Value::as_str)
-                            != Some(recipe_ref)
-                        || event
-                            .sequence_no
-                            .is_none_or(|sequence| sequence >= consumer_seq)
-                    {
-                        continue;
-                    }
-                    if request.is_none_or(|current: &EventEnvelope| {
-                        current.sequence_no < event.sequence_no
-                    }) {
-                        request = Some(event);
-                    }
-                }
-                let request = request.ok_or(ProjectMemoryUnavailable)?;
-                let request_seq = request.sequence_no.ok_or(ProjectMemoryUnavailable)?;
-                let expected_tool_call_id =
-                    tool_call_identity(&loop_run, request_seq, step_id, tool_id)
-                        .map_err(|_| ProjectMemoryUnavailable)?;
-                if tool_call_id != expected_tool_call_id {
-                    return Err(ProjectMemoryUnavailable);
-                }
-
-                let mut latest_policy = None;
-                for event in &events {
-                    if event.event_type != "policy_decision"
-                        || event.aggregate_type != "policy"
-                        || event.aggregate_id != tool_id
-                        || event.project_id.as_deref() != Some(project.as_str())
-                        || event.goal_id.as_deref() != Some(goal.as_str())
-                        || event.task_run_id.as_deref() != Some(task_run.as_str())
-                        || event.loop_run_id.as_deref() != Some(loop_run.as_str())
-                        || event.step_id.as_deref() != Some(step_id)
-                        || event.payload.get("tool_id").and_then(Value::as_str) != Some(tool_id)
-                        || event
-                            .sequence_no
-                            .is_none_or(|sequence| sequence >= request_seq)
-                    {
-                        continue;
-                    }
-                    if latest_policy.is_none_or(|current: &EventEnvelope| {
-                        current.sequence_no < event.sequence_no
-                    }) {
-                        latest_policy = Some(event);
-                    }
-                }
-                let policy_decision = latest_policy.ok_or(ProjectMemoryUnavailable)?;
-                if policy_decision
-                    .payload
-                    .get("decision")
-                    .and_then(Value::as_str)
-                    != Some("allow")
-                {
-                    return Err(ProjectMemoryUnavailable);
-                }
-
-                let records = self
-                    .tool_call_store
-                    .as_ref()
-                    .ok_or(ProjectMemoryUnavailable)?;
-                if !records
-                    .has_completed_tool_call(
-                        &project,
-                        &goal,
-                        &task_run,
-                        &loop_run,
-                        step_id,
-                        tool_id,
-                        tool_call_id,
-                    )
-                    .map_err(|_| ProjectMemoryUnavailable)?
-                {
-                    return Err(ProjectMemoryUnavailable);
-                }
-                local_recipe_step_id = Some(step_id.to_owned());
+                let step_id = validate_local_recipe_consumer(
+                    &events,
+                    &scope,
+                    consumer,
+                    &self.goal,
+                    self.tool_call_store.as_ref(),
+                )
+                .map_err(|_| ProjectMemoryUnavailable)?;
+                local_recipe_step_id = Some(step_id);
             }
         }
 
@@ -671,4 +552,152 @@ impl ReadOnlyLoopController {
             .append(event)
             .map_err(|_| ProjectMemoryUnavailable)
     }
+}
+
+/// Shared strict provenance check for a baseline read-only `local_recipe`
+/// consumer. Both adoption recording and historical effect validation use this
+/// function so they enforce the same event/identity/policy/Goal/store contract.
+pub(crate) fn validate_local_recipe_consumer(
+    events: &[EventEnvelope],
+    scope: &LocalRecipeScope<'_>,
+    consumer: &EventEnvelope,
+    goal: &GoalContract,
+    tool_call_store: Option<&ToolCallRecordStore>,
+) -> Result<String, ()> {
+    let consumer_seq = consumer.sequence_no.ok_or(())?;
+    let same_scope = |event: &EventEnvelope| -> bool {
+        event.project_id.as_deref() == Some(scope.project_id)
+            && event.goal_id.as_deref() == Some(scope.goal_id)
+            && event.task_run_id.as_deref() == Some(scope.task_run_id)
+            && event.loop_run_id.as_deref() == Some(scope.loop_run_id)
+            && event.attempt_id.as_deref() == Some(scope.attempt_id)
+            && event.aggregate_type == "loop_run"
+            && event.aggregate_id == scope.loop_run_id
+    };
+    if consumer.event_type != "tool_call_completed" || !same_scope(consumer) {
+        return Err(());
+    }
+    let required_text = |field: &str| -> Result<&str, ()> {
+        consumer
+            .payload
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(())
+    };
+    let step_id = required_text("step_id")?;
+    let tool_call_id = required_text("tool_call_id")?;
+    let tool_id = required_text("tool_id")?;
+    let recipe_ref = required_text("recipe_ref")?;
+    if consumer.payload.get("executed").and_then(Value::as_bool) != Some(true)
+        || consumer
+            .payload
+            .get("output_redacted")
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return Err(());
+    }
+    if consumer
+        .step_id
+        .as_deref()
+        .is_some_and(|envelope_step| envelope_step != step_id)
+    {
+        return Err(());
+    }
+    let registry = ToolRegistry::baseline().map_err(|_| ())?;
+    let profile = registry.get(tool_id).ok_or(())?;
+    if profile.side_effect_class != SideEffectClass::None
+        || profile.recipe_ref.as_deref() != Some(recipe_ref)
+    {
+        return Err(());
+    }
+    if goal
+        .forbidden_tools
+        .iter()
+        .any(|forbidden| forbidden == tool_id)
+        || (!goal.allowed_tools.is_empty()
+            && !goal.allowed_tools.iter().any(|allowed| allowed == tool_id))
+    {
+        return Err(());
+    }
+
+    // Resolve the latest matching request before this completion. Repeating
+    // the same step/tool/recipe is legitimate; the completion identity must
+    // bind to the resolved request.
+    let mut request = None;
+    for event in events {
+        if event.event_type != "tool_call_requested" || !same_scope(event) {
+            continue;
+        }
+        if event.payload.get("step_id").and_then(Value::as_str) != Some(step_id)
+            || event.payload.get("tool_id").and_then(Value::as_str) != Some(tool_id)
+            || event.payload.get("recipe_ref").and_then(Value::as_str) != Some(recipe_ref)
+            || event
+                .sequence_no
+                .is_none_or(|sequence| sequence >= consumer_seq)
+        {
+            continue;
+        }
+        if request.is_none_or(|current: &EventEnvelope| current.sequence_no < event.sequence_no) {
+            request = Some(event);
+        }
+    }
+    let request = request.ok_or(())?;
+    let request_seq = request.sequence_no.ok_or(())?;
+    let expected_tool_call_id =
+        tool_call_identity(scope.loop_run_id, request_seq, step_id, tool_id).map_err(|_| ())?;
+    if tool_call_id != expected_tool_call_id {
+        return Err(());
+    }
+
+    let mut latest_policy = None;
+    for event in events {
+        if event.event_type != "policy_decision"
+            || event.aggregate_type != "policy"
+            || event.aggregate_id != tool_id
+            || event.project_id.as_deref() != Some(scope.project_id)
+            || event.goal_id.as_deref() != Some(scope.goal_id)
+            || event.task_run_id.as_deref() != Some(scope.task_run_id)
+            || event.loop_run_id.as_deref() != Some(scope.loop_run_id)
+            || event.step_id.as_deref() != Some(step_id)
+            || event.payload.get("tool_id").and_then(Value::as_str) != Some(tool_id)
+            || event
+                .sequence_no
+                .is_none_or(|sequence| sequence >= request_seq)
+        {
+            continue;
+        }
+        if latest_policy
+            .is_none_or(|current: &EventEnvelope| current.sequence_no < event.sequence_no)
+        {
+            latest_policy = Some(event);
+        }
+    }
+    let policy_decision = latest_policy.ok_or(())?;
+    if policy_decision
+        .payload
+        .get("decision")
+        .and_then(Value::as_str)
+        != Some("allow")
+    {
+        return Err(());
+    }
+
+    let records = tool_call_store.ok_or(())?;
+    if !records
+        .has_completed_tool_call(
+            scope.project_id,
+            scope.goal_id,
+            scope.task_run_id,
+            scope.loop_run_id,
+            step_id,
+            tool_id,
+            tool_call_id,
+        )
+        .map_err(|_| ())?
+    {
+        return Err(());
+    }
+    Ok(step_id.to_owned())
 }

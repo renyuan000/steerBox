@@ -718,6 +718,94 @@ impl EffectFixture {
         }
     }
 
+    fn new_local_recipe(
+        loop_id: &str,
+        task_id: &str,
+        specs: &[ProjectMemoryMetricSpec<'_>],
+    ) -> Self {
+        let mut f = PromotionFixture::promoted();
+        f.activate().unwrap();
+        let path = f.dir.path().join("approvals.jsonl");
+        let environment = applicability(&f.goal.project_id, "v1");
+        let mut controller = f.reader_controller_with_tool_store(
+            loop_id,
+            task_id,
+            &[
+                PROJECT_MEMORY_RETRIEVAL_TOOL,
+                PROJECT_MEMORY_ADOPTION_TOOL,
+                "git_status",
+            ],
+        );
+        let attempt = controller.current_attempt_id().unwrap().to_owned();
+        for spec in specs {
+            controller.freeze_project_memory_metric_spec(spec).unwrap();
+        }
+        controller
+            .retrieve_project_memory(
+                &f.store,
+                &f.goal,
+                &path,
+                "promotion",
+                &environment,
+                "retrieval-1",
+            )
+            .unwrap()
+            .unwrap();
+        let workspace = std::env::current_dir().unwrap();
+        let output = controller
+            .execute_read_only_tool(
+                &ToolRegistry::baseline().unwrap(),
+                &PolicyGate::new(),
+                &ReadOnlyToolExecutor,
+                &workspace,
+                ToolCallInput {
+                    tool_id: "git_status".into(),
+                    arguments: serde_json::json!({}),
+                },
+                "local-recipe-effect-step",
+            )
+            .unwrap();
+        assert_eq!(output.result["executed"].as_bool(), Some(true));
+        let events = EventLog::read_existing(f.log.path()).unwrap();
+        let completion = events
+            .iter()
+            .rev()
+            .find(|event| {
+                event.event_type == "tool_call_completed"
+                    && event.payload["step_id"] == "local-recipe-effect-step"
+            })
+            .unwrap();
+        let adoption = ProjectMemoryAdoption {
+            adoption_id: "adoption-1",
+            retrieval_id: "retrieval-1",
+            consumer_event_ref: &completion.event_id,
+            consumer_kind: MemoryConsumerKind::LocalRecipe,
+        };
+        controller
+            .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &adoption)
+            .unwrap();
+        let events = EventLog::read_existing(f.log.path()).unwrap();
+        let anchor = events
+            .iter()
+            .find(|event| {
+                event.event_type == "memory_adopted" && event.payload["adoption_id"] == "adoption-1"
+            })
+            .unwrap()
+            .occurred_at
+            .parse::<DateTime<Utc>>()
+            .unwrap();
+        Self {
+            f,
+            controller,
+            path,
+            environment,
+            loop_id: loop_id.to_owned(),
+            task_id: task_id.to_owned(),
+            attempt,
+            anchor,
+        }
+    }
+
     fn add_adoption(&mut self, adoption_id: &str, consumer_id: &str) {
         self.f
             .append_model_request(&self.loop_id, &self.task_id, &self.attempt, consumer_id);
@@ -735,6 +823,67 @@ impl EffectFixture {
                 &self.environment,
                 &adoption,
             )
+            .unwrap();
+    }
+
+    fn append_local_recipe_adoption_event(&self, adoption_id: &str, consumer_event_ref: &str) {
+        self.append_local_recipe_adoption_event_with(adoption_id, consumer_event_ref, None, None);
+    }
+
+    fn append_local_recipe_adoption_event_with(
+        &self,
+        adoption_id: &str,
+        consumer_event_ref: &str,
+        step_id: Option<&str>,
+        policy_event_id: Option<&str>,
+    ) {
+        let events = self.events();
+        let base = events
+            .iter()
+            .find(|event| {
+                event.event_type == "memory_adopted" && event.payload["adoption_id"] == "adoption-1"
+            })
+            .unwrap();
+        let content_digest = base.payload["content_digest"].as_str().unwrap().to_owned();
+        let policy_id = match policy_event_id {
+            Some(policy_id) => policy_id.to_owned(),
+            None => {
+                let policy_id = format!("{adoption_id}:policy");
+                self.f.append_policy_decision(
+                    &self.loop_id,
+                    &self.task_id,
+                    adoption_id,
+                    PROJECT_MEMORY_ADOPTION_TOOL,
+                    &policy_id,
+                    "allow",
+                );
+                policy_id
+            }
+        };
+        let mut event_payload = base.payload.clone();
+        event_payload["adoption_id"] = serde_json::json!(adoption_id);
+        event_payload["policy_decision_ref"] = serde_json::json!(policy_id);
+        event_payload["consumer_event_ref"] = serde_json::json!(consumer_event_ref);
+        event_payload["consumer_kind"] = serde_json::json!("local_recipe");
+        event_payload["content_digest"] = serde_json::json!(content_digest);
+        let mut event = EventEnvelope::new(
+            "loop_run",
+            adoption_id,
+            "memory_adopted",
+            &self.loop_id,
+            &self.loop_id,
+            event_payload,
+        )
+        .unwrap();
+        event.project_id = Some(self.f.goal.project_id.clone());
+        event.goal_id = Some("adopt-goal".into());
+        event.task_run_id = Some(self.task_id.clone());
+        event.attempt_id = Some(self.attempt.clone());
+        event.loop_run_id = Some(self.loop_id.clone());
+        event.step_id = step_id.or(base.step_id.as_deref()).map(str::to_owned);
+        EventLog::open(self.f.log.path())
+            .unwrap()
+            .append(event)
             .unwrap();
     }
 
@@ -4113,6 +4262,604 @@ fn memory_effect_group_attribution_has_no_memory_or_retrieval_side_effects() {
         fs::read(fixture.f.dir.path().join("memory.jsonl")).unwrap(),
         memory_bytes
     );
+}
+
+#[test]
+fn local_recipe_memory_effect_uses_real_producer_and_replays() {
+    let specs = [metric_spec(
+        "local-effect",
+        1,
+        MemoryMetricDirection::LowerIsBetter,
+        1,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    )];
+    let mut fixture =
+        EffectFixture::new_local_recipe("local-effect-loop", "local-effect-task", &specs);
+    let events = fixture.events();
+    assert!(events.iter().any(|event| {
+        event.event_type == "memory_adopted" && event.payload["consumer_kind"] == "local_recipe"
+    }));
+    let memory_bytes = fs::read(fixture.f.dir.path().join("memory.jsonl")).unwrap();
+    let outcome = fixture.add_outcome("local-effect-outcome", "verification_completed", 60);
+    let spec_ref = metric_spec_ref("local-effect", 1);
+    let as_of = fixture.anchor + Duration::seconds(3601);
+    let sequence = fixture
+        .evaluate(
+            "local-effect-eval",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &spec_ref,
+            None,
+            as_of,
+        )
+        .unwrap();
+    let events = fixture.events();
+    let event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(event.event_type, "memory_effect_evaluated");
+    assert_eq!(event.payload["status"], "observed");
+    assert_eq!(event.payload["observed_value"], 1);
+    assert_eq!(event.payload["attribution_scope"], "single_adoption");
+    assert!(event.payload.get("baseline_ref").is_none());
+    assert_eq!(
+        fs::read(fixture.f.dir.path().join("memory.jsonl")).unwrap(),
+        memory_bytes
+    );
+
+    let count = events.len();
+    let replay = fixture
+        .evaluate(
+            "local-effect-eval",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &spec_ref,
+            None,
+            as_of,
+        )
+        .unwrap();
+    assert_eq!(replay, sequence);
+    assert_eq!(fixture.events().len(), count);
+
+    assert!(matches!(
+        fixture.evaluate(
+            "local-effect-baseline",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &spec_ref,
+            Some("baseline-1"),
+            as_of,
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectComparisonUnsupported)
+    ));
+    assert_eq!(fixture.events().len(), count);
+}
+
+#[test]
+fn local_recipe_memory_effect_supports_mixed_adoption_group() {
+    let specs = [metric_spec(
+        "local-mixed-effect",
+        1,
+        MemoryMetricDirection::LowerIsBetter,
+        1,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    )];
+    let mut fixture = EffectFixture::new_local_recipe(
+        "local-mixed-effect-loop",
+        "local-mixed-effect-task",
+        &specs,
+    );
+    fixture.add_adoption("adoption-2", "consumer-2");
+    let outcome = fixture.add_outcome("local-mixed-outcome", "verification_completed", 60);
+    let spec_ref = metric_spec_ref("local-mixed-effect", 1);
+    let sequence = fixture
+        .evaluate(
+            "local-mixed-effect-eval",
+            &["adoption-1", "adoption-2"],
+            &[outcome.as_str()],
+            &spec_ref,
+            None,
+            fixture.anchor + Duration::seconds(3601),
+        )
+        .unwrap();
+    let events = fixture.events();
+    let event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(event.payload["status"], "observed");
+    assert_eq!(event.payload["observed_value"], 1);
+    assert_eq!(event.payload["attribution_scope"], "adoption_group");
+    assert_eq!(
+        event.payload["adoption_ids"],
+        serde_json::json!(["adoption-1", "adoption-2"])
+    );
+    let adoption_kinds: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "memory_adopted")
+        .map(|event| event.payload["consumer_kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(adoption_kinds.contains(&"model_input".to_owned()));
+    assert!(adoption_kinds.contains(&"local_recipe".to_owned()));
+}
+
+#[test]
+fn local_recipe_memory_effect_rejects_tampered_or_missing_provenance() {
+    let specs = [metric_spec(
+        "local-forged-effect",
+        1,
+        MemoryMetricDirection::LowerIsBetter,
+        1,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    )];
+    let mut fixture = EffectFixture::new_local_recipe(
+        "local-forged-effect-loop",
+        "local-forged-effect-task",
+        &specs,
+    );
+    let spec_ref = metric_spec_ref("local-forged-effect", 1);
+    let as_of = fixture.anchor + Duration::seconds(3601);
+    let check_rejected = |fixture: &mut EffectFixture, adoption_id: &str| {
+        let before = fixture.events().len();
+        assert!(matches!(
+            fixture.evaluate(adoption_id, &[adoption_id], &[], &spec_ref, None, as_of),
+            Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+        ));
+        assert_eq!(fixture.events().len(), before);
+        assert!(!fixture
+            .events()
+            .iter()
+            .any(|event| event.event_type == "memory_effect_evaluated"));
+    };
+
+    fixture.f.append_scoped_event(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &fixture.attempt,
+        "forged-no-request-consumer",
+        "tool_call_completed",
+        serde_json::json!({
+            "step_id": "forged-no-request-step",
+            "tool_call_id": "forged-no-request-call",
+            "tool_id": "read_file",
+            "recipe_ref": "read-file-readonly",
+            "executed": true,
+            "output_redacted": true,
+        }),
+        Utc::now(),
+    );
+    fixture.append_local_recipe_adoption_event(
+        "forged-adoption-no-request",
+        "forged-no-request-consumer",
+    );
+    check_rejected(&mut fixture, "forged-adoption-no-request");
+
+    let call = fixture.f.append_local_recipe(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &fixture.attempt,
+        "forged-wrong-recipe-step",
+        "read_file",
+        "git-status-readonly",
+        "forged-wrong-recipe-call",
+    );
+    fixture.append_local_recipe_adoption_event(
+        "forged-adoption-wrong-recipe",
+        &call.completion_event_id,
+    );
+    check_rejected(&mut fixture, "forged-adoption-wrong-recipe");
+
+    let step = "forged-mismatch-id-step";
+    fixture.f.append_policy_decision(
+        &fixture.loop_id,
+        &fixture.task_id,
+        step,
+        "read_file",
+        "forged-mismatch-id:policy",
+        "allow",
+    );
+    let (_, call_id) = fixture.f.append_tool_request(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &fixture.attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "forged-mismatch-id:requested",
+    );
+    fixture.f.append_tool_completion(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &fixture.attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "forged-mismatch-tool-call-id",
+        "forged-mismatch-id:completed",
+        true,
+        true,
+    );
+    fixture.f.append_tool_call_record(
+        &fixture.loop_id,
+        &fixture.task_id,
+        step,
+        "read_file",
+        &call_id,
+        "completed",
+    );
+    fixture.append_local_recipe_adoption_event(
+        "forged-adoption-mismatch-id",
+        "forged-mismatch-id:completed",
+    );
+    check_rejected(&mut fixture, "forged-adoption-mismatch-id");
+
+    let call = fixture.f.append_local_recipe(
+        &fixture.loop_id,
+        &fixture.task_id,
+        "other-attempt",
+        "forged-wrong-scope-step",
+        "read_file",
+        "read-file-readonly",
+        "forged-wrong-scope-call",
+    );
+    fixture.append_local_recipe_adoption_event(
+        "forged-adoption-wrong-scope",
+        &call.completion_event_id,
+    );
+    check_rejected(&mut fixture, "forged-adoption-wrong-scope");
+
+    let step = "forged-wrong-policy-step";
+    fixture.f.append_policy_decision(
+        &fixture.loop_id,
+        &fixture.task_id,
+        step,
+        "read_file",
+        "forged-wrong-policy:policy",
+        "block",
+    );
+    let (_, call_id) = fixture.f.append_tool_request(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &fixture.attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "forged-wrong-policy:requested",
+    );
+    fixture.f.append_tool_completion(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &fixture.attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        &call_id,
+        "forged-wrong-policy:completed",
+        true,
+        true,
+    );
+    fixture.f.append_tool_call_record(
+        &fixture.loop_id,
+        &fixture.task_id,
+        step,
+        "read_file",
+        &call_id,
+        "completed",
+    );
+    fixture.append_local_recipe_adoption_event(
+        "forged-adoption-wrong-policy",
+        "forged-wrong-policy:completed",
+    );
+    check_rejected(&mut fixture, "forged-adoption-wrong-policy");
+
+    let call = fixture.f.append_local_recipe(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &fixture.attempt,
+        "step-mismatch-call-step",
+        "git_status",
+        "git-status-readonly",
+        "step-mismatch-call",
+    );
+    fixture.append_local_recipe_adoption_event_with(
+        "forged-step-mismatch",
+        &call.completion_event_id,
+        Some("wrong-adoption-step"),
+        None,
+    );
+    check_rejected(&mut fixture, "forged-step-mismatch");
+
+    let call = fixture.f.append_local_recipe(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &fixture.attempt,
+        "missing-policy-consumer-step",
+        "git_status",
+        "git-status-readonly",
+        "missing-policy-call",
+    );
+    fixture.append_local_recipe_adoption_event_with(
+        "forged-missing-adoption-policy",
+        &call.completion_event_id,
+        Some("missing-policy-consumer-step"),
+        Some("missing-adoption-policy-event"),
+    );
+    check_rejected(&mut fixture, "forged-missing-adoption-policy");
+
+    let call = fixture.f.append_local_recipe(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &fixture.attempt,
+        "denied-policy-consumer-step",
+        "git_status",
+        "git-status-readonly",
+        "denied-policy-call",
+    );
+    fixture.f.append_policy_decision(
+        &fixture.loop_id,
+        &fixture.task_id,
+        "forged-denied-adoption-policy",
+        PROJECT_MEMORY_ADOPTION_TOOL,
+        "forged-denied-adoption-policy:decision",
+        "block",
+    );
+    fixture.append_local_recipe_adoption_event_with(
+        "forged-denied-adoption-policy",
+        &call.completion_event_id,
+        Some("denied-policy-consumer-step"),
+        Some("forged-denied-adoption-policy:decision"),
+    );
+    check_rejected(&mut fixture, "forged-denied-adoption-policy");
+
+    let adoption_ids = ["adoption-1"];
+    let outcome_refs: [&str; 0] = [];
+    let mut not_allowed = fixture.f.reader_controller_with_policy(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &[PROJECT_MEMORY_RETRIEVAL_TOOL, PROJECT_MEMORY_ADOPTION_TOOL],
+        &[],
+        true,
+    );
+    let before = fixture.events().len();
+    let not_allowed_eval = ProjectMemoryEffectEvaluation {
+        evaluation_id: "goal-not-allowed-eval",
+        adoption_ids: &adoption_ids,
+        outcome_event_refs: &outcome_refs,
+        metric_spec_ref: &spec_ref,
+        baseline_ref: None,
+        as_of,
+    };
+    assert!(matches!(
+        not_allowed.record_project_memory_effect(&not_allowed_eval),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert_eq!(fixture.events().len(), before);
+    let mut forbidden = fixture.f.reader_controller_with_policy(
+        &fixture.loop_id,
+        &fixture.task_id,
+        &[
+            PROJECT_MEMORY_RETRIEVAL_TOOL,
+            PROJECT_MEMORY_ADOPTION_TOOL,
+            "git_status",
+        ],
+        &["git_status"],
+        true,
+    );
+    let before = fixture.events().len();
+    let forbidden_eval = ProjectMemoryEffectEvaluation {
+        evaluation_id: "goal-forbidden-eval",
+        adoption_ids: &adoption_ids,
+        outcome_event_refs: &outcome_refs,
+        metric_spec_ref: &spec_ref,
+        baseline_ref: None,
+        as_of,
+    };
+    assert!(matches!(
+        forbidden.record_project_memory_effect(&forbidden_eval),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert_eq!(fixture.events().len(), before);
+    assert!(!fixture
+        .events()
+        .iter()
+        .any(|event| event.event_type == "memory_effect_evaluated"));
+
+    fs::remove_file(fixture.f.dir.path().join("tool-calls.jsonl")).unwrap();
+    let before = fixture.events().len();
+    assert!(matches!(
+        fixture.evaluate(
+            "local-effect-missing-record",
+            &["adoption-1"],
+            &[],
+            &spec_ref,
+            None,
+            as_of,
+        ),
+        Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+    ));
+    assert_eq!(fixture.events().len(), before);
+    assert!(!fixture
+        .events()
+        .iter()
+        .any(|event| event.event_type == "memory_effect_evaluated"));
+
+    {
+        let mut f = PromotionFixture::promoted();
+        f.activate().unwrap();
+        let path = f.dir.path().join("approvals.jsonl");
+        let environment = applicability(&f.goal.project_id, "v1");
+        let mut controller = f.reader_controller_with_policy(
+            "local-no-store-effect-loop",
+            "local-no-store-effect-task",
+            &[
+                PROJECT_MEMORY_RETRIEVAL_TOOL,
+                PROJECT_MEMORY_ADOPTION_TOOL,
+                "read_file",
+            ],
+            &[],
+            false,
+        );
+        let attempt = controller.current_attempt_id().unwrap().to_owned();
+        let spec = metric_spec(
+            "local-no-store-effect",
+            1,
+            MemoryMetricDirection::LowerIsBetter,
+            1,
+            "verification_completed",
+            1,
+            0,
+            3600,
+        );
+        controller.freeze_project_memory_metric_spec(&spec).unwrap();
+        let hit = controller
+            .retrieve_project_memory(
+                &f.store,
+                &f.goal,
+                &path,
+                "promotion",
+                &environment,
+                "retrieval-1",
+            )
+            .unwrap()
+            .unwrap();
+        let call = f.append_local_recipe(
+            "local-no-store-effect-loop",
+            "local-no-store-effect-task",
+            &attempt,
+            "local-no-store-effect-step",
+            "read_file",
+            "read-file-readonly",
+            "local-no-store-effect-call",
+        );
+        f.append_policy_decision(
+            "local-no-store-effect-loop",
+            "local-no-store-effect-task",
+            "adoption-1",
+            PROJECT_MEMORY_ADOPTION_TOOL,
+            "local-no-store-effect-policy",
+            "allow",
+        );
+        let now = Utc::now();
+        f.append_scoped_event(
+            "local-no-store-effect-loop",
+            "local-no-store-effect-task",
+            &attempt,
+            "adoption-1",
+            "memory_adopted",
+            serde_json::json!({
+                "adoption_id": "adoption-1",
+                "retrieval_id": "retrieval-1",
+                "memory_id": hit.memory_id,
+                "object_version": hit.object_version,
+                "content_digest": hit.content_digest,
+                "policy_decision_ref": "local-no-store-effect-policy",
+                "consumer_event_ref": call.completion_event_id,
+                "consumer_kind": "local_recipe",
+            }),
+            now,
+        );
+        f.append_scoped_event(
+            "local-no-store-effect-loop",
+            "local-no-store-effect-task",
+            &attempt,
+            "local-no-store-effect-outcome",
+            "verification_completed",
+            serde_json::json!({"status":"passed"}),
+            now + Duration::seconds(60),
+        );
+        let adoption_ids = ["adoption-1"];
+        let outcome_refs = ["local-no-store-effect-outcome"];
+        let evaluation = ProjectMemoryEffectEvaluation {
+            evaluation_id: "local-no-store-effect-eval",
+            adoption_ids: &adoption_ids,
+            outcome_event_refs: &outcome_refs,
+            metric_spec_ref: "local-no-store-effect@v1",
+            baseline_ref: None,
+            as_of: now + Duration::seconds(3601),
+        };
+        assert!(matches!(
+            controller.record_project_memory_effect(&evaluation),
+            Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+        ));
+        assert!(!EventLog::read_existing(f.log.path())
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "memory_effect_evaluated"));
+    }
+}
+
+#[test]
+fn local_recipe_memory_effect_rejects_duplicate_adoption_idempotency_key() {
+    let specs = [metric_spec(
+        "local-duplicate-key-effect",
+        1,
+        MemoryMetricDirection::LowerIsBetter,
+        1,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    )];
+    let mut fixture = EffectFixture::new_local_recipe(
+        "local-duplicate-key-effect-loop",
+        "local-duplicate-key-effect-task",
+        &specs,
+    );
+    let consumer_event_ref = fixture
+        .events()
+        .iter()
+        .find(|event| {
+            event.event_type == "memory_adopted" && event.payload["adoption_id"] == "adoption-1"
+        })
+        .unwrap()
+        .payload["consumer_event_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fixture
+        .append_local_recipe_adoption_event("forged-duplicate-key-adoption", &consumer_event_ref);
+    let spec_ref = metric_spec_ref("local-duplicate-key-effect", 1);
+    let as_of = fixture.anchor + Duration::seconds(3601);
+    for (evaluation_id, adoption_ids) in [
+        ("duplicate-key-eval-one", vec!["adoption-1"]),
+        (
+            "duplicate-key-eval-two",
+            vec!["forged-duplicate-key-adoption"],
+        ),
+        (
+            "duplicate-key-eval-both",
+            vec!["adoption-1", "forged-duplicate-key-adoption"],
+        ),
+    ] {
+        let before = fixture.events().len();
+        let evaluation = ProjectMemoryEffectEvaluation {
+            evaluation_id,
+            adoption_ids: adoption_ids.as_slice(),
+            outcome_event_refs: &[],
+            metric_spec_ref: &spec_ref,
+            baseline_ref: None,
+            as_of,
+        };
+        assert!(matches!(
+            fixture.controller.record_project_memory_effect(&evaluation),
+            Err(LoopControllerError::ProjectMemoryEffectUnavailable)
+        ));
+        assert_eq!(fixture.events().len(), before);
+        assert!(!fixture
+            .events()
+            .iter()
+            .any(|event| event.event_type == "memory_effect_evaluated"));
+    }
 }
 
 #[test]

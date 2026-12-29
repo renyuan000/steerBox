@@ -463,9 +463,11 @@ adoption_id）重放返回既有序列且不追加；同键不同 adoption_id �
 的一致性校验**，不是独立执行证明：宿主仍可伪造彼此一致的日志与记录，API 不能证明工具实际执行、
 不能证明本地 recipe 实际使用了记忆、不能注入 prompt、不授予权限，也不产生
 `memory_effect_evaluated`。`model_input` 路径不要求 ToolCallRecordStore，保持原有行为。
-`memory_effect_evaluated` 的历史采用校验仍只接受 `model_input` consumer；`local_recipe` 效果
-评估、已验证的自定义 recipe candidate/registry 与 recipe promotion 仍未支持。`memory_adopted`
-事件 schema 与 `consumer_kind` 取值不变。
+`memory_effect_evaluated` 的历史采用校验现在同时接受 `model_input` 与 `local_recipe`；
+`local_recipe` 历史采用复用 adoption recording 的严格 consumer/request identity/policy/Goal/
+`ToolCallRecordStore` 校验，并核对 adoption 事件 step 与已验证 payload step 一致。效果仍只支持
+observed-only/count；`compared`/baseline、已验证的自定义 recipe candidate/registry 与 recipe
+promotion 仍未支持。`memory_adopted` 事件 schema 与 `consumer_kind` 取值不变。
 
 2026-12-28 实现（仅观测子集；仅 count 指标；`compared` 尚未支持）：新增 host-only
 `ReadOnlyLoopController::freeze_project_memory_metric_spec` 与
@@ -477,6 +479,8 @@ adoption_id）重放返回既有序列且不追加；同键不同 adoption_id �
 `(metric_spec_id, metric_spec_version)` 不可变，同内容重放返回既有序列，同版本异内容或跨运行
 冲突拒绝。`metric_spec_ref` 为 `<metric_spec_id>@v<version>`，规约必须先于参与的每个
 `memory_adopted` 事件。后者重新校验每个采用事件的检索链、consumer 与 adopt policy allow，
+并在采用校验前对所有 in-scope `memory_adopted` 事件强制 `(consumer_event_ref, memory_id,
+object_version)` 到唯一 `adoption_id` 的幂等键唯一性（重复键或重复 adoption_id 均拒绝）；
 要求全部采用、规约、outcome 与评估属于同一项目/goal/task_run/loop_run/attempt；按最新采用
 事件时间及声明窗口重新计算完整 outcome 集合，仅接受 allowlist 中已提交的事件类型，
 `outcome_event_refs` 必须与完整集合一致。窗口未闭合、证据不完整或观测数低于
@@ -491,7 +495,8 @@ adoption_id）重放返回既有序列且不追加；同键不同 adoption_id �
 需要后续重评时应发布新的规约版本或按合同另开新键。该切片拒绝非空 `baseline_ref` 及 `compared`
 （固定 unsupported 错误），不写基线/采用值/差值，不支持任意单位、任意调用方指标值或 allowlist
 外事件，不新增模型工具、不注入 prompt、不写记忆、不授予权限，也不追加检索/采用/策略事件。
-`local_recipe` 效果评估、版本替代/再验证、Wiki 与完整效果归因仍未支持。
+2026-12-29 扩展：`local_recipe` 历史采用现在也可进入 observed-only effect，并复用严格 provenance
+校验；`compared`/baseline、版本替代/再验证、Wiki 与完整效果归因仍未支持。
 
 规约 digest 为 `sha256:` 前缀，规范化为以域行 `steerbox.memory.metric_spec.v1` 开头、按
 `metric_spec_id`、`metric_spec_version`、`unit`、`direction`、`threshold`、
