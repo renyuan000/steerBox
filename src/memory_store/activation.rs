@@ -172,6 +172,9 @@ impl MemoryStore {
             &snapshot.events,
             None,
         )?;
+        if source_revoked(&accepted.candidate, &snapshot.events)? {
+            return Err(InvalidEvidence);
+        }
         let record = materialize(&accepted, &snapshot.events)?;
         let activation = activation_event(&accepted, &record)?;
         let now = timestamp(&activation)?;
@@ -425,6 +428,25 @@ impl MemoryStore {
             return Ok((None, "inactive"));
         };
         let accepted = snapshot.reconstruct_version(memory_id, version, original_goal)?;
+        if version > 1 {
+            let parent_version = version - 1;
+            let parent_accepted =
+                snapshot.reconstruct_version(memory_id, parent_version, original_goal)?;
+            let parent_activation = find_event(
+                &snapshot.events,
+                &activation_event_id(memory_id, parent_version),
+            )?;
+            let child_activation =
+                find_event(&snapshot.events, &activation_event_id(memory_id, version))?;
+            let child_sequence = child_activation.sequence_no.ok_or(InvalidEvidence)?;
+            validate_parent_evidence(
+                &parent_accepted.candidate,
+                &parent_accepted.publication,
+                parent_activation,
+                &snapshot.events,
+                Some(child_sequence),
+            )?;
+        }
         let result = project(&snapshot, &accepted, current, as_of)?;
         snapshot.recheck()?;
         Ok(result)
@@ -550,6 +572,18 @@ pub(super) fn validate_parent_evidence(
     };
     let record = materialize(&accepted, events)?;
     check_event(activation, activation_event(&accepted, &record)?)?;
+    let parent_version = publication_object_version(publication)?;
+    let project_id = publication.project_id.as_deref().ok_or(InvalidEvidence)?;
+    let memory_id = publication.aggregate_id.as_str();
+    let invalidated = match before_sequence {
+        Some(boundary) => {
+            version_invalidated_before(events, project_id, memory_id, parent_version, boundary)?
+        }
+        None => version_invalidated(events, project_id, memory_id, parent_version)?,
+    };
+    if invalidated {
+        return Err(InvalidEvidence);
+    }
     let revoked = match before_sequence {
         Some(boundary) => source_revoked_before(candidate, events, boundary)?,
         None => source_revoked(candidate, events)?,

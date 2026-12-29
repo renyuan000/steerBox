@@ -297,6 +297,9 @@ impl MemoryStore {
         if candidates.next().is_some() {
             return Err(InvalidEvidence);
         }
+        if activation::source_revoked_before(candidate, events, publication_sequence)? {
+            return Err(InvalidEvidence);
+        }
         let version_promotion = ProjectMemoryVersionPromotion {
             memory_id,
             object_version,

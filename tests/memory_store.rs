@@ -5101,6 +5101,31 @@ fn memory_effect_rejects_a_tampered_metric_spec_digest() {
         .iter()
         .any(|event| event.event_type == "memory_effect_evaluated"));
 }
+fn rewrite_log(path: &std::path::Path, mut rows: Vec<serde_json::Value>) {
+    for (index, row) in rows.iter_mut().enumerate() {
+        row["sequence_no"] = serde_json::json!(index + 1);
+    }
+    let mut encoded = String::new();
+    for row in rows {
+        encoded.push_str(&row.to_string());
+        encoded.push('\n');
+    }
+    fs::write(path, encoded).unwrap();
+}
+
+fn move_event_before(rows: &mut Vec<serde_json::Value>, event_id: &str, target_id: &str) {
+    let index = rows
+        .iter()
+        .position(|row| row["event_id"] == event_id)
+        .unwrap();
+    let row = rows.remove(index);
+    let target = rows
+        .iter()
+        .position(|row| row["event_id"] == target_id)
+        .unwrap();
+    rows.insert(target, row);
+}
+
 fn add_v2_candidate(
     f: &mut PromotionFixture,
 ) -> (ProjectMemoryVersionPromotion<'static>, PolicyRequest) {
@@ -5798,4 +5823,203 @@ fn project_memory_v2_rejects_tampered_parent_publication_before_consuming_approv
                 && event.payload["object_version"] == 2
         }));
     }
+}
+#[test]
+fn project_memory_v2_rejects_parent_invalidation_before_publication_and_forged_activation() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let (promotion, request) = add_v2_candidate(&mut f);
+    let now = Utc::now();
+    f.store
+        .revoke_project_memory(
+            "promotion",
+            &f.goal,
+            &mut f.log,
+            &f.dir.path().join("approvals.jsonl"),
+            now,
+        )
+        .unwrap();
+    assert!(matches!(
+        f.store.prepare_project_promotion_version(
+            &promotion,
+            &f.goal,
+            &request,
+            &f.log,
+            now,
+            now + Duration::minutes(5),
+        ),
+        Err(MemoryPromotionError::InvalidEvidence)
+    ));
+
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let (promotion, request) = add_v2_candidate(&mut f);
+    approve_and_promote_v2(&mut f, &promotion, &request);
+    let path = f.dir.path().join("events.jsonl");
+    let now = Utc::now();
+    f.store
+        .revoke_project_memory(
+            "promotion",
+            &f.goal,
+            &mut f.log,
+            &f.dir.path().join("approvals.jsonl"),
+            now,
+        )
+        .unwrap();
+    let mut rows: Vec<serde_json::Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    move_event_before(
+        &mut rows,
+        "promotion:memory_revoked",
+        "promotion:v2:memory_promoted",
+    );
+    rewrite_log(&path, rows);
+    let reopened = EventLog::open(&path).unwrap();
+    assert!(f
+        .store
+        .reconstruct_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &reopened,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .is_err());
+
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let (promotion, request) = add_v2_candidate(&mut f);
+    approve_and_promote_v2(&mut f, &promotion, &request);
+    let now = Utc::now();
+    f.store
+        .revoke_project_memory(
+            "promotion",
+            &f.goal,
+            &mut f.log,
+            &f.dir.path().join("approvals.jsonl"),
+            now,
+        )
+        .unwrap();
+    let before = f.log.read_all().unwrap().len();
+    assert!(f
+        .store
+        .activate_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &mut f.log,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .is_err());
+    assert_eq!(f.log.read_all().unwrap().len(), before);
+    assert!(!f.log.read_all().unwrap().iter().any(|event| {
+        event.event_type == "memory_activated"
+            && event.payload["memory_id"] == "promotion"
+            && event.payload["object_version"] == 2
+    }));
+}
+
+#[test]
+fn project_memory_v2_rejects_parent_source_revocation_before_existing_activation() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let (promotion, request) = add_v2_candidate(&mut f);
+    approve_and_promote_v2(&mut f, &promotion, &request);
+    f.store
+        .activate_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &mut f.log,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .unwrap();
+    let path = f.dir.path().join("events.jsonl");
+    let now = Utc::now();
+    f.store
+        .revoke_project_memory_source(&f.goal.project_id, "event:one", &mut f.log, now)
+        .unwrap();
+    let mut rows: Vec<serde_json::Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    move_event_before(
+        &mut rows,
+        "event:one:memory_source_revoked",
+        "promotion:v2:memory_activated",
+    );
+    rewrite_log(&path, rows);
+    let reopened = EventLog::open(&path).unwrap();
+    assert!(f
+        .store
+        .reconstruct_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &reopened,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .is_ok());
+    let retrieval = f.retrieve("query-rewritten-revocation", "v2", false);
+    assert!(retrieval.is_err());
+}
+
+#[test]
+fn project_memory_v2_rejects_target_source_revocation_before_publication() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let (promotion, request) = add_v2_candidate(&mut f);
+    approve_and_promote_v2(&mut f, &promotion, &request);
+    let path = f.dir.path().join("events.jsonl");
+    let now = Utc::now();
+    f.store
+        .revoke_project_memory_source(&f.goal.project_id, "event:two", &mut f.log, now)
+        .unwrap();
+    let mut rows: Vec<serde_json::Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    move_event_before(
+        &mut rows,
+        "event:two:memory_source_revoked",
+        "promotion:v2:memory_promoted",
+    );
+    rewrite_log(&path, rows);
+    let reopened = EventLog::open(&path).unwrap();
+    assert!(f
+        .store
+        .reconstruct_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &reopened,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .is_err());
+    let mut reopened = EventLog::open(&path).unwrap();
+    assert!(f
+        .store
+        .activate_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &mut reopened,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .is_err());
 }

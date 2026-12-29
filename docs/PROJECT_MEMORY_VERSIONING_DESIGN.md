@@ -48,6 +48,12 @@ v1 的既有事件 ID、payload 和重建路径保持不变；v2+ 使用版本�
   复用审批和父来源撤销。父来源撤销的时间语义固定为：撤销早于子 publication 阻断 v2 历史重建；
   撤销晚于子 publication 不重写 v2 历史；prepare/promotion 以及 activation 在当前操作前观察到父来源
   撤销时均阻断（activation 即使撤销发生在 publication 后、activation 前也阻断）。
+- 父显式失效事件（`memory_revoked`/`memory_expired`/`memory_superseded`/`memory_archived`/
+  `memory_stale`/`memory_rejected`）同样按边界判定：早于子 publication 阻断 v2 历史重建；早于子
+  activation 阻断当前 active 检索/状态验证；晚于对应边界的失效不重写历史。prepare/promotion 和
+  activation 在操作前观察到父显式失效时阻断。
+- 历史 v2+ 重建对其自身 candidate 的来源使用 publication 边界：目标来源撤销早于 publication 阻断
+  历史重建，晚于 publication 保持历史；activation 另行检查当前操作前的目标来源撤销。
 - 父版本 freshness/expires_at 到期或环境指纹变化会阻止父版本默认检索/采用，但不会自动使父激活历史
   失效，也不阻断持有独立验证的新版本继续发布/激活；显式父版本 revoke/expire/superseded 事件仍阻断。
 

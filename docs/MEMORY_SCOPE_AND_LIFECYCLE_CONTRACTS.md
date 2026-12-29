@@ -207,8 +207,13 @@ candidate、review、policy、一次性 approval request/consume 和 publication
   版本。
 - 父来源撤销按操作边界判定：早于子 publication 阻断 v2 历史重建；晚于子 publication 不重写历史；
   prepare/promotion 及 activation 在当前操作前观察到父来源撤销时均阻断（包括 publication 后、
-  activation 前的撤销）。父 freshness/expires_at/环境变化阻断父版本默认使用但不自动使父激活历史
-  失效，独立验证的新版本仍可继续；显式父 revoke/expire/superseded 事件阻断。
+  activation 前的撤销）。父显式失效事件（`memory_revoked`/`memory_expired`/`memory_superseded`/
+  `memory_archived`/`memory_stale`/`memory_rejected`）同样早于子 publication 阻断历史重建、早于子
+  activation 阻断当前 active 检索/状态验证，晚于边界不重写历史；prepare/promotion/activation 在操作
+  前观察到父失效即阻断。历史 v2+ 重建对目标 candidate 来源使用 publication 边界：早于 publication
+  的目标来源撤销阻断，晚于 publication 保持历史；activation 另行检查当前操作前目标来源撤销。
+  父 freshness/expires_at/环境变化阻断父版本默认使用但不自动使父激活历史失效，独立验证的新版本仍可
+  继续；显式父 revoke/expire/superseded 事件阻断。
 - v1 的 `reconstruct_project_memory` 保留 v1 历史接受语义；v1 显式 revoke/expire 入口保持原语义，
   v2 显式 revoke/expire API 尚未交付；v2 active 仍由 active_record 检查 freshness/expires_at、
   环境指纹和来源撤销。未实现自动来源发现、compared/baseline effect、跨项目共享或后台进化。

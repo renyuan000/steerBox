@@ -19,11 +19,13 @@ prepare/promotion 和 activation 在当前操作前观察到父来源撤销时�
 前）。父 freshness/expiry/环境变化阻断父版本默认检索但不自动使父激活历史失效，独立验证的新版本可
 继续；显式父 revoke/expire/superseded 事件阻断。
 
-测试：`memory_store` 66 passed（v1→v2 正例、独立审批、默认检索 v2、环境不匹配返回空、历史 v1/v2
+测试：`memory_store` 69 passed（v1→v2 正例、独立审批、默认检索 v2、环境不匹配返回空、历史 v1/v2
 重建、重开、缺失父版本、复用 v1 审批、跨项目、父来源撤销 promotion/activation 边界及 publication
 后历史保留、错误父引用、篡改父 activation payload/type、篡改父 memory_promoted type/payload 且无
-v2 审批消费/追加、rollback/重复激活、同版本再次 promotion 因父版本非 active/规范版本事件存在而失败
-（未单独构造 fork/异内容 fixture）、旧 v1 adoption replay/effect 历史校验，以及全部既有 v1 测试）；
+v2 审批消费/追加、父显式失效早于子 publication/activation、父来源撤销重排至已有 v2 activation 前
+使检索失败、目标来源撤销早于 v2 publication 被历史重建/激活拒绝、rollback/重复激活、同版本再次
+promotion 因父版本非 active/规范版本事件存在而失败（未单独构造 fork/异内容 fixture）、旧 v1 adoption
+replay/effect 历史校验，以及全部既有 v1 测试）；
 lib 486 passed/1 ignored、bin 206 passed；严格 Clippy、rustfmt、diff check 通过。
 
 边界：v2 显式 revoke/expire API 未交付；完整验收集中于 v1→v2，递归 v3+ 规则已实现但未单独验收；

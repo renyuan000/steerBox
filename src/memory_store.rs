@@ -110,6 +110,33 @@ pub(super) fn version_invalidated(
     memory_id: &str,
     version: u64,
 ) -> Result<bool, MemoryPromotionError> {
+    version_invalidated_impl(events, project_id, memory_id, version, None)
+}
+
+/// Sequence boundary for parent invalidation historical/current checks.
+pub(super) fn version_invalidated_before(
+    events: &[EventEnvelope],
+    project_id: &str,
+    memory_id: &str,
+    version: u64,
+    before_sequence: u64,
+) -> Result<bool, MemoryPromotionError> {
+    version_invalidated_impl(
+        events,
+        project_id,
+        memory_id,
+        version,
+        Some(before_sequence),
+    )
+}
+
+fn version_invalidated_impl(
+    events: &[EventEnvelope],
+    project_id: &str,
+    memory_id: &str,
+    version: u64,
+    before_sequence: Option<u64>,
+) -> Result<bool, MemoryPromotionError> {
     let mut invalidated = false;
     for event in events {
         if event.project_id.as_deref() != Some(project_id)
@@ -138,13 +165,23 @@ pub(super) fn version_invalidated(
                 .get("memory_id")
                 .and_then(serde_json::Value::as_str)
                 != Some(memory_id)
-            || event
-                .payload
-                .get("object_version")
-                .and_then(serde_json::Value::as_u64)
-                != Some(version)
         {
             return Err(MemoryPromotionError::InvalidEvidence);
+        }
+        let event_version = event
+            .payload
+            .get("object_version")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|value| *value > 0)
+            .ok_or(MemoryPromotionError::InvalidEvidence)?;
+        if event_version != version {
+            continue;
+        }
+        let sequence = event
+            .sequence_no
+            .ok_or(MemoryPromotionError::InvalidEvidence)?;
+        if before_sequence.is_some_and(|before| sequence >= before) {
+            continue;
         }
         invalidated = true;
     }

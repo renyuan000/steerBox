@@ -17,11 +17,12 @@ replay 和旧 v1 effect 历史校验保持可用。父 activation 的 canonical 
 校验且必须早于子 policy/intent 边界；父 publication 也按 memory_promoted 类型、project/aggregate/
 payload 字段和父 candidate/review/policy 链重建校验，promote 在消费子审批前完整重建父 approval 链；
 父来源撤销早于子 publication/在 promotion/activation 操作前观察到时阻断，晚于子 publication 不
-重写历史。`memory_store` 66 passed、lib 486 passed/1 ignored、bin 206 passed；严格 Clippy、rustfmt、
+重写历史；父显式失效同样按子 publication/activation 边界处理，当前 active 检索还按子 activation
+序列检查父来源撤销；历史 v2+ 重建对目标来源使用 publication 边界。`memory_store` 69 passed、lib 486 passed/1 ignored、bin 206 passed；严格 Clippy、rustfmt、
 diff check 通过；无付费模型调用。当前限制：v2 显式
 revoke/expire API 未交付（active_record 仍检查 freshness/expires_at/环境/来源撤销）；完整测试集中于
 v1→v2，递归 v3+ 规则已实现但未单独验收；分叉/同版本异内容、v2 新 adoption/effect 未单独验收；
-父 freshness/expiry/环境变化不阻断独立验证的新版本；自动来源发现、compared effect、跨项目共享、
+父 freshness/expiry/环境变化不阻断独立验证的新版本；父失效/来源边界检查已补，自动来源发现、compared effect、跨项目共享、
 后台再验证、完整 P6 registry/promotion 仍未完成。
 
 ## 2026-12-29 Wiki 发布显式一次审批（P6 窄切片）
