@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Utc};
 use steerbox::approval_contract::{
     ApprovalDecision, ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStore,
 };
-use steerbox::domain::{EventEnvelope, GoalContract, LoopBudget};
+use steerbox::domain::{EventEnvelope, GoalContract, LoopBudget, ToolCallRecord};
 use steerbox::event_log::EventLog;
 use steerbox::loop_controller::{
     LoopControllerError, MemoryConsumerKind, MemoryMetricDirection, MemoryMetricUnit,
@@ -22,7 +22,9 @@ use steerbox::memory_store::{
     MemoryPromotionError, MemoryStore, MemoryStoreError, ProjectMemoryPromotion,
     PROJECT_MEMORY_PROMOTION_TOOL,
 };
-use steerbox::policy_gate::PolicyRequest;
+use steerbox::policy_gate::{PolicyGate, PolicyRequest};
+use steerbox::tool_call_store::ToolCallRecordStore;
+use steerbox::tool_executor::{ReadOnlyToolExecutor, ToolCallInput};
 use steerbox::tool_registry::{
     ToolRegistry, PROJECT_MEMORY_ADOPTION_TOOL, PROJECT_MEMORY_RETRIEVAL_TOOL,
 };
@@ -43,6 +45,10 @@ fn applicability(project: &str, version: &str) -> MemoryApplicability {
             fingerprint: version.into(),
         }],
     }
+}
+
+struct LocalRecipeCall {
+    completion_event_id: String,
 }
 
 struct PromotionFixture {
@@ -286,6 +292,294 @@ impl PromotionFixture {
             .unwrap()
             .append(event)
             .unwrap()
+    }
+
+    fn tool_call_store(&self) -> ToolCallRecordStore {
+        ToolCallRecordStore::open(self.dir.path().join("tool-calls.jsonl")).unwrap()
+    }
+
+    fn reader_controller_with_policy(
+        &self,
+        loop_id: &str,
+        task_id: &str,
+        allowed: &[&str],
+        forbidden: &[&str],
+        attach_store: bool,
+    ) -> ReadOnlyLoopController {
+        let mut goal = GoalContract::new(
+            "adopt-goal",
+            &self.goal.project_id,
+            "inspect project memory",
+            vec![],
+            vec![],
+            vec![],
+        );
+        goal.allowed_tools = allowed.iter().map(|tool| (*tool).to_owned()).collect();
+        goal.forbidden_tools = forbidden.iter().map(|tool| (*tool).to_owned()).collect();
+        let controller = ReadOnlyLoopController::start(
+            EventLog::open(self.log.path()).unwrap(),
+            goal,
+            loop_id,
+            task_id,
+            LoopBudget::new(4, 2, 0, 2, 0, 1, 1, 1),
+        )
+        .unwrap();
+        if attach_store {
+            controller.with_tool_call_store(self.tool_call_store())
+        } else {
+            controller
+        }
+    }
+
+    fn reader_controller_with_tool_store(
+        &self,
+        loop_id: &str,
+        task_id: &str,
+        allowed: &[&str],
+    ) -> ReadOnlyLoopController {
+        self.reader_controller_with_policy(loop_id, task_id, allowed, &[], true)
+    }
+
+    fn append_policy_decision(
+        &self,
+        loop_id: &str,
+        task_id: &str,
+        step_id: &str,
+        tool_id: &str,
+        event_id: &str,
+        decision: &str,
+    ) -> u64 {
+        self.append_policy_decision_scoped(
+            loop_id,
+            task_id,
+            &self.goal.project_id,
+            "adopt-goal",
+            "policy",
+            tool_id,
+            step_id,
+            tool_id,
+            event_id,
+            decision,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_policy_decision_scoped(
+        &self,
+        loop_id: &str,
+        task_id: &str,
+        project_id: &str,
+        goal_id: &str,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        step_id: &str,
+        tool_id: &str,
+        event_id: &str,
+        decision: &str,
+    ) -> u64 {
+        let mut event = EventEnvelope::new(
+            aggregate_type,
+            event_id,
+            "policy_decision",
+            aggregate_id,
+            loop_id,
+            serde_json::json!({
+                "decision": decision,
+                "reason": "fixture tool policy",
+                "tool_id": tool_id,
+                "side_effect_class": "none",
+                "risk_level": "low",
+            }),
+        )
+        .unwrap();
+        event.project_id = Some(project_id.into());
+        event.goal_id = Some(goal_id.into());
+        event.task_run_id = Some(task_id.into());
+        event.loop_run_id = Some(loop_id.into());
+        event.step_id = Some(step_id.into());
+        EventLog::open(self.log.path())
+            .unwrap()
+            .append(event)
+            .unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_tool_request(
+        &self,
+        loop_id: &str,
+        task_id: &str,
+        attempt: &str,
+        step_id: &str,
+        tool_id: &str,
+        recipe_ref: &str,
+        event_id: &str,
+    ) -> (u64, String) {
+        let sequence = self.append_scoped_event(
+            loop_id,
+            task_id,
+            attempt,
+            event_id,
+            "tool_call_requested",
+            serde_json::json!({
+                "step_id": step_id,
+                "tool_id": tool_id,
+                "recipe_ref": recipe_ref,
+            }),
+            Utc::now(),
+        );
+        let tool_call_id = format!("{loop_id}:tool:{sequence}:{step_id}:{tool_id}");
+        (sequence, tool_call_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_tool_completion(
+        &self,
+        loop_id: &str,
+        task_id: &str,
+        attempt: &str,
+        step_id: &str,
+        tool_id: &str,
+        recipe_ref: &str,
+        tool_call_id: &str,
+        event_id: &str,
+        executed: bool,
+        output_redacted: bool,
+    ) -> u64 {
+        self.append_scoped_event(
+            loop_id,
+            task_id,
+            attempt,
+            event_id,
+            "tool_call_completed",
+            serde_json::json!({
+                "tool_id": tool_id,
+                "recipe_ref": recipe_ref,
+                "step_id": step_id,
+                "tool_call_id": tool_call_id,
+                "executed": executed,
+                "exit_code": 0,
+                "stdout_truncated": false,
+                "stderr_truncated": false,
+                "output_redacted": output_redacted,
+            }),
+            Utc::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_tool_call_record(
+        &self,
+        loop_id: &str,
+        task_id: &str,
+        step_id: &str,
+        tool_id: &str,
+        tool_call_id: &str,
+        status: &str,
+    ) {
+        self.tool_call_store()
+            .append(&ToolCallRecord {
+                tool_call_id: tool_call_id.to_owned(),
+                tool_id: tool_id.to_owned(),
+                project_id: self.goal.project_id.clone(),
+                goal_id: "adopt-goal".into(),
+                task_run_id: task_id.to_owned(),
+                loop_run_id: loop_id.to_owned(),
+                step_id: step_id.to_owned(),
+                side_effect_class: "none".into(),
+                status: status.to_owned(),
+                summary: "tool call fixture record".into(),
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+    }
+
+    fn assert_local_recipe_adoption_rejected(
+        &self,
+        controller: &mut ReadOnlyLoopController,
+        retrieval_id: &str,
+        consumer_event_ref: &str,
+    ) {
+        let path = self.dir.path().join("approvals.jsonl");
+        let environment = applicability(&self.goal.project_id, "v1");
+        let adoption = ProjectMemoryAdoption {
+            adoption_id: "local-negative-adoption",
+            retrieval_id,
+            consumer_event_ref,
+            consumer_kind: MemoryConsumerKind::LocalRecipe,
+        };
+        let before = EventLog::read_existing(self.log.path()).unwrap().len();
+        assert!(matches!(
+            controller.record_project_memory_adoption(
+                &self.store,
+                &self.goal,
+                &path,
+                &environment,
+                &adoption
+            ),
+            Err(LoopControllerError::ProjectMemoryUnavailable)
+        ));
+        assert_eq!(
+            EventLog::read_existing(self.log.path()).unwrap().len(),
+            before
+        );
+        assert!(!EventLog::read_existing(self.log.path())
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "memory_adopted"));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_local_recipe(
+        &self,
+        loop_id: &str,
+        task_id: &str,
+        attempt: &str,
+        step_id: &str,
+        tool_id: &str,
+        recipe_ref: &str,
+        event_prefix: &str,
+    ) -> LocalRecipeCall {
+        self.append_policy_decision(
+            loop_id,
+            task_id,
+            step_id,
+            tool_id,
+            &format!("{event_prefix}:policy"),
+            "allow",
+        );
+        let (_, tool_call_id) = self.append_tool_request(
+            loop_id,
+            task_id,
+            attempt,
+            step_id,
+            tool_id,
+            recipe_ref,
+            &format!("{event_prefix}:requested"),
+        );
+        let completion_event_id = format!("{event_prefix}:completed");
+        let _ = self.append_tool_completion(
+            loop_id,
+            task_id,
+            attempt,
+            step_id,
+            tool_id,
+            recipe_ref,
+            &tool_call_id,
+            &completion_event_id,
+            true,
+            true,
+        );
+        self.append_tool_call_record(
+            loop_id,
+            task_id,
+            step_id,
+            tool_id,
+            &tool_call_id,
+            "completed",
+        );
+        LocalRecipeCall {
+            completion_event_id,
+        }
     }
 
     fn append_model_request(&self, loop_id: &str, task_id: &str, attempt: &str, event_id: &str) {
@@ -946,7 +1240,1150 @@ fn host_records_memory_adoption_and_replays_idempotently() {
 }
 
 #[test]
-fn memory_adoption_rejects_missing_consumer_unsupported_kind_policy_and_revoked_memory() {
+fn local_recipe_memory_adoption_uses_baseline_tool_completion_and_replays() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    let path = f.dir.path().join("approvals.jsonl");
+    let environment = applicability(&f.goal.project_id, "v1");
+    let mut controller = f.reader_controller_with_tool_store(
+        "local-recipe-loop",
+        "local-recipe-task",
+        &[
+            PROJECT_MEMORY_RETRIEVAL_TOOL,
+            PROJECT_MEMORY_ADOPTION_TOOL,
+            "git_status",
+        ],
+    );
+    assert!(controller
+        .retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &path,
+            "promotion",
+            &environment,
+            "local-recipe-retrieval",
+        )
+        .unwrap()
+        .is_some());
+    let workspace = std::env::current_dir().unwrap();
+    for _ in 0..2 {
+        let output = controller
+            .execute_read_only_tool(
+                &ToolRegistry::baseline().unwrap(),
+                &PolicyGate::new(),
+                &ReadOnlyToolExecutor,
+                &workspace,
+                ToolCallInput {
+                    tool_id: "git_status".into(),
+                    arguments: serde_json::json!({}),
+                },
+                "local-recipe-step",
+            )
+            .unwrap();
+        assert_eq!(output.result["executed"].as_bool(), Some(true));
+    }
+    let events = EventLog::read_existing(f.log.path()).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "tool_call_requested"
+                && event.payload["step_id"] == "local-recipe-step")
+            .count(),
+        2
+    );
+    let completion = events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.event_type == "tool_call_completed"
+                && event.payload["step_id"] == "local-recipe-step"
+        })
+        .unwrap();
+    let consumer_event_ref = completion.event_id.clone();
+    let completion_sequence = completion.sequence_no.unwrap();
+    let adoption = ProjectMemoryAdoption {
+        adoption_id: "local-recipe-adoption",
+        retrieval_id: "local-recipe-retrieval",
+        consumer_event_ref: consumer_event_ref.as_str(),
+        consumer_kind: MemoryConsumerKind::LocalRecipe,
+    };
+    let sequence = controller
+        .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &adoption)
+        .unwrap();
+    assert!(sequence > completion_sequence);
+    let events = EventLog::read_existing(f.log.path()).unwrap();
+    let adopted = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(adopted.event_type, "memory_adopted");
+    assert_eq!(adopted.step_id.as_deref(), Some("local-recipe-step"));
+    assert_eq!(adopted.payload["consumer_kind"], "local_recipe");
+    assert_eq!(adopted.payload["consumer_event_ref"], consumer_event_ref);
+    assert_eq!(adopted.payload["retrieval_id"], "local-recipe-retrieval");
+    assert_eq!(adopted.payload["memory_id"], "promotion");
+    assert_eq!(adopted.payload["object_version"], 1);
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("private fixture claim"));
+
+    let count = events.len();
+    let replay = controller
+        .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &adoption)
+        .unwrap();
+    assert_eq!(replay, sequence);
+    assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), count);
+
+    let same_consumer = ProjectMemoryAdoption {
+        adoption_id: "local-recipe-adoption-2",
+        ..adoption
+    };
+    assert!(controller
+        .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &same_consumer)
+        .is_err());
+    assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), count);
+
+    let output = controller
+        .execute_read_only_tool(
+            &ToolRegistry::baseline().unwrap(),
+            &PolicyGate::new(),
+            &ReadOnlyToolExecutor,
+            &workspace,
+            ToolCallInput {
+                tool_id: "git_status".into(),
+                arguments: serde_json::json!({}),
+            },
+            "local-recipe-step-2",
+        )
+        .unwrap();
+    assert_eq!(output.result["executed"].as_bool(), Some(true));
+    let events = EventLog::read_existing(f.log.path()).unwrap();
+    let second = events
+        .iter()
+        .find(|event| {
+            event.event_type == "tool_call_completed"
+                && event.payload["step_id"] == "local-recipe-step-2"
+        })
+        .unwrap();
+    let second_event_ref = second.event_id.clone();
+    let count = events.len();
+    let different_consumer = ProjectMemoryAdoption {
+        consumer_event_ref: second_event_ref.as_str(),
+        ..adoption
+    };
+    assert!(controller
+        .record_project_memory_adoption(&f.store, &f.goal, &path, &environment, &different_consumer)
+        .is_err());
+    assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), count);
+}
+
+#[test]
+fn local_recipe_adoption_requires_full_tool_provenance() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    let mut controller = f.reader_controller_with_tool_store(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &[
+            PROJECT_MEMORY_RETRIEVAL_TOOL,
+            PROJECT_MEMORY_ADOPTION_TOOL,
+            "read_file",
+        ],
+    );
+    let path = f.dir.path().join("approvals.jsonl");
+    let environment = applicability(&f.goal.project_id, "v1");
+    assert!(controller
+        .retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &path,
+            "promotion",
+            &environment,
+            "local-provenance-retrieval",
+        )
+        .unwrap()
+        .is_some());
+    let attempt = controller.current_attempt_id().unwrap().to_owned();
+    let retrieval = "local-provenance-retrieval";
+
+    for (event_id, payload) in [
+        (
+            "local-missing-step",
+            serde_json::json!({
+                "tool_call_id": "local-invalid-call",
+                "tool_id": "read_file",
+                "recipe_ref": "read-file-readonly",
+                "executed": true,
+                "output_redacted": true,
+            }),
+        ),
+        (
+            "local-missing-call-id",
+            serde_json::json!({
+                "step_id": "local-invalid-step",
+                "tool_id": "read_file",
+                "recipe_ref": "read-file-readonly",
+                "executed": true,
+                "output_redacted": true,
+            }),
+        ),
+        (
+            "local-missing-tool",
+            serde_json::json!({
+                "step_id": "local-invalid-step",
+                "tool_call_id": "local-invalid-call",
+                "recipe_ref": "read-file-readonly",
+                "executed": true,
+                "output_redacted": true,
+            }),
+        ),
+        (
+            "local-missing-recipe",
+            serde_json::json!({
+                "step_id": "local-invalid-step",
+                "tool_call_id": "local-invalid-call",
+                "tool_id": "read_file",
+                "executed": true,
+                "output_redacted": true,
+            }),
+        ),
+        (
+            "local-not-executed",
+            serde_json::json!({
+                "step_id": "local-invalid-step",
+                "tool_call_id": "local-invalid-call",
+                "tool_id": "read_file",
+                "recipe_ref": "read-file-readonly",
+                "executed": false,
+                "output_redacted": true,
+            }),
+        ),
+        (
+            "local-not-redacted",
+            serde_json::json!({
+                "step_id": "local-invalid-step",
+                "tool_call_id": "local-invalid-call",
+                "tool_id": "read_file",
+                "recipe_ref": "read-file-readonly",
+                "executed": true,
+                "output_redacted": false,
+            }),
+        ),
+    ] {
+        f.append_scoped_event(
+            "local-provenance-loop",
+            "local-provenance-task",
+            &attempt,
+            event_id,
+            "tool_call_completed",
+            payload,
+            Utc::now(),
+        );
+        f.assert_local_recipe_adoption_rejected(&mut controller, retrieval, event_id);
+    }
+
+    let step = "local-mismatch-step";
+    f.append_policy_decision(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        "local-mismatch:policy",
+        "allow",
+    );
+    let (_, expected_call_id) = f.append_tool_request(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-mismatch:requested",
+    );
+    f.append_tool_completion(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-mismatched-call-id",
+        "local-mismatch:completed",
+        true,
+        true,
+    );
+    f.append_tool_call_record(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        &expected_call_id,
+        "completed",
+    );
+    f.assert_local_recipe_adoption_rejected(&mut controller, retrieval, "local-mismatch:completed");
+
+    let step = "local-missing-request-step";
+    f.append_policy_decision(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        "local-missing-request:policy",
+        "allow",
+    );
+    f.append_tool_completion(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-missing-request-call",
+        "local-missing-request:completed",
+        true,
+        true,
+    );
+    f.append_tool_call_record(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        "local-missing-request-call",
+        "completed",
+    );
+    f.assert_local_recipe_adoption_rejected(
+        &mut controller,
+        retrieval,
+        "local-missing-request:completed",
+    );
+
+    let step = "local-missing-policy-step";
+    let (_, call_id) = f.append_tool_request(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-missing-policy:requested",
+    );
+    f.append_tool_completion(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        &call_id,
+        "local-missing-policy:completed",
+        true,
+        true,
+    );
+    f.append_tool_call_record(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        &call_id,
+        "completed",
+    );
+    f.assert_local_recipe_adoption_rejected(
+        &mut controller,
+        retrieval,
+        "local-missing-policy:completed",
+    );
+
+    let step = "local-tool-policy-deny-step";
+    f.append_policy_decision(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        "local-tool-policy-deny:policy",
+        "block",
+    );
+    let (_, call_id) = f.append_tool_request(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-tool-policy-deny:requested",
+    );
+    f.append_tool_completion(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        &call_id,
+        "local-tool-policy-deny:completed",
+        true,
+        true,
+    );
+    f.append_tool_call_record(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        &call_id,
+        "completed",
+    );
+    f.assert_local_recipe_adoption_rejected(
+        &mut controller,
+        retrieval,
+        "local-tool-policy-deny:completed",
+    );
+
+    let step = "local-policy-after-request-step";
+    let (_, call_id) = f.append_tool_request(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-policy-after:requested",
+    );
+    f.append_policy_decision(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        "local-policy-after:policy",
+        "allow",
+    );
+    f.append_tool_completion(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        &call_id,
+        "local-policy-after:completed",
+        true,
+        true,
+    );
+    f.append_tool_call_record(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        &call_id,
+        "completed",
+    );
+    f.assert_local_recipe_adoption_rejected(
+        &mut controller,
+        retrieval,
+        "local-policy-after:completed",
+    );
+
+    let step = "local-missing-record-step";
+    f.append_policy_decision(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        "local-missing-record:policy",
+        "allow",
+    );
+    let (_, call_id) = f.append_tool_request(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-missing-record:requested",
+    );
+    f.append_tool_completion(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        &call_id,
+        "local-missing-record:completed",
+        true,
+        true,
+    );
+    f.assert_local_recipe_adoption_rejected(
+        &mut controller,
+        retrieval,
+        "local-missing-record:completed",
+    );
+
+    let step = "local-started-record-step";
+    f.append_policy_decision(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        "local-started-record:policy",
+        "allow",
+    );
+    let (_, call_id) = f.append_tool_request(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-started-record:requested",
+    );
+    f.append_tool_completion(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        &call_id,
+        "local-started-record:completed",
+        true,
+        true,
+    );
+    f.append_tool_call_record(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        &call_id,
+        "started",
+    );
+    f.assert_local_recipe_adoption_rejected(
+        &mut controller,
+        retrieval,
+        "local-started-record:completed",
+    );
+
+    // Two matching requests are allowed, but this completion still binds the
+    // earlier request's identity while the later request is the resolved one.
+    let step = "local-duplicate-request-step";
+    f.append_policy_decision(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        "local-duplicate-request:policy",
+        "allow",
+    );
+    let (_, call_id) = f.append_tool_request(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-duplicate-request:requested-1",
+    );
+    let _ = f.append_tool_request(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-duplicate-request:requested-2",
+    );
+    f.append_tool_completion(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        &call_id,
+        "local-duplicate-request:completed",
+        true,
+        true,
+    );
+    f.append_tool_call_record(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        &call_id,
+        "completed",
+    );
+    f.assert_local_recipe_adoption_rejected(
+        &mut controller,
+        retrieval,
+        "local-duplicate-request:completed",
+    );
+
+    let step = "local-latest-policy-block-step";
+    f.append_policy_decision(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        "local-latest-policy:allow",
+        "allow",
+    );
+    f.append_policy_decision(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        "local-latest-policy:block",
+        "block",
+    );
+    let (_, call_id) = f.append_tool_request(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        "local-latest-policy:requested",
+    );
+    f.append_tool_completion(
+        "local-provenance-loop",
+        "local-provenance-task",
+        &attempt,
+        step,
+        "read_file",
+        "read-file-readonly",
+        &call_id,
+        "local-latest-policy:completed",
+        true,
+        true,
+    );
+    f.append_tool_call_record(
+        "local-provenance-loop",
+        "local-provenance-task",
+        step,
+        "read_file",
+        &call_id,
+        "completed",
+    );
+    f.assert_local_recipe_adoption_rejected(
+        &mut controller,
+        retrieval,
+        "local-latest-policy:completed",
+    );
+
+    let project = f.goal.project_id.clone();
+    for (label, project_id, goal_id, aggregate_type, aggregate_id) in [
+        (
+            "wrong-project",
+            "other-project".to_owned(),
+            "adopt-goal".to_owned(),
+            "policy".to_owned(),
+            "read_file".to_owned(),
+        ),
+        (
+            "wrong-goal",
+            project.clone(),
+            "other-goal".to_owned(),
+            "policy".to_owned(),
+            "read_file".to_owned(),
+        ),
+        (
+            "wrong-aggregate-type",
+            project.clone(),
+            "adopt-goal".to_owned(),
+            "loop_run".to_owned(),
+            "read_file".to_owned(),
+        ),
+        (
+            "wrong-aggregate-id",
+            project.clone(),
+            "adopt-goal".to_owned(),
+            "policy".to_owned(),
+            "other_tool".to_owned(),
+        ),
+    ] {
+        let step = format!("local-policy-{label}-step");
+        let prefix = format!("local-policy-{label}");
+        f.append_policy_decision_scoped(
+            "local-provenance-loop",
+            "local-provenance-task",
+            &project_id,
+            &goal_id,
+            &aggregate_type,
+            &aggregate_id,
+            &step,
+            "read_file",
+            &format!("{prefix}:policy"),
+            "allow",
+        );
+        let (_, call_id) = f.append_tool_request(
+            "local-provenance-loop",
+            "local-provenance-task",
+            &attempt,
+            &step,
+            "read_file",
+            "read-file-readonly",
+            &format!("{prefix}:requested"),
+        );
+        f.append_tool_completion(
+            "local-provenance-loop",
+            "local-provenance-task",
+            &attempt,
+            &step,
+            "read_file",
+            "read-file-readonly",
+            &call_id,
+            &format!("{prefix}:completed"),
+            true,
+            true,
+        );
+        f.append_tool_call_record(
+            "local-provenance-loop",
+            "local-provenance-task",
+            &step,
+            "read_file",
+            &call_id,
+            "completed",
+        );
+        f.assert_local_recipe_adoption_rejected(
+            &mut controller,
+            retrieval,
+            &format!("{prefix}:completed"),
+        );
+    }
+
+    {
+        let mut f = PromotionFixture::promoted();
+        f.activate().unwrap();
+        let path = f.dir.path().join("approvals.jsonl");
+        let environment = applicability(&f.goal.project_id, "v1");
+        let mut controller = f.reader_controller_with_policy(
+            "local-no-store-loop",
+            "local-no-store-task",
+            &[
+                PROJECT_MEMORY_RETRIEVAL_TOOL,
+                PROJECT_MEMORY_ADOPTION_TOOL,
+                "read_file",
+            ],
+            &[],
+            false,
+        );
+        assert!(controller
+            .retrieve_project_memory(
+                &f.store,
+                &f.goal,
+                &path,
+                "promotion",
+                &environment,
+                "local-no-store-retrieval",
+            )
+            .unwrap()
+            .is_some());
+        let attempt = controller.current_attempt_id().unwrap().to_owned();
+        let call = f.append_local_recipe(
+            "local-no-store-loop",
+            "local-no-store-task",
+            &attempt,
+            "local-no-store-step",
+            "read_file",
+            "read-file-readonly",
+            "local-no-store-call",
+        );
+        f.assert_local_recipe_adoption_rejected(
+            &mut controller,
+            "local-no-store-retrieval",
+            &call.completion_event_id,
+        );
+    }
+
+    {
+        let mut f = PromotionFixture::promoted();
+        f.activate().unwrap();
+        let path = f.dir.path().join("approvals.jsonl");
+        let environment = applicability(&f.goal.project_id, "v1");
+        let mut controller = f.reader_controller_with_tool_store(
+            "local-boundary-loop",
+            "local-boundary-task",
+            &[
+                PROJECT_MEMORY_RETRIEVAL_TOOL,
+                PROJECT_MEMORY_ADOPTION_TOOL,
+                "read_file",
+            ],
+        );
+        assert!(controller
+            .retrieve_project_memory(
+                &f.store,
+                &f.goal,
+                &path,
+                "promotion",
+                &environment,
+                "local-boundary-retrieval",
+            )
+            .unwrap()
+            .is_some());
+        let attempt = controller.current_attempt_id().unwrap().to_owned();
+        let retrieval = "local-boundary-retrieval";
+
+        f.append_model_request(
+            "local-boundary-loop",
+            "local-boundary-task",
+            &attempt,
+            "local-boundary-model",
+        );
+        f.assert_local_recipe_adoption_rejected(&mut controller, retrieval, "local-boundary-model");
+
+        let call = f.append_local_recipe(
+            "local-boundary-loop",
+            "local-boundary-task",
+            "other-attempt",
+            "local-wrong-attempt-step",
+            "read_file",
+            "read-file-readonly",
+            "local-wrong-attempt",
+        );
+        f.assert_local_recipe_adoption_rejected(
+            &mut controller,
+            retrieval,
+            &call.completion_event_id,
+        );
+
+        let call = f.append_local_recipe(
+            "other-loop",
+            "local-boundary-task",
+            &attempt,
+            "local-wrong-loop-step",
+            "read_file",
+            "read-file-readonly",
+            "local-wrong-loop",
+        );
+        f.assert_local_recipe_adoption_rejected(
+            &mut controller,
+            retrieval,
+            &call.completion_event_id,
+        );
+
+        let call = f.append_local_recipe(
+            "local-boundary-loop",
+            "other-task",
+            &attempt,
+            "local-wrong-task-step",
+            "read_file",
+            "read-file-readonly",
+            "local-wrong-task",
+        );
+        f.assert_local_recipe_adoption_rejected(
+            &mut controller,
+            retrieval,
+            &call.completion_event_id,
+        );
+
+        let call = f.append_local_recipe(
+            "local-boundary-loop",
+            "local-boundary-task",
+            &attempt,
+            "local-unknown-tool-step",
+            "not_registered",
+            "read-file-readonly",
+            "local-unknown-tool",
+        );
+        f.assert_local_recipe_adoption_rejected(
+            &mut controller,
+            retrieval,
+            &call.completion_event_id,
+        );
+
+        let call = f.append_local_recipe(
+            "local-boundary-loop",
+            "local-boundary-task",
+            &attempt,
+            "local-mismatched-recipe-step",
+            "read_file",
+            "git-status-readonly",
+            "local-mismatched-recipe",
+        );
+        f.assert_local_recipe_adoption_rejected(
+            &mut controller,
+            retrieval,
+            &call.completion_event_id,
+        );
+
+        let call = f.append_local_recipe(
+            "local-boundary-loop",
+            "local-boundary-task",
+            &attempt,
+            "local-write-recipe-step",
+            "edit_markdown",
+            "markdown-edit-workspace",
+            "local-write-recipe",
+        );
+        f.assert_local_recipe_adoption_rejected(
+            &mut controller,
+            retrieval,
+            &call.completion_event_id,
+        );
+
+        let mut not_allowed = f.reader_controller_with_tool_store(
+            "local-not-allowed-loop",
+            "local-not-allowed-task",
+            &[PROJECT_MEMORY_RETRIEVAL_TOOL, PROJECT_MEMORY_ADOPTION_TOOL],
+        );
+        assert!(not_allowed
+            .retrieve_project_memory(
+                &f.store,
+                &f.goal,
+                &path,
+                "promotion",
+                &environment,
+                "local-not-allowed-retrieval",
+            )
+            .unwrap()
+            .is_some());
+        let attempt = not_allowed.current_attempt_id().unwrap().to_owned();
+        let call = f.append_local_recipe(
+            "local-not-allowed-loop",
+            "local-not-allowed-task",
+            &attempt,
+            "local-not-allowed-step",
+            "read_file",
+            "read-file-readonly",
+            "local-not-allowed",
+        );
+        f.assert_local_recipe_adoption_rejected(
+            &mut not_allowed,
+            "local-not-allowed-retrieval",
+            &call.completion_event_id,
+        );
+
+        let mut forbidden = f.reader_controller_with_policy(
+            "local-forbidden-loop",
+            "local-forbidden-task",
+            &[
+                PROJECT_MEMORY_RETRIEVAL_TOOL,
+                PROJECT_MEMORY_ADOPTION_TOOL,
+                "read_file",
+            ],
+            &["read_file"],
+            true,
+        );
+        assert!(forbidden
+            .retrieve_project_memory(
+                &f.store,
+                &f.goal,
+                &path,
+                "promotion",
+                &environment,
+                "local-forbidden-retrieval",
+            )
+            .unwrap()
+            .is_some());
+        let attempt = forbidden.current_attempt_id().unwrap().to_owned();
+        let call = f.append_local_recipe(
+            "local-forbidden-loop",
+            "local-forbidden-task",
+            &attempt,
+            "local-forbidden-step",
+            "read_file",
+            "read-file-readonly",
+            "local-forbidden",
+        );
+        f.assert_local_recipe_adoption_rejected(
+            &mut forbidden,
+            "local-forbidden-retrieval",
+            &call.completion_event_id,
+        );
+    }
+}
+
+#[test]
+fn local_recipe_adoption_rejects_pre_retrieval_consumer_and_policy_deny() {
+    let mut f = PromotionFixture::promoted();
+    f.activate().unwrap();
+    let path = f.dir.path().join("approvals.jsonl");
+    let environment = applicability(&f.goal.project_id, "v1");
+    let mut controller = f.reader_controller_with_tool_store(
+        "local-pre-loop",
+        "local-pre-task",
+        &[
+            PROJECT_MEMORY_RETRIEVAL_TOOL,
+            PROJECT_MEMORY_ADOPTION_TOOL,
+            "read_file",
+        ],
+    );
+    let attempt = controller.current_attempt_id().unwrap().to_owned();
+    let pre_call = f.append_local_recipe(
+        "local-pre-loop",
+        "local-pre-task",
+        &attempt,
+        "local-pre-step",
+        "read_file",
+        "read-file-readonly",
+        "local-pre-call",
+    );
+    assert!(controller
+        .retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &path,
+            "promotion",
+            &environment,
+            "local-pre-retrieval",
+        )
+        .unwrap()
+        .is_some());
+    f.assert_local_recipe_adoption_rejected(
+        &mut controller,
+        "local-pre-retrieval",
+        &pre_call.completion_event_id,
+    );
+
+    let mut denied = f.reader_controller_with_tool_store(
+        "local-deny-loop",
+        "local-deny-task",
+        &[PROJECT_MEMORY_RETRIEVAL_TOOL, "read_file"],
+    );
+    assert!(denied
+        .retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &path,
+            "promotion",
+            &environment,
+            "local-deny-retrieval",
+        )
+        .unwrap()
+        .is_some());
+    let deny_attempt = denied.current_attempt_id().unwrap().to_owned();
+    let call = f.append_local_recipe(
+        "local-deny-loop",
+        "local-deny-task",
+        &deny_attempt,
+        "local-deny-step",
+        "read_file",
+        "read-file-readonly",
+        "local-deny-call",
+    );
+    let denied_adoption = ProjectMemoryAdoption {
+        adoption_id: "local-deny-adoption",
+        retrieval_id: "local-deny-retrieval",
+        consumer_event_ref: call.completion_event_id.as_str(),
+        consumer_kind: MemoryConsumerKind::LocalRecipe,
+    };
+    assert!(matches!(
+        denied.record_project_memory_adoption(
+            &f.store,
+            &f.goal,
+            &path,
+            &environment,
+            &denied_adoption
+        ),
+        Err(LoopControllerError::PolicyDenied { .. })
+    ));
+    assert!(!EventLog::read_existing(f.log.path())
+        .unwrap()
+        .iter()
+        .any(|event| event.event_type == "memory_adopted"));
+}
+
+#[test]
+fn local_recipe_adoption_rejects_expired_or_revoked_active_memory() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let path = f.dir.path().join("approvals.jsonl");
+    let environment = applicability(&f.goal.project_id, "v1");
+    let mut controller = f.reader_controller_with_tool_store(
+        "local-expired-loop",
+        "local-expired-task",
+        &[
+            PROJECT_MEMORY_RETRIEVAL_TOOL,
+            PROJECT_MEMORY_ADOPTION_TOOL,
+            "read_file",
+        ],
+    );
+    assert!(controller
+        .retrieve_project_memory(
+            &f.store,
+            &f.goal,
+            &path,
+            "promotion",
+            &environment,
+            "local-expired-retrieval",
+        )
+        .unwrap()
+        .is_some());
+    let attempt = controller.current_attempt_id().unwrap().to_owned();
+    let call = f.append_local_recipe(
+        "local-expired-loop",
+        "local-expired-task",
+        &attempt,
+        "local-expired-step",
+        "read_file",
+        "read-file-readonly",
+        "local-expired-call",
+    );
+    let mut log = EventLog::open(f.log.path()).unwrap();
+    f.store
+        .expire_project_memory(
+            "promotion",
+            &f.goal,
+            &mut log,
+            &path,
+            Utc::now() + Duration::hours(3),
+        )
+        .unwrap();
+    f.assert_local_recipe_adoption_rejected(
+        &mut controller,
+        "local-expired-retrieval",
+        &call.completion_event_id,
+    );
+
+    {
+        let mut f = PromotionFixture::promoted();
+        f.activate().unwrap();
+        let path = f.dir.path().join("approvals.jsonl");
+        let environment = applicability(&f.goal.project_id, "v1");
+        let mut controller = f.reader_controller_with_tool_store(
+            "local-revoked-loop",
+            "local-revoked-task",
+            &[
+                PROJECT_MEMORY_RETRIEVAL_TOOL,
+                PROJECT_MEMORY_ADOPTION_TOOL,
+                "read_file",
+            ],
+        );
+        assert!(controller
+            .retrieve_project_memory(
+                &f.store,
+                &f.goal,
+                &path,
+                "promotion",
+                &environment,
+                "local-revoked-retrieval",
+            )
+            .unwrap()
+            .is_some());
+        let attempt = controller.current_attempt_id().unwrap().to_owned();
+        let call = f.append_local_recipe(
+            "local-revoked-loop",
+            "local-revoked-task",
+            &attempt,
+            "local-revoked-step",
+            "read_file",
+            "read-file-readonly",
+            "local-revoked-call",
+        );
+        let mut log = EventLog::open(f.log.path()).unwrap();
+        f.store
+            .revoke_project_memory("promotion", &f.goal, &mut log, &path, Utc::now())
+            .unwrap();
+        f.assert_local_recipe_adoption_rejected(
+            &mut controller,
+            "local-revoked-retrieval",
+            &call.completion_event_id,
+        );
+    }
+}
+
+#[test]
+fn memory_adoption_rejects_missing_consumer_wrong_kind_policy_and_revoked_memory() {
     let mut f = PromotionFixture::promoted();
     f.activate().unwrap();
     let path = f.dir.path().join("approvals.jsonl");
@@ -994,7 +2431,7 @@ fn memory_adoption_rejects_missing_consumer_unsupported_kind_policy_and_revoked_
     ));
     assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), before);
 
-    let unsupported = ProjectMemoryAdoption {
+    let wrong_kind = ProjectMemoryAdoption {
         adoption_id: "adopt-local",
         retrieval_id: "retrieval-negative",
         consumer_event_ref: "consumer-negative",
@@ -1006,9 +2443,9 @@ fn memory_adoption_rejects_missing_consumer_unsupported_kind_policy_and_revoked_
             &f.goal,
             &path,
             &environment,
-            &unsupported
+            &wrong_kind
         ),
-        Err(LoopControllerError::ProjectMemoryConsumerUnsupported)
+        Err(LoopControllerError::ProjectMemoryUnavailable)
     ));
     assert_eq!(EventLog::read_existing(f.log.path()).unwrap().len(), before);
 

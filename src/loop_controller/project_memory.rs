@@ -1,6 +1,8 @@
 use super::*;
 use crate::memory_record::MemoryApplicability;
-use crate::tool_registry::{PROJECT_MEMORY_ADOPTION_TOOL, PROJECT_MEMORY_RETRIEVAL_TOOL};
+use crate::tool_registry::{
+    SideEffectClass, PROJECT_MEMORY_ADOPTION_TOOL, PROJECT_MEMORY_RETRIEVAL_TOOL,
+};
 use serde_json::Value;
 use std::path::Path;
 
@@ -162,9 +164,13 @@ impl ReadOnlyLoopController {
     }
 
     /// Trusted host records that a previously retrieved active project memory
-    /// was supplied at a committed model-request boundary. The host attests
+    /// was supplied at a committed model-input boundary or by a completed,
+    /// fully attributed baseline read-only local recipe. The host attests
     /// actual consumption; this API does not inject content, grant permission,
-    /// or infer consumption from retrieval alone.
+    /// or infer consumption from retrieval alone. `local_recipe` also requires
+    /// the matching committed request/policy/tool-completion events and the
+    /// attached `ToolCallRecordStore` record; the current goal's tool allow/
+    /// forbid lists and the tool policy allow must still authorize that tool.
     pub fn record_project_memory_adoption(
         &mut self,
         store: &MemoryStore,
@@ -198,13 +204,9 @@ impl ReadOnlyLoopController {
         adoption: &ProjectMemoryAdoption<'_>,
     ) -> Result<u64, LoopControllerError> {
         use LoopControllerError::{
-            MemoryQueryScopeMismatch, PolicyDenied, ProjectMemoryConsumerUnsupported,
-            ProjectMemoryUnavailable,
+            MemoryQueryScopeMismatch, PolicyDenied, ProjectMemoryUnavailable,
         };
         self.prepare_action()?;
-        if adoption.consumer_kind != MemoryConsumerKind::ModelInput {
-            return Err(ProjectMemoryConsumerUnsupported);
-        }
         let project = self.goal.project_id.clone();
         let goal = self.goal.goal_id.clone();
         let loop_run = self.loop_run.loop_run_id.clone();
@@ -336,25 +338,177 @@ impl ReadOnlyLoopController {
 
         let consumer = find_unique(adoption.consumer_event_ref)?;
         let consumer_seq = consumer.sequence_no.ok_or(ProjectMemoryUnavailable)?;
-        if consumer.event_type != "model_call_started"
-            || !same_scope(consumer)
-            || consumer_seq <= used_seq
-            || [
-                "model_call_id",
-                "model_id",
-                "route_decision_id",
-                "resolved_prompt_pack_id",
-            ]
-            .iter()
-            .any(|field| {
-                consumer
-                    .payload
-                    .get(*field)
-                    .and_then(Value::as_str)
-                    .is_none_or(|value| value.trim().is_empty())
-            })
-        {
+        if !same_scope(consumer) || consumer_seq <= used_seq {
             return Err(ProjectMemoryUnavailable);
+        }
+        let mut local_recipe_step_id = None;
+        match adoption.consumer_kind {
+            MemoryConsumerKind::ModelInput => {
+                if consumer.event_type != "model_call_started"
+                    || [
+                        "model_call_id",
+                        "model_id",
+                        "route_decision_id",
+                        "resolved_prompt_pack_id",
+                    ]
+                    .iter()
+                    .any(|field| {
+                        consumer
+                            .payload
+                            .get(*field)
+                            .and_then(Value::as_str)
+                            .is_none_or(|value| value.trim().is_empty())
+                    })
+                {
+                    return Err(ProjectMemoryUnavailable);
+                }
+            }
+            MemoryConsumerKind::LocalRecipe => {
+                // Only a committed, fully attributed baseline read-only recipe
+                // completion plus its request, policy allow, and audit record
+                // can attest this consumer. Workspace-writing recipes are
+                // excluded: their mutation path has a different approval and
+                // evidence chain and does not emit this completed-tool record.
+                if consumer.event_type != "tool_call_completed" {
+                    return Err(ProjectMemoryUnavailable);
+                }
+                let required_text = |field: &str| -> Result<&str, LoopControllerError> {
+                    consumer
+                        .payload
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                        .ok_or(ProjectMemoryUnavailable)
+                };
+                let step_id = required_text("step_id")?;
+                let tool_call_id = required_text("tool_call_id")?;
+                let tool_id = required_text("tool_id")?;
+                let recipe_ref = required_text("recipe_ref")?;
+                if consumer.payload.get("executed").and_then(Value::as_bool) != Some(true)
+                    || consumer
+                        .payload
+                        .get("output_redacted")
+                        .and_then(Value::as_bool)
+                        != Some(true)
+                {
+                    return Err(ProjectMemoryUnavailable);
+                }
+                if consumer
+                    .step_id
+                    .as_deref()
+                    .is_some_and(|envelope_step| envelope_step != step_id)
+                {
+                    return Err(ProjectMemoryUnavailable);
+                }
+                let registry = ToolRegistry::baseline().map_err(|_| ProjectMemoryUnavailable)?;
+                let profile = registry.get(tool_id).ok_or(ProjectMemoryUnavailable)?;
+                if profile.side_effect_class != SideEffectClass::None
+                    || profile.recipe_ref.as_deref() != Some(recipe_ref)
+                {
+                    return Err(ProjectMemoryUnavailable);
+                }
+
+                if self
+                    .goal
+                    .forbidden_tools
+                    .iter()
+                    .any(|forbidden| forbidden == tool_id)
+                    || (!self.goal.allowed_tools.is_empty()
+                        && !self
+                            .goal
+                            .allowed_tools
+                            .iter()
+                            .any(|allowed| allowed == tool_id))
+                {
+                    return Err(ProjectMemoryUnavailable);
+                }
+
+                // Resolve the latest matching request before this completion.
+                // Repeating the same step/tool/recipe is legitimate; the
+                // completion identity must bind to the resolved request.
+                let mut request = None;
+                for event in &events {
+                    if event.event_type != "tool_call_requested" || !same_scope(event) {
+                        continue;
+                    }
+                    if event.payload.get("step_id").and_then(Value::as_str) != Some(step_id)
+                        || event.payload.get("tool_id").and_then(Value::as_str) != Some(tool_id)
+                        || event.payload.get("recipe_ref").and_then(Value::as_str)
+                            != Some(recipe_ref)
+                        || event
+                            .sequence_no
+                            .is_none_or(|sequence| sequence >= consumer_seq)
+                    {
+                        continue;
+                    }
+                    if request.is_none_or(|current: &EventEnvelope| {
+                        current.sequence_no < event.sequence_no
+                    }) {
+                        request = Some(event);
+                    }
+                }
+                let request = request.ok_or(ProjectMemoryUnavailable)?;
+                let request_seq = request.sequence_no.ok_or(ProjectMemoryUnavailable)?;
+                let expected_tool_call_id =
+                    tool_call_identity(&loop_run, request_seq, step_id, tool_id)
+                        .map_err(|_| ProjectMemoryUnavailable)?;
+                if tool_call_id != expected_tool_call_id {
+                    return Err(ProjectMemoryUnavailable);
+                }
+
+                let mut latest_policy = None;
+                for event in &events {
+                    if event.event_type != "policy_decision"
+                        || event.aggregate_type != "policy"
+                        || event.aggregate_id != tool_id
+                        || event.project_id.as_deref() != Some(project.as_str())
+                        || event.goal_id.as_deref() != Some(goal.as_str())
+                        || event.task_run_id.as_deref() != Some(task_run.as_str())
+                        || event.loop_run_id.as_deref() != Some(loop_run.as_str())
+                        || event.step_id.as_deref() != Some(step_id)
+                        || event.payload.get("tool_id").and_then(Value::as_str) != Some(tool_id)
+                        || event
+                            .sequence_no
+                            .is_none_or(|sequence| sequence >= request_seq)
+                    {
+                        continue;
+                    }
+                    if latest_policy.is_none_or(|current: &EventEnvelope| {
+                        current.sequence_no < event.sequence_no
+                    }) {
+                        latest_policy = Some(event);
+                    }
+                }
+                let policy_decision = latest_policy.ok_or(ProjectMemoryUnavailable)?;
+                if policy_decision
+                    .payload
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    != Some("allow")
+                {
+                    return Err(ProjectMemoryUnavailable);
+                }
+
+                let records = self
+                    .tool_call_store
+                    .as_ref()
+                    .ok_or(ProjectMemoryUnavailable)?;
+                if !records
+                    .has_completed_tool_call(
+                        &project,
+                        &goal,
+                        &task_run,
+                        &loop_run,
+                        step_id,
+                        tool_id,
+                        tool_call_id,
+                    )
+                    .map_err(|_| ProjectMemoryUnavailable)?
+                {
+                    return Err(ProjectMemoryUnavailable);
+                }
+                local_recipe_step_id = Some(step_id.to_owned());
+            }
         }
 
         let mut same_adoption = None;
@@ -509,7 +663,10 @@ impl ReadOnlyLoopController {
                 }),
             )
             .map_err(|_| ProjectMemoryUnavailable)?;
-        event.step_id = consumer.step_id.clone();
+        event.step_id = match adoption.consumer_kind {
+            MemoryConsumerKind::ModelInput => consumer.step_id.clone(),
+            MemoryConsumerKind::LocalRecipe => local_recipe_step_id,
+        };
         self.event_log
             .append(event)
             .map_err(|_| ProjectMemoryUnavailable)

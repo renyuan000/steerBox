@@ -418,19 +418,54 @@ Phase 1 不实现：
 | 实际采用 | 新增 `memory_adopted`。由宿主在实际消费点记录 `adoption_id`、`retrieval_id`、`memory_id`、`object_version`、`content_digest`、`policy_decision_ref` 和 `consumer_event_ref`。事件沿用 `EventEnvelope` 的项目与运行身份，绑定 `loop_run_id`，以及存在时的 `task_run_id`、`attempt_id`、`step_id`。`consumer_kind` 为 `model_input` 或 `local_recipe`，分别引用已提交的脱敏模型请求记录和实际应用 recipe 的执行记录。上下文候选入选或 recipe 建议均停留在检索阶段。消费记录缺失、作用域不符或写审计失败时，采用状态为待核对，统计不计为已采用，也不得为补记而重发消费动作。 |
 | 效果观察 | 新增 `memory_effect_evaluated`。记录 `evaluation_id`、参与的 `adoption_ids[]`、`outcome_event_refs[]`、版本化 `metric_spec_ref`、`baseline_ref?`、`attribution_scope`、`status` 与 `reason_code`。指标规约在评估前冻结，声明观测窗口、单位、方向和判定阈值。结果必须对应同一运行身份和窗口，并在采用之后产生。按项目记录，保留有利、无变化和有害结果。 |
 
-2026-12-28 实现（仅 `model_input` 采用；`local_recipe` 尚未支持）：`ReadOnlyLoopController::
-record_project_memory_adoption` 由可信宿主在模型请求已提交后调用。它先校验同一
+2026-12-28 实现（`model_input` 采用）；2026-12-29 扩展（`local_recipe` 基线只读 recipe 采用）：
+`ReadOnlyLoopController::record_project_memory_adoption` 由可信宿主在消费点调用。它先校验同一
 loop/task/attempt 下完整的 `memory_retrieval_requested` → `filtered(hit)` →
-`used(returned_metadata_only)` 链及其检索 policy allow，再要求 `consumer_event_ref` 精确指向
-之后提交的 `model_call_started` 请求记录；对 `adopt_project_memory` 记录新的 PolicyGate allow
-决定，按当前环境重新核对 active record 的 ID/版本/内容摘要与时效，才追加 metadata-only
-`memory_adopted`。事件 payload 包含契约要求的 adoption/retrieval/memory/object_version/
-content_digest/policy_decision_ref/consumer_event_ref/consumer_kind，并绑定项目、goal、
-task_run、loop 与当前 attempt（有则复制 consumer step）。采用幂等键绑定运行身份、消费事件与
-记忆版本：同键同内容（包括同一 adoption_id）重放返回既有序列且不追加；同键不同 adoption_id
-或其他证据、同 adoption_id 不同键均拒绝。`local_recipe` 目前以固定 unsupported-consumer
-错误拒绝，直到存在已验证的本地 recipe 执行记录。该 API 只记录宿主声明，
-不能证明模型实际使用了记忆、不能注入 prompt、不授予权限，也不产生 `memory_effect_evaluated`。
+`used(returned_metadata_only)` 链及其检索 policy allow；`consumer_event_ref` 精确指向之后提交的
+消费事件；对 `adopt_project_memory` 记录新的 PolicyGate allow 决定，按当前环境重新核对 active
+record 的 ID/版本/内容摘要与时效，才追加 metadata-only `memory_adopted`。事件 payload 包含契约
+要求的 adoption/retrieval/memory/object_version/content_digest/policy_decision_ref/
+consumer_event_ref/consumer_kind，并绑定项目、goal、task_run、loop 与当前 attempt（有则复制
+consumer step）。采用幂等键绑定运行身份、消费事件与记忆版本：同键同内容（包括同一
+adoption_id）重放返回既有序列且不追加；同键不同 adoption_id 或其他证据、同 adoption_id 不同
+键均拒绝。
+
+- `model_input`：`consumer_event_ref` 必须唯一指向之后提交的 `model_call_started` 请求记录，
+  保留原有字段与顺序校验。
+- `local_recipe`：`consumer_event_ref` 必须唯一指向同一 project/goal/task_run/loop/attempt 中、
+  检索 `used` 之后提交的 `tool_call_completed` 事件。该事件 payload 的 `step_id`、
+  `tool_call_id`、`tool_id`、`recipe_ref` 必须非空，`executed` 与 `output_redacted` 必须为
+  `true`；若事件 envelope 已有 `step_id`，必须与 payload 相等。还要求：
+  - 同一 scope/attempt 中在完成事件之前解析**最新**匹配的 `tool_call_requested`（payload 的
+    `step_id`/`tool_id`/`recipe_ref` 与完成事件相等；同一 step/tool/recipe 可合法重复调用）；
+    完成事件的 `tool_call_id` 必须等于 `tool_call_identity(loop_run, that_request.sequence,
+    step_id, tool_id)`。若在解析出的 request 之后还有匹配 request 而 completion 仍绑定较早的
+    identity，则拒绝，因此旧 request 可保留在历史中，但最新 request 必须与 completion 的
+    identity 一致。
+  - 同一 project/goal/task_run/loop 中、请求之前存在该 step/tool 的 `policy_decision`
+    （`aggregate_type=policy`、`aggregate_id=tool_id`），且请求之前最新一条匹配决定必须为
+    `allow`；同时控制器当前 Goal 的 `forbidden_tools` 必须不包含该工具，非空
+    `allowed_tools` 必须包含该工具。
+  - 控制器必须已附加 `ToolCallRecordStore`，且其中存在 status=`completed` 的记录，其
+    project/goal/task_run/loop/step/tool/tool_call_id 全部精确匹配。未附加 store、缺少 completed
+    记录、只有 started 记录或读取失败均 fail-closed。
+  - 仅允许 `ToolRegistry::baseline()` 中 `SideEffectClass::None` 的基线只读 recipe，且 profile 的
+    `recipe_ref` 必须与 payload 精确相等；工作区写入 recipe（`edit_markdown`、
+    `restore_workspace_snapshot`）被排除，因为其写入/审批/验证证据链不同，当前也不产生
+    `tool_call_completed` 记录。缺失/错字段、缺失或 identity 不匹配的最新请求、缺失/拒绝/晚于
+    请求的 policy、最新 policy 为 block、错误 project/goal/aggregate 或 scope/attempt/loop、
+    未注册或错配 recipe、当前 Goal 禁止或不允许该工具、检索前事件、失效 active record 与采用
+    policy 拒绝均不追加 `memory_adopted`。
+  - 校验通过后，若 consumer envelope 的 `step_id` 为 `None`（真实 producer 不设置该字段），
+    `memory_adopted` 事件复制已验证 payload 的 `step_id`。
+
+该 API 的信任边界是**可信宿主提交的 EventLog、控制器当前 Goal 与附加的 ToolCallRecordStore
+的一致性校验**，不是独立执行证明：宿主仍可伪造彼此一致的日志与记录，API 不能证明工具实际执行、
+不能证明本地 recipe 实际使用了记忆、不能注入 prompt、不授予权限，也不产生
+`memory_effect_evaluated`。`model_input` 路径不要求 ToolCallRecordStore，保持原有行为。
+`memory_effect_evaluated` 的历史采用校验仍只接受 `model_input` consumer；`local_recipe` 效果
+评估、已验证的自定义 recipe candidate/registry 与 recipe promotion 仍未支持。`memory_adopted`
+事件 schema 与 `consumer_kind` 取值不变。
 
 2026-12-28 实现（仅观测子集；仅 count 指标；`compared` 尚未支持）：新增 host-only
 `ReadOnlyLoopController::freeze_project_memory_metric_spec` 与
@@ -456,7 +491,7 @@ task_run、loop 与当前 attempt（有则复制 consumer step）。采用幂等
 需要后续重评时应发布新的规约版本或按合同另开新键。该切片拒绝非空 `baseline_ref` 及 `compared`
 （固定 unsupported 错误），不写基线/采用值/差值，不支持任意单位、任意调用方指标值或 allowlist
 外事件，不新增模型工具、不注入 prompt、不写记忆、不授予权限，也不追加检索/采用/策略事件。
-`local_recipe`、版本替代/再验证、Wiki 与完整效果归因仍未支持。
+`local_recipe` 效果评估、版本替代/再验证、Wiki 与完整效果归因仍未支持。
 
 规约 digest 为 `sha256:` 前缀，规范化为以域行 `steerbox.memory.metric_spec.v1` 开头、按
 `metric_spec_id`、`metric_spec_version`、`unit`、`direction`、`threshold`、

@@ -1,5 +1,42 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 项目记忆 local_recipe 基线只读采用（P6 窄切片）
+
+验证 `ReadOnlyLoopController::record_project_memory_adoption` 的 `LocalRecipe` 分支：consumer
+必须是同一 project/goal/task_run/loop/attempt 中、`memory_retrieval_used` 之后提交且唯一命中的
+`tool_call_completed`；payload `step_id`/`tool_call_id`/`tool_id`/`recipe_ref` 非空，
+`executed=true`、`output_redacted=true`；同一 scope/attempt 中完成事件之前解析**最新**匹配的
+`tool_call_requested`（payload `step_id`/`tool_id`/`recipe_ref` 相等；同一 step/tool/recipe 可
+重复调用），且完成事件 `tool_call_id == tool_call_identity(loop_run,
+that_request.sequence, step_id, tool_id)`；若更晚匹配 request 与 completion identity 不一致则
+拒绝。请求之前同 project/goal/task_run/loop 的最新 step/tool `policy_decision`
+（`aggregate_type=policy`、`aggregate_id=tool_id`）必须为 `allow`，最新 block 优先；控制器当前
+Goal 的 `forbidden_tools`/`allowed_tools` 必须允许该工具；控制器须附加 `ToolCallRecordStore` 且
+存在 project/goal/task_run/loop/step/tool/tool_call_id 全匹配的 `completed` 记录。只接受
+`ToolRegistry::baseline()` 中 `SideEffectClass::None` 的基线只读 recipe；写 recipe 被排除。
+校验通过且 consumer envelope `step_id` 为 `None` 时，`memory_adopted` 复制已验证 payload 的
+`step_id`。保持 `memory_adopted` schema、检索链、active record 时效/摘要、
+`adopt_project_memory` PolicyGate 与幂等键不变，`model_input` 路径不要求 ToolCallRecordStore。
+
+测试覆盖：positive baseline recipe 采用（真实 producer 顺序两次同 step/tool 调用后采用第二次
+completion，历史保留早期同 step request）、`consumer_kind=local_recipe` payload、事件 step 复制、
+同键重放不追加、同 consumer 异 adoption_id 与同 adoption_id 异 consumer 拒绝；负例覆盖缺失/
+错误 step/tool/recipe/tool_call_id/executed/output_redacted、mismatched identity、缺失 request、
+later-request identity 不匹配、缺失/拒绝/晚于 request 的 policy、latest policy block、错误
+project/goal/aggregate policy、缺失/只有 started 的 ToolCallRecord、未附加 store、
+`model_call_started` 冒充、错误 scope/attempt/loop/task、未注册/错配/写 recipe、当前 Goal
+forbidden/not-allowed、检索前事件、policy deny、已撤销/过期 active record；均无
+`memory_adopted` 追加；保留 `model_input` 回归。
+
+验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`memory_store` 54 passed；lib 484 passed/
+1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
+
+信任边界：校验只证明可信宿主 EventLog、当前 Goal、policy 与附加 ToolCallRecordStore 相互一致，
+不能独立证明工具实际执行或 recipe 实际使用记忆。本切片不扩展 `memory_effect_evaluated` 对
+`local_recipe` 的历史采用校验（仍只接受 `model_input`），也不关闭 verified custom recipe
+candidate/registry 或 recipe promotion；`compared` 效果、版本替代/再验证、来源自动检测、受信
+Wiki 发布存储、promotion materialization 和 WorkingMemory 持续闭环仍未交付。
+
 ## 2026-12-29 同根两 cycle 独立只读源码复验（同任务反馈切片 6）
 
 验证 `verify_source_in_task_cycles` / `dev verify-source-in-task-cycles`：固定事件/审批句柄与锁、

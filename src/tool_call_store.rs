@@ -117,6 +117,39 @@ impl ToolCallRecordStore {
         Ok(found)
     }
 
+    /// Return whether this store contains a terminal completed record bound to
+    /// the exact project/goal/run/step/tool/call identity. Other records with
+    /// the same call identity (for example `started`) do not satisfy this
+    /// provenance check.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn has_completed_tool_call(
+        &self,
+        project_id: &str,
+        goal_id: &str,
+        task_run_id: &str,
+        loop_run_id: &str,
+        step_id: &str,
+        tool_id: &str,
+        tool_call_id: &str,
+    ) -> Result<bool, ToolCallStoreError> {
+        let mut found = false;
+        self.scan(true, |record| {
+            if record.status == "completed"
+                && record.project_id == project_id
+                && record.goal_id == goal_id
+                && record.task_run_id == task_run_id
+                && record.loop_run_id == loop_run_id
+                && record.step_id == step_id
+                && record.tool_id == tool_id
+                && record.tool_call_id == tool_call_id
+            {
+                found = true;
+            }
+            !found
+        })?;
+        Ok(found)
+    }
+
     fn scan(
         &self,
         read: bool,
