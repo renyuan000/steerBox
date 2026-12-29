@@ -847,6 +847,8 @@ payload
 
 用户在一次模型返回、工具完成或任务步骤之间发出的新要求，先进入持久化的 UserCommandInbox，不能直接覆盖当前 context 或跳过 PolicyGate。
 
+常驻控制宿主状态机的限定设计见 [RESIDENT_CONTROL_SLICE_DESIGN.md](RESIDENT_CONTROL_SLICE_DESIGN.md)。该隔离切片不消费持久 inbox、不实现控制器审计或崩溃恢复，不赋予执行权限，也不改变现有一次性入口。
+
 ~~~text
 UserCommandInbox {
   command_id

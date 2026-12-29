@@ -41,6 +41,7 @@ pub mod recovery_rebuild;
 pub mod redaction;
 pub mod reflection_summary;
 pub mod reported_token_budget;
+pub mod resident_control;
 pub mod resolved_prompt;
 mod responses_wire;
 pub mod runtime_config;
