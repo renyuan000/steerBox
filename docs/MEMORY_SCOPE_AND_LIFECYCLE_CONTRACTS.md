@@ -447,6 +447,34 @@ envelope、既有拒绝事件 `occurred_at` 合法不早于生成事件、其 `s
 不消费审批、不自动发布、不建立默认 wiki-first 或授权读取/来源；发布审批、发布/rejected 完整
 生命周期、低风险自动发布、多 pack/策略驱动生成和 candidate 发布仍未开放。
 
+### 显式一次审批 Wiki 发布（2026-12-29）
+
+`wiki::project_wiki_publish_capability(publication) -> Result<String, WikiError>` 对通过
+`WikiPage::validate` 的完整 publication 做确定性 sha256 绑定，包含 canonical page/revision/packs
+及 source/evidence 内容（格式 `wiki-publish-v1:sha256:<hex>`）。
+`wiki::publish_project_wiki_revision(publication, approval_path, approval_request_id, store, log, as_of)`
+是 host-only 发布入口：先复用拒绝路径的完整校验，要求输入是 exact generated Draft/Pending v1
+publication（唯一 payload 匹配 candidate/generation event、causation/顺序/时间及重建完整 Draft 全部字段
+一致），并要求 `as_of` 不早于生成事件时间。随后只读 `ApprovalStore::inspect`，要求请求 ID 恰好一条
+记录：project 匹配、`tool_id="publish_project_wiki_revision"`、capability 等于
+`project_wiki_publish_capability`、`status=Consumed`、`scope=Once`、`resolved_at` 存在且满足
+`created_at <= resolved_at <= as_of < expires_at`；不再次消费审批。然后构造
+Published/Passed/Published 的 v1 快照（`page.updated_at=as_of`，保留 revision 内容/created_at），
+`WikiPage::validate` 通过后、任何 store append 之前，先以该 published 快照和 `as_of` preflight sealed
+EventLog 与现有 `wiki_revision_published` audit：要求日志 sealed/snapshot 一致，使用确定性
+project/page/revision event ID；拒绝已有 audit 冲突、重复 audit、event-id 碰撞、unsealed/unsnapshot
+日志或 changed publication；既有 published audit 的 `sequence_no` 必须严格大于生成事件
+`wiki_revision_generated` 的 `sequence_no`（preflight 使用校验返回的 generated sequence），preflight
+失败不得改变 store。随后处理 store：无当前快照则 append；
+当前快照等于发布快照则跳过 append；存在且不同则拒绝。最后调用既有
+`record_project_wiki_revision_published` 写/重放 `wiki_revision_published` 审计。该入口不启用低风险
+自动发布、默认 wiki-first、多 EvidencePack/策略驱动生成、发布策略门禁（若有）、发布 candidate
+工作流或政策/授权授予。store append 与 EventLog audit 非原子；partial retry 必须使用完全相同的
+`as_of`：store-only/audit-only 重试在 `as_of` 任一方向变化时均在 store 变更前拒绝；匹配同一
+`as_of` 的 audit-only 状态可先 append store 再 replay audit；空 store + 冲突 audit 事件或 unsealed
+log 的 preflight 失败保持 store 字节不变。store 已写/audit 失败可安全重试跳过 append；store 冲突
+在 audit 前拒绝；重试不会再次消费审批。
+
 ## 六、Promotion Gate
 
 ### Run -> Project

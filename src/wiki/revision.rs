@@ -282,12 +282,11 @@ pub fn record_project_wiki_revision_rejected(
         }
     }
     let generated = generated.ok_or(Invalid(WikiError::Invalid))?;
-    let (candidate_id, generated_time) =
+    let (candidate_id, generated_time, generated_sequence) =
         validate_generated_for_rejection(publication, generated, &events)?;
     if as_of < generated_time {
         return Err(Invalid(WikiError::Invalid));
     }
-    let generated_sequence = generated.sequence_no.ok_or(Invalid(WikiError::Invalid))?;
     let (event_id, payload) = rejection_identity(publication, &candidate_id, reason_code);
 
     let mut existing = None;
@@ -424,11 +423,35 @@ fn candidate_from_payload(
     Ok(candidate)
 }
 
+pub(crate) fn validate_generated_draft(
+    publication: &WikiPublication,
+    events: &[EventEnvelope],
+) -> Result<(String, DateTime<Utc>, u64), WikiRevisionRejectionError> {
+    use WikiRevisionRejectionError::{Conflict, Invalid};
+    let page = &publication.page;
+    let revision = &publication.revision;
+    let mut generated = None;
+    for event in events {
+        if event.event_type == "wiki_revision_generated"
+            && event.project_id.as_deref() == Some(page.project_id.as_str())
+            && event.payload.get("wiki_page_id").and_then(Value::as_str)
+                == Some(page.wiki_page_id.as_str())
+            && event.payload.get("revision_id").and_then(Value::as_str)
+                == Some(revision.revision_id.as_str())
+            && generated.replace(event).is_some()
+        {
+            return Err(Conflict);
+        }
+    }
+    let generated = generated.ok_or(Invalid(WikiError::Invalid))?;
+    validate_generated_for_rejection(publication, generated, events)
+}
+
 fn validate_generated_for_rejection(
     publication: &WikiPublication,
     generated: &EventEnvelope,
     events: &[EventEnvelope],
-) -> Result<(String, DateTime<Utc>), WikiRevisionRejectionError> {
+) -> Result<(String, DateTime<Utc>, u64), WikiRevisionRejectionError> {
     use WikiRevisionRejectionError::{Conflict, Invalid};
     let page = &publication.page;
     let revision = &publication.revision;
@@ -548,7 +571,7 @@ fn validate_generated_for_rejection(
     if actual != canonical {
         return Err(Invalid(WikiError::Invalid));
     }
-    Ok((candidate_id.to_owned(), generated_time))
+    Ok((candidate_id.to_owned(), generated_time, generated_sequence))
 }
 
 fn rejection_identity(

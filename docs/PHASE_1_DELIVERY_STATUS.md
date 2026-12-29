@@ -1,5 +1,37 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 Wiki 发布显式一次审批（P6 窄切片）
+
+新增 `project_wiki_publish_capability(publication) -> Result<String, WikiError>`：对通过
+`WikiPage::validate` 的完整 publication 计算确定性 `wiki-publish-v1:sha256:<hex>`，绑定 canonical
+page/revision/packs 与 source/evidence 内容。新增 host-only
+`publish_project_wiki_revision(publication, approval_path, approval_request_id, store, log, as_of)`：
+复用拒绝路径校验 exact generated Draft/Pending v1 publication（candidate/generated event 唯一匹配、
+causation/顺序/时间及重建 Draft 全字段一致）并拒绝早于生成时间的 `as_of`；只读
+`ApprovalStore::inspect`，要求请求 ID 唯一记录满足 project 匹配、`tool_id=publish_project_wiki_revision`、
+capability 匹配、`status=Consumed`、`scope=Once` 且 `created_at <= resolved_at <= as_of < expires_at`，
+不再次消费审批。构造 Published/Passed/Published v1 快照（保留 revision 内容/created_at，
+`page.updated_at=as_of`）并通过 `WikiPage::validate`。任何 store append 前，以该 published 快照和
+`as_of` preflight sealed EventLog 与现有 `wiki_revision_published` audit：拒绝冲突/重复 audit、
+event-id 碰撞、unsealed/unsnapshot 日志、changed publication，以及现有 published audit 的
+`sequence_no` 不严格晚于 generated event sequence；空 store + 冲突 audit 或 unsealed log 不得改变
+store 字节。随后 store 当前缺失则 append、等于快照则跳过、不同则拒绝；最后调用既有
+`record_project_wiki_revision_published` 写/重放审计。store append 与 audit 非原子；partial retry 必须
+使用完全相同的 `as_of`，store-only/audit-only 在任一方向改变均于 store 变更前拒绝；匹配同一 as_of
+的 audit-only 可 append store 后 replay audit，store 已写/audit 失败可安全重试跳过 append。不建立低风险
+自动发布、默认 wiki-first、多 EvidencePack/策略驱动生成、发布策略门禁（若有）、发布 candidate
+工作流或政策/授权授予。
+
+验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`wiki_contracts` 62 passed；lib 486 passed/
+1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。测试覆盖
+positive approval+store+audit、store-only/audit-only 同 as_of partial replay、空 store+冲突 audit/
+unsealed log 保持 store 不变、store-only/audit-only 改 as_of 双方向拒绝、缺失/错 project/tool/
+capability/scope/status/过期/未来 resolved 审批、篡改 draft/candidate、早 as_of、store 冲突、audit
+冲突、审批不再次消费、published-before-generated 顺序拒绝、无自动/授权/default wiki-first 副作用和
+无正文泄露。发布策略门禁（若有）、
+低风险自动发布、默认 wiki-first、多 EvidencePack/策略驱动生成、完整 published/rejected 生命周期和
+发布 candidate 工作流仍开放。
+
 ## 2026-12-29 最终 HEAD 的发布包回归（P1-P4）
 
 对提交 `f8cb06a625ca4a8237e05d9581a76fd7ff08f6b5` 再次执行
@@ -2010,7 +2042,7 @@ CLI 的任务、尝试与产物摘要。回读通过只适用于 `source_bytes`�
 | 审批与干预（包 4–5） | 可指定审批模型、查询审批状态、提交控制命令，在安全边界处理 | 审批意见不代替人工授权。仍需在途干预和常驻接收命令的联调 |
 | 审计与恢复（包 5） | 任务与步骤记录、看板投影、检查点、执行摘要、状态重建 | 能重建状态。中断后仍需核对副作用、授权、预算与计划，不能直接继续执行 |
 | 代理协作（包 5 及后续） | 委托跟踪、心跳、批量通知、按任务和尝试查询结果 ID | 宿主提供唤醒回调。独立工作进程、自动调度、跨主机接管和外部消息投递待实现 |
-| 项目知识（包 6） | 记忆候选、范围过滤、来源回链、审批发布、显式 revoke/expire、来源撤销、Wiki 页面撤销生产、WikiPublicationStore 快照/read host adapter、显式 wiki_revision_published 审计、source-readback 草稿 revision 生成（wiki_revision_generated）、显式 wiki_revision_rejected 审计、model_input 与基线只读 local_recipe 采用审计及 observed-only memory effect（count，含 local_recipe） | 失效/采用/观测效果/显式 Wiki 撤销、受信快照存储与只读 host 适配、显式发布/拒绝审计及草稿生成已补；compared/完整 memory effect、版本替代、来源变化自动检测/再验证、默认 wiki-first、发布审批、完整 published/rejected 生命周期、多 pack 生成、低风险自动发布仍未完成。自主进化留到后续阶段 |
+| 项目知识（包 6） | 记忆候选、范围过滤、来源回链、审批发布、显式 revoke/expire、来源撤销、Wiki 页面撤销生产、WikiPublicationStore 快照/read host adapter、显式 wiki_revision_published 审计、source-readback 草稿 revision 生成（wiki_revision_generated）、显式 wiki_revision_rejected 审计、显式一次审批 Wiki 发布（capability+store+published audit）、model_input 与基线只读 local_recipe 采用审计及 observed-only memory effect（count，含 local_recipe） | 失效/采用/观测效果/显式 Wiki 撤销、受信快照存储与只读 host 适配、显式发布/拒绝审计、草稿生成及一次审批发布已补；compared/完整 memory effect、版本替代、来源变化自动检测/再验证、默认 wiki-first、发布策略门禁（若有）、完整 published/rejected 生命周期、多 pack 生成、低风险自动发布仍未完成。自主进化留到后续阶段 |
 
 ### 普通源码任务还差什么
 
@@ -2147,7 +2179,7 @@ steerbox recovery rebuild-state "$config" --apply
 | 3 开发动作 | [受控 Markdown 编辑与结果查询](BOUNDED_MARKDOWN_EXECUTION_CLI.md#查询执行结果)及 2026-12-28 干净 HEAD 真实 Chat 写入/验证；2026-12-28 源码提案 2 次 live 调用及隔离审查/apply/字节验证（`tests_run=false`）；单文件原文授权、[三协议写前草案修正和可选验证反馈](PHASE_1_MARKDOWN_FEEDBACK_PLAN.md)、[写后单次修正](BOUNDED_MARKDOWN_EXECUTION_CLI.md#写后单次修正)及[只读产物复验](BOUNDED_MARKDOWN_EXECUTION_CLI.md#复验当前产物)已有离线回归；源码提案 `--retain-task` held TaskRun/Attempt、顺序 Loop lineage、同 TaskRun review/apply 子 Attempt、无工具模型反馈子 Attempt（2026-12-28 真实 Chat relay 单文件合成任务 live：`p44live-20261228-154339`；3 次成功模型调用，root 1 个 task_run_started/succeeded，3 Attempt/3 Loop）与独立只读 same-root verify（基于该 live 事件链离线复验成功） | 第二次源码提案与生产续跑入口、通用源码/文件写入和 Bash、写后修正跨进程故障验收、双调用真实服务验收及通用/跨进程真实任务的产物复验 |
 | 4 可用入口 | [隔离安装验收](../scripts/verify_local_install.sh)：安装版中转模板初始化、防覆盖、预检、预先取消零调用、禁用凭据时单次认证失败、终态与任务用量对账；2026-12-28 clean HEAD Markdown 与在途取消成功，Responses 与 Messages 受限纯观察 live 成功；只读 `status` 快照；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径；同 TaskRun review/apply 与工具自由 feedback CLI（2026-12-28 真实 Chat relay 单文件合成任务 live 完成）；Markdown 显式单备用 fallback 的 CLI/preflight 接线（合成） | 远程安装、通用受限 Agent 的成功/失败/取消端到端复盘、第二次源码提案/生产续跑、常驻控制与 streaming、Messages 原生工具/SSE、Responses 原生工具/SSE、live 跨供应商 fallback 与账单、status 到常驻 live 控制面的接线 |
 | 5 控制和恢复 | 目标修订、检查点核对、宿主监测和唤醒；2026-12-28 正式 `goal_revision_created`、立即 `task_run_evidence` 边界、RecoveryInput plan revision/预算对账及正式 goal revision object version 单调性校验；2026-12-29 正式 `plan_invalidated` 生产者/StateStore 验证 | 跨进程恢复预算、计划与尝试记录，协调未确认副作用和人工干预；controller resume 与跨进程恢复仍缺 |
-| 6 项目知识 | 候选、审核、授权发布、接受证据重建、显式 revoke/expire、来源撤销、Wiki 页面撤销生产、WikiPublicationStore 快照/read host adapter、显式 wiki_revision_published 审计、source-readback 草稿 revision 生成（wiki_revision_generated）、显式 wiki_revision_rejected 审计、model_input 与基线只读 local_recipe 采用审计及 observed-only memory effect（count，含 local_recipe） | 运行期记忆、compared/完整效果归因、版本替代、来源变化自动检测/再验证、已验证的本地 recipe、默认 wiki-first/自动发布/发布审批/完整 published-rejected 生命周期/多 pack 生成 |
+| 6 项目知识 | 候选、审核、授权发布、接受证据重建、显式 revoke/expire、来源撤销、Wiki 页面撤销生产、WikiPublicationStore 快照/read host adapter、显式 wiki_revision_published 审计、source-readback 草稿 revision 生成（wiki_revision_generated）、显式 wiki_revision_rejected 审计、显式一次审批 Wiki 发布（capability+store+published audit）、model_input 与基线只读 local_recipe 采用审计及 observed-only memory effect（count，含 local_recipe） | 运行期记忆、compared/完整效果归因、版本替代、来源变化自动检测/再验证、已验证的本地 recipe、默认 wiki-first/自动发布/发布策略门禁（若有）/完整 published-rejected 生命周期/多 pack 生成 |
 
 先联合验收包 1–4，启用自动切换前须满足包 5 的父链和总预算要求。完整 Phase 1 还需包 5–6 及适用的[验证计划](PHASE_1_VALIDATION_PLAN.md)。
 真实服务验收应明确供应商、模型与费用上限。未获授权时继续离线验证，保留真实服务待验收标记。
@@ -2576,7 +2608,7 @@ HTTP）；2026-12-28 clean HEAD 取消已关闭，Responses 与 Messages 均取�
 | 3 | 模型提出受控动作，经策略、执行、验证返回模型 | 首个受限可用版本门槛 | 只读动作已连成 `ModelActionEnvelope → PolicyGate → ToolExecutor → verification` 的 controller 闭环；另有 fake/injected transport 驱动的 bounded Markdown 写入、`markdown_link_check`、checkpoint/trace/side-effect/ModelCallStore 审计切片，并覆盖预算与路径碰撞门禁；2026-12-28 干净 HEAD 已用真实 Chat 完成一次 bounded Markdown 编辑/验证及一次源码提案+独立 operator 隔离审查/apply/字节验证；写后修正跨进程故障验收、双调用真实服务验收、同一 TaskRun 源码反馈、通用源码/文件写入、Bash 或多步 coding loop 仍未交付 |
 | 4 | 用户入口、preflight、状态／取消及真实开发任务 E2E | 首个受限可用版本门槛 | fixture CLI、注入式安全进度报告、逐事件 flush、bounded RuntimeTick/controller safe-boundary、独立进程 `command listen` 和 `loop provider`/`loop provider-markdown` 的 `--stdin-commands once` 进程内 stdin 已有；2026-12-28 已取得一次干净 HEAD 受控 Markdown 追加 live 证据，另有 clean HEAD 在途取消、Responses 与 Messages 受限纯观察 live 成功（Messages 复验）；源码提案 preflight/run/独立 operator 审查/apply/verify 一次 live 路径成功；仍缺通用/常驻受限 Agent 入口、同一 TaskRun 源码闭环、通用源码/Bash E2E、streaming、Messages/Responses 原生工具/SSE、fallback、账单 |
 | 5 | TaskRun／Attempt、目标／计划修订与 controller 恢复 | 完整 Phase 1 补齐项；fallback lineage／总预算是包 2 前置门禁 | TaskRun／Attempt 领域 schema、父关系、跨 Attempt 总预算校验以及初始 Attempt 到 controller 完成的最小绑定已通过；EventLog 顺序 reopen/追加与 StateStore 同进程 rebuild/persist/load 已有回归证据，StateStore 临时文件和目录同步也已收紧；严格只读 goal/plan revision 投影已接入 Markdown summary 防误报，RecoveryState 可捕获 plan 元数据并由 assess 对账；2026-12-28 新增正式 `goal_revision_created` 事实与 StateStore 对修订预算、心跳、对象版本的重放（含 causation/plan_id/内部计划字段核对和失败前缀对账），并补齐观察修订后立即提交 `task_run_evidence` 与 RecoveryInput 的 plan revision/预算对账；2026-12-29 补齐独立 `plan_invalidated` 生产者与 StateStore 验证；controller 恢复、跨进程 resume 和完整残留历史迁移仍未交付 |
-| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、成功工具事件的显式调用 identity、MemoryCandidate/Catalog、JSONL store、scoped retrieval、promotion decision 的 project/policy 锚定、host-only `memory_revoked`/`memory_expired`/`memory_source_revoked` 生产、`model_input` 及基线只读 `local_recipe` `memory_adopted` 审计、observed-only `memory_effect_evaluated`（count，含 local_recipe）生产、显式 `wiki_page_revoked` 生产、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口、`WikiPublicationStore` 快照/read host adapter、显式 `wiki_revision_published` 事件审计、source-readback 草稿 `wiki_revision_generated` 生成、显式 `wiki_revision_rejected` 审计及 WorkingMemory 当前计划元数据投影已交付局部切片；compared/完整 memory effect、版本替代、来源变化自动检测/再验证、verified custom recipe／registry、完整 promotion materialization、默认 wiki-first retrieval、低风险发布、发布审批、完整 published/rejected 生命周期、多 pack 生成及 WorkingMemory 持续闭环仍未交付 |
+| 6 | 项目范围 recipe／memory／wiki 候选与验证回链 | 完整 Phase 1 补齐项 | LessonCandidate 来源回链、成功工具事件的显式调用 identity、MemoryCandidate/Catalog、JSONL store、scoped retrieval、promotion decision 的 project/policy 锚定、host-only `memory_revoked`/`memory_expired`/`memory_source_revoked` 生产、`model_input` 及基线只读 `local_recipe` `memory_adopted` 审计、observed-only `memory_effect_evaluated`（count，含 local_recipe）生产、显式 `wiki_page_revoked` 生产、Wiki schema、受控 source-readback candidate、可信宿主查询、显式 host-only wiki 检索 PolicyGate 入口、`WikiPublicationStore` 快照/read host adapter、显式 `wiki_revision_published` 事件审计、source-readback 草稿 `wiki_revision_generated` 生成、显式 `wiki_revision_rejected` 审计、显式一次审批 Wiki 发布及 WorkingMemory 当前计划元数据投影已交付局部切片；compared/完整 memory effect、版本替代、来源变化自动检测/再验证、verified custom recipe／registry、完整 promotion materialization、默认 wiki-first retrieval、低风险发布、发布策略门禁（若有）、完整 published/rejected 生命周期、多 pack 生成及 WorkingMemory 持续闭环仍未交付 |
 
 包 1–4 必须共同通过，才能称为“首个受限可用、连接真实模型的开发 Agent”；该版本只承诺经过验收的工具和任务范围，不承诺任意代码任务。包 5–6 和正式规范中的其余适用验收一并通过后，才可称完整 Phase 1。受限版本仍必须遵守现有 Contracts，不得以分包为理由取消授权、预算、证据或副作用边界。
 
@@ -2718,12 +2750,13 @@ HTTP）；2026-12-28 clean HEAD 取消已关闭，Responses 与 Messages 均取�
 - 2026-12-29 新增 host-only `record_project_wiki_revision_published`：仅对 store 当前精确快照追加 metadata-only `wiki_revision_published` 审计事件，deterministic ID、精确重放、冲突/重复/快照竞态 fail-closed；不修改 store、不生成/发布 revision、不消费审批、不建立默认 wiki-first 或低风险自动发布。
 - 2026-12-29 新增 host-only `generate_project_wiki_revision`：从唯一精确匹配的 source-readback candidate 生成确定性 Draft/Pending 草稿并写 metadata-only `wiki_revision_generated` 事件；candidate event 时间（>= candidate.created_at 且 <= as_of）、生成事件序号严格晚于 candidate event、canonical 重放、来源撤销和冲突均 fail-closed；不写发布 store、不发布/审批、不建立默认 wiki-first 或自动发布。
 - 2026-12-29 新增 host-only `record_project_wiki_revision_rejected`：仅对已生成 Draft/Pending 草稿和关闭 reason_code 追加 metadata-only `wiki_revision_rejected`，要求唯一 canonical generated event 先于拒绝、as_of 不早于生成时间、精确重放和冲突/重复 fail-closed；不写 store、不产生 published、不消费审批、不自动发布、不授权读取/来源。
+- 2026-12-29 新增 `project_wiki_publish_capability` 与 host-only `publish_project_wiki_revision`：exact generated Draft/Pending + 只读一次审批记录 -> Published/Passed/Published store 快照 + 既有 `wiki_revision_published` 审计；store 缺失 append、相等跳过、不同拒绝，store/audit 部分状态可重试且不再次消费审批；不建立低风险自动发布、默认 wiki-first、发布策略门禁或授权。
 
 剩余：
 
 - 实现 baseline recipes 及 `ToolUseErrorEvent → LessonCandidate → verified local recipe` 的候选链；tool call 能关联 recipe ID，提升有验证、版本和回滚引用，不自动修改全局 policy。
 - 在显式 revoke/expire、来源撤销、`model_input` 与基线只读 `local_recipe` 采用及 observed-only（含 `local_recipe`）效果生产已补的基础上，继续补齐 compared/完整 memory effect、版本替代/再验证、来源自动检测、工作内容、PolicyGate、发布与检索激活的完整闭环；检索不应自动改变信任或访问权限。
-- 在受信快照 store、显式查询、当前快照发布审计、source-readback 草稿生成和拒绝审计基础上，补齐默认 wiki-first 优先路径、发布审批、完整 published/rejected 生命周期、多 pack/RAG 策略驱动生成与低风险项目页自动发布事件闭环；高风险、global、cross-project 只产生候选，不自动提升。
+- 在受信快照 store、显式查询、发布审计、source-readback 草稿生成/拒绝审计和显式一次审批发布基础上，补齐默认 wiki-first 优先路径、发布策略门禁（若有）、完整 published/rejected 生命周期、多 pack/RAG 策略驱动生成与低风险项目页自动发布事件闭环；高风险、global、cross-project 只产生候选，不自动提升。
 
 可复现验收入口：`cargo test --test memory --test memory_store --test loop_controller --test tool_policy` 覆盖候选 metadata、catalog 加载、scoped retrieval 审计和失败来源/registry 边界。完整验收仍需从失败生成并验证 local recipe，从验证形成项目 memory/wiki 候选并反查 EvidencePack，验收 PolicyGate、expiry/revalidation 和 promotion 事件；当前不能称为 memory/wiki 完整通过。
 

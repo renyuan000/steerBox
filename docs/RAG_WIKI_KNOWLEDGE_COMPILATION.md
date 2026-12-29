@@ -272,8 +272,19 @@ created_at 与 occurred_at 时间约束），并以生成事件时间重建完�
 逐字段相等；追加确定性、metadata-only `wiki_revision_rejected`（只含 IDs/版本/parent/
 evidence_pack_ids/source_refs/reason_code），精确重放和冲突/重复 fail-closed；不写 store、不写
 published、不消费审批、不自动发布、不授权读取/来源。
-这些切片仍不建立默认 wiki-first、低风险项目页自动发布、发布审批、完整 published/rejected 生命周期、
-多 pack/策略驱动生成或 promotion，也不等同于本节的完整 Phase 1 进入方式。
+2026-12-29 后续加入显式一次审批发布入口：`project_wiki_publish_capability(publication)` 生成绑定
+完整 canonical page/revision/packs/source/evidence 内容的 capability；`publish_project_wiki_revision`
+只读 inspection 审批账本，要求唯一 Consumed/Once 记录、project/tool/capability 匹配且
+`created <= resolved <= as_of < expires`，构造 Published/Passed/Published v1 快照并最终调用既有
+`record_project_wiki_revision_published`；store append 前先以 published 快照和 `as_of` preflight
+sealed EventLog/现有 published audit（sealed/snapshot、确定性 event ID、无冲突/重复/event-id 碰撞/
+changed publication，且既有 published audit sequence 严格晚于 generated event），失败不改变 store；
+store 已等于快照时跳过 append，store 缺失则 append，当前
+不同则拒绝，审批不再次消费。partial retry 要求完全相同的 `as_of`（任一方向变化均在 store 变更前
+拒绝）；匹配同一 as_of 的 audit-only 状态可 append store 后 replay audit，空 store + 冲突 audit 或
+unsealed log 保持 store 不变。发布策略门禁（若有）、低风险自动发布、默认 wiki-first、多 pack/策略
+驱动生成、完整 published/rejected 生命周期、发布 candidate 工作流或 promotion 仍未建立，也不等同于
+本节的完整 Phase 1 进入方式。
 
 Phase 1 不做：
 

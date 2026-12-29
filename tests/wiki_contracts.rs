@@ -381,6 +381,9 @@ mod query {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::{symlink, PermissionsExt};
+    use steerbox::approval_contract::{
+        ApprovalRecord, ApprovalRequest, ApprovalScope, ApprovalStatus,
+    };
     use steerbox::domain::{AttemptReason, EventEnvelope, GoalContract, LoopBudget, TaskRun};
     use steerbox::event_log::EventLog;
     use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
@@ -389,11 +392,12 @@ mod query {
     use steerbox::recovery_input::{RecoveryInputPaths, RecoveryVerdict};
     use steerbox::tool_registry::PROJECT_WIKI_RETRIEVAL_TOOL;
     use steerbox::wiki::{
-        generate_project_wiki_revision, query_project_wiki, record_project_wiki_revision_published,
+        generate_project_wiki_revision, project_wiki_publish_capability,
+        publish_project_wiki_revision, query_project_wiki, record_project_wiki_revision_published,
         record_project_wiki_revision_rejected, revoke_project_wiki_page, WikiPageCandidate,
         WikiPublication, WikiPublicationStore, WikiPublicationStoreHost, WikiPublishError,
         WikiReadHost, WikiRevisionGenerationError, WikiRevisionRejectionError, WikiSourceState,
-        WikiStoreError,
+        WikiStoreError, PROJECT_WIKI_PUBLICATION_TOOL,
     };
 
     const TOPIC: &str = "build-check";
@@ -419,6 +423,100 @@ mod query {
             evidence_pack: pack,
             created_at: "2026-12-18T10:02:00Z".into(),
         }
+    }
+
+    fn utc(value: &str) -> chrono::DateTime<chrono::Utc> {
+        value.parse().unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_approval_ledger(
+        path: &std::path::Path,
+        request_id: &str,
+        project_id: &str,
+        tool_id: &str,
+        capability: &str,
+        created_at: &str,
+        resolved_at: Option<&str>,
+        expires_at: &str,
+        status: ApprovalStatus,
+        scope: Option<ApprovalScope>,
+    ) {
+        let request = ApprovalRequest::at(
+            request_id,
+            project_id,
+            "session-1",
+            "task-1",
+            tool_id,
+            capability,
+            "metadata_only",
+            "publish generated wiki revision once",
+            utc(created_at),
+            utc(expires_at),
+        )
+        .unwrap();
+        let pending = ApprovalRecord {
+            request,
+            status: ApprovalStatus::Pending,
+            scope: None,
+            resolved_at: None,
+        };
+        let mut records = vec![pending.clone()];
+        if matches!(status, ApprovalStatus::Approved | ApprovalStatus::Consumed) {
+            let mut approved = pending;
+            approved.status = ApprovalStatus::Approved;
+            approved.scope = scope;
+            approved.resolved_at = resolved_at.map(utc);
+            records.push(approved.clone());
+            if status == ApprovalStatus::Consumed {
+                approved.status = ApprovalStatus::Consumed;
+                records.push(approved);
+            }
+        }
+        let mut encoded = String::new();
+        for record in records {
+            encoded.push_str(&serde_json::to_string(&record).unwrap());
+            encoded.push('\n');
+        }
+        std::fs::write(path, encoded).unwrap();
+    }
+
+    fn published_snapshot(
+        publication: &WikiPublication,
+        as_of: chrono::DateTime<chrono::Utc>,
+    ) -> WikiPublication {
+        let mut published = publication.clone();
+        published.page.lifecycle_state = WikiLifecycle::Published;
+        published.revision.verification_status = WikiVerification::Passed;
+        published.revision.publish_decision = WikiDecision::Published;
+        published.page.updated_at = as_of.to_rfc3339();
+        published
+            .page
+            .validate(&published.revision, &published.packs)
+            .unwrap();
+        published
+    }
+
+    fn consumed_approval(
+        dir: &std::path::Path,
+        request_id: &str,
+        capability: &str,
+        resolved_at: &str,
+    ) -> std::path::PathBuf {
+        let path = dir.join(format!("{request_id}.jsonl"));
+        write_approval_ledger(
+            &path,
+            request_id,
+            "project-a",
+            PROJECT_WIKI_PUBLICATION_TOOL,
+            capability,
+            "2026-12-18T10:02:00Z",
+            Some(resolved_at),
+            "2026-12-18T10:05:00Z",
+            ApprovalStatus::Consumed,
+            Some(ApprovalScope::Once),
+        );
+        path
     }
 
     fn append_candidate_event(log: &mut EventLog, candidate: &WikiPageCandidate) {
@@ -2470,5 +2568,895 @@ mod query {
             .unwrap()
             .iter()
             .all(|event| event.event_type != "wiki_revision_rejected"));
+    }
+
+    #[test]
+    fn wiki_publication_with_consumed_approval_appends_store_and_audit() {
+        let (dir, mut log, host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut log, &candidate);
+        let generated_at = utc("2026-12-18T10:03:00Z");
+        let as_of = utc("2026-12-18T10:04:00Z");
+        let generated = generate_project_wiki_revision(&candidate, &mut log, generated_at).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let approval_path = consumed_approval(
+            dir.path(),
+            "approval-1",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let approval_before = fs::read(&approval_path).unwrap();
+        let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+
+        let sequence = publish_project_wiki_revision(
+            &generated.publication,
+            &approval_path,
+            "approval-1",
+            &store,
+            &mut log,
+            as_of,
+        )
+        .unwrap();
+        assert_eq!(sequence, 3);
+        let current = store.current_publications().unwrap();
+        assert_eq!(current.len(), 1);
+        let published = &current[0];
+        assert_eq!(published.page.lifecycle_state, WikiLifecycle::Published);
+        assert_eq!(
+            published.revision.verification_status,
+            WikiVerification::Passed
+        );
+        assert_eq!(published.revision.publish_decision, WikiDecision::Published);
+        assert_eq!(published.page.updated_at, as_of.to_rfc3339());
+        assert_eq!(
+            published.revision.created_at,
+            generated.publication.revision.created_at
+        );
+        assert_eq!(
+            published.revision.structured_claims,
+            generated.publication.revision.structured_claims
+        );
+        assert_eq!(
+            published.revision.evidence_pack_ids,
+            generated.publication.revision.evidence_pack_ids
+        );
+        assert_eq!(
+            published
+                .page
+                .validate(&published.revision, &published.packs),
+            Ok(())
+        );
+
+        let events = log.read_all().unwrap();
+        assert_eq!(events.len(), 3);
+        let published_event = &events[2];
+        assert_eq!(published_event.event_type, "wiki_revision_published");
+        assert_eq!(published_event.project_id.as_deref(), Some("project-a"));
+        assert_eq!(published_event.aggregate_type, "wiki_page");
+        assert_eq!(published_event.aggregate_id, published.page.wiki_page_id);
+        let event_json = serde_json::to_string(published_event).unwrap();
+        assert!(!event_json.contains("Candidate title"));
+        assert!(!event_json.contains("Build passed"));
+        assert!(!event_json.contains(candidate.evidence_pack.sources[0].excerpt_hash.as_str()));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "wiki_revision_published")
+                .count(),
+            1
+        );
+        assert!(events.iter().all(|event| {
+            event.event_type != "wiki_revision_rejected"
+                && event.event_type != "wiki_page_revalidated"
+                && event.event_type != "wiki_page_staled"
+                && !event.event_type.contains("approval")
+        }));
+        assert_eq!(fs::read(&approval_path).unwrap(), approval_before);
+        let approvals =
+            steerbox::approval_contract::ApprovalStore::inspect(&approval_path).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].status, ApprovalStatus::Consumed);
+        assert_eq!(approvals[0].scope, Some(ApprovalScope::Once));
+        assert_eq!(host.publication_reads.get(), 0);
+        assert_eq!(host.scope_reads.get(), 0);
+        assert_eq!(
+            project_wiki_publish_capability(&generated.publication).unwrap(),
+            capability
+        );
+        let mut changed = generated.publication.clone();
+        changed.page.title = "Changed title".into();
+        assert_ne!(
+            project_wiki_publish_capability(&changed).unwrap(),
+            capability
+        );
+
+        let replay = publish_project_wiki_revision(
+            &generated.publication,
+            &approval_path,
+            "approval-1",
+            &store,
+            &mut log,
+            as_of,
+        )
+        .unwrap();
+        assert_eq!(replay, sequence);
+        assert_eq!(store.current_publications().unwrap().len(), 1);
+        assert_eq!(log.read_all().unwrap().len(), 3);
+        assert_eq!(fs::read(&approval_path).unwrap(), approval_before);
+    }
+
+    #[test]
+    fn wiki_publication_replays_after_partial_store_or_audit_state() {
+        let (_dir, mut log, _host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut log, &candidate);
+        let generated_at = utc("2026-12-18T10:03:00Z");
+        let as_of = utc("2026-12-18T10:04:00Z");
+        let generated = generate_project_wiki_revision(&candidate, &mut log, generated_at).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let approval_path = consumed_approval(
+            _dir.path(),
+            "approval-store-only",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let store = WikiPublicationStore::open(_dir.path().join("store-only.jsonl")).unwrap();
+        let published = published_snapshot(&generated.publication, as_of);
+        store.append(&published).unwrap();
+        let sequence = publish_project_wiki_revision(
+            &generated.publication,
+            &approval_path,
+            "approval-store-only",
+            &store,
+            &mut log,
+            as_of,
+        )
+        .unwrap();
+        assert_eq!(sequence, 3);
+        assert_eq!(store.current_publications().unwrap(), vec![published]);
+        assert_eq!(log.read_all().unwrap().len(), 3);
+
+        let (_dir, mut source_log, _host) = fixture();
+        let source_candidate = source_candidate();
+        append_candidate_event(&mut source_log, &source_candidate);
+        let generated =
+            generate_project_wiki_revision(&source_candidate, &mut source_log, generated_at)
+                .unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let source_approval = consumed_approval(
+            _dir.path(),
+            "approval-audit-only",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let source_store =
+            WikiPublicationStore::open(_dir.path().join("source-store.jsonl")).unwrap();
+        assert_eq!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &source_approval,
+                "approval-audit-only",
+                &source_store,
+                &mut source_log,
+                as_of,
+            )
+            .unwrap(),
+            3
+        );
+        let source_events = source_log.read_all().unwrap();
+        let generated_event = source_events
+            .iter()
+            .find(|event| event.event_type == "wiki_revision_generated")
+            .unwrap()
+            .clone();
+        let published_event = source_events
+            .iter()
+            .find(|event| event.event_type == "wiki_revision_published")
+            .unwrap()
+            .clone();
+
+        let (_dir, mut log, _host) = fixture();
+        append_candidate_event(&mut log, &source_candidate);
+        log.append(generated_event).unwrap();
+        log.append(published_event).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let approval_path = consumed_approval(
+            _dir.path(),
+            "approval-audit-only",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let store = WikiPublicationStore::open(_dir.path().join("audit-only-store.jsonl")).unwrap();
+        let sequence = publish_project_wiki_revision(
+            &generated.publication,
+            &approval_path,
+            "approval-audit-only",
+            &store,
+            &mut log,
+            as_of,
+        )
+        .unwrap();
+        assert_eq!(sequence, 3);
+        assert_eq!(store.current_publications().unwrap().len(), 1);
+        assert_eq!(log.read_all().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn wiki_publication_rejects_invalid_approvals() {
+        let (dir, mut log, _host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut log, &candidate);
+        let generated_at = utc("2026-12-18T10:03:00Z");
+        let as_of = utc("2026-12-18T10:04:00Z");
+        let generated = generate_project_wiki_revision(&candidate, &mut log, generated_at).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+
+        let missing = dir.path().join("missing-approval.jsonl");
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &missing,
+                "approval-1",
+                &store,
+                &mut log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+
+        let wrong_project = dir.path().join("wrong-project.jsonl");
+        write_approval_ledger(
+            &wrong_project,
+            "approval-project",
+            "project-b",
+            PROJECT_WIKI_PUBLICATION_TOOL,
+            &capability,
+            "2026-12-18T10:02:00Z",
+            Some("2026-12-18T10:03:30Z"),
+            "2026-12-18T10:05:00Z",
+            ApprovalStatus::Consumed,
+            Some(ApprovalScope::Once),
+        );
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &wrong_project,
+                "approval-project",
+                &store,
+                &mut log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+
+        let wrong_tool = dir.path().join("wrong-tool.jsonl");
+        write_approval_ledger(
+            &wrong_tool,
+            "approval-tool",
+            "project-a",
+            "other_tool",
+            &capability,
+            "2026-12-18T10:02:00Z",
+            Some("2026-12-18T10:03:30Z"),
+            "2026-12-18T10:05:00Z",
+            ApprovalStatus::Consumed,
+            Some(ApprovalScope::Once),
+        );
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &wrong_tool,
+                "approval-tool",
+                &store,
+                &mut log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+
+        let wrong_capability = dir.path().join("wrong-capability.jsonl");
+        write_approval_ledger(
+            &wrong_capability,
+            "approval-capability",
+            "project-a",
+            PROJECT_WIKI_PUBLICATION_TOOL,
+            "wrong-capability",
+            "2026-12-18T10:02:00Z",
+            Some("2026-12-18T10:03:30Z"),
+            "2026-12-18T10:05:00Z",
+            ApprovalStatus::Consumed,
+            Some(ApprovalScope::Once),
+        );
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &wrong_capability,
+                "approval-capability",
+                &store,
+                &mut log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+
+        let approved_not_consumed = dir.path().join("approved.jsonl");
+        write_approval_ledger(
+            &approved_not_consumed,
+            "approval-status",
+            "project-a",
+            PROJECT_WIKI_PUBLICATION_TOOL,
+            &capability,
+            "2026-12-18T10:02:00Z",
+            Some("2026-12-18T10:03:30Z"),
+            "2026-12-18T10:05:00Z",
+            ApprovalStatus::Approved,
+            Some(ApprovalScope::Once),
+        );
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &approved_not_consumed,
+                "approval-status",
+                &store,
+                &mut log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+
+        let wrong_scope = dir.path().join("wrong-scope.jsonl");
+        write_approval_ledger(
+            &wrong_scope,
+            "approval-scope",
+            "project-a",
+            PROJECT_WIKI_PUBLICATION_TOOL,
+            &capability,
+            "2026-12-18T10:02:00Z",
+            Some("2026-12-18T10:03:30Z"),
+            "2026-12-18T10:05:00Z",
+            ApprovalStatus::Consumed,
+            Some(ApprovalScope::Task),
+        );
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &wrong_scope,
+                "approval-scope",
+                &store,
+                &mut log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+
+        let expired = dir.path().join("expired.jsonl");
+        write_approval_ledger(
+            &expired,
+            "approval-expired",
+            "project-a",
+            PROJECT_WIKI_PUBLICATION_TOOL,
+            &capability,
+            "2026-12-18T10:02:00Z",
+            Some("2026-12-18T10:03:30Z"),
+            "2026-12-18T10:04:00Z",
+            ApprovalStatus::Consumed,
+            Some(ApprovalScope::Once),
+        );
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &expired,
+                "approval-expired",
+                &store,
+                &mut log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+
+        let future_resolved = dir.path().join("future-resolved.jsonl");
+        write_approval_ledger(
+            &future_resolved,
+            "approval-future",
+            "project-a",
+            PROJECT_WIKI_PUBLICATION_TOOL,
+            &capability,
+            "2026-12-18T10:02:00Z",
+            Some("2026-12-18T10:04:30Z"),
+            "2026-12-18T10:05:00Z",
+            ApprovalStatus::Consumed,
+            Some(ApprovalScope::Once),
+        );
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &future_resolved,
+                "approval-future",
+                &store,
+                &mut log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+
+        assert!(store.current_publications().unwrap().is_empty());
+        assert_eq!(log.read_all().unwrap().len(), 2);
+        assert!(log
+            .read_all()
+            .unwrap()
+            .iter()
+            .all(|event| event.event_type != "wiki_revision_published"));
+    }
+
+    #[test]
+    fn wiki_publication_rejects_tampered_draft_candidate_and_early_time() {
+        let (dir, mut log, _host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut log, &candidate);
+        let generated_at = utc("2026-12-18T10:03:00Z");
+        let as_of = utc("2026-12-18T10:04:00Z");
+        let generated = generate_project_wiki_revision(&candidate, &mut log, generated_at).unwrap();
+        let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+
+        let mut tampered = generated.publication.clone();
+        tampered.page.title = "Tampered publication".into();
+        let tampered_capability = project_wiki_publish_capability(&tampered).unwrap();
+        let tampered_approval = consumed_approval(
+            dir.path(),
+            "approval-tampered",
+            &tampered_capability,
+            "2026-12-18T10:03:30Z",
+        );
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &tampered,
+                &tampered_approval,
+                "approval-tampered",
+                &store,
+                &mut log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+
+        let canonical_generated = log
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_type == "wiki_revision_generated")
+            .unwrap();
+        let (_dir, mut tampered_candidate_log, _host) = fixture();
+        let mut tampered_candidate = candidate.clone();
+        tampered_candidate.proposed_title = "Tampered candidate".into();
+        append_candidate_event(&mut tampered_candidate_log, &tampered_candidate);
+        tampered_candidate_log.append(canonical_generated).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let approval_path = consumed_approval(
+            dir.path(),
+            "approval-candidate",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &approval_path,
+                "approval-candidate",
+                &store,
+                &mut tampered_candidate_log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+
+        let early_approval = dir.path().join("early-approval.jsonl");
+        write_approval_ledger(
+            &early_approval,
+            "approval-early",
+            "project-a",
+            PROJECT_WIKI_PUBLICATION_TOOL,
+            &capability,
+            "2026-12-18T10:01:00Z",
+            Some("2026-12-18T10:01:30Z"),
+            "2026-12-18T10:05:00Z",
+            ApprovalStatus::Consumed,
+            Some(ApprovalScope::Once),
+        );
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &early_approval,
+                "approval-early",
+                &store,
+                &mut log,
+                utc("2026-12-18T10:02:00Z")
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+        assert!(store.current_publications().unwrap().is_empty());
+        assert_eq!(log.read_all().unwrap().len(), 2);
+        assert_eq!(tampered_candidate_log.read_all().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wiki_publication_rejects_store_and_audit_conflicts() {
+        let (dir, mut log, _host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut log, &candidate);
+        let generated_at = utc("2026-12-18T10:03:00Z");
+        let as_of = utc("2026-12-18T10:04:00Z");
+        let generated = generate_project_wiki_revision(&candidate, &mut log, generated_at).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+        let approval_path = consumed_approval(
+            dir.path(),
+            "approval-conflict",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+
+        let mut conflicting_snapshot = published_snapshot(&generated.publication, as_of);
+        conflicting_snapshot.page.title = "Conflicting store title".into();
+        conflicting_snapshot
+            .page
+            .validate(&conflicting_snapshot.revision, &conflicting_snapshot.packs)
+            .unwrap();
+        store.append(&conflicting_snapshot).unwrap();
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &approval_path,
+                "approval-conflict",
+                &store,
+                &mut log,
+                as_of
+            ),
+            Err(WikiPublishError::Invalid(_))
+        ));
+        assert_eq!(
+            store.current_publications().unwrap(),
+            vec![conflicting_snapshot]
+        );
+        assert_eq!(log.read_all().unwrap().len(), 2);
+
+        let (_dir, mut source_log, _host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut source_log, &candidate);
+        let generated =
+            generate_project_wiki_revision(&candidate, &mut source_log, generated_at).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let approval_path = consumed_approval(
+            _dir.path(),
+            "approval-audit-conflict",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let store =
+            WikiPublicationStore::open(_dir.path().join("audit-conflict-store.jsonl")).unwrap();
+        assert_eq!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &approval_path,
+                "approval-audit-conflict",
+                &store,
+                &mut source_log,
+                as_of,
+            )
+            .unwrap(),
+            3
+        );
+        let mut conflicting_event = source_log
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_type == "wiki_revision_published")
+            .unwrap();
+        conflicting_event.event_id = "conflicting-published-event".into();
+        conflicting_event.payload["object_version"] = serde_json::json!(99);
+        source_log.append(conflicting_event).unwrap();
+        let before = source_log.read_all().unwrap().len();
+        let stored_before = store.current_publications().unwrap();
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &approval_path,
+                "approval-audit-conflict",
+                &store,
+                &mut source_log,
+                as_of,
+            ),
+            Err(WikiPublishError::Conflict)
+        ));
+        assert_eq!(source_log.read_all().unwrap().len(), before);
+        assert_eq!(store.current_publications().unwrap(), stored_before);
+    }
+
+    #[test]
+    fn wiki_publication_preflights_audit_and_sealed_log_before_store() {
+        let (dir, mut source_log, _host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut source_log, &candidate);
+        let generated_at = utc("2026-12-18T10:03:00Z");
+        let as_of = utc("2026-12-18T10:04:00Z");
+        let generated =
+            generate_project_wiki_revision(&candidate, &mut source_log, generated_at).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let source_approval = consumed_approval(
+            dir.path(),
+            "approval-preflight-source",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let source_store =
+            WikiPublicationStore::open(dir.path().join("preflight-source-store.jsonl")).unwrap();
+        publish_project_wiki_revision(
+            &generated.publication,
+            &source_approval,
+            "approval-preflight-source",
+            &source_store,
+            &mut source_log,
+            as_of,
+        )
+        .unwrap();
+        let source_events = source_log.read_all().unwrap();
+        let generated_event = source_events
+            .iter()
+            .find(|event| event.event_type == "wiki_revision_generated")
+            .unwrap()
+            .clone();
+        let published_event = source_events
+            .iter()
+            .find(|event| event.event_type == "wiki_revision_published")
+            .unwrap()
+            .clone();
+
+        let (_dir, mut log, _host) = fixture();
+        append_candidate_event(&mut log, &candidate);
+        log.append(generated_event.clone()).unwrap();
+        let mut conflicting = published_event.clone();
+        conflicting.payload["object_version"] = serde_json::json!(99);
+        log.append(conflicting).unwrap();
+        let approval_path = consumed_approval(
+            _dir.path(),
+            "approval-preflight-conflict",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let store_path = _dir.path().join("preflight-conflict-store.jsonl");
+        fs::write(&store_path, b"").unwrap();
+        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let store = WikiPublicationStore::open(&store_path).unwrap();
+        let before = log.read_all().unwrap().len();
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &approval_path,
+                "approval-preflight-conflict",
+                &store,
+                &mut log,
+                as_of,
+            ),
+            Err(WikiPublishError::Conflict)
+        ));
+        assert_eq!(fs::read(&store_path).unwrap(), b"");
+        assert_eq!(log.read_all().unwrap().len(), before);
+
+        let (_dir, mut log, _host) = fixture();
+        append_candidate_event(&mut log, &candidate);
+        log.append(generated_event).unwrap();
+        let approval_path = consumed_approval(
+            _dir.path(),
+            "approval-preflight-unsealed",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let store_path = _dir.path().join("preflight-unsealed-store.jsonl");
+        fs::write(&store_path, b"").unwrap();
+        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let store = WikiPublicationStore::open(&store_path).unwrap();
+        let log_path = log.path().to_path_buf();
+        let bytes = fs::read(&log_path).unwrap();
+        fs::write(&log_path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(publish_project_wiki_revision(
+            &generated.publication,
+            &approval_path,
+            "approval-preflight-unsealed",
+            &store,
+            &mut log,
+            as_of,
+        )
+        .is_err());
+        assert_eq!(fs::read(&store_path).unwrap(), b"");
+    }
+
+    #[test]
+    fn wiki_publication_rejects_changed_as_of_on_store_only_retry() {
+        let (dir, mut log, _host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut log, &candidate);
+        let generated_at = utc("2026-12-18T10:03:00Z");
+        let original_as_of = utc("2026-12-18T10:04:00Z");
+        let generated = generate_project_wiki_revision(&candidate, &mut log, generated_at).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let approval_path = dir.path().join("approval-store-only-as-of.jsonl");
+        write_approval_ledger(
+            &approval_path,
+            "approval-store-only-as-of",
+            "project-a",
+            PROJECT_WIKI_PUBLICATION_TOOL,
+            &capability,
+            "2026-12-18T10:01:00Z",
+            Some("2026-12-18T10:01:30Z"),
+            "2026-12-18T10:10:00Z",
+            ApprovalStatus::Consumed,
+            Some(ApprovalScope::Once),
+        );
+        let store_path = dir.path().join("store-only-as-of.jsonl");
+        let store = WikiPublicationStore::open(&store_path).unwrap();
+        let published = published_snapshot(&generated.publication, original_as_of);
+        store.append(&published).unwrap();
+        let store_before = fs::read(&store_path).unwrap();
+        for changed in [utc("2026-12-18T10:05:00Z"), utc("2026-12-18T10:03:00Z")] {
+            assert!(publish_project_wiki_revision(
+                &generated.publication,
+                &approval_path,
+                "approval-store-only-as-of",
+                &store,
+                &mut log,
+                changed,
+            )
+            .is_err());
+            assert_eq!(fs::read(&store_path).unwrap(), store_before);
+            assert_eq!(
+                store.current_publications().unwrap(),
+                vec![published.clone()]
+            );
+            assert_eq!(log.read_all().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn wiki_publication_rejects_changed_as_of_on_audit_only_retry() {
+        let (dir, mut log, _host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut log, &candidate);
+        let generated_at = utc("2026-12-18T10:03:00Z");
+        let original_as_of = utc("2026-12-18T10:04:00Z");
+        let generated = generate_project_wiki_revision(&candidate, &mut log, generated_at).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let source_approval = consumed_approval(
+            dir.path(),
+            "approval-audit-only-as-of",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let source_store =
+            WikiPublicationStore::open(dir.path().join("audit-only-as-of-source.jsonl")).unwrap();
+        publish_project_wiki_revision(
+            &generated.publication,
+            &source_approval,
+            "approval-audit-only-as-of",
+            &source_store,
+            &mut log,
+            original_as_of,
+        )
+        .unwrap();
+        let audit_event = log
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_type == "wiki_revision_published")
+            .unwrap();
+        let generated_event = log
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_type == "wiki_revision_generated")
+            .unwrap();
+
+        let (_dir, mut replay_log, _host) = fixture();
+        append_candidate_event(&mut replay_log, &candidate);
+        replay_log.append(generated_event).unwrap();
+        replay_log.append(audit_event).unwrap();
+        let approval_path = _dir.path().join("approval-audit-only-changed.jsonl");
+        write_approval_ledger(
+            &approval_path,
+            "approval-audit-only-changed",
+            "project-a",
+            PROJECT_WIKI_PUBLICATION_TOOL,
+            &capability,
+            "2026-12-18T10:01:00Z",
+            Some("2026-12-18T10:01:30Z"),
+            "2026-12-18T10:10:00Z",
+            ApprovalStatus::Consumed,
+            Some(ApprovalScope::Once),
+        );
+        let store_path = _dir.path().join("audit-only-changed-store.jsonl");
+        fs::write(&store_path, b"").unwrap();
+        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let store = WikiPublicationStore::open(&store_path).unwrap();
+        for changed in [utc("2026-12-18T10:05:00Z"), utc("2026-12-18T10:03:00Z")] {
+            assert!(publish_project_wiki_revision(
+                &generated.publication,
+                &approval_path,
+                "approval-audit-only-changed",
+                &store,
+                &mut replay_log,
+                changed,
+            )
+            .is_err());
+            assert_eq!(fs::read(&store_path).unwrap(), b"");
+            assert_eq!(replay_log.read_all().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn wiki_publication_rejects_published_event_before_generated_event() {
+        let (dir, mut source_log, _host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut source_log, &candidate);
+        let generated_at = utc("2026-12-18T10:03:00Z");
+        let as_of = utc("2026-12-18T10:04:00Z");
+        let generated =
+            generate_project_wiki_revision(&candidate, &mut source_log, generated_at).unwrap();
+        let capability = project_wiki_publish_capability(&generated.publication).unwrap();
+        let source_approval = consumed_approval(
+            dir.path(),
+            "approval-before-generated",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let source_store =
+            WikiPublicationStore::open(dir.path().join("before-generated-source.jsonl")).unwrap();
+        publish_project_wiki_revision(
+            &generated.publication,
+            &source_approval,
+            "approval-before-generated",
+            &source_store,
+            &mut source_log,
+            as_of,
+        )
+        .unwrap();
+        let source_events = source_log.read_all().unwrap();
+        let generated_event = source_events
+            .iter()
+            .find(|event| event.event_type == "wiki_revision_generated")
+            .unwrap()
+            .clone();
+        let published_event = source_events
+            .iter()
+            .find(|event| event.event_type == "wiki_revision_published")
+            .unwrap()
+            .clone();
+
+        let (_dir, mut log, _host) = fixture();
+        append_candidate_event(&mut log, &candidate);
+        log.append(published_event).unwrap();
+        log.append(generated_event).unwrap();
+        let approval_path = consumed_approval(
+            _dir.path(),
+            "approval-order",
+            &capability,
+            "2026-12-18T10:03:30Z",
+        );
+        let store_path = _dir.path().join("order-store.jsonl");
+        fs::write(&store_path, b"").unwrap();
+        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let store = WikiPublicationStore::open(&store_path).unwrap();
+        let before = log.read_all().unwrap().len();
+        assert!(matches!(
+            publish_project_wiki_revision(
+                &generated.publication,
+                &approval_path,
+                "approval-order",
+                &store,
+                &mut log,
+                as_of,
+            ),
+            Err(WikiPublishError::Conflict)
+        ));
+        assert_eq!(fs::read(&store_path).unwrap(), b"");
+        assert_eq!(log.read_all().unwrap().len(), before);
     }
 }

@@ -1,5 +1,34 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 Wiki 发布显式一次审批（P6 窄切片）
+
+验证 `project_wiki_publish_capability` 对完整 canonical publication 的确定性 sha256 绑定；
+`publish_project_wiki_revision` 复用 exact generated Draft/Pending candidate/generation 校验，只读
+`ApprovalStore::inspect` 要求唯一 request ID 记录、project/tool (`publish_project_wiki_revision`)/
+capability 匹配、status Consumed、scope Once 且 `created_at <= resolved_at <= as_of < expires_at`，
+不再次消费；构造 Published/Passed/Published `v1` 快照（`updated_at=as_of`，保留 revision 内容/
+created_at）并通过 `WikiPage::validate`。任何 store append 前 preflight sealed EventLog/现有
+`wiki_revision_published` audit：要求 sealed/snapshot 一致、确定性 event ID、无冲突/重复/event-id
+碰撞/changed publication，且既有 published audit 的 `sequence_no` 严格晚于 generated event；空 store +
+冲突 audit 或 unsealed log 保持 store 字节不变；published-before-generated 在 store 变更前拒绝。之后 store 缺失
+append、等于跳过、不同拒绝，最后调用既有 `record_project_wiki_revision_published`。partial retry 必须
+使用完全相同的 `as_of`，store-only/audit-only 任一方向变化均在 store 变更前拒绝；匹配同一 as_of 的
+audit-only 可 append store 后 replay audit；store/audit 冲突 fail-closed，审批不再次消费。不建立低风险
+自动发布、默认 wiki-first、多 EvidencePack/策略驱动生成、发布策略门禁（若有）、发布 candidate 工作流
+或政策/授权授予。
+
+测试覆盖：positive approval+store+audit+replay、store-only/audit-only 同 as_of partial replay、空
+store+冲突 audit/unsealed log 保持 store 不变、store-only/audit-only 改 as_of 双方向拒绝、缺失/
+错误 project/tool/capability/scope/status/expired/future-resolved 审批、篡改 draft/candidate、早
+as_of、store 冲突、audit 冲突、published-before-generated 顺序拒绝、无自动/授权/default wiki-first
+副作用和无正文泄露；既有 store/query/revision/rejection/controller 测试保持通过。
+
+验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`wiki_contracts` 62 passed；lib 486 passed/
+1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
+
+边界：发布策略门禁（若有）、低风险自动发布、默认 wiki-first、多 EvidencePack/策略驱动生成、完整
+published/rejected 生命周期和发布 candidate 工作流仍开放。
+
 ## 2026-12-29 最终 HEAD 的发布包回归（P1-P4）
 
 对 `f8cb06a625ca4a8237e05d9581a76fd7ff08f6b5` 执行 `scripts/verify_local_install.sh --release-package
