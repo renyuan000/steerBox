@@ -8,6 +8,7 @@ causation 指向该版本激活事件；v1 事件 ID/payload 保持不变。失�
 重复失效与非当前版本边界 fail-closed。新增 v2 revoke/expire 正反例与 v1 回归；未实现自动来源发现、
 compared/baseline effect、跨项目共享或后台进化。测试：`memory_store` 71 passed、lib 486 passed/1 ignored、
 bin 206 passed，严格 Clippy/rustfmt/diff check 通过（lib 计数含工作树中预先存在的未提交 approval_clock 测试）。
+从 `db13e4d` 创建的干净 worktree 全量串行：141 个目标全部 `ok`，lib 482 passed/1 ignored、bin 206。
 
 ## 2026-12-29 Wiki-first 判定入口（P6 窄切片）
 

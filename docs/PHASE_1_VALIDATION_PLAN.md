@@ -7,6 +7,7 @@
 approval_clock 4 项）；bin 206 passed。新增验证当前 active v2 版本选择、版本化事件 ID/payload、
 causation/项目绑定、失效后默认检索隐藏、历史 v2 reconstructive replay、重复失效 Replay 及 v1 回归。
 严格 Clippy、rustfmt 和 diff check 通过；未执行真实付费模型或网络验证。
+干净 worktree（`db13e4d`）全量串行：141 个目标全部 `ok`，lib 482 passed/1 ignored、bin 206。
 
 ## 2026-12-29 Wiki-first 判定入口验证
 
