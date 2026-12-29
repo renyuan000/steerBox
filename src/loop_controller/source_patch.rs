@@ -2700,6 +2700,89 @@ fn validate_in_task_cycles_event_phases(
             }
         }
     }
+    for (loop_id, attempt_id) in proposal_pairs {
+        let phase: Vec<_> = events
+            .iter()
+            .filter(|event| event.loop_run_id.as_deref() == Some(loop_id))
+            .collect();
+        for kind in [
+            "attempt_started",
+            "attempt_finished",
+            "loop_started",
+            "loop_completed",
+            "strategy_selected",
+            "loop_stop_condition",
+            "resolved_loop_stopped",
+        ] {
+            if phase
+                .iter()
+                .filter(|event| event.event_type == kind)
+                .count()
+                != 1
+            {
+                return None;
+            }
+        }
+        let count = |kind: &str| {
+            phase
+                .iter()
+                .filter(|event| event.event_type == kind)
+                .count()
+        };
+        let calls = count("model_call_started");
+        let tools = count("tool_call_requested");
+        if calls == 0
+            || count("model_call_completed") != calls
+            || count("model_quality_assessed") != calls
+            || count("task_run_model_step_consumed") != calls
+            || count("task_run_model_settled") > calls
+            || count("tool_call_completed") != tools
+            || count("task_run_tool_call_consumed") != tools
+        {
+            return None;
+        }
+        for call in phase
+            .iter()
+            .filter(|event| event.event_type == "model_call_started")
+        {
+            let id = call.payload["model_call_id"].as_str()?;
+            let matches = |kind: &str| {
+                phase
+                    .iter()
+                    .filter(|event| {
+                        event.event_type == kind
+                            && event.payload["model_call_id"].as_str() == Some(id)
+                    })
+                    .count()
+            };
+            if id.is_empty()
+                || matches("model_call_started") != 1
+                || matches("model_call_completed") != 1
+                || matches("task_run_model_step_consumed") != 1
+                || matches("task_run_model_settled") > 1
+            {
+                return None;
+            }
+        }
+        let sequence = |kind: &str| {
+            phase
+                .iter()
+                .find(|event| event.event_type == kind)
+                .and_then(|event| event.sequence_no)
+                .filter(|sequence| *sequence > 0)
+        };
+        if !(sequence("attempt_started")? < sequence("loop_started")?
+            && sequence("loop_started")? < sequence("strategy_selected")?
+            && sequence("strategy_selected")? < sequence("loop_completed")?
+            && sequence("loop_completed")? < sequence("attempt_finished")?)
+            || phase.iter().any(|event| {
+                event.event_type == "attempt_started"
+                    && event.attempt_id.as_deref() != Some(attempt_id)
+            })
+        {
+            return None;
+        }
+    }
     Some(())
 }
 
@@ -2848,6 +2931,30 @@ fn verify_in_task_cycles_with_inputs(
     let proposal2_attempt_id = format!("{root_task_run_id}:attempt:4");
     let apply2_attempt_id = format!("{root_task_run_id}:attempt:5");
     let feedback2_attempt_id = format!("{root_task_run_id}:attempt:6");
+    // The continuation claim snapshots the budget before Attempt 4 is started.
+    let mut starts = events.iter().enumerate().filter(|(_, event)| {
+        event.event_type == "attempt_started"
+            && event.task_run_id.as_deref() == Some(root_task_run_id)
+            && event.attempt_id.as_deref() == Some(proposal2_attempt_id.as_str())
+    });
+    let (start_index, attempt_start) = starts.next()?;
+    if starts.next().is_some() {
+        return None;
+    }
+    let before = StateStore::rebuild(&events[..start_index]).ok()?;
+    let before_task = before.task_run(root_task_run_id)?;
+    let mut loop_starts = events.iter().filter(|event| {
+        event.event_type == "loop_started"
+            && event.attempt_id.as_deref() == Some(proposal2_attempt_id.as_str())
+    });
+    let loop_start = loop_starts.next()?;
+    if loop_starts.next().is_some()
+        || attempt_start.sequence_no? >= loop_start.sequence_no?
+        || loop_start.payload["source_proposal"]["budget"]
+            != serde_json::to_value(&before_task.budget).ok()?
+    {
+        return None;
+    }
     if task.current_attempt_id.as_deref() != Some(feedback2_attempt_id.as_str()) {
         return None;
     }
@@ -3012,7 +3119,20 @@ fn verify_in_task_cycles_with_inputs(
     if terminal_seq <= finished_seq {
         return None;
     }
-    for verification_event_id in [&cycle1.verification_event_id, &cycle2.verification_event_id] {
+    let mut feedback_completions = events.iter().filter(|event| {
+        event.event_type == "model_call_completed"
+            && event.loop_run_id.as_deref() == Some(feedback2_loop_id.as_str())
+            && event.attempt_id.as_deref() == Some(feedback2_attempt_id.as_str())
+    });
+    let final_completion = feedback_completions.next()?;
+    if feedback_completions.next().is_some() {
+        return None;
+    }
+    for verification_event_id in [
+        &cycle1.verification_event_id,
+        &cycle2.verification_event_id,
+        &final_completion.event_id,
+    ] {
         if task
             .evidence_refs
             .iter()
@@ -3686,6 +3806,85 @@ mod original_event_tests {
     use super::*;
     use std::fs;
     use std::io::Seek;
+
+    #[test]
+    fn proposal_phase_rejects_duplicate_allowed_events_directly() {
+        let mut rows = Vec::new();
+        for (loop_id, attempt_id) in [("p1", "a1"), ("p2", "a4")] {
+            for kind in [
+                "attempt_started",
+                "loop_started",
+                "strategy_selected",
+                "task_run_model_step_consumed",
+                "model_call_started",
+                "model_quality_assessed",
+                "model_call_completed",
+                "loop_stop_condition",
+                "resolved_loop_stopped",
+                "loop_completed",
+                "attempt_finished",
+            ] {
+                let mut event = EventEnvelope::new(
+                    "loop_run",
+                    format!("{loop_id}-{kind}"),
+                    kind,
+                    loop_id,
+                    loop_id,
+                    json!({"model_call_id":"call"}),
+                )
+                .unwrap();
+                event.project_id = Some("project".into());
+                event.goal_id = Some("goal".into());
+                event.task_id = Some("task".into());
+                event.task_run_id = Some("root".into());
+                event.loop_run_id = Some(loop_id.into());
+                event.attempt_id = Some(attempt_id.into());
+                event.sequence_no = Some(rows.len() as u64 + 1);
+                rows.push(event);
+            }
+        }
+        let check = |events: &[EventEnvelope]| {
+            validate_in_task_cycles_event_phases(
+                events,
+                "project",
+                "goal",
+                "task",
+                "root",
+                [
+                    ("p1", "a1"),
+                    ("x2", "a2"),
+                    ("x3", "a3"),
+                    ("p2", "a4"),
+                    ("x5", "a5"),
+                    ("x6", "a6"),
+                ],
+                [("p1", "a1"), ("p2", "a4")],
+                [("x2", "a2"), ("x5", "a5")],
+            )
+        };
+        assert!(check(&rows).is_some());
+        for loop_id in ["p1", "p2"] {
+            for kind in [
+                "strategy_selected",
+                "model_quality_assessed",
+                "task_run_model_step_consumed",
+                "model_call_completed",
+            ] {
+                let mut altered = rows.clone();
+                let mut extra = altered
+                    .iter()
+                    .find(|event| {
+                        event.loop_run_id.as_deref() == Some(loop_id) && event.event_type == kind
+                    })
+                    .unwrap()
+                    .clone();
+                extra.event_id.push_str("-extra");
+                extra.sequence_no = Some(altered.len() as u64 + 1);
+                altered.push(extra);
+                assert!(check(&altered).is_none(), "{loop_id}: {kind}");
+            }
+        }
+    }
 
     fn fixture() -> (tempfile::TempDir, RuntimeConfig, Vec<EventEnvelope>) {
         let runtime = tempfile::tempdir().unwrap();

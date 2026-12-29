@@ -2926,6 +2926,21 @@ fn completed_two_cycle_fixture() -> (
     tempfile::TempDir,
     BTreeMap<String, String>,
 ) {
+    completed_two_cycle_fixture_with_target(false)
+}
+
+fn completed_two_cycle_fixture_with_target(
+    different_target: bool,
+) -> (
+    Fixture,
+    Value,
+    ProposalSourceSelector,
+    tempfile::TempDir,
+    Value,
+    ProposalSourceSelector,
+    tempfile::TempDir,
+    BTreeMap<String, String>,
+) {
     let fixture = Fixture::new();
     seed_units(fixture.workspace.path());
     let root = fixture.workspace.path();
@@ -2979,16 +2994,29 @@ fn completed_two_cycle_fixture() -> (
     .unwrap();
     run_feedback_cycle_with_continue(&fixture, &receipt1, true);
 
-    let raw2 = source_decision_with(CYCLE2_EXPECTED, CYCLE2_REPLACEMENT);
+    let raw2 = if different_target {
+        let mut decision: Value =
+            serde_json::from_str(&source_decision_with(SCALE, UPDATED_SCALE)).unwrap();
+        decision["action"]["parameters"]["path"] = json!(UNITS);
+        decision["action"]["path_scope"]["allowed_paths"] = json!([UNITS]);
+        decision["action"]["verification"]["parameters"]["path"] = json!(UNITS);
+        decision.to_string()
+    } else {
+        source_decision_with(CYCLE2_EXPECTED, CYCLE2_REPLACEMENT)
+    };
     let (private_root2, private2) = private_proposal_directory(&fixture);
     let auth2 = "synthetic-source-proposal-authorization-2";
     let outcome2 = run_source_proposal_cycle(
         &fixture,
         OPENAI_COMPATIBLE_CHAT_PROTOCOL,
         &raw2,
-        CANDIDATE,
-        "0_i64",
-        "i64::from(0)",
+        if different_target { SCALE } else { CANDIDATE },
+        if different_target { "SCALE" } else { "0_i64" },
+        if different_target {
+            "SCALE"
+        } else {
+            "i64::from(0)"
+        },
         Some((&private2, auth2)),
         "loop-propose-2",
         0,
@@ -3035,7 +3063,11 @@ fn completed_two_cycle_fixture() -> (
     let versions = SOURCES
         .iter()
         .map(|&(path, contents)| {
-            let current = if path == TARGET {
+            let current = if path == UNITS && different_target {
+                UPDATED_SCALE
+            } else if path == TARGET && different_target {
+                CANDIDATE
+            } else if path == TARGET {
                 cycle2.as_str()
             } else {
                 contents
@@ -3232,6 +3264,7 @@ fn run_source_proposal_cycle(
         current_hash: String,
         expected_body: &'a str,
         hidden_body: &'a str,
+        read_path: &'a str,
         turn: Cell<u8>,
     }
 
@@ -3245,7 +3278,9 @@ fn run_source_proposal_cycle(
             streaming: bool,
         ) -> Result<TransportResponse, TransportError> {
             assert!(!streaming);
-            assert!(!body.contains("pub const SCALE"));
+            if self.read_path == TARGET {
+                assert!(!body.contains("pub const SCALE"));
+            }
             let turn = self.turn.get();
             self.turn.set(turn + 1);
             let content = match turn {
@@ -3255,10 +3290,10 @@ fn run_source_proposal_cycle(
                         "decision":"continue_observation", "summary":"Inspect sum",
                         "action":{
                             "schema_version":1, "action_id":"inspect-sum", "tool_id":"read_file",
-                            "parameters":{"path":TARGET},
-                            "path_scope":{"root":self.root, "allowed_paths":[TARGET]},
+                            "parameters":{"path":self.read_path},
+                            "path_scope":{"root":self.root, "allowed_paths":[self.read_path]},
                             "verification":{"verifier_tool_id":"file_write_verification",
-                                "parameters":{"path":TARGET, "expected_sha256":self.current_hash}}
+                                "parameters":{"path":self.read_path, "expected_sha256":self.current_hash}}
                         }
                     })
                     .to_string()
@@ -3311,7 +3346,13 @@ fn run_source_proposal_cycle(
     let hashes = SOURCES
         .iter()
         .map(|&(path, text)| {
-            let current = if path == TARGET { current_target } else { text };
+            let current = if path == TARGET && current_target == SCALE {
+                CANDIDATE
+            } else if path == TARGET {
+                current_target
+            } else {
+                text
+            };
             digest(current)
         })
         .collect();
@@ -3364,6 +3405,11 @@ fn run_source_proposal_cycle(
             current_hash: digest(current_target),
             expected_body,
             hidden_body,
+            read_path: if current_target == SCALE {
+                UNITS
+            } else {
+                TARGET
+            },
             turn: Cell::new(0),
         },
         EventLog::open(config.events_path()).unwrap(),
@@ -7304,6 +7350,40 @@ fn two_cycle_verifier_verifies_complete_chain_and_cli() {
 }
 
 #[test]
+fn two_cycle_verifier_handles_different_target_paths() {
+    let (fixture, receipt1, selector1, _private1, receipt2, selector2, _private2, versions) =
+        completed_two_cycle_fixture_with_target(true);
+    let verify = |receipts: &[Value], selectors: &[ProposalSourceSelector]| {
+        steerbox::loop_controller::source_patch::verify_source_in_task_cycles(
+            fixture.config.config_path().as_path(),
+            "task-propose",
+            fixture.workspace.path(),
+            &versions,
+            receipts,
+            selectors,
+        )
+    };
+    let receipts = [receipt1, receipt2];
+    let selectors = [selector1, selector2];
+    assert!(verify(&receipts, &selectors).is_some());
+    for index in 0..2 {
+        let mut bad = receipts.clone();
+        bad[index]["after_sha256"] = json!(digest("forged"));
+        assert!(verify(&bad, &selectors).is_none());
+        let mut bad_selectors = selectors.clone();
+        bad_selectors[index].authorization = "forged".into();
+        assert!(verify(&receipts, &bad_selectors).is_none());
+    }
+    for path in [TARGET, UNITS] {
+        let file = fixture.workspace.path().join(path);
+        let original = fs::read(&file).unwrap();
+        fs::write(&file, b"changed").unwrap();
+        assert!(verify(&receipts, &selectors).is_none());
+        fs::write(&file, original).unwrap();
+    }
+}
+
+#[test]
 fn two_cycle_verifier_rejects_tampering_without_writing() {
     let (
         fixture,
@@ -7425,6 +7505,62 @@ fn two_cycle_verifier_rejects_tampering_without_writing() {
     fs::write(root.join(TARGET), original_target).unwrap();
 
     let original_events = fs::read(fixture.config.events_path()).unwrap();
+    for loop_id in ["loop-propose", "loop-propose-2"] {
+        let mut mutated = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let index = mutated
+            .iter()
+            .position(|event| {
+                event.loop_run_id.as_deref() == Some(loop_id)
+                    && event.event_type == "strategy_selected"
+            })
+            .unwrap();
+        let mut duplicate = mutated[index].clone();
+        duplicate.event_id.push_str("-duplicate");
+        mutated.insert(index + 1, duplicate);
+        for (index, event) in mutated.iter_mut().enumerate() {
+            event.sequence_no = Some((index + 1) as u64);
+        }
+        write_events(&fixture, &mutated);
+        verify(
+            &[receipt1.clone(), receipt2.clone()],
+            &[selector1.clone(), selector2.clone()],
+            &versions,
+        );
+        fs::write(fixture.config.events_path(), &original_events).unwrap();
+    }
+    for mutation in 0..3 {
+        let mut mutated = EventLog::open(fixture.config.events_path())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let start = mutated
+            .iter_mut()
+            .find(|event| {
+                event.loop_run_id.as_deref() == Some("loop-propose-2")
+                    && event.event_type == "loop_started"
+            })
+            .unwrap();
+        match mutation {
+            0 => {
+                start.payload["source_proposal"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("budget");
+            }
+            1 => start.payload["source_proposal"]["budget"]["max_attempts"] = json!(999),
+            _ => start.payload["source_proposal"]["budget"]["attempts_used"] = json!(0),
+        }
+        write_events(&fixture, &mutated);
+        verify(
+            &[receipt1.clone(), receipt2.clone()],
+            &[selector1.clone(), selector2.clone()],
+            &versions,
+        );
+        fs::write(fixture.config.events_path(), &original_events).unwrap();
+    }
     for mutation in 0..12 {
         let mut mutated = EventLog::open(fixture.config.events_path())
             .unwrap()

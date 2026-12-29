@@ -6,7 +6,7 @@
 初始化项目 -> 配置第三方中转 -> 真实模型 source proposal
 -> operator review/apply -> 字节验证 -> tool-free model feedback
 ->（可选）feedback 继续模式 + 第二次 source proposal / apply / feedback
--> 独立只读 verify（当前只验证单 cycle）
+-> 独立只读 verify（分别支持单 cycle 与两 cycle）
 ```
 
 它仍不是通用 Agent：不提供 Bash/任意文件写入、不会自动运行功能测试、不会自动批准写入。
@@ -77,12 +77,9 @@ export STEERBOX_TEST_API_KEY='...'
 `task_handoff_budget`。`--proposal-dir` 必须是绝对路径的 0700 空目录：
 
 ```bash
+export PROPOSAL_DIR=/absolute/private/proposal-dir   # 0700，空目录
 mkdir -p "$PROPOSAL_DIR"
 chmod 700 "$PROPOSAL_DIR"
-```
-
-```bash
-export PROPOSAL_DIR=/absolute/private/proposal-dir   # 0700，空目录
 export GOAL=goal-source
 export LOOP=loop-propose
 export TASK=task-propose
@@ -240,6 +237,9 @@ apply receipt/proposal selector（源文件摘要为 cycle2 应用后的最终�
 的 proposal source、approval digest/记录、apply 链、held feedback Attempt 3、continuation Attempt 4、
 final feedback Attempt 6、root 唯一成功与最终当前字节，并按阶段白名单、根身份/Aggregate 绑定和
 feedback 事件基数拒绝 proposal/apply/feedback loop 与 root 作用域中的额外写入/验证/失败/未知事件。
+它还核对 proposal 生命周期基数、模型调用和工具调用计数、续跑前预算快照，以及最终 task evidence 对
+第二轮 feedback 模型完成事件的引用。可选 usage 缺失不视为零；policy 和动态 evidence 事件仍不是
+逐条完整配对证明。两个 cycle 必须使用同一源码集合；目标文件可不同。
 当前 feedback 路径不产生 `task_run_evidence`，因此该事件在 feedback 阶段被拒绝；`task_run_succeeded`
 允许 0 或 1 次（仅最终 root）。
 
