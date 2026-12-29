@@ -1,5 +1,12 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 memory version HEAD 干净全量测试（P1-P4/P6）
+
+干净 worktree（`d1b14af`）中执行 `cargo test --locked --offline --tests --quiet --no-fail-fast -- --test-threads=1`
+（隔离 tmpfs `/temp`）：退出码 0，141 个测试目标全部 `ok`；lib 482 passed/1 ignored、bin 206 passed、
+memory_store 69 passed。本记录覆盖 memory version 切片及既有回归；默认并行下的时序/隔离失败仍以
+串行结果为证据。此前 lib 486 计数包含工作树中未提交 `src/approval_clock.rs` 的 4 个测试。
+
 ## 2026-12-29 项目记忆 v1→v2 版本链首个切片（P6）
 
 验证 `ProjectMemoryVersionPromotion` + `prepare_project_promotion_version` /

@@ -1,5 +1,14 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 memory version HEAD 干净全量测试（P1-P4/P6）
+
+从 `d1b14af` 创建的干净 worktree 中以隔离 tmpfs `/temp` 运行
+`cargo test --locked --offline --tests --quiet --no-fail-fast -- --test-threads=1`：退出码 0，141 个
+测试目标全部 `ok`；lib 482 passed/1 ignored、bin 206 passed、memory_store 69 passed。该结果覆盖
+v1→v2 memory version 切片及其既有测试回归，不包含真实付费模型、远程安装或两 cycle live。
+之前 top memory version section 的 lib 486 包含工作树中预先存在的未提交 `src/approval_clock.rs`
+4 个测试；干净提交为 482。
+
 ## 2026-12-29 项目记忆 v1→v2 版本链首个切片（P6）
 
 实现同 `(project_id, memory_id)` 的显式 v2 版本：`ProjectMemoryVersionPromotion`、
@@ -18,7 +27,7 @@ replay 和旧 v1 effect 历史校验保持可用。父 activation 的 canonical 
 payload 字段和父 candidate/review/policy 链重建校验，promote 在消费子审批前完整重建父 approval 链；
 父来源撤销早于子 publication/在 promotion/activation 操作前观察到时阻断，晚于子 publication 不
 重写历史；父显式失效同样按子 publication/activation 边界处理，当前 active 检索还按子 activation
-序列检查父来源撤销；历史 v2+ 重建对目标来源使用 publication 边界。`memory_store` 69 passed、lib 486 passed/1 ignored、bin 206 passed；严格 Clippy、rustfmt、
+序列检查父来源撤销；历史 v2+ 重建对目标来源使用 publication 边界。`memory_store` 69 passed、lib 486 passed/1 ignored（工作树包含预先存在的未提交 `src/approval_clock.rs` 4 个测试；干净提交 482 passed/1 ignored）、bin 206 passed；严格 Clippy、rustfmt、
 diff check 通过；无付费模型调用。当前限制：v2 显式
 revoke/expire API 未交付（active_record 仍检查 freshness/expires_at/环境/来源撤销）；完整测试集中于
 v1→v2，递归 v3+ 规则已实现但未单独验收；分叉/同版本异内容、v2 新 adoption/effect 未单独验收；
