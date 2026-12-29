@@ -64,18 +64,26 @@
 
 本分析不改变 Phase 1 验收结论；它只把本轮观测、已存在度量与待协调边界固定下来。
 
-## 自适应超时策略建议（下一实现边界）
+## 自适应超时策略建议（规范边界）
 
-可以在不自动重试收费调用的前提下学习供应商延迟特征，但不能把所有失败都当成延迟样本：
+规范性 Phase 1 边界见 [ADAPTIVE_MODEL_ROUTING_AND_QUALITY_POLICY_2026_10_20.md](ADAPTIVE_MODEL_ROUTING_AND_QUALITY_POLICY_2026_10_20.md) 和
+[PHASE_1_CONTRACTS.md](PHASE_1_CONTRACTS.md) 的 provider client-deadline 章节；本文只是观测与论证，不单独构成合同例外。
 
-- 统计键：`provider_id + endpoint_id + model_id`（必要时再加 protocol/agent_role；不要用 prompt/task 内容做身份）。
-- 成功响应才进入延迟样本；timeout/transport/429/5xx 单独计数，不能把被客户端截断的耗时当作正常延迟，否则会形成“超时越严重、timeout 越大”的错误反馈环。
-- 使用滚动窗口（例如最近 64 次成功调用）的 p50/p90/p95/p99，样本不足（例如 <8）时使用固定配置值；超时值
-  `clamp(max(配置 floor, p99 × safety_factor), floor, cap)`，建议 floor 30s、cap 300s、safety_factor 1.5。
-- 只在窗口完成或连续 N 次成功样本后更新；设置迟滞/冷却，避免 jitter；降低值不得低于配置 floor，升高不得
-  掩盖持续失败；高失败率/429 单独告警，不自动抬高 timeout。
-- 当前 `ModelCallStore` 是项目内数据；跨项目供应商学习需要独立的全局延迟/可靠性 metadata store（只存
-  provider/endpoint/model、延迟分位、计数、失败类别，不存 prompt、项目内容或凭据），不能让一个项目的
-  log 静默成为另一个项目的授权或数据来源。
-- 解析出的 timeout 应在调用前记录为可审计运行边界（至少进入 trace/quality metadata；不得伪造为供应商
-  官方 timeout），且仍由宿主显式设置/覆盖。
+- Phase 1 默认：固定 per-profile/CLI `client_timeout_ms` + 只读可靠性报告；自适应 resolver 默认关闭，
+  只有显式 opt-in 且通过审核后才可启用。当前 source workflow 的单次请求 floor 不应低于已知成功尾部
+  （本轮为 28s，当前配置 120s），不能以 30s 作为默认 floor。
+- `client_timeout_ms` 是单次请求 deadline；`--total-timeout-ms` 是 fallback/recovery 的总预算，两者
+  必须分开配置、分开审计，不能从成功延迟分位推导总 deadline。
+- 统计键：`provider_id + endpoint_id + model_id + protocol + streaming`（必要时粗粒度 `agent_role`），
+  不使用 prompt/task 内容或 project/task/task_run/loop/attempt 身份。
+- 只有成功完成且未被客户端 deadline 截断的调用进入延迟样本；timeout/transport/429/5xx 只记失败或
+  右删失计数，不作为正常延迟，也不能因失败率自动抬高 timeout；样本不足时回退固定配置。
+- 小样本不能伪装为稳定 p99：本轮 11 次成功调用仅适合描述性观测；建议 p95 至少 n≥30、p99 至少 n≥200。
+  自适应默认不做仅由成功分位触发的降低；降低需要多窗口稳定、无 timeout/transport、冷却和显式门槛。
+- 全局 metadata store 只能使用字段 allowlist 投影（provider/endpoint/model/protocol/streaming、成功
+  延迟分位、计数、失败类别、HTTP status、客户端 deadline、删失标记），不得复制完整
+  ModelCallRecord/FailureRecord；不得保存 prompt、项目/任务内容、project/task/task_run/loop/attempt
+  标识、auth_ref/凭据、完整 endpoint、认证头、原始 request-id 或原始日志。
+- 解析出的 timeout 必须在准备/预检阶段冻结，进入授权摘要/审计 metadata（timeout_source、值、policy
+  version、样本数、分位、删失和回退原因），运行中不随统计变化；显式配置/CLI 覆盖优先；不得自动重试
+  收费调用，也不得改变 model/provider/endpoint/auth/route/effect 选择。

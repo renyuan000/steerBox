@@ -1119,6 +1119,25 @@ timeout
 - checkpoint 只承诺 metadata 中明确覆盖的范围。
 - 失败信息必须可审计，但敏感正文按 `redaction_class` 处理。
 
+### Provider client deadline 与全局 timeout metadata store（Phase 1 窄例外，默认关闭）
+
+模型调用 timeout 是本地客户端截止时间（client deadline），不是供应商官方 timeout。adaptive timeout
+只能影响单次请求的 `client_timeout_ms`，不得改变 model/provider/endpoint/auth/route/effect，也不得推导
+或覆盖 `--total-timeout-ms` 等总 deadline 预算。解析值必须在准备/预检阶段冻结并进入授权摘要与审计
+metadata；运行中不得随全局统计或质量事件变化。显式配置/CLI 覆盖优先；adaptive 默认关闭且需显式
+opt-in；全局 store 不可静默覆盖显式配置。
+
+Phase 1 默认不进行跨项目、跨任务的模型、路由、效果或质量权重在线训练。作为传输层的显式、默认关闭的
+窄例外，宿主在显式 opt-in 后可以使用 operator-scoped、全局、metadata-only 的 provider
+client-timeout 统计，仅按 `provider_id + endpoint_id + model_id + protocol + streaming`（必要时加粗
+粒度 `agent_role`）聚合成功完成且未被客户端 deadline 截断的调用延迟分位、计数、失败类别和客户端
+deadline 元数据，用于推导单次请求的 `client_timeout_ms`。该统计不得保存或关联 prompt、objective、
+observation、响应正文、项目或任务内容，以及 project/task/task_run/loop/attempt 标识、auth_ref/凭据、
+完整 endpoint、认证头、request-id 或原始日志；不得参与模型、endpoint、auth、路由、效果或重试选择。
+timeout/transport/429/5xx 只记失败或右删失计数，不作为正常延迟样本，也不得因失败率自动抬高 timeout。
+无显式授权、足够样本或数据过期/损坏时回退固定配置。任何跨项目权重学习、默认路由改变、自动重试收费
+调用或未经显式 opt-in 的自适应推导仍属 Phase 2 合同变更。
+
 ## 十、Schema 与迁移
 
 - 所有持久化表、JSONL、registry 和 artifact metadata 都带 schema version。
@@ -1133,6 +1152,7 @@ timeout
 - provider adapter 只在调用边界解析 `auth_ref`；解析后的 secret 不进入普通日志和错误摘要。
 - 测试 fixture 使用假值或不可用占位符，不能复用真实认证信息。
 - 日志与 trace 默认保存摘要、hash 或 artifact ref；保存敏感原文必须经过 PolicyGate 和数据分类。
+- 全局 provider timeout metadata store 不得复制完整 `ModelCallRecord`/`ModelCallFailureRecord`，必须使用字段 allowlist 投影；不得保存 prompt、项目/任务内容、凭据、完整 endpoint 或原始 request-id。
 
 ## 十二、Phase 1 验收映射
 
@@ -1161,6 +1181,7 @@ Phase 1 采用 `docs/MEMORY_SCOPE_AND_LIFECYCLE_CONTRACTS.md` 作为 memory scop
 - retrieval 先执行 PolicyGate、scope、lifecycle 和 provenance 过滤，再使用可选索引；
 - memory、recipe、skill 或 routing 的提升必须有证据、验证、版本和回滚引用。
 - Wiki 只能作为带 source citation 的派生知识视图；`WikiPageCandidate` 不等同于事实或全局规则。
+- Global provider timeout metadata store 不是 Global/Project Memory 或 CrossProjectLink，不参与 retrieval/promotion。
 
 Phase 1 允许实现：durable event/state/checkpoint、run 级 working memory、项目级 candidate、确定性 metadata retrieval 和 local verified recipe candidate chain。向量库、图数据库、全局自动提升、跨项目隐式可见和无审批自进化均属于后续阶段。
 

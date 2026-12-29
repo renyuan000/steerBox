@@ -174,6 +174,21 @@ Phase 1 允许使用当前任务内的运行信号修正候选排序，例如：
 
 这些信号只能在本次任务预算和允许候选集合内影响排序。Phase 1 不做跨项目、跨任务的在线权重训练，不把单次异常永久写成模型能力结论。
 
+### Provider client-timeout 元数据边界（Phase 1）
+
+Phase 1 不进行跨项目、跨任务的模型、路由、效果或质量权重在线训练。作为传输层的显式、默认关闭的
+例外，宿主在显式 opt-in 后可以使用 operator-scoped、全局、metadata-only 的 provider
+client-timeout 统计；该统计只按 `provider_id + endpoint_id + model_id + protocol + streaming`
+（必要时加粗粒度 `agent_role`）聚合成功完成且未被客户端 deadline 截断的调用延迟分位、计数、失败
+类别和客户端 deadline 元数据，用于推导单次请求的 `client_timeout_ms`。它不得保存或关联 prompt、
+objective、observation、响应正文、项目或任务内容，以及 project/task/task_run/loop/attempt 标识、
+auth_ref/凭据、完整 endpoint、认证头、原始 request-id 或原始日志；不得参与模型、endpoint、auth、
+路由、效果或重试选择。timeout/transport/429/5xx 只记失败或右删失计数，不作为正常延迟样本，也不得
+因失败率自动抬高 timeout。显式配置/CLI 覆盖优先；无显式授权、足够样本或数据过期/损坏时回退固定值。
+它只影响单次请求的 client deadline，不推导或覆盖 `--total-timeout-ms` 等总 deadline 预算；adaptive
+resolver 默认关闭，且任何跨项目权重学习、默认路由改变、自动重试收费调用或未经显式 opt-in 的自适应
+推导仍属 Phase 2。
+
 ## 并行模型的范围
 
 Phase 1 先实现**顺序自适应**：一次只执行一个模型，质量不足时按规则升级或切换。并行比较、quorum、取消竞赛请求和多模型聚合属于后续阶段，必须另行定义共享预算和取消语义。
@@ -204,8 +219,8 @@ Phase 1 先实现**顺序自适应**：一次只执行一个模型，质量不�
 
 ### Phase 2 再做
 
-- 跨任务历史表现学习；
-- 成本/质量/延迟在线模型；
+- 跨任务历史表现学习（模型/路由/质量/效果权重；不含上一节明确限定的 client-timeout 元数据例外）；
+- 成本/质量/延迟在线模型（不含上述 client-timeout 例外）；
 - 并行 quorum 和多模型聚合；
 - provider prompt cache 和跨任务复用；
 - 根据长期反馈自动修改路由配置。
