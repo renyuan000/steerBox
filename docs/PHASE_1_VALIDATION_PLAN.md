@@ -1,5 +1,36 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 项目记忆 v1→v2 版本链首个切片（P6）
+
+验证 `ProjectMemoryVersionPromotion` + `prepare_project_promotion_version` /
+`promote_project_candidate_version` / `activate_project_memory_version` /
+`reconstruct_project_memory_version`：v2 candidate/review/policy/一次性 approval/publication 独立；
+capability 绑定 memory_id/object_version/父版本号/精确父 publication/activation 引用/candidate 指纹/
+review 序号/validation digest；v2 事件 ID 和 payload 固定；父版本必须当前唯一 active 且版本号严格
++1；单条 v2 activation 事件同时激活 v2、绑定父/新 publication/activation 与摘要并标记 v1
+superseded；重建递归验证父链、精确引用、父 activation canonical 类型/全部 payload 且父激活早于
+子 policy/intent；默认 active_record 仅选最高 active 版本，历史 v1 reconstruct、旧 v1 adoption
+replay/effect validation 保持；父 publication 的类型、payload 和由父 candidate/review/policy 链重建的
+canonical 事件也必须匹配，promote 在消费子审批前完整验证父 approval 链；缺失/跳号/回退/错误父版本/
+跨项目/审批复用/来源撤销/父 activation 或 publication 篡改/重复激活 fail-closed。
+
+父来源时间语义：撤销早于子 publication 阻断 v2 历史重建；撤销晚于子 publication 不重写历史；
+prepare/promotion 和 activation 在当前操作前观察到父来源撤销时阻断（包括 publication 后、activation
+前）。父 freshness/expiry/环境变化阻断父版本默认检索但不自动使父激活历史失效，独立验证的新版本可
+继续；显式父 revoke/expire/superseded 事件阻断。
+
+测试：`memory_store` 66 passed（v1→v2 正例、独立审批、默认检索 v2、环境不匹配返回空、历史 v1/v2
+重建、重开、缺失父版本、复用 v1 审批、跨项目、父来源撤销 promotion/activation 边界及 publication
+后历史保留、错误父引用、篡改父 activation payload/type、篡改父 memory_promoted type/payload 且无
+v2 审批消费/追加、rollback/重复激活、同版本再次 promotion 因父版本非 active/规范版本事件存在而失败
+（未单独构造 fork/异内容 fixture）、旧 v1 adoption replay/effect 历史校验，以及全部既有 v1 测试）；
+lib 486 passed/1 ignored、bin 206 passed；严格 Clippy、rustfmt、diff check 通过。
+
+边界：v2 显式 revoke/expire API 未交付；完整验收集中于 v1→v2，递归 v3+ 规则已实现但未单独验收；
+分叉/同版本异内容未作为独立 fixture 验收；v2 新 adoption/effect 未单独验收（复用 active_record，
+测试覆盖 v2 默认检索、v1 历史 adoption/effect）；自动来源发现、compared/baseline effect、跨项目
+共享、后台再验证和完整 P6 registry/promotion 未完成。
+
 ## 2026-12-29 Wiki 发布显式一次审批（P6 窄切片）
 
 验证 `project_wiki_publish_capability` 对完整 canonical publication 的确定性 sha256 绑定；

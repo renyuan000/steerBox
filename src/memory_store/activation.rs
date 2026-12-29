@@ -113,6 +113,82 @@ impl MemoryStore {
             .map_err(|_| MemoryPromotionError::Audit)
     }
 
+    /// Host-only activation of an explicit v2+ version. The single activation
+    /// event marks the new version active and supersedes the exact parent
+    /// publication/activation; the parent must currently be active.
+    pub fn activate_project_memory_version(
+        &self,
+        memory_id: &str,
+        object_version: u64,
+        goal: &GoalContract,
+        log: &mut EventLog,
+        approval_path: &Path,
+    ) -> Result<u64, MemoryPromotionError> {
+        if object_version < 2 || !valid_memory_id(memory_id) {
+            return Err(InvalidEvidence);
+        }
+        let writer = log.try_scoped_writer().map_err(|_| InvalidEvidence)?;
+        log.ensure_memory_capacity(1).map_err(|_| InvalidEvidence)?;
+        let snapshot = self.memory_snapshot(log, approval_path)?;
+        if !log.matches_snapshot(snapshot.events.len()) {
+            return Err(InvalidEvidence);
+        }
+        let accepted = snapshot.reconstruct_version(memory_id, object_version, goal)?;
+        let (active, invalidated) = lifecycle(&snapshot.events, &accepted)?;
+        if active.is_some() || invalidated {
+            return Err(MemoryPromotionError::Replay);
+        }
+        let parent_version = object_version - 1;
+        let parent_refs = parent_version_refs(
+            &snapshot.events,
+            &goal.project_id,
+            memory_id,
+            object_version,
+        )?;
+        if current_active_version(&snapshot.events, &goal.project_id, memory_id)?
+            != Some(parent_version)
+            || version_invalidated(
+                &snapshot.events,
+                &goal.project_id,
+                memory_id,
+                parent_version,
+            )?
+        {
+            return Err(InvalidEvidence);
+        }
+        if accepted.publication.payload["parent_publication_event_id"].as_str()
+            != Some(parent_refs.0.as_str())
+            || accepted.publication.payload["parent_activation_event_id"].as_str()
+                != Some(parent_refs.1.as_str())
+        {
+            return Err(InvalidEvidence);
+        }
+        let parent_accepted = snapshot.reconstruct_version(memory_id, parent_version, goal)?;
+        let parent_activation = find_event(&snapshot.events, &parent_refs.1)?;
+        validate_parent_evidence(
+            &parent_accepted.candidate,
+            &parent_accepted.publication,
+            parent_activation,
+            &snapshot.events,
+            None,
+        )?;
+        let record = materialize(&accepted, &snapshot.events)?;
+        let activation = activation_event(&accepted, &record)?;
+        let now = timestamp(&activation)?;
+        if now < timestamp(&accepted.publication)?
+            || freshness(&record.fresh_until, record.expires_at.as_deref(), now)? != "fresh"
+            || snapshot
+                .events
+                .iter()
+                .any(|event| event.event_id == activation.event_id)
+        {
+            return Err(InvalidEvidence);
+        }
+        snapshot.recheck()?;
+        log.append_with_writer(activation, &writer)
+            .map_err(|_| MemoryPromotionError::Audit)
+    }
+
     /// Host-only explicit revocation of an activated project memory version.
     pub fn revoke_project_memory(
         &self,
@@ -343,7 +419,12 @@ impl MemoryStore {
         if !log.matches_snapshot(snapshot.events.len()) {
             return Err(InvalidEvidence);
         }
-        let accepted = snapshot.reconstruct(memory_id, original_goal)?;
+        let Some(version) =
+            current_active_version(&snapshot.events, &original_goal.project_id, memory_id)?
+        else {
+            return Ok((None, "inactive"));
+        };
+        let accepted = snapshot.reconstruct_version(memory_id, version, original_goal)?;
         let result = project(&snapshot, &accepted, current, as_of)?;
         snapshot.recheck()?;
         Ok(result)
@@ -404,6 +485,24 @@ pub(super) fn source_revoked(
     item: &MemoryCandidate,
     events: &[EventEnvelope],
 ) -> Result<bool, MemoryPromotionError> {
+    source_revoked_impl(item, events, None)
+}
+
+/// Historical parent-source check: only revocations strictly before the child
+/// publication boundary block reconstruction; later revocations keep history.
+pub(super) fn source_revoked_before(
+    item: &MemoryCandidate,
+    events: &[EventEnvelope],
+    before_sequence: u64,
+) -> Result<bool, MemoryPromotionError> {
+    source_revoked_impl(item, events, Some(before_sequence))
+}
+
+fn source_revoked_impl(
+    item: &MemoryCandidate,
+    events: &[EventEnvelope],
+    before_sequence: Option<u64>,
+) -> Result<bool, MemoryPromotionError> {
     for event in events.iter().filter(|e| {
         matches!(
             e.event_type.as_str(),
@@ -422,11 +521,43 @@ pub(super) fn source_revoked(
                 if event.sequence_no <= source.sequence_no {
                     return Err(InvalidEvidence);
                 }
+                if let Some(boundary) = before_sequence {
+                    if event.sequence_no >= Some(boundary) {
+                        continue;
+                    }
+                }
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Reconstruct/canonical-check the exact active parent activation against its
+/// publication and candidate, then apply the requested source-revocation
+/// boundary. `None` means any revoked parent source blocks (pre-publication /
+/// pre-activation); `Some(seq)` preserves history for later revocations.
+pub(super) fn validate_parent_evidence(
+    candidate: &MemoryCandidate,
+    publication: &EventEnvelope,
+    activation: &EventEnvelope,
+    events: &[EventEnvelope],
+    before_sequence: Option<u64>,
+) -> Result<(), MemoryPromotionError> {
+    let accepted = AcceptedProjectMemory {
+        candidate: candidate.clone(),
+        publication: publication.clone(),
+    };
+    let record = materialize(&accepted, events)?;
+    check_event(activation, activation_event(&accepted, &record)?)?;
+    let revoked = match before_sequence {
+        Some(boundary) => source_revoked_before(candidate, events, boundary)?,
+        None => source_revoked(candidate, events)?,
+    };
+    if revoked {
+        return Err(InvalidEvidence);
+    }
+    Ok(())
 }
 
 fn lifecycle<'a>(
@@ -435,6 +566,7 @@ fn lifecycle<'a>(
 ) -> Result<(Option<&'a EventEnvelope>, bool), MemoryPromotionError> {
     let publication = &accepted.publication;
     let id = &publication.aggregate_id;
+    let version = publication_object_version(publication)?;
     let mut active = None;
     let mut invalidated = false;
     for event in events {
@@ -455,19 +587,39 @@ fn lifecycle<'a>(
             continue;
         }
         if event.project_id != publication.project_id
-            || event.sequence_no <= publication.sequence_no
             || event.aggregate_type != "memory_record"
             || event.aggregate_id != *id
             || event.payload["memory_id"] != *id
-            || event.payload["object_version"] != 1
         {
             return Err(InvalidEvidence);
         }
+        let event_version = event
+            .payload
+            .get("object_version")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|value| *value > 0)
+            .ok_or(InvalidEvidence)?;
         if kind == "memory_activated" {
-            if active.replace(event).is_some() || invalidated {
+            if event.event_id != activation_event_id(id, event_version) {
                 return Err(InvalidEvidence);
             }
-        } else {
+            if event_version < version {
+                continue;
+            }
+            if event.sequence_no <= publication.sequence_no {
+                return Err(InvalidEvidence);
+            }
+            if event_version == version {
+                if active.replace(event).is_some() || invalidated {
+                    return Err(InvalidEvidence);
+                }
+            } else {
+                invalidated = true;
+            }
+        } else if event_version == version {
+            if event.sequence_no <= publication.sequence_no {
+                return Err(InvalidEvidence);
+            }
             invalidated = true;
         }
     }
@@ -482,16 +634,45 @@ fn activation_event(
     record: &MemoryRecord,
 ) -> Result<EventEnvelope, MemoryPromotionError> {
     let publication = &accepted.publication;
-    let mut event = EventEnvelope::new(
-        "memory_record",
-        format!("{}:memory_activated", record.memory_id),
-        "memory_activated",
-        &record.memory_id,
-        &publication.correlation_id,
+    let version = record.object_version;
+    let payload = if version == 1 {
         json!({"memory_id":record.memory_id, "object_version":record.object_version,
             "content_digest":record.content_digest, "publication_sequence":publication.sequence_no,
             "candidate_fingerprint":publication.payload["candidate_fingerprint"],
-            "lifecycle_state":"active"}),
+            "lifecycle_state":"active"})
+    } else {
+        let parent_version = version - 1;
+        let parent_publication = publication
+            .payload
+            .get("parent_publication_event_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(InvalidEvidence)?;
+        let parent_activation = publication
+            .payload
+            .get("parent_activation_event_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(InvalidEvidence)?;
+        json!({
+            "memory_id": record.memory_id,
+            "object_version": version,
+            "parent_object_version": parent_version,
+            "parent_publication_event_id": parent_publication,
+            "parent_activation_event_id": parent_activation,
+            "supersedes_object_version": parent_version,
+            "publication_event_id": publication.event_id,
+            "publication_sequence": publication.sequence_no,
+            "content_digest": record.content_digest,
+            "candidate_fingerprint": publication.payload["candidate_fingerprint"],
+            "lifecycle_state": "active",
+        })
+    };
+    let mut event = EventEnvelope::new(
+        "memory_record",
+        activation_event_id(&record.memory_id, version),
+        "memory_activated",
+        &record.memory_id,
+        &publication.correlation_id,
+        payload,
     )
     .map_err(|_| InvalidEvidence)?;
     event.project_id.clone_from(&publication.project_id);
@@ -559,7 +740,7 @@ fn materialize(
     let record = MemoryRecord {
         memory_id: publication.aggregate_id.clone(),
         schema_version: 1,
-        object_version: 1,
+        object_version: publication_object_version(publication)?,
         memory_type: MemoryRecordType::Episodic,
         scope: MemoryRecordScope::Project,
         portfolio_id: None,

@@ -267,3 +267,10 @@ RollbackReference
 - [MCP Specification](https://modelcontextprotocol.io/specification/2025-06-18)
 
 来源状态：上述论文的题名和摘要已从 arXiv 一手页面核验；业界页面和协议资料部分沿用项目已有研究记录，若本轮未重新取得正文，则不把其细节当作独立实验证据。论文 benchmark 数字不是 steerBox 承诺。
+
+
+实现状态（2026-12-29，首个切片）：项目记忆现在支持显式 v1→v2 版本链：独立 candidate/review/
+policy/一次性审批/publication、单条激活事件切换 active/superseded、默认检索/采用选择当前 active
+版本、历史 v1/v2 重建与旧 adoption/effect 历史校验。未实现 v2 显式 revoke/expire、自动来源发现、
+compared/baseline effect、跨项目共享、后台自主进化或完整 P6 promotion/registry。离线验证计数见
+[PHASE_1_DELIVERY_STATUS.md](PHASE_1_DELIVERY_STATUS.md) 与 [PHASE_1_VALIDATION_PLAN.md](PHASE_1_VALIDATION_PLAN.md)。

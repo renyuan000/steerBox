@@ -176,6 +176,43 @@ Phase 1 `visibility` 仅允许 `project_only`，表示不得跨 project 返回�
 要求可信宿主串行协调写入。该检查不提供跨库原子提交、对抗同权限篡改或重启后证明完整历史的保证。
 当前按次扫描，未实现分段索引、自动轮转、再验证发布新版或效果归因。
 
+### 项目版本链 v2+（2026-12-29 首个可用切片）
+
+逻辑身份 `(project_id, memory_id)` 保持不变，v1 事件 ID/schema/重建路径兼容。v2+ 必须有独立的
+candidate、review、policy、一次性 approval request/consume 和 publication：
+
+- 发布意图/发布/激活事件 ID 分别为
+  `{memory_id}:v{version}:memory_promotion_requested`、`{memory_id}:v{version}:memory_promoted`、
+  `{memory_id}:v{version}:memory_activated`；v1 保持 `{memory_id}:memory_promotion_requested`、
+  `{memory_id}:memory_promoted`、`{memory_id}:memory_activated`。
+- v2+ publication payload 固定 `memory_id/object_version/parent_object_version/
+  parent_publication_event_id/parent_activation_event_id/promotion_id/candidate_id/candidate_fingerprint/
+  review/policy/approval` 等字段；v2+ 审批能力摘要绑定精确版本、父 publication/activation 引用、
+  候选指纹、review 序号与 validation evidence digest，旧审批不可复用。
+- v2+ 版本号必须为当前唯一 active 父版本 + 1；父版本须为当前 active 且不存在针对父版本的显式
+  `memory_revoked`/`memory_expired`/`memory_superseded` 等失效事件（父 freshness/expires_at/环境变化
+  阻止父版本默认使用，但不自动阻止持有独立验证的新版本延续）。缺失、跳号、
+  回退、分叉、同版本异内容、错误父版本、跨项目、重复事件和审批复用均 fail-closed。
+- 激活追加单条完整 `memory_activated` 事件，payload 同时包含
+  `parent_object_version/parent_publication_event_id/parent_activation_event_id/
+  supersedes_object_version/publication_event_id/publication_sequence/content_digest/
+  candidate_fingerprint/lifecycle_state=active`；既有更高版本激活将旧版本视为 superseded。
+- `reconstruct_project_memory_version(memory_id, object_version, ...)` 显式历史重建；v2+ 递归保留
+  父接受记录并校验 `parent_activation` 的 canonical 事件类型与全部 payload，同时要求父激活早于子
+  policy/intent 边界（不只是子 publication）。父 publication 也必须通过 `memory_promoted` 类型、
+  project/aggregate/payload 字段、确定性 ID 和父 candidate/review/policy 链重建的预期事件校验；
+  prepare 校验该链，promote 在消费子审批前额外完整重建父 approval 链。默认 `active_record`（检索/
+  采用）只选择最高 active
+  版本，不向旧版本回退；历史 v1 adoption/effect 事件仍按原版本回链，默认检索/采用使用当前 active
+  版本。
+- 父来源撤销按操作边界判定：早于子 publication 阻断 v2 历史重建；晚于子 publication 不重写历史；
+  prepare/promotion 及 activation 在当前操作前观察到父来源撤销时均阻断（包括 publication 后、
+  activation 前的撤销）。父 freshness/expires_at/环境变化阻断父版本默认使用但不自动使父激活历史
+  失效，独立验证的新版本仍可继续；显式父 revoke/expire/superseded 事件阻断。
+- v1 的 `reconstruct_project_memory` 保留 v1 历史接受语义；v1 显式 revoke/expire 入口保持原语义，
+  v2 显式 revoke/expire API 尚未交付；v2 active 仍由 active_record 检查 freshness/expires_at、
+  环境指纹和来源撤销。未实现自动来源发现、compared/baseline effect、跨项目共享或后台进化。
+
 ### MemoryCandidate
 
 运行时从事件、验证结果、失败或用户确认中提取的候选，不等同于已接受 memory。

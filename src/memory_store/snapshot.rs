@@ -128,6 +128,23 @@ impl MemorySnapshot {
         .map_err(|_| InvalidEvidence)
     }
 
+    pub(super) fn reconstruct_version(
+        &self,
+        memory_id: &str,
+        object_version: u64,
+        goal: &GoalContract,
+    ) -> Result<AcceptedProjectMemory, MemoryPromotionError> {
+        MemoryStore::reconstruct_snapshot_version(
+            memory_id,
+            object_version,
+            goal,
+            &self.events,
+            &self.candidates,
+            &self.approvals,
+        )
+        .map_err(|_| InvalidEvidence)
+    }
+
     // Optimistic check only: callers must recheck immediately before use.
     pub(super) fn recheck(&self) -> Result<(), MemoryPromotionError> {
         for source in &self.sources {

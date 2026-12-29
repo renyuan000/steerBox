@@ -20,7 +20,7 @@ use steerbox::memory_record::{
 };
 use steerbox::memory_store::{
     MemoryPromotionError, MemoryStore, MemoryStoreError, ProjectMemoryPromotion,
-    PROJECT_MEMORY_PROMOTION_TOOL,
+    ProjectMemoryVersionPromotion, PROJECT_MEMORY_PROMOTION_TOOL,
 };
 use steerbox::policy_gate::{PolicyGate, PolicyRequest};
 use steerbox::tool_call_store::ToolCallRecordStore;
@@ -5100,4 +5100,702 @@ fn memory_effect_rejects_a_tampered_metric_spec_digest() {
         .unwrap()
         .iter()
         .any(|event| event.event_type == "memory_effect_evaluated"));
+}
+fn add_v2_candidate(
+    f: &mut PromotionFixture,
+) -> (ProjectMemoryVersionPromotion<'static>, PolicyRequest) {
+    let item = candidate("two", "private fixture claim two");
+    f.store.append(&item).unwrap();
+    let now = Utc::now();
+    f.store
+        .record_project_validation(
+            &mut f.log,
+            &item,
+            &applicability(&item.project_id, "v2"),
+            now + Duration::hours(1),
+            None,
+        )
+        .unwrap();
+    item.record_passing_review(&item.project_id, "review-two", &mut f.log)
+        .unwrap();
+    let mut request = f.request.clone();
+    request.policy_event_id = "policy-v2".into();
+    (
+        ProjectMemoryVersionPromotion {
+            memory_id: "promotion",
+            object_version: 2,
+            promotion_id: "promotion-v2",
+            candidate_id: "two",
+            review_id: "review-two",
+            approval_request_id: "approval-v2",
+        },
+        request,
+    )
+}
+
+fn approve_and_promote_v2(
+    f: &mut PromotionFixture,
+    promotion: &ProjectMemoryVersionPromotion<'_>,
+    request: &PolicyRequest,
+) {
+    let now = Utc::now();
+    let approval = f
+        .store
+        .prepare_project_promotion_version(
+            promotion,
+            &f.goal,
+            request,
+            &f.log,
+            now,
+            now + Duration::minutes(5),
+        )
+        .unwrap();
+    f.approvals.submit(approval).unwrap();
+    f.approvals
+        .resolve(
+            "approval-v2",
+            ApprovalDecision::Approve(ApprovalScope::Once),
+        )
+        .unwrap();
+    f.store
+        .promote_project_candidate_version(promotion, &f.goal, request, &mut f.log, &f.approvals)
+        .unwrap();
+}
+
+#[test]
+fn project_memory_v2_requires_independent_evidence_and_supersedes_v1() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+
+    let item = candidate("two", "private fixture claim two");
+    f.store.append(&item).unwrap();
+    let now = Utc::now();
+    f.store
+        .record_project_validation(
+            &mut f.log,
+            &item,
+            &applicability(&item.project_id, "v2"),
+            now + Duration::hours(1),
+            None,
+        )
+        .unwrap();
+    item.record_passing_review(&item.project_id, "review-two", &mut f.log)
+        .unwrap();
+    let approval_now = Utc::now();
+    let mut request = f.request.clone();
+    request.policy_event_id = "policy-v2".into();
+    let promotion = ProjectMemoryVersionPromotion {
+        memory_id: "promotion",
+        object_version: 2,
+        promotion_id: "promotion-v2",
+        candidate_id: "two",
+        review_id: "review-two",
+        approval_request_id: "approval-v2",
+    };
+    let approval = f
+        .store
+        .prepare_project_promotion_version(
+            &promotion,
+            &f.goal,
+            &request,
+            &f.log,
+            approval_now,
+            approval_now + Duration::minutes(5),
+        )
+        .unwrap();
+    f.approvals.submit(approval).unwrap();
+    f.approvals
+        .resolve(
+            "approval-v2",
+            ApprovalDecision::Approve(ApprovalScope::Once),
+        )
+        .unwrap();
+    f.store
+        .promote_project_candidate_version(&promotion, &f.goal, &request, &mut f.log, &f.approvals)
+        .unwrap();
+    let before_activation = f
+        .store
+        .reconstruct_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &f.log,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .unwrap();
+    assert_eq!(before_activation.candidate.candidate_id, "two");
+    f.store
+        .activate_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &mut f.log,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .unwrap();
+
+    let hit = f.retrieve("query-v2", "v2", false).unwrap().unwrap();
+    assert_eq!(hit.memory_id, "promotion");
+    assert_eq!(hit.object_version, 2);
+
+    let historical = f
+        .store
+        .reconstruct_project_memory_version(
+            "promotion",
+            1,
+            &f.goal,
+            &f.log,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .unwrap();
+    assert_eq!(historical.candidate.candidate_id, "one");
+    assert_eq!(historical.publication.event_id, "promotion:memory_promoted");
+    let latest = f
+        .store
+        .reconstruct_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &f.log,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .unwrap();
+    assert_eq!(latest.candidate.candidate_id, "two");
+    assert_eq!(latest.publication.event_id, "promotion:v2:memory_promoted");
+    assert!(f.retrieve("query-v1", "v1", false).unwrap().is_none());
+    assert!(matches!(f.activate(), Err(MemoryPromotionError::Replay)));
+    assert!(matches!(
+        f.store.activate_project_memory_version(
+            "promotion",
+            1,
+            &f.goal,
+            &mut f.log,
+            &f.dir.path().join("approvals.jsonl"),
+        ),
+        Err(MemoryPromotionError::InvalidEvidence)
+    ));
+    assert!(matches!(
+        f.store.activate_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &mut f.log,
+            &f.dir.path().join("approvals.jsonl"),
+        ),
+        Err(MemoryPromotionError::Replay)
+    ));
+    let reopened = EventLog::open(f.log.path()).unwrap();
+    let reopened_store = MemoryStore::open(f.dir.path().join("memory.jsonl"));
+    assert_eq!(
+        reopened_store
+            .reconstruct_project_memory_version(
+                "promotion",
+                2,
+                &f.goal,
+                &reopened,
+                &f.dir.path().join("approvals.jsonl"),
+            )
+            .unwrap()
+            .candidate
+            .candidate_id,
+        "two"
+    );
+    assert_eq!(
+        reopened_store
+            .reconstruct_project_memory_version(
+                "promotion",
+                1,
+                &f.goal,
+                &reopened,
+                &f.dir.path().join("approvals.jsonl"),
+            )
+            .unwrap()
+            .candidate
+            .candidate_id,
+        "one"
+    );
+    let repeat = ProjectMemoryVersionPromotion {
+        memory_id: "promotion",
+        object_version: 2,
+        promotion_id: "promotion-v2-repeat",
+        candidate_id: "two",
+        review_id: "review-two",
+        approval_request_id: "approval-v2-repeat",
+    };
+    let mut repeat_request = f.request.clone();
+    repeat_request.policy_event_id = "policy-v2-repeat".into();
+    let repeat_now = Utc::now();
+    assert!(f
+        .store
+        .prepare_project_promotion_version(
+            &repeat,
+            &f.goal,
+            &repeat_request,
+            &reopened,
+            repeat_now,
+            repeat_now + Duration::minutes(5),
+        )
+        .is_err());
+}
+#[test]
+fn project_memory_v2_rejects_missing_parent_and_reused_v1_approval() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    let mut request = f.request.clone();
+    request.policy_event_id = "policy-v2".into();
+    let gap = ProjectMemoryVersionPromotion {
+        memory_id: "promotion",
+        object_version: 3,
+        promotion_id: "promotion-v3",
+        candidate_id: "one",
+        review_id: "review",
+        approval_request_id: "approval-v3",
+    };
+    let now = Utc::now();
+    assert!(matches!(
+        f.store.prepare_project_promotion_version(
+            &gap,
+            &f.goal,
+            &request,
+            &f.log,
+            now,
+            now + Duration::minutes(5),
+        ),
+        Err(MemoryPromotionError::InvalidEvidence)
+    ));
+
+    f.activate().unwrap();
+    let item = candidate("two", "private fixture claim two");
+    f.store.append(&item).unwrap();
+    let now = Utc::now();
+    f.store
+        .record_project_validation(
+            &mut f.log,
+            &item,
+            &applicability(&item.project_id, "v2"),
+            now + Duration::hours(1),
+            None,
+        )
+        .unwrap();
+    item.record_passing_review(&item.project_id, "review-two", &mut f.log)
+        .unwrap();
+    let approval_now = Utc::now();
+    let reused = ProjectMemoryVersionPromotion {
+        memory_id: "promotion",
+        object_version: 2,
+        promotion_id: "promotion-v2-reused",
+        candidate_id: "two",
+        review_id: "review-two",
+        approval_request_id: "approval",
+    };
+    assert!(matches!(
+        f.store.prepare_project_promotion_version(
+            &reused,
+            &f.goal,
+            &request,
+            &f.log,
+            approval_now,
+            approval_now + Duration::minutes(5),
+        ),
+        Err(MemoryPromotionError::Replay)
+    ));
+    let mut cross_project = request.clone();
+    cross_project.project_id = "project-other".into();
+    let cross = ProjectMemoryVersionPromotion {
+        memory_id: "promotion",
+        object_version: 2,
+        promotion_id: "promotion-v2-cross",
+        candidate_id: "two",
+        review_id: "review-two",
+        approval_request_id: "approval-cross",
+    };
+    assert!(f
+        .store
+        .prepare_project_promotion_version(
+            &cross,
+            &f.goal,
+            &cross_project,
+            &f.log,
+            approval_now,
+            approval_now + Duration::minutes(5),
+        )
+        .is_err());
+}
+#[test]
+fn project_memory_v2_rejects_revoked_source_and_wrong_parent() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let (promotion, request) = add_v2_candidate(&mut f);
+    let now = Utc::now();
+    f.store
+        .revoke_project_memory_source(&f.goal.project_id, "event:two", &mut f.log, now)
+        .unwrap();
+    assert!(matches!(
+        f.store.prepare_project_promotion_version(
+            &promotion,
+            &f.goal,
+            &request,
+            &f.log,
+            now,
+            now + Duration::minutes(5),
+        ),
+        Err(MemoryPromotionError::InvalidEvidence)
+    ));
+
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let (promotion, request) = add_v2_candidate(&mut f);
+    approve_and_promote_v2(&mut f, &promotion, &request);
+    let path = f.dir.path().join("events.jsonl");
+    let mut rows: Vec<serde_json::Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let publication = rows
+        .iter_mut()
+        .find(|row| {
+            row["event_type"] == "memory_promoted"
+                && row["payload"]["memory_id"] == "promotion"
+                && row["payload"]["object_version"] == 2
+        })
+        .unwrap();
+    publication["payload"]["parent_activation_event_id"] = "wrong-parent".into();
+    let mut encoded = String::new();
+    for row in rows {
+        encoded.push_str(&row.to_string());
+        encoded.push('\n');
+    }
+    fs::write(&path, encoded).unwrap();
+    let reopened = EventLog::open(&path).unwrap();
+    assert!(f
+        .store
+        .reconstruct_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &reopened,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .is_err());
+}
+#[test]
+fn project_memory_v2_preserves_v1_historical_reconstruction_and_adoption_replay() {
+    let mut fixture = EffectFixture::new("loop-v2-history", "task-v2-history", &[]);
+    let (promotion, request) = add_v2_candidate(&mut fixture.f);
+    approve_and_promote_v2(&mut fixture.f, &promotion, &request);
+    fixture
+        .f
+        .store
+        .activate_project_memory_version(
+            "promotion",
+            2,
+            &fixture.f.goal,
+            &mut fixture.f.log,
+            &fixture.path,
+        )
+        .unwrap();
+    let adoption = ProjectMemoryAdoption {
+        adoption_id: "adoption-1",
+        retrieval_id: "retrieval-1",
+        consumer_event_ref: "consumer-1",
+        consumer_kind: MemoryConsumerKind::ModelInput,
+    };
+    fixture
+        .controller
+        .record_project_memory_adoption(
+            &fixture.f.store,
+            &fixture.f.goal,
+            &fixture.path,
+            &fixture.environment,
+            &adoption,
+        )
+        .unwrap();
+    let historical = fixture
+        .f
+        .store
+        .reconstruct_project_memory_version(
+            "promotion",
+            1,
+            &fixture.f.goal,
+            &EventLog::open(fixture.f.log.path()).unwrap(),
+            &fixture.path,
+        )
+        .unwrap();
+    assert_eq!(historical.candidate.candidate_id, "one");
+    assert_eq!(historical.publication.event_id, "promotion:memory_promoted");
+}
+#[test]
+fn project_memory_v2_preserves_v1_effect_history() {
+    let specs = [metric_spec(
+        "effect-history",
+        1,
+        MemoryMetricDirection::HigherIsBetter,
+        1,
+        "verification_completed",
+        1,
+        0,
+        3600,
+    )];
+    let mut fixture = EffectFixture::new("effect-history-loop", "effect-history-task", &specs);
+    let (promotion, request) = add_v2_candidate(&mut fixture.f);
+    approve_and_promote_v2(&mut fixture.f, &promotion, &request);
+    fixture
+        .f
+        .store
+        .activate_project_memory_version(
+            "promotion",
+            2,
+            &fixture.f.goal,
+            &mut fixture.f.log,
+            &fixture.path,
+        )
+        .unwrap();
+    let outcome = fixture.add_outcome("effect-history-outcome", "verification_completed", 60);
+    let sequence = fixture
+        .evaluate(
+            "effect-history-1",
+            &["adoption-1"],
+            &[outcome.as_str()],
+            &metric_spec_ref("effect-history", 1),
+            None,
+            fixture.anchor + Duration::seconds(3601),
+        )
+        .unwrap();
+    assert!(sequence > 0);
+}
+#[test]
+fn project_memory_v2_rejects_tampered_parent_activation() {
+    for tamper_type in [false, true] {
+        let mut f = PromotionFixture::new_with_validation(true);
+        f.approve(ApprovalScope::Once);
+        f.promote().unwrap();
+        f.activate().unwrap();
+        let (promotion, request) = add_v2_candidate(&mut f);
+        approve_and_promote_v2(&mut f, &promotion, &request);
+        let path = f.dir.path().join("events.jsonl");
+        let mut rows: Vec<serde_json::Value> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let activation = rows
+            .iter_mut()
+            .find(|row| {
+                row["event_type"] == "memory_activated"
+                    && row["payload"]["memory_id"] == "promotion"
+                    && row["payload"]["object_version"] == 1
+            })
+            .unwrap();
+        if tamper_type {
+            activation["event_type"] = "memory_activation_tampered".into();
+        } else {
+            activation["payload"]["content_digest"] = "sha256:tampered".into();
+        }
+        let mut encoded = String::new();
+        for row in rows {
+            encoded.push_str(&row.to_string());
+            encoded.push('\n');
+        }
+        fs::write(&path, encoded).unwrap();
+        let reopened = EventLog::open(&path).unwrap();
+        assert!(f
+            .store
+            .reconstruct_project_memory_version(
+                "promotion",
+                2,
+                &f.goal,
+                &reopened,
+                &f.dir.path().join("approvals.jsonl"),
+            )
+            .is_err());
+        let mut reopened = EventLog::open(&path).unwrap();
+        assert!(f
+            .store
+            .activate_project_memory_version(
+                "promotion",
+                2,
+                &f.goal,
+                &mut reopened,
+                &f.dir.path().join("approvals.jsonl"),
+            )
+            .is_err());
+        let retrieval = f.retrieve("query-parent-tamper", "v1", false);
+        assert!(!matches!(retrieval, Ok(Some(_))));
+    }
+}
+
+#[test]
+fn project_memory_v2_enforces_parent_source_revocation_boundaries() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let (promotion, request) = add_v2_candidate(&mut f);
+    let approvals_before = f.approvals.read_all().unwrap().len();
+    let now = Utc::now();
+    f.store
+        .revoke_project_memory_source(&f.goal.project_id, "event:one", &mut f.log, now)
+        .unwrap();
+    assert!(matches!(
+        f.store.prepare_project_promotion_version(
+            &promotion,
+            &f.goal,
+            &request,
+            &f.log,
+            now,
+            now + Duration::minutes(5),
+        ),
+        Err(MemoryPromotionError::InvalidEvidence)
+    ));
+    assert_eq!(f.approvals.read_all().unwrap().len(), approvals_before);
+    let events = f.log.read_all().unwrap();
+    assert!(!events.iter().any(|event| {
+        event.event_type == "memory_promoted"
+            && event.payload["memory_id"] == "promotion"
+            && event.payload["object_version"] == 2
+    }));
+    assert!(!events.iter().any(|event| {
+        event.event_type == "memory_activated"
+            && event.payload["memory_id"] == "promotion"
+            && event.payload["object_version"] == 2
+    }));
+
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let (promotion, request) = add_v2_candidate(&mut f);
+    approve_and_promote_v2(&mut f, &promotion, &request);
+    let approvals_after_promotion = f.approvals.read_all().unwrap().len();
+    let now = Utc::now();
+    f.store
+        .revoke_project_memory_source(&f.goal.project_id, "event:one", &mut f.log, now)
+        .unwrap();
+    let reopened = EventLog::open(f.log.path()).unwrap();
+    assert!(f
+        .store
+        .reconstruct_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &reopened,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .is_ok());
+    let mut reopened = EventLog::open(f.log.path()).unwrap();
+    assert!(f
+        .store
+        .activate_project_memory_version(
+            "promotion",
+            2,
+            &f.goal,
+            &mut reopened,
+            &f.dir.path().join("approvals.jsonl"),
+        )
+        .is_err());
+    assert_eq!(
+        f.approvals.read_all().unwrap().len(),
+        approvals_after_promotion
+    );
+    assert!(!f.log.read_all().unwrap().iter().any(|event| {
+        event.event_type == "memory_activated"
+            && event.payload["memory_id"] == "promotion"
+            && event.payload["object_version"] == 2
+    }));
+}
+#[test]
+fn project_memory_v2_rejects_tampered_parent_publication_before_consuming_approval() {
+    for tamper_type in [false, true] {
+        let mut f = PromotionFixture::new_with_validation(true);
+        f.approve(ApprovalScope::Once);
+        f.promote().unwrap();
+        f.activate().unwrap();
+        let (promotion, request) = add_v2_candidate(&mut f);
+        let now = Utc::now();
+        let approval = f
+            .store
+            .prepare_project_promotion_version(
+                &promotion,
+                &f.goal,
+                &request,
+                &f.log,
+                now,
+                now + Duration::minutes(5),
+            )
+            .unwrap();
+        f.approvals.submit(approval).unwrap();
+        f.approvals
+            .resolve(
+                "approval-v2",
+                ApprovalDecision::Approve(ApprovalScope::Once),
+            )
+            .unwrap();
+        let path = f.dir.path().join("events.jsonl");
+        let mut rows: Vec<serde_json::Value> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let publication = rows
+            .iter_mut()
+            .find(|row| row["event_id"] == "promotion:memory_promoted")
+            .unwrap();
+        if tamper_type {
+            publication["event_type"] = "memory_publication_tampered".into();
+        } else {
+            publication["payload"]["lifecycle_state"] = "tampered".into();
+        }
+        let mut encoded = String::new();
+        for row in rows {
+            encoded.push_str(&row.to_string());
+            encoded.push('\n');
+        }
+        fs::write(&path, encoded).unwrap();
+        let reopened = EventLog::open(&path).unwrap();
+        assert!(f
+            .store
+            .prepare_project_promotion_version(
+                &promotion,
+                &f.goal,
+                &request,
+                &reopened,
+                now,
+                now + Duration::minutes(5),
+            )
+            .is_err());
+        let mut reopened = EventLog::open(&path).unwrap();
+        assert!(f
+            .store
+            .promote_project_candidate_version(
+                &promotion,
+                &f.goal,
+                &request,
+                &mut reopened,
+                &f.approvals,
+            )
+            .is_err());
+        assert_eq!(
+            f.approvals.latest("approval-v2").unwrap().status,
+            ApprovalStatus::Approved
+        );
+        let events = f.log.read_all().unwrap();
+        assert!(!events.iter().any(|event| {
+            event.event_type == "memory_promoted"
+                && event.payload["memory_id"] == "promotion"
+                && event.payload["object_version"] == 2
+        }));
+        assert!(!events.iter().any(|event| {
+            event.event_type == "memory_activated"
+                && event.payload["memory_id"] == "promotion"
+                && event.payload["object_version"] == 2
+        }));
+    }
 }
