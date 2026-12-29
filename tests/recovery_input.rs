@@ -717,6 +717,23 @@ fn configured_command_source_requires_the_bound_inbox_and_distinguishes_missing_
     assert_verdict("created", &loaded, &paths, RecoveryVerdict::SourcesChanged);
     let empty = c.capture_recovery_input(&paths).unwrap();
     assert_verdict("empty", &empty, &paths, RecoveryVerdict::InputsMatchOnly);
+    let preflight = empty.preflight_resume(&paths);
+    assert_eq!(
+        preflight.assessment.verdict,
+        RecoveryVerdict::InputsMatchOnly
+    );
+    assert!(preflight
+        .requested_unconfigured_sources
+        .contains(&RecoverySource::Approvals));
+    assert!(preflight
+        .saved_unconfigured_sources
+        .contains(&RecoverySource::Approvals));
+    assert!(!preflight.runtime_ownership_verified);
+    assert!(!preflight.resume_authorized);
+    fs::write(&inbox_path, b"broken\n").unwrap();
+    let changed = empty.preflight_resume(&paths);
+    assert_eq!(changed.assessment.verdict, RecoveryVerdict::InvalidSources);
+    assert!(!changed.resume_authorized);
 }
 
 #[test]

@@ -367,6 +367,16 @@ pub struct RecoveryAssessment {
     pub complete_recovery_coverage: bool,
 }
 
+/// Diagnostic prerequisites only; it never grants authority to resume.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ResumePreflight {
+    pub assessment: RecoveryAssessment,
+    pub requested_unconfigured_sources: Vec<RecoverySource>,
+    pub saved_unconfigured_sources: Vec<RecoverySource>,
+    pub runtime_ownership_verified: bool,
+    pub resume_authorized: bool,
+}
+
 impl RecoveryInput {
     pub(crate) fn capture(
         state: RecoveryState,
@@ -500,6 +510,32 @@ impl RecoveryInput {
             verdict,
             resume_authorized: false,
             complete_recovery_coverage: false,
+        }
+    }
+
+    /// Re-scan the saved boundaries and report explicitly absent source inputs.
+    /// Matching inputs are not a grant: process ownership, cross-ledger atomicity,
+    /// and the complete continuation contract are not established by this API.
+    pub fn preflight_resume(&self, paths: &RecoveryInputPaths) -> ResumePreflight {
+        ResumePreflight {
+            assessment: self.assess(paths),
+            requested_unconfigured_sources: SOURCES
+                .iter()
+                .zip(paths.paths.iter())
+                .filter_map(|(source, path)| path.is_none().then_some(*source))
+                .collect(),
+            saved_unconfigured_sources: SOURCES
+                .iter()
+                .filter(|source| {
+                    self.sources
+                        .iter()
+                        .find(|item| item.kind == **source)
+                        .is_none_or(|item| matches!(item.content, SourceContent::Unconfigured))
+                })
+                .copied()
+                .collect(),
+            runtime_ownership_verified: false,
+            resume_authorized: false,
         }
     }
 }
