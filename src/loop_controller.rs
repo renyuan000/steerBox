@@ -82,6 +82,12 @@ pub use memory_effect::{
 pub use project_memory::{MemoryConsumerKind, ProjectMemoryAdoption, ProjectMemoryHit};
 pub use working_memory::{WorkingMemory, WorkingPlan, WorkingStep};
 
+/// A fallback indication grants no permission to read memory.
+pub enum WikiFirstResult<'a> {
+    Wiki(WikiHit<'a>),
+    MemoryFallbackNeeded,
+}
+
 const MAX_MODEL_TOOL_CONTEXT_BYTES: usize = 64 * 1024;
 
 // Only resolved calls have a matching call ledger row. Host evaluations must
@@ -1058,6 +1064,20 @@ impl ReadOnlyLoopController {
             attempt_id,
         )?;
         Ok(candidates)
+    }
+
+    /// Read-only wiki-first decision. Memory fallback requires a separate
+    /// authorized retrieval; errors never become fallback indications.
+    pub fn retrieve_wiki_first<'a, H: WikiReadHost>(
+        &mut self,
+        host: &'a H,
+        topic_key: &str,
+        retrieval_id: impl Into<String>,
+    ) -> Result<WikiFirstResult<'a>, LoopControllerError> {
+        match self.retrieve_project_wiki(host, topic_key, retrieval_id)? {
+            Some(hit) if hit.claims.is_some() => Ok(WikiFirstResult::Wiki(hit)),
+            _ => Ok(WikiFirstResult::MemoryFallbackNeeded),
+        }
     }
 
     /// Explicit trusted-host retrieval of one published project wiki topic.

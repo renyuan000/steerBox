@@ -386,7 +386,7 @@ mod query {
     };
     use steerbox::domain::{AttemptReason, EventEnvelope, GoalContract, LoopBudget, TaskRun};
     use steerbox::event_log::EventLog;
-    use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController};
+    use steerbox::loop_controller::{LoopControllerError, ReadOnlyLoopController, WikiFirstResult};
     use steerbox::memory::MemoryQuery;
     use steerbox::memory_store::MemoryStore;
     use steerbox::recovery_input::{RecoveryInputPaths, RecoveryVerdict};
@@ -794,6 +794,88 @@ mod query {
         task.start_attempt("attempt-1", AttemptReason::Initial, None)
             .unwrap();
         ReadOnlyLoopController::start_with_task_run(log, goal, "loop-wiki", task).unwrap()
+    }
+
+    #[test]
+    fn wiki_first_only_returns_current_claims_and_preserves_audit_privacy() {
+        let (dir, log, mut host) = fixture();
+        let mut controller = start_controller(log, vec![PROJECT_WIKI_RETRIEVAL_TOOL]);
+        assert!(
+            matches!(controller.retrieve_wiki_first(&host, TOPIC, "first-current"),
+            Ok(WikiFirstResult::Wiki(hit)) if hit.claims.is_some())
+        );
+        let count = EventLog::read_existing(dir.path().join("events.jsonl"))
+            .unwrap()
+            .len();
+        assert!(controller
+            .retrieve_wiki_first(&host, TOPIC, "first-current")
+            .is_err());
+        assert_eq!(
+            EventLog::read_existing(dir.path().join("events.jsonl"))
+                .unwrap()
+                .len(),
+            count
+        );
+        assert!(matches!(
+            controller.retrieve_wiki_first(&host, "other", "first-miss"),
+            Ok(WikiFirstResult::MemoryFallbackNeeded)
+        ));
+        host.now = "2026-12-19T10:00:00Z";
+        assert!(matches!(
+            controller.retrieve_wiki_first(&host, TOPIC, "first-expired"),
+            Ok(WikiFirstResult::MemoryFallbackNeeded)
+        ));
+        host.now = UPDATED;
+        host.pages[0].page.confidence = MemoryRecordConfidence::Low;
+        assert!(matches!(
+            controller.retrieve_wiki_first(&host, TOPIC, "first-low"),
+            Ok(WikiFirstResult::MemoryFallbackNeeded)
+        ));
+        host.pages[0].page.confidence = MemoryRecordConfidence::High;
+        host.sources.clear();
+        assert!(matches!(
+            controller.retrieve_wiki_first(&host, TOPIC, "first-unavailable"),
+            Ok(WikiFirstResult::MemoryFallbackNeeded)
+        ));
+        host.revoked = true;
+        assert!(matches!(
+            controller.retrieve_wiki_first(&host, TOPIC, "first-revoked"),
+            Ok(WikiFirstResult::MemoryFallbackNeeded)
+        ));
+        let events = EventLog::read_existing(dir.path().join("events.jsonl")).unwrap();
+        let raw = serde_json::to_string(&events).unwrap();
+        assert!(!raw.contains(&host.pages[0].page.title));
+        assert!(!raw.contains("Build passed"));
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type.starts_with("memory_retrieval")
+                || event.event_type == "wiki_revision_published"));
+    }
+
+    #[test]
+    fn wiki_first_never_turns_authorization_policy_or_conflict_errors_into_fallback() {
+        let (_dir, log, mut host) = fixture();
+        let mut controller = start_controller(log, vec![PROJECT_WIKI_RETRIEVAL_TOOL]);
+        host.scope = None;
+        assert!(matches!(
+            controller.retrieve_wiki_first(&host, TOPIC, "first-scope"),
+            Err(LoopControllerError::ProjectWikiScopeMismatch)
+        ));
+        assert_eq!(host.publication_reads.get(), 0);
+        host.scope = Some(MemoryQuery::new("project-a", Some("goal-1"), Some("task-1")).unwrap());
+        host.pages.push(host.pages[0].clone());
+        assert!(matches!(
+            controller.retrieve_wiki_first(&host, TOPIC, "first-conflict"),
+            Err(LoopControllerError::ProjectWikiInvalid)
+        ));
+
+        let (_dir, log, host) = fixture();
+        let mut denied = start_controller(log, vec!["git_status"]);
+        assert!(matches!(
+            denied.retrieve_wiki_first(&host, TOPIC, "first-denied"),
+            Err(LoopControllerError::PolicyDenied { .. })
+        ));
+        assert_eq!(host.publication_reads.get(), 0);
     }
 
     #[test]

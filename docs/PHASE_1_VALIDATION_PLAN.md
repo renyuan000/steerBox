@@ -1,5 +1,9 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 Wiki-first 判定入口验证
+
+隔离 tmpfs `/temp` 下执行 `cargo test --locked --offline -j 1 --test wiki_contracts -- --test-threads=1 --quiet`：64 passed。覆盖当前 Wiki、无命中、过期、低置信度、撤销、scope/PolicyGate 拒绝、冲突和审计正文不泄露；既有发布审批及发布重放测试通过。`cargo clippy --locked --offline -j 1 --lib --bin steerbox --test wiki_contracts -- -D warnings`、`cargo fmt --all -- --check` 与 diff 检查通过。该切片尚无自动 memory fallback、自动发布或默认运行流程接线；查询重放/幂等未建立。lib/bin 全量包含 loopback 用例，按本任务禁止网络约束不执行；本次不将历史全量记录视为当前验证。
+
 ## 2026-12-29 同根两 cycle 真实模型验收（P1-P4）
 
 提交 `c763335` release 二进制（SHA-256 `c794ef25974dd6f82c5acc5e5dd08501dcd826e264bdeb508a5e4396a4b87035`）在真实 `relay` / `deepseek-v4.1-flash-1017` 上完成单文件两 cycle 链（project `live-two-cycle-20261229-125951`）：`src/greeting.rs` 最终 `Hey`，6 次成功 model call、0 failure，1 个 task_started/1 个 task_succeeded/6 Attempts/6 Loops，`verify-source-in-task-cycles` 为 `verified`/`succeeded`/`cycles_verified=2`。此前三次独立 live 尝试因 timeout/transport 失败并保留现场。详见 [LIVE_SAME_ROOT_TWO_CYCLE_SOURCE_2026_12_29.md](LIVE_SAME_ROOT_TWO_CYCLE_SOURCE_2026_12_29.md)；不证明模型身份、账单、功能测试或远程安装。

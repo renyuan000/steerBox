@@ -1,5 +1,7 @@
 # RAG + Wiki Knowledge Compilation
 
+2026-12-29：新增显式 host-only `retrieve_wiki_first` 判定入口；有效 Wiki 优先，缺失或失效返回独立 memory fallback 提示，错误不回退。该入口尚未接入默认运行流程，memory fallback 未自动执行，低风险自动发布和发布 policy/approval 闭环仍未实现。详细安全边界见 [WIKI_DEFAULT_SAFETY_DESIGN.md](WIKI_DEFAULT_SAFETY_DESIGN.md)。以下历史状态按各切片记录时间阅读。
+
 ## 文档定位
 
 本文件定义 `steerBox` 的 RAG 与持久 Wiki 组合方式。这里的 Wiki 是由检索证据编译出的、可版本化和可失效的知识视图，类似用户描述的“RAG 结果长期沉淀为 Wiki”，但不要求人工逐条整理、交叉编排和维护。

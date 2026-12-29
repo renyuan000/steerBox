@@ -1,5 +1,9 @@
 # Memory Scope and Lifecycle Contracts
 
+## 2026-12-29 Wiki-first 判定窄切片
+
+`ReadOnlyLoopController::retrieve_wiki_first` 复用显式 Wiki 查询的当前 run scope、PolicyGate、来源复核和审计；仅当前可用 claims 返回 `Wiki`，缺页、撤销/不可用来源、过期或低置信度返回 `MemoryFallbackNeeded`，冲突、权限和审计错误保持错误。fallback 只是提示，不授予 memory 读取权；宿主须单独使用受授权的 project memory 入口。它尚未接入默认运行流程，也不自动发布或消费审批。安全设计与低风险发布前置条件见 [WIKI_DEFAULT_SAFETY_DESIGN.md](WIKI_DEFAULT_SAFETY_DESIGN.md)。
+
 ## 文档定位
 
 本文件把 `MEMORY_STORAGE_AND_CONSOLIDATION.md` 的讨论方向收敛为可实现的边界。它是 memory schema、可见性、生命周期和 promotion 的 Phase 1 约束补充；不代表当前仓库已经实现持久记忆、向量索引、图记忆或跨项目共享。
