@@ -9,6 +9,9 @@ use crate::user_command_inbox::UserCommandInbox;
 use serde_json::json;
 use std::path::{Component, Path, PathBuf};
 
+/// Source-proposal/feedback calls can take longer than the 30s default.
+const SOURCE_WORKFLOW_TIMEOUT_MS: u64 = 120_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFeedbackTarget {
     pub root_task_run_id: String,
@@ -714,7 +717,11 @@ impl BoundedSourceFeedbackProviderRun {
             return Err(ProviderRunError::UnsupportedProtocol);
         }
         self.preflight(&events, &model_calls)?;
-        let adapter = self.inner.profile.build_openai_adapter(transport)?;
+        let adapter = self
+            .inner
+            .profile
+            .build_openai_adapter(transport)?
+            .with_timeout_ms(SOURCE_WORKFLOW_TIMEOUT_MS);
         self.execute(adapter, events, model_calls, sink)
     }
 
@@ -736,7 +743,8 @@ impl BoundedSourceFeedbackProviderRun {
             self.inner.profile.auth_ref.clone(),
         )
         .with_endpoint_mode(self.inner.profile.endpoint_mode)
-        .with_model_id(&self.inner.request.model_id);
+        .with_model_id(&self.inner.request.model_id)
+        .with_timeout_ms(SOURCE_WORKFLOW_TIMEOUT_MS);
         self.execute(adapter, events, model_calls, sink)
     }
 
