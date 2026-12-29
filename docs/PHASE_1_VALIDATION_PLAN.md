@@ -1,5 +1,13 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 v2 记忆显式失效入口验证
+
+隔离 tmpfs `/temp` 下执行：`cargo test --locked --offline --test memory_store -- --test-threads=1`：
+71 passed（含新增 v2 revoke/expire）；lib 486 passed/1 ignored（工作树含预先存在的未提交
+approval_clock 4 项）；bin 206 passed。新增验证当前 active v2 版本选择、版本化事件 ID/payload、
+causation/项目绑定、失效后默认检索隐藏、历史 v2 reconstructive replay、重复失效 Replay 及 v1 回归。
+严格 Clippy、rustfmt 和 diff check 通过；未执行真实付费模型或网络验证。
+
 ## 2026-12-29 Wiki-first 判定入口验证
 
 隔离 tmpfs `/temp` 下执行 `cargo test --locked --offline -j 1 --test wiki_contracts -- --test-threads=1 --quiet`：64 passed。覆盖当前 Wiki、无命中、过期、低置信度、撤销、scope/PolicyGate 拒绝、冲突和审计正文不泄露；既有发布审批及发布重放测试通过。`cargo clippy --locked --offline -j 1 --lib --bin steerbox --test wiki_contracts -- -D warnings`、`cargo fmt --all -- --check` 与 diff 检查通过。该切片尚无自动 memory fallback、自动发布或默认运行流程接线；查询重放/幂等未建立。lib/bin 全量包含 loopback 用例，按本任务禁止网络约束不执行；本次不将历史全量记录视为当前验证。

@@ -1,5 +1,13 @@
 # Memory Scope and Lifecycle Contracts
 
+## 2026-12-29 v2 显式失效入口
+
+`revoke_project_memory` 与 `expire_project_memory` 现在针对当前 active 版本：v2 事件使用
+`{memory_id}:v{version}:memory_revoked` / `memory_expired`，payload 仅 `{memory_id, object_version}`，
+causation 绑定激活事件；v1 事件 ID/payload 保持不变。失效后默认检索隐藏当前版本，历史
+`reconstruct_project_memory_version` 仍可回放接受记录；重复或非当前版本边界 fail-closed。
+这不新增审批消费、正文、版本或自动来源发现。
+
 ## 2026-12-29 Wiki-first 判定窄切片
 
 `ReadOnlyLoopController::retrieve_wiki_first` 复用显式 Wiki 查询的当前 run scope、PolicyGate、来源复核和审计；仅当前可用 claims 返回 `Wiki`，缺页、撤销/不可用来源、过期或低置信度返回 `MemoryFallbackNeeded`，冲突、权限和审计错误保持错误。fallback 只是提示，不授予 memory 读取权；宿主须单独使用受授权的 project memory 入口。它尚未接入默认运行流程，也不自动发布或消费审批。安全设计与低风险发布前置条件见 [WIKI_DEFAULT_SAFETY_DESIGN.md](WIKI_DEFAULT_SAFETY_DESIGN.md)。
@@ -218,9 +226,12 @@ candidate、review、policy、一次性 approval request/consume 和 publication
   的目标来源撤销阻断，晚于 publication 保持历史；activation 另行检查当前操作前目标来源撤销。
   父 freshness/expires_at/环境变化阻断父版本默认使用但不自动使父激活历史失效，独立验证的新版本仍可
   继续；显式父 revoke/expire/superseded 事件阻断。
-- v1 的 `reconstruct_project_memory` 保留 v1 历史接受语义；v1 显式 revoke/expire 入口保持原语义，
-  v2 显式 revoke/expire API 尚未交付；v2 active 仍由 active_record 检查 freshness/expires_at、
-  环境指纹和来源撤销。未实现自动来源发现、compared/baseline effect、跨项目共享或后台进化。
+- v1 的 `reconstruct_project_memory` 保留 v1 历史接受语义；v1 显式 revoke/expire 事件 ID/payload
+  保持原语义。`revoke_project_memory` / `expire_project_memory` 现在按 `current_active_version`
+  解析并作用于当前 active 版本：v2 追加 `{memory_id}:v{version}:memory_revoked` /
+  `{memory_id}:v{version}:memory_expired`，payload 的 `object_version` 为实际版本；v2 active 仍由
+  active_record 检查 freshness/expires_at、环境指纹和来源撤销。历史 v2 重建仍可回放接受记录，重复
+  失效或非当前版本边界 fail-closed；未实现自动来源发现、compared/baseline effect、跨项目共享或后台进化。
 
 ### MemoryCandidate
 

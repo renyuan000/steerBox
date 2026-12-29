@@ -1,5 +1,14 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 v2 记忆显式失效入口（P6）
+
+`revoke_project_memory` / `expire_project_memory` 现按当前 active 版本工作：v2 写入
+`{memory_id}:v{version}:memory_revoked` / `memory_expired`，payload `{memory_id, object_version}`，
+causation 指向该版本激活事件；v1 事件 ID/payload 保持不变。失效后默认检索隐藏，历史 v2 重建仍可回放；
+重复失效与非当前版本边界 fail-closed。新增 v2 revoke/expire 正反例与 v1 回归；未实现自动来源发现、
+compared/baseline effect、跨项目共享或后台进化。测试：`memory_store` 71 passed、lib 486 passed/1 ignored、
+bin 206 passed，严格 Clippy/rustfmt/diff check 通过（lib 计数含工作树中预先存在的未提交 approval_clock 测试）。
+
 ## 2026-12-29 Wiki-first 判定入口（P6 窄切片）
 
 新增 `retrieve_wiki_first`，通过既有 scope、PolicyGate 和来源复核后，仅对当前有效页面返回 Wiki；未命中或失效返回需要独立授权的 memory fallback 提示，错误不转换为 fallback。未接入默认运行流程，也未自动读取 memory、发布或消费审批。可信风险判定、低风险自动发布及发布 policy/approval 闭环仍未实现；安全设计见 [WIKI_DEFAULT_SAFETY_DESIGN.md](WIKI_DEFAULT_SAFETY_DESIGN.md)。
