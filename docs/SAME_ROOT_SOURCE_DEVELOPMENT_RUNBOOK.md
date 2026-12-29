@@ -256,3 +256,4 @@ feedback 事件基数拒绝 proposal/apply/feedback loop 与 root 作用域中�
   单 cycle 与两 cycle root 分别由 `verify-source-in-task` 与 `verify-source-in-task-cycles` 只读验证；
   两 cycle 命令不验证超过两个 cycle 的链。
 - 已知 live 证据：[LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md](LIVE_SAME_ROOT_SOURCE_FEEDBACK_2026_12_28.md)。
+- 已知 live 两 cycle 证据：[LIVE_SAME_ROOT_TWO_CYCLE_SOURCE_2026_12_29.md](LIVE_SAME_ROOT_TWO_CYCLE_SOURCE_2026_12_29.md)。

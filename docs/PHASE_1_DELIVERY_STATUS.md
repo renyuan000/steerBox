@@ -1,5 +1,9 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 同根两 cycle 真实模型验收（P1-P4）
+
+在用户明确授权付费模型测试后，以提交 `c763335` 的 release 二进制（SHA-256 `c794ef25974dd6f82c5acc5e5dd08501dcd826e264bdeb508a5e4396a4b87035`）完成真实中转 `relay` / `deepseek-v4.1-flash-1017` 两 cycle 源码链：project `live-two-cycle-20261229-125951`，workspace `.steerbox/live-two-cycle-20261229-125951/workspace`，最终 `src/greeting.rs` 为 `Hey`。链为 proposal1（Hello→Hi）→ review/apply1 → feedback1 continue（Attempt 3）→ proposal2 continue（Hello→Hi 之后 Hi→Hey）→ review/apply2 → feedback2 final；最终 1 个 `task_run_started`、1 个 `task_run_succeeded`、6 Attempts、6 Loops，独立 `verify-source-in-task-cycles` 输出 `status=verified`、`root_task_status=succeeded`、`cycles_verified=2`。最终成功项目 model calls 6 次、0 failure，input 6263 / output 1544 / reported 7807 tokens；此前三次独立 live 尝试因 relay timeout/transport 失败，现场保留（0/2/3 次已完成调用）。未自动重试收费调用，未验证真实模型身份/账单。详见 [LIVE_SAME_ROOT_TWO_CYCLE_SOURCE_2026_12_29.md](LIVE_SAME_ROOT_TWO_CYCLE_SOURCE_2026_12_29.md)。
+
 ## 2026-12-29 memory version HEAD 干净全量测试（P1-P4/P6）
 
 从 `d1b14af` 创建的干净 worktree 中以隔离 tmpfs `/temp` 运行

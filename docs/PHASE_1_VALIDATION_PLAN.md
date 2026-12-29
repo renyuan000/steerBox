@@ -1,5 +1,9 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 同根两 cycle 真实模型验收（P1-P4）
+
+提交 `c763335` release 二进制（SHA-256 `c794ef25974dd6f82c5acc5e5dd08501dcd826e264bdeb508a5e4396a4b87035`）在真实 `relay` / `deepseek-v4.1-flash-1017` 上完成单文件两 cycle 链（project `live-two-cycle-20261229-125951`）：`src/greeting.rs` 最终 `Hey`，6 次成功 model call、0 failure，1 个 task_started/1 个 task_succeeded/6 Attempts/6 Loops，`verify-source-in-task-cycles` 为 `verified`/`succeeded`/`cycles_verified=2`。此前三次独立 live 尝试因 timeout/transport 失败并保留现场。详见 [LIVE_SAME_ROOT_TWO_CYCLE_SOURCE_2026_12_29.md](LIVE_SAME_ROOT_TWO_CYCLE_SOURCE_2026_12_29.md)；不证明模型身份、账单、功能测试或远程安装。
+
 ## 2026-12-29 memory version HEAD 干净全量测试（P1-P4/P6）
 
 干净 worktree（`d1b14af`）中执行 `cargo test --locked --offline --tests --quiet --no-fail-fast -- --test-threads=1`
