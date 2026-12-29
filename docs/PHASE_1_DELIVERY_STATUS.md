@@ -1,5 +1,11 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 同根两 cycle 独立校验硬化（P1-P4）
+
+在 `verify_source_in_task_cycles` 上补齐 proposal 阶段的基数/配对校验：要求 `attempt_started`、`attempt_finished`、`loop_started`、`loop_completed`、`strategy_selected`、`loop_stop_condition`、`resolved_loop_stopped` 各一次；按 model call 校验开始/完成、quality、model step consumed/settled，按工具调用校验 requested/completed/consumed；proposal `policy_decision` 现在与 `tool_call_requested` 一一配对，要求同 step/tool、`aggregate_type=policy`、`aggregate_id=tool_id`、decision=`allow` 且位于 request 之前，并拒绝额外、缺失、重复、错配或晚于 request 的 policy。continuation claim 的 budget 与 Attempt 4 之前 StateStore 重建的 TaskRun budget 精确比较；最终 root task evidence 显式要求 final feedback 的 model completion 事件引用。新增两个 cycle 修改不同 target path 的 before-version 重建正例及 receipt/selector/当前字节篡改负例。仍不重算 continuation 的完整任务授权摘要，apply verification 的 task evidence 仍按字符串存在性检查；动态 evidence/quality 事件不做固定逐条配对。
+
+验证：`source_patch_apply_cli` 91 passed、`source_proposal_preflight_cli` 15 passed、lib 486 passed/1 ignored、bin 206 passed；changed targets 严格 Clippy、rustfmt、diff check 通过；未调用付费模型。
+
 ## 2026-12-29 显式可信 Wiki 修订发布审计（P6 窄切片）
 
 新增 `wiki::record_project_wiki_revision_published(publication, store, log, as_of)`，复用

@@ -1,5 +1,11 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 同根两 cycle 独立校验硬化（P1-P4）
+
+在既有 `verify_source_in_task_cycles` 上补齐 proposal 阶段事件基数/配对：lifecycle 事件各一次、model call 与 quality/model step 使用计数、tool request/completed/consumed 计数；proposal `policy_decision` 与 `tool_call_requested` 精确配对（step/tool、aggregate、allow、request 之前）并拒绝额外 policy。验证 continuation budget 与 Attempt 4 前 TaskRun budget 一致、最终 root evidence 引用 final feedback model completion，并覆盖两 cycle 修改不同 target path 的 before-version 重建。仍不重算 continuation 完整授权摘要，动态 evidence/quality 不做固定逐条配对。
+
+验证：`source_patch_apply_cli` 91 passed、`source_proposal_preflight_cli` 15 passed、lib 486 passed/1 ignored、bin 206 passed；changed targets 严格 Clippy、rustfmt、diff check 通过；未调用付费模型。
+
 ## 2026-12-29 显式可信 Wiki 修订发布审计（P6 窄切片）
 
 验证 `wiki::record_project_wiki_revision_published(publication, store, log, as_of)`：要求

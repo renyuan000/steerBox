@@ -238,8 +238,7 @@ apply receipt/proposal selector（源文件摘要为 cycle2 应用后的最终�
 final feedback Attempt 6、root 唯一成功与最终当前字节，并按阶段白名单、根身份/Aggregate 绑定和
 feedback 事件基数拒绝 proposal/apply/feedback loop 与 root 作用域中的额外写入/验证/失败/未知事件。
 它还核对 proposal 生命周期基数、模型调用和工具调用计数、续跑前预算快照，以及最终 task evidence 对
-第二轮 feedback 模型完成事件的引用。可选 usage 缺失不视为零；policy 和动态 evidence 事件仍不是
-逐条完整配对证明。两个 cycle 必须使用同一源码集合；目标文件可不同。
+第二轮 feedback 模型完成事件的引用。可选 usage 缺失不视为零；proposal policy 事件已按 tool_call_requested 做 step/tool、aggregate、allow 与顺序的基数/配对校验；动态 evidence 事件仍不是逐条完整配对证明。两个 cycle 必须使用同一源码集合；目标文件可不同。
 当前 feedback 路径不产生 `task_run_evidence`，因此该事件在 feedback 阶段被拒绝；`task_run_succeeded`
 允许 0 或 1 次（仅最终 root）。
 

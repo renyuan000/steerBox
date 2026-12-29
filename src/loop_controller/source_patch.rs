@@ -2738,8 +2738,32 @@ fn validate_in_task_cycles_event_phases(
             || count("task_run_model_settled") > calls
             || count("tool_call_completed") != tools
             || count("task_run_tool_call_consumed") != tools
+            || count("policy_decision") != tools
         {
             return None;
+        }
+        let policies: Vec<_> = phase
+            .iter()
+            .filter(|event| event.event_type == "policy_decision")
+            .collect();
+        for request in phase
+            .iter()
+            .filter(|event| event.event_type == "tool_call_requested")
+        {
+            let step_id = request.payload["step_id"].as_str()?;
+            let tool_id = request.payload["tool_id"].as_str()?;
+            let request_seq = request.sequence_no?;
+            let mut matching = policies.iter().filter(|policy| {
+                policy.payload["tool_id"].as_str() == Some(tool_id)
+                    && policy.step_id.as_deref() == Some(step_id)
+            });
+            let policy = matching.next()?;
+            if matching.next().is_some()
+                || policy.payload["decision"].as_str() != Some("allow")
+                || policy.sequence_no? >= request_seq
+            {
+                return None;
+            }
         }
         for call in phase
             .iter()
@@ -3882,6 +3906,272 @@ mod original_event_tests {
                 extra.sequence_no = Some(altered.len() as u64 + 1);
                 altered.push(extra);
                 assert!(check(&altered).is_none(), "{loop_id}: {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn proposal_phase_requires_policy_decision_pairing() {
+        #[allow(clippy::too_many_arguments)]
+        fn add(
+            rows: &mut Vec<EventEnvelope>,
+            loop_id: &str,
+            attempt_id: Option<&str>,
+            event_id: String,
+            event_type: &str,
+            step_id: Option<&str>,
+            aggregate_type: &str,
+            aggregate_id: &str,
+            payload: serde_json::Value,
+        ) {
+            let mut event = EventEnvelope::new(
+                aggregate_type,
+                &event_id,
+                event_type,
+                aggregate_id,
+                loop_id,
+                payload,
+            )
+            .unwrap();
+            event.project_id = Some("project".into());
+            event.goal_id = Some("goal".into());
+            event.task_id = Some("task".into());
+            event.task_run_id = Some("root".into());
+            event.loop_run_id = Some(loop_id.into());
+            event.attempt_id = attempt_id.map(str::to_owned);
+            event.step_id = step_id.map(str::to_owned);
+            event.sequence_no = Some(rows.len() as u64 + 1);
+            rows.push(event);
+        }
+
+        let mut rows = Vec::new();
+        for (loop_id, attempt_id) in [("p1", "a1"), ("p2", "a4")] {
+            let a = Some(attempt_id);
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-attempt-started"),
+                "attempt_started",
+                None,
+                "task_run",
+                "root",
+                json!({}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-loop-started"),
+                "loop_started",
+                None,
+                "loop_run",
+                loop_id,
+                json!({}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-strategy"),
+                "strategy_selected",
+                None,
+                "loop_run",
+                loop_id,
+                json!({}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-consumed"),
+                "task_run_model_step_consumed",
+                None,
+                "task_run",
+                "root",
+                json!({"model_call_id":"call"}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-model-started"),
+                "model_call_started",
+                None,
+                "loop_run",
+                loop_id,
+                json!({"model_call_id":"call"}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-quality"),
+                "model_quality_assessed",
+                None,
+                "loop_run",
+                loop_id,
+                json!({}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-model-completed"),
+                "model_call_completed",
+                None,
+                "loop_run",
+                loop_id,
+                json!({"model_call_id":"call"}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                None,
+                format!("{loop_id}-policy"),
+                "policy_decision",
+                Some("step-1"),
+                "policy",
+                "read_file",
+                json!({"tool_id":"read_file","decision":"allow"}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-tool-requested"),
+                "tool_call_requested",
+                None,
+                "loop_run",
+                loop_id,
+                json!({"step_id":"step-1","tool_id":"read_file","recipe_ref":"read-file-readonly"}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-tool-completed"),
+                "tool_call_completed",
+                None,
+                "loop_run",
+                loop_id,
+                json!({"step_id":"step-1","tool_id":"read_file","recipe_ref":"read-file-readonly"}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-tool-consumed"),
+                "task_run_tool_call_consumed",
+                None,
+                "task_run",
+                "root",
+                json!({"step_id":"step-1","tool_id":"read_file"}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-stop"),
+                "loop_stop_condition",
+                None,
+                "loop_run",
+                loop_id,
+                json!({}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-resolved"),
+                "resolved_loop_stopped",
+                None,
+                "loop_run",
+                loop_id,
+                json!({}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-loop-completed"),
+                "loop_completed",
+                None,
+                "loop_run",
+                loop_id,
+                json!({}),
+            );
+            add(
+                &mut rows,
+                loop_id,
+                a,
+                format!("{loop_id}-attempt-finished"),
+                "attempt_finished",
+                None,
+                "task_run",
+                "root",
+                json!({}),
+            );
+        }
+        let check = |events: &[EventEnvelope]| {
+            validate_in_task_cycles_event_phases(
+                events,
+                "project",
+                "goal",
+                "task",
+                "root",
+                [
+                    ("p1", "a1"),
+                    ("x2", "a2"),
+                    ("x3", "a3"),
+                    ("p2", "a4"),
+                    ("x5", "a5"),
+                    ("x6", "a6"),
+                ],
+                [("p1", "a1"), ("p2", "a4")],
+                [("x2", "a2"), ("x5", "a5")],
+            )
+        };
+        assert!(check(&rows).is_some());
+        for loop_id in ["p1", "p2"] {
+            let policy = rows
+                .iter()
+                .find(|event| {
+                    event.loop_run_id.as_deref() == Some(loop_id)
+                        && event.event_type == "policy_decision"
+                })
+                .unwrap()
+                .clone();
+            let mut cases = Vec::new();
+            let mut extra = policy.clone();
+            extra.event_id.push_str("-extra");
+            extra.sequence_no = Some(rows.len() as u64 + 1);
+            cases.push(extra);
+            let mut wrong_tool = policy.clone();
+            wrong_tool.payload["tool_id"] = json!("rg_fixed");
+            wrong_tool.aggregate_id = "rg_fixed".to_owned();
+            cases.push(wrong_tool);
+            let mut blocked = policy.clone();
+            blocked.payload["decision"] = json!("block");
+            cases.push(blocked);
+            let mut late = policy.clone();
+            late.sequence_no = Some(rows.len() as u64 + 1);
+            cases.push(late);
+            for (index, case) in cases.into_iter().enumerate() {
+                let mut altered = rows.clone();
+                if index == 0 {
+                    altered.push(case);
+                } else {
+                    let slot = altered
+                        .iter_mut()
+                        .find(|event| {
+                            event.loop_run_id.as_deref() == Some(loop_id)
+                                && event.event_type == "policy_decision"
+                        })
+                        .unwrap();
+                    *slot = case;
+                }
+                assert!(check(&altered).is_none(), "{loop_id}: {index}");
             }
         }
     }
