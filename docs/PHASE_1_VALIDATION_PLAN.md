@@ -1,5 +1,13 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 当前提交的隔离发布包回归（P1-P4）
+
+执行 `scripts/verify_local_install.sh --release-package --authorize-build once --authorize-tests once`，
+commit `30c299a72e04188b612d620eb8f6475b9007d1bf`；退出码 0，`release_package=passed`、
+`local_install=passed`、`credentials_disabled=failed recorded_failures=1 workspace=unchanged`；
+package_sha256=`afe56b938f45447088348d6c0f8377eea7c49c9a80aa3102996ff9064d59c820`，binary_sha256=
+`22c8288143f3e21d0c5bb5c88ce80adb6695d3c81b73b4e1452404cf7a6a23d2`；无网络、无真实凭据、无付费模型。
+
 ## 2026-12-29 当前提交的隔离安装回归（P1-P4）
 
 执行 `scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`，基于

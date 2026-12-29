@@ -1,5 +1,17 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 当前提交的隔离发布包回归（P1-P4）
+
+对提交 `30c299a72e04188b612d620eb8f6475b9007d1bf` 执行
+`scripts/verify_local_install.sh --release-package --authorize-build once --authorize-tests once`（隔离临时目录、
+无真实凭据、无付费模型、仅 loopback HTTP）：退出码 0，`release_package=passed`、`local_install=passed`、
+`credentials_disabled=failed recorded_failures=1 workspace=unchanged`。输出：package_sha256=
+`afe56b938f45447088348d6c0f8377eea7c49c9a80aa3102996ff9064d59c820`，binary_sha256=
+`22c8288143f3e21d0c5bb5c88ce80adb6695d3c81b73b4e1452404cf7a6a23d2`，template_sha256=
+`35b6cc14a826e32ebe01cc7e2533ba1974ae6aea8db59cdfa82b298797851ea9`，published=false。回归覆盖 release
+package 成员/SHA 校验、安装版初始化/预检/禁用凭据、三协议 loopback 写入/取消/验证/失败保留和 route approval；
+不包含远程安装、真实付费模型或两 cycle live。
+
 ## 2026-12-29 当前提交的隔离安装回归（P1-P4）
 
 以提交 `db45d751c44a39b1b99c59d0f1ff00a56d0f8e77` 的 `git archive` 快照在隔离临时目录执行
