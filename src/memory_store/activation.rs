@@ -346,7 +346,9 @@ impl MemoryStore {
         if !log.matches_snapshot(snapshot.events.len()) {
             return Err(InvalidEvidence);
         }
-        let accepted = snapshot.reconstruct(memory_id, goal)?;
+        let version = current_active_version(&snapshot.events, &goal.project_id, memory_id)?
+            .ok_or(InvalidEvidence)?;
+        let accepted = snapshot.reconstruct_version(memory_id, version, goal)?;
         let (active, invalidated) = lifecycle(&snapshot.events, &accepted)?;
         let active = active.ok_or(InvalidEvidence)?;
         if invalidated {
@@ -380,7 +382,11 @@ impl MemoryStore {
         {
             return Err(InvalidEvidence);
         }
-        let event_id = format!("{}:{}", record.memory_id, kind.event_type());
+        let event_id = if version == 1 {
+            format!("{}:{}", record.memory_id, kind.event_type())
+        } else {
+            format!("{}:v{}:{}", record.memory_id, version, kind.event_type())
+        };
         if snapshot
             .events
             .iter()
@@ -394,7 +400,7 @@ impl MemoryStore {
             kind.event_type(),
             &record.memory_id,
             &accepted.publication.correlation_id,
-            json!({"memory_id":record.memory_id, "object_version":1}),
+            json!({"memory_id":record.memory_id, "object_version":version}),
         )
         .map_err(|_| InvalidEvidence)?;
         event

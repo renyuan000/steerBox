@@ -5129,6 +5129,13 @@ fn move_event_before(rows: &mut Vec<serde_json::Value>, event_id: &str, target_i
 fn add_v2_candidate(
     f: &mut PromotionFixture,
 ) -> (ProjectMemoryVersionPromotion<'static>, PolicyRequest) {
+    add_v2_candidate_with_expiry(f, None)
+}
+
+fn add_v2_candidate_with_expiry(
+    f: &mut PromotionFixture,
+    expires_at: Option<DateTime<Utc>>,
+) -> (ProjectMemoryVersionPromotion<'static>, PolicyRequest) {
     let item = candidate("two", "private fixture claim two");
     f.store.append(&item).unwrap();
     let now = Utc::now();
@@ -5138,7 +5145,7 @@ fn add_v2_candidate(
             &item,
             &applicability(&item.project_id, "v2"),
             now + Duration::hours(1),
-            None,
+            expires_at,
         )
         .unwrap();
     item.record_passing_review(&item.project_id, "review-two", &mut f.log)
@@ -5824,6 +5831,98 @@ fn project_memory_v2_rejects_tampered_parent_publication_before_consuming_approv
         }));
     }
 }
+#[test]
+fn project_memory_v2_explicit_revoke_targets_current_active_version() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let (promotion, request) = add_v2_candidate(&mut f);
+    approve_and_promote_v2(&mut f, &promotion, &request);
+    let path = f.dir.path().join("approvals.jsonl");
+    f.store
+        .activate_project_memory_version("promotion", 2, &f.goal, &mut f.log, &path)
+        .unwrap();
+    let sequence = f
+        .store
+        .revoke_project_memory("promotion", &f.goal, &mut f.log, &path, Utc::now())
+        .unwrap();
+    let events = f.log.read_all().unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(event.event_id, "promotion:v2:memory_revoked");
+    assert_eq!(event.event_type, "memory_revoked");
+    assert_eq!(
+        event.payload,
+        serde_json::json!({"memory_id": "promotion", "object_version": 2})
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.event_id == "promotion:memory_revoked"));
+    assert!(f
+        .retrieve("after-v2-revoke", "v2", false)
+        .unwrap()
+        .is_none());
+    assert!(f
+        .store
+        .reconstruct_project_memory_version("promotion", 2, &f.goal, &f.log, &path)
+        .is_ok());
+    assert!(f
+        .store
+        .reconstruct_project_memory("promotion", &f.goal, &f.log, &path)
+        .is_ok());
+    assert!(matches!(
+        f.store
+            .revoke_project_memory("promotion", &f.goal, &mut f.log, &path, Utc::now()),
+        Err(MemoryPromotionError::Replay)
+    ));
+}
+
+#[test]
+fn project_memory_v2_explicit_expire_targets_current_active_version() {
+    let mut f = PromotionFixture::new_with_validation(true);
+    f.approve(ApprovalScope::Once);
+    f.promote().unwrap();
+    f.activate().unwrap();
+    let expires = Utc::now() + Duration::hours(2);
+    let (promotion, request) = add_v2_candidate_with_expiry(&mut f, Some(expires));
+    approve_and_promote_v2(&mut f, &promotion, &request);
+    let path = f.dir.path().join("approvals.jsonl");
+    f.store
+        .activate_project_memory_version("promotion", 2, &f.goal, &mut f.log, &path)
+        .unwrap();
+    let sequence = f
+        .store
+        .expire_project_memory("promotion", &f.goal, &mut f.log, &path, expires)
+        .unwrap();
+    let events = f.log.read_all().unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.sequence_no == Some(sequence))
+        .unwrap();
+    assert_eq!(event.event_id, "promotion:v2:memory_expired");
+    assert_eq!(event.event_type, "memory_expired");
+    assert_eq!(
+        event.payload,
+        serde_json::json!({"memory_id": "promotion", "object_version": 2})
+    );
+    assert!(f
+        .retrieve("after-v2-expire", "v2", false)
+        .unwrap()
+        .is_none());
+    assert!(f
+        .store
+        .reconstruct_project_memory_version("promotion", 2, &f.goal, &f.log, &path)
+        .is_ok());
+    assert!(matches!(
+        f.store
+            .expire_project_memory("promotion", &f.goal, &mut f.log, &path, expires),
+        Err(MemoryPromotionError::Replay)
+    ));
+}
+
 #[test]
 fn project_memory_v2_rejects_parent_invalidation_before_publication_and_forged_activation() {
     let mut f = PromotionFixture::new_with_validation(true);
