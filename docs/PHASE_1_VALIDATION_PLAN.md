@@ -1,5 +1,13 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 干净提交全量测试串行回归（P1-P4）
+
+干净 worktree（`db54b10` + `recovery_inspect_cli` state fixture 的 `project_id` 修正）中执行
+`cargo test --locked --offline --tests --quiet --no-fail-fast -- --test-threads=1`（隔离 tmpfs `/temp`）：
+退出码 0，141 个测试目标全部 `ok`；lib 482 passed/1 ignored、bin 206 passed。此前的 484/486 lib 计数包含
+当时未提交 `src/approval_clock.rs` 的 4 个测试；默认并行下 2 个 empty_sum control 与 1 个 controller
+snapshot 测试出现时序/隔离失败，串行重跑通过，本记录仅采用串行结果。
+
 ## 2026-12-29 当前提交的隔离发布包回归（P1-P4）
 
 执行 `scripts/verify_local_install.sh --release-package --authorize-build once --authorize-tests once`，

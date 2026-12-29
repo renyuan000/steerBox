@@ -348,6 +348,7 @@ fn invalid_json_stops_at_first_bad_physical_line_and_preserves_prefix() {
 fn matching_state() -> Value {
     json!({"loops": {(PRIVATE): {
         "loop_run_id": PRIVATE, "goal_id": PRIVATE, "task_run_id": PRIVATE,
+        "project_id": PRIVATE,
         "status": "running", "current_step_id": null, "started_at": TIMESTAMP,
         "finished_at": null, "last_sequence_no": 1
     }}, "steps": {}})

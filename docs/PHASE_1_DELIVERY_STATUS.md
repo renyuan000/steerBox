@@ -1,5 +1,16 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 干净提交全量测试串行回归（P1-P4）
+
+在从 `db54b10` 创建的干净 worktree（仅追加 `tests/recovery_inspect_cli.rs` 的 state fixture 修正）中，
+以隔离 tmpfs `/temp` 运行 `cargo test --locked --offline --tests --quiet --no-fail-fast -- --test-threads=1`：
+退出码 0，141 个测试目标全部 `ok`，其中 lib 482 passed/1 ignored、bin 206 passed。`recovery_inspect_cli`
+的 `matching_state` 缺少当前 `LoopState` 已序列化的 `project_id` 字段，导致干净 HEAD 下该测试失败；
+仅修正测试 fixture。注意：更早记录中的 lib 484/486 包含当时工作树里未提交的 `src/approval_clock.rs`
+所增加的 4 个测试，不属于当前提交；相关切片自身目标测试计数不受影响。默认并行运行曾出现 2 个
+empty_sum control 测试和 1 个 controller snapshot 测试的时序/隔离失败，三者串行重跑通过；本记录以
+串行全量结果为准。
+
 ## 2026-12-29 当前提交的隔离发布包回归（P1-P4）
 
 对提交 `30c299a72e04188b612d620eb8f6475b9007d1bf` 执行
