@@ -1,5 +1,13 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 当前提交的隔离安装回归（P1-P4）
+
+执行 `scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`，基于
+commit `db45d751c44a39b1b99c59d0f1ff00a56d0f8e77` 的 archive 快照；退出码 0，
+`install_source=committed sha=db45d751...`、`local_install=passed`、`credentials_disabled=failed
+recorded_failures=1 workspace=unchanged`。不联网（仅回环测试），不调用付费模型，不覆盖真实远程安装或
+两 cycle live。
+
 ## 2026-12-29 Wiki Revision 拒绝审计（P6 窄切片）
 
 验证 host-only `wiki::record_project_wiki_revision_rejected(publication, reason_code, log, as_of)`：

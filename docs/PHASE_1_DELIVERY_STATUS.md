@@ -1,5 +1,14 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 当前提交的隔离安装回归（P1-P4）
+
+以提交 `db45d751c44a39b1b99c59d0f1ff00a56d0f8e77` 的 `git archive` 快照在隔离临时目录执行
+`scripts/verify_local_install.sh --committed --authorize-build once --authorize-tests once`（无真实凭据、
+无付费模型调用，仅测试 loopback HTTP），退出码 0，输出 `install_source=committed sha=db45d751...`、
+`local_install=passed`、`credentials_disabled=failed recorded_failures=1 workspace=unchanged`。该回归
+覆盖安装版初始化/预检/禁用凭据失败路径、三协议 loopback 写入/取消/验证/失败保留、route approval
+等既有 P1-P4 安装门槛；不包含真实远程安装、真实付费模型或两 cycle live。
+
 ## 2026-12-29 Wiki Revision 拒绝审计（P6 窄切片）
 
 新增 host-only `wiki::record_project_wiki_revision_rejected(publication, reason_code, log, as_of)`：
