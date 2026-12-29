@@ -265,8 +265,15 @@ fail-closed；不修改 store、不生成/发布 revision、不消费审批、
 合法 candidate_id）/单 EvidencePack/claims/source_refs、来源未撤销，candidate event 时间须满足
 `candidate.created_at <= occurred_at <= as_of`；精确重放须 canonical 且既有事件序号严格晚于 candidate
 event；不写入发布 store、不自动发布、不消费审批、不产生 `wiki_revision_published`。
-这些切片仍不建立默认 wiki-first、低风险项目页自动发布、`wiki_revision_rejected`、发布审批或 promotion，
-也不等同于本节的完整 Phase 1 进入方式。
+2026-12-29 后续加入显式 host-only `record_project_wiki_revision_rejected(publication, reason_code, log, as_of)`：
+仅接受已生成的 Draft/Pending v1 草稿和关闭 reason_code 集合，要求唯一 canonical、payload 匹配的
+`wiki_revision_generated` 及其唯一精确 payload 的 candidate 事件（causation/生成顺序、candidate
+created_at 与 occurred_at 时间约束），并以生成事件时间重建完整 Draft publication 后与传入对象
+逐字段相等；追加确定性、metadata-only `wiki_revision_rejected`（只含 IDs/版本/parent/
+evidence_pack_ids/source_refs/reason_code），精确重放和冲突/重复 fail-closed；不写 store、不写
+published、不消费审批、不自动发布、不授权读取/来源。
+这些切片仍不建立默认 wiki-first、低风险项目页自动发布、发布审批、完整 published/rejected 生命周期、
+多 pack/策略驱动生成或 promotion，也不等同于本节的完整 Phase 1 进入方式。
 
 Phase 1 不做：
 

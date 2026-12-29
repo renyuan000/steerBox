@@ -419,8 +419,33 @@ risk class；不含 title/claim/excerpt/body。精确重放返回既有 Draft/se
 大于 candidate event 的 `sequence_no`；canonical envelope 的全部其他确定性字段必须一致，冲突/
 重复/事件顺序错误 fail-closed。该入口不写 `WikiPublicationStore`、不写 `wiki_revision_published`、
 不消费审批、不建立默认 wiki-first 或低风险自动发布、不发布 candidate。candidate marker 字段是
-可信宿主提供的候选元数据声明，不是授权、审批或来源真实性证明；多 pack/RAG 生成、来源自动检测、
-发布审批、published/rejected 生命周期和默认/自动发布仍未实现。
+可信宿主提供的候选元数据声明，不是授权、审批或来源真实性证明；该生成切片本身不产生
+`wiki_revision_rejected`；后续拒绝审计切片已补（见下节），多 pack/RAG 生成、来源自动检测、
+发布审批、完整 published/rejected 生命周期和默认/自动发布仍未实现。
+
+### 显式草稿拒绝审计（2026-12-29）
+
+`wiki::record_project_wiki_revision_rejected(publication, reason_code, log, as_of)` 是 host-only
+拒绝审计入口：输入须为已生成、`Draft` 且 verification/publish 均为 `Pending` 的 v1
+`WikiPublication`（`parent_revision_id=None`），并通过 `WikiPage::validate`；`reason_code` 只接受
+关闭集合 `conflict`、`insufficient_evidence`、`source_revoked`、`stale`、`verification_failed`、
+`policy_rejected`、`superseded`、`manual_rejection`。日志中必须存在唯一、canonical、payload 完全
+匹配的 `wiki_revision_generated` 事件（同一 project/page/revision/candidate/object_version/parent）；
+同时必须存在该 project/candidate ID 唯一、payload 精确匹配的 `wiki_page_candidate_created` 事件，
+`generated.causation_id` 等于该 candidate event ID，candidate 序号早于 generated 且其
+`candidate.created_at <= occurred_at <= generated.occurred_at`。candidate payload 必须能按
+source-readback marker 解析并通过候选输入校验；以生成事件时间重建完整 Draft/Pending publication
+（title/topic_key/claims/content_ref/生成器标签/evidence pack 内容与 fingerprint/evidence_pack_ids/
+source_refs/page/revision ID、version、parent、lifecycle/scope/confidence/时间戳及
+verification/publish 状态全部字段），传入 publication 必须与重建结果完全相等。缺失、篡改、重复、
+payload 不匹配的 candidate/generated 事件或任一 publication 字段篡改均拒绝。`as_of` 必须不早于
+生成事件时间；追加的 `wiki_revision_rejected` 事件须位于生成事件之后。拒绝事件使用确定性
+project/candidate/page/revision ID，payload 只含 candidate/page/revision、object_version、parent、
+evidence_pack_ids、source_refs 与 reason_code，不含 page/claim/source 正文；精确重放须匹配 canonical
+envelope、既有拒绝事件 `occurred_at` 合法不早于生成事件、其 `sequence_no` 严格大于生成事件，
+冲突/重复拒绝事件 fail-closed。该入口不写 `WikiPublicationStore`、不写 `wiki_revision_published`、
+不消费审批、不自动发布、不建立默认 wiki-first 或授权读取/来源；发布审批、发布/rejected 完整
+生命周期、低风险自动发布、多 pack/策略驱动生成和 candidate 发布仍未开放。
 
 ## 六、Promotion Gate
 

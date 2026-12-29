@@ -1,5 +1,31 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 Wiki Revision 拒绝审计（P6 窄切片）
+
+验证 host-only `wiki::record_project_wiki_revision_rejected(publication, reason_code, log, as_of)`：
+输入已生成 Draft/Pending v1 publication 且通过 `WikiPage::validate`；reason_code 只在关闭集合内；
+要求唯一 canonical、payload 匹配的 `wiki_revision_generated`（同 project/page/revision/candidate/
+object_version/parent）及唯一精确 payload 的 candidate event，generated causation 指向该 candidate，
+candidate 序号早于 generated 且 candidate.created_at <= occurred_at <= generated occurred_at；以
+generated occurred_at 重建完整 Draft publication 并逐字段比较传入 publication（含 title/claims/
+content_ref/生成器标签/evidence pack contents/fingerprint/IDs/version/parent/scope/confidence/时间戳/
+状态）；生成事件先于拒绝且 `as_of` 不早于生成时间。追加确定性 metadata-only
+`wiki_revision_rejected`（payload 仅 candidate/page/revision IDs、object_version、parent/
+evidence_pack_ids、source_refs、reason_code，无正文）；精确重放要求 canonical envelope、既有拒绝
+事件序号严格大于生成事件且 occurred_at 合法不早于生成时间，冲突/重复 fail-closed。不写发布 store、
+不产生 `wiki_revision_published`、不消费审批、不自动发布、不建立默认 wiki-first、不授权读取/来源。
+
+测试覆盖：生成→拒绝+重放、缺失/篡改/重复/错序 candidate/generated、早时间、非法状态/ID/reason、
+重复/冲突拒绝事件、title/claims/evidence pack/timestamps/content_ref/generator 字段篡改、无 store/
+query/approval/authorization 副作用和无正文泄露；既有 store/query/revocation/controller 测试保持
+通过。
+
+验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`wiki_contracts` 53 passed；lib 486 passed/
+1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
+
+边界：发布审批、低风险自动发布、默认 wiki-first、多 EvidencePack/策略驱动生成、完整 published/
+rejected 生命周期和发布 candidate 仍开放。
+
 ## 2026-12-29 Wiki Revision 草稿生成（P6 窄切片）
 
 验证 `wiki::generate_project_wiki_revision(candidate, log, as_of)`：要求唯一精确匹配的
@@ -12,8 +38,9 @@ Draft/Pending v1 page/revision（parent None、固定 generator/prompt 标签）
 必须匹配 canonical envelope、既有 occurred_at 合法不早于候选时间，且既有事件 `sequence_no` 严格大于
 candidate event；冲突/重复、缺失/篡改/撤销、错误 marker/project、早时间或生成事件早于候选事件均
 fail-closed；写入不确定 fail-closed。仅草稿生成与生成审计：不写发布 store、不产生
-`wiki_revision_published`、不消费审批、不自动发布、不建立默认 wiki-first；多 EvidencePack/策略驱动
-生成、`wiki_revision_rejected`、发布审批、published/rejected 生命周期和低风险自动发布仍开放。
+`wiki_revision_published`、不消费审批、不自动发布、不建立默认 wiki-first；该切片本身不产生
+`wiki_revision_rejected`，后续拒绝审计切片已补，见顶部；多 EvidencePack/策略驱动生成、发布审批、
+完整 published/rejected 生命周期和低风险自动发布仍开放。
 candidate marker 字段是可信宿主候选元数据声明，不是授权/审批/来源真实性证明。
 
 测试覆盖：草稿 roundtrip/replay、无 body/claim/excerpt 泄露、缺失/篡改/重复 candidate、无效
