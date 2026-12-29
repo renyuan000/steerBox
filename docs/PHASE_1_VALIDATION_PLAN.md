@@ -1,5 +1,13 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 最终 HEAD 的发布包回归（P1-P4）
+
+对 `f8cb06a625ca4a8237e05d9581a76fd7ff08f6b5` 执行 `scripts/verify_local_install.sh --release-package
+--authorize-build once --authorize-tests once`：退出码 0，`release_package=passed`、`local_install=passed`、
+`credentials_disabled=failed recorded_failures=1 workspace=unchanged`；package_sha256=
+`b0739ac5a01941ed68500be55d91533de7416a5e2873ff4b6af7d3124cb06b76`，binary_sha256=
+`840f64a97fdd60a3552027a18fba067a772f2b08700e693a173da3c064ae5eba`；无网络、无真实凭据、无付费模型。
+
 ## 2026-12-29 干净提交全量测试串行回归（P1-P4）
 
 干净 worktree（`db54b10` + `recovery_inspect_cli` state fixture 的 `project_id` 修正）中执行

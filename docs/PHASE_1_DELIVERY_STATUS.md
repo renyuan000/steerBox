@@ -1,5 +1,16 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-29 最终 HEAD 的发布包回归（P1-P4）
+
+对提交 `f8cb06a625ca4a8237e05d9581a76fd7ff08f6b5` 再次执行
+`scripts/verify_local_install.sh --release-package --authorize-build once --authorize-tests once`：退出码 0，
+`release_package=passed`、`local_install=passed`、`credentials_disabled=failed recorded_failures=1
+workspace=unchanged`；package_sha256=`b0739ac5a01941ed68500be55d91533de7416a5e2873ff4b6af7d3124cb06b76`，
+binary_sha256=`840f64a97fdd60a3552027a18fba067a772f2b08700e693a173da3c064ae5eba`，template_sha256=
+`35b6cc14a826e32ebe01cc7e2533ba1974ae6aea8db59cdfa82b298797851ea9`，published=false。该回归覆盖
+release package 成员/SHA 校验、安装版初始化/预检/禁用凭据、三协议 loopback 写入/取消/验证/失败保留和
+route approval；不包含远程安装、真实付费模型或两 cycle live。
+
 ## 2026-12-29 干净提交全量测试串行回归（P1-P4）
 
 在从 `db54b10` 创建的干净 worktree（仅追加 `tests/recovery_inspect_cli.rs` 的 state fixture 修正）中，
