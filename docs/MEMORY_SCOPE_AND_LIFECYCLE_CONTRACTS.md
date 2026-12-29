@@ -380,6 +380,24 @@ object_version/reason；事件 ID 以 project+page 派生（按项目隔离）�
 发布审批，也不写入 `wiki_revision_generated`/`wiki_revision_published`/`wiki_revision_rejected`
 等 EventLog 发布审计；默认 wiki-first、低风险项目页自动发布和完整 publication 生命周期仍未完成。
 
+### 显式公开修订审计（2026-12-29）
+
+`wiki::record_project_wiki_revision_published(publication, store, log, as_of)` 是 host-only
+显式审计入口：验证 publication 为 Project Published/Published 且通过 `WikiPage::validate`，
+要求 `store.current_publications()` 中该 project/page 的当前快照与传入 publication 完全相等
+（拒绝缺失、旧版本、不同内容、领先或歧义快照），拒绝 `as_of` 早于 `page.updated_at`，然后按
+`revoke_project_wiki_page` 相同的 scoped-writer/capacity/snapshot 模式追加一条 metadata-only
+`wiki_revision_published` EventLog 事件。事件 ID 为 project/page/revision 的确定性 hash；payload
+只含 project/page/revision/object_version/parent revision/evidence_pack_ids/source_refs，不含
+page/claim/source 正文。精确重放必须与 canonical expected envelope 的所有确定性字段一致（仅忽略
+`sequence_no`、`recorded_at` 及合法 `occurred_at`）；既有事件的 `occurred_at` 必须为合法 UTC 且不早于
+`page.updated_at`。若既有事件带有额外 portfolio/goal/task/task_run/attempt/loop/step/causation 或
+producer/redaction/schema/aggregate/correlation/payload 差异，或时间早于页面更新时间，均按冲突
+fail-closed。重放返回既有序列且不追加；重复/冲突事件、日志快照竞态和写入不确定性 fail-closed。
+该入口不修改 store、不生成 revision、不发布 candidate、不消费审批、不建立默认 wiki-first 或低风险
+自动发布；store append 与 EventLog audit 是独立操作，宿主应先使 store 成为当前快照再调用审计，
+审计失败可安全重试，不承诺跨 store 原子事务。
+
 ## 六、Promotion Gate
 
 ### Run -> Project

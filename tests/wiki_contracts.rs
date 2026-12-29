@@ -389,8 +389,9 @@ mod query {
     use steerbox::recovery_input::{RecoveryInputPaths, RecoveryVerdict};
     use steerbox::tool_registry::PROJECT_WIKI_RETRIEVAL_TOOL;
     use steerbox::wiki::{
-        query_project_wiki, revoke_project_wiki_page, WikiPublication, WikiPublicationStore,
-        WikiPublicationStoreHost, WikiReadHost, WikiSourceState, WikiStoreError,
+        query_project_wiki, record_project_wiki_revision_published, revoke_project_wiki_page,
+        WikiPublication, WikiPublicationStore, WikiPublicationStoreHost, WikiPublishError,
+        WikiReadHost, WikiSourceState, WikiStoreError,
     };
 
     const TOPIC: &str = "build-check";
@@ -1366,5 +1367,245 @@ mod query {
             store.read_all(),
             Err(WikiStoreError::InvalidJson { .. })
         ));
+    }
+
+    #[test]
+    fn publication_audit_records_metadata_and_replays_idempotently() {
+        let (dir, mut log, host) = fixture();
+        let store_path = dir.path().join("store.jsonl");
+        let store = WikiPublicationStore::open(&store_path).unwrap();
+        let publication = host.pages[0].clone();
+        store.append(&publication).unwrap();
+        let store_before = fs::read(&store_path).unwrap();
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let sequence =
+            record_project_wiki_revision_published(&publication, &store, &mut log, as_of).unwrap();
+        let events = log.read_all().unwrap();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.sequence_no, Some(sequence));
+        assert_eq!(event.event_type, "wiki_revision_published");
+        assert_eq!(event.project_id.as_deref(), Some("project-a"));
+        assert_eq!(event.aggregate_type, "wiki_page");
+        assert_eq!(event.aggregate_id, "page-1");
+        assert_eq!(event.payload["project_id"], "project-a");
+        assert_eq!(event.payload["wiki_page_id"], "page-1");
+        assert_eq!(event.payload["revision_id"], "revision-1");
+        assert_eq!(event.payload["object_version"], 1);
+        assert_eq!(event.payload["parent_revision_id"], serde_json::Value::Null);
+        assert_eq!(
+            event.payload["evidence_pack_ids"],
+            serde_json::json!(["pack-1", "pack-2"])
+        );
+        assert_eq!(
+            event.payload["source_refs"],
+            serde_json::json!(["event:build", "artifact:report"])
+        );
+        assert!(!serde_json::to_string(&events)
+            .unwrap()
+            .contains("Build passed"));
+        assert!(!serde_json::to_string(&events)
+            .unwrap()
+            .contains("Build verification"));
+        assert_eq!(fs::read(&store_path).unwrap(), store_before);
+
+        let replay = record_project_wiki_revision_published(
+            &publication,
+            &store,
+            &mut log,
+            as_of + chrono::Duration::hours(1),
+        )
+        .unwrap();
+        assert_eq!(replay, sequence);
+        assert_eq!(log.read_all().unwrap().len(), 1);
+
+        // A second/conflicting event for the same page/revision is ambiguous.
+        let mut conflicting = EventEnvelope::new(
+            "wiki_page",
+            "conflicting-wiki-revision-published",
+            "wiki_revision_published",
+            "page-1",
+            "page-1",
+            serde_json::json!({
+                "project_id": "project-a",
+                "wiki_page_id": "page-1",
+                "revision_id": "revision-1",
+                "object_version": 99,
+                "parent_revision_id": null,
+                "evidence_pack_ids": ["pack-1"],
+                "source_refs": ["event:build"],
+            }),
+        )
+        .unwrap();
+        conflicting.project_id = Some("project-a".into());
+        log.append(conflicting).unwrap();
+        let count = log.read_all().unwrap().len();
+        assert!(matches!(
+            record_project_wiki_revision_published(&publication, &store, &mut log, as_of),
+            Err(WikiPublishError::Conflict)
+        ));
+        assert_eq!(log.read_all().unwrap().len(), count);
+    }
+
+    #[test]
+    fn publication_audit_requires_exact_current_store_snapshot() {
+        let (dir, mut log, host) = fixture();
+        let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+        let first = host.pages[0].clone();
+        let second = next_revision(&first);
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+
+        assert!(matches!(
+            record_project_wiki_revision_published(&first, &store, &mut log, as_of),
+            Err(WikiPublishError::Invalid(_))
+        ));
+        assert!(log.read_all().unwrap().is_empty());
+
+        store.append(&first).unwrap();
+        let mut mismatched = first.clone();
+        mismatched.page.title = "Different title".into();
+        assert!(matches!(
+            record_project_wiki_revision_published(&mismatched, &store, &mut log, as_of),
+            Err(WikiPublishError::Invalid(_))
+        ));
+        assert!(log.read_all().unwrap().is_empty());
+
+        // Store has revision 1; auditing revision 2 before it is current fails.
+        assert!(matches!(
+            record_project_wiki_revision_published(&second, &store, &mut log, as_of),
+            Err(WikiPublishError::Invalid(_))
+        ));
+        assert!(log.read_all().unwrap().is_empty());
+
+        store.append(&second).unwrap();
+        // Store now has revision 2; auditing the superseded revision 1 fails.
+        assert!(matches!(
+            record_project_wiki_revision_published(&first, &store, &mut log, as_of),
+            Err(WikiPublishError::Invalid(_))
+        ));
+        assert!(log.read_all().unwrap().is_empty());
+        assert_eq!(store.current_publications().unwrap(), vec![second]);
+    }
+
+    #[test]
+    fn publication_audit_rejects_invalid_publication_and_early_time() {
+        let (dir, mut log, host) = fixture();
+        let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+        let publication = host.pages[0].clone();
+        store.append(&publication).unwrap();
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+
+        let mut draft = publication.clone();
+        draft.page.lifecycle_state = WikiLifecycle::Draft;
+        draft.revision.verification_status = WikiVerification::Pending;
+        draft.revision.publish_decision = WikiDecision::Pending;
+        assert!(matches!(
+            record_project_wiki_revision_published(&draft, &store, &mut log, as_of),
+            Err(WikiPublishError::Invalid(_))
+        ));
+        let mut invalid = publication.clone();
+        invalid.page.current_revision_id = "revision-other".into();
+        assert!(matches!(
+            record_project_wiki_revision_published(&invalid, &store, &mut log, as_of),
+            Err(WikiPublishError::Invalid(_))
+        ));
+        let early = "2026-12-18T10:01:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        assert!(matches!(
+            record_project_wiki_revision_published(&publication, &store, &mut log, early),
+            Err(WikiPublishError::Invalid(_))
+        ));
+        assert!(log.read_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn publication_audit_does_not_publish_authorize_mutate_or_leak() {
+        let (dir, mut log, host) = fixture();
+        let store_path = dir.path().join("store.jsonl");
+        let store = WikiPublicationStore::open(&store_path).unwrap();
+        let publication = host.pages[0].clone();
+        store.append(&publication).unwrap();
+        let store_before = fs::read(&store_path).unwrap();
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        record_project_wiki_revision_published(&publication, &store, &mut log, as_of).unwrap();
+        let events = log.read_all().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "wiki_revision_published");
+        assert!(!events.iter().any(|event| event
+            .event_type
+            .starts_with("wiki_revision_generated")
+            || event.event_type.starts_with("wiki_revision_rejected")
+            || event.event_type == "wiki_page_revalidated"
+            || event.event_type == "wiki_page_staled"));
+        assert_eq!(fs::read(&store_path).unwrap(), store_before);
+        assert_eq!(host.publication_reads.get(), 0);
+        assert_eq!(host.scope_reads.get(), 0);
+        assert!(!host.revoked);
+        assert_eq!(host.sources.len(), 2);
+        assert_eq!(store.current_publications().unwrap(), vec![publication]);
+    }
+
+    #[test]
+    fn publication_audit_rejects_noncanonical_replay_envelopes() {
+        let (dir, mut log, host) = fixture();
+        let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+        let publication = host.pages[0].clone();
+        store.append(&publication).unwrap();
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        record_project_wiki_revision_published(&publication, &store, &mut log, as_of).unwrap();
+        let canonical = log.read_all().unwrap().pop().unwrap();
+
+        fn goal(event: &mut EventEnvelope) {
+            event.goal_id = Some("other-goal".into());
+        }
+        fn task_run(event: &mut EventEnvelope) {
+            event.task_run_id = Some("other-task-run".into());
+        }
+        fn producer(event: &mut EventEnvelope) {
+            event.producer = "other-producer".into();
+        }
+        fn redaction(event: &mut EventEnvelope) {
+            event.redaction_class = "public".into();
+        }
+        fn early_occurred_at(event: &mut EventEnvelope) {
+            event.occurred_at = "2026-12-18T10:01:00Z".into();
+        }
+
+        type Mutation = fn(&mut EventEnvelope);
+        let mutations: [(&str, Mutation); 5] = [
+            ("goal", goal),
+            ("task_run", task_run),
+            ("producer", producer),
+            ("redaction", redaction),
+            ("early occurred_at", early_occurred_at),
+        ];
+        for (label, mutate) in mutations {
+            let (dir, mut log, host) = fixture();
+            let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+            store.append(&host.pages[0]).unwrap();
+            let mut conflicting = canonical.clone();
+            mutate(&mut conflicting);
+            log.append(conflicting).unwrap();
+            let before = log.read_all().unwrap().len();
+            assert!(
+                matches!(
+                    record_project_wiki_revision_published(&publication, &store, &mut log, as_of),
+                    Err(WikiPublishError::Conflict)
+                ),
+                "{label}"
+            );
+            assert_eq!(log.read_all().unwrap().len(), before, "{label}");
+        }
     }
 }

@@ -181,7 +181,7 @@ fn read_from_parent(parent: &AuditParent) -> Result<Vec<WikiPublication>, WikiSt
     Ok(records)
 }
 
-fn validate_publication(publication: &WikiPublication) -> Result<(), WikiStoreError> {
+pub(crate) fn validate_publication(publication: &WikiPublication) -> Result<(), WikiStoreError> {
     if publication.page.scope != MemoryRecordScope::Project
         || publication.page.lifecycle_state != WikiLifecycle::Published
         || publication.revision.publish_decision != WikiDecision::Published

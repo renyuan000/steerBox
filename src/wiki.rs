@@ -13,10 +13,12 @@ use std::collections::{BTreeMap, HashSet};
 
 mod candidate;
 mod evidence;
+mod publish;
 mod query;
 mod store;
 pub use candidate::{record_source_wiki_candidate, WikiPageCandidate};
 pub use evidence::*;
+pub use publish::*;
 pub use query::*;
 pub use store::*;
 

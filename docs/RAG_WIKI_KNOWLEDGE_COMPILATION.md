@@ -252,8 +252,13 @@ Phase 1 可以做轻量版本：
 Published 项目快照，校验 revision 链、重复/覆盖、换行终止/空白行和文件安全，不生成 revision、不自动发布、不消费
 审批、不写 EventLog 发布审计；store host 在构造时加载一次快照（后续 append 不自动可见），
 并把授权、来源状态和时钟委托给可信 authority host；store 父目录须为可信私有 host 目录。
-这些切片仍不建立默认 wiki-first、低风险项目页自动发布、revision 自动生成/发布审批或 promotion，
-也不等同于本节的完整 Phase 1 进入方式。
+2026-12-29 后续加入显式 host-only 审计入口
+`record_project_wiki_revision_published(publication, store, log, as_of)`：仅对 store 中当前且完全
+匹配的 Published/Published 项目快照追加 metadata-only `wiki_revision_published` EventLog 事件，
+deterministic ID、canonical envelope 精确重放、既有 occurred_at 合法且不早于 updated_at、冲突
+fail-closed；不修改 store、不生成/发布 revision、不消费审批、
+不建立默认 wiki-first 或低风险自动发布。这些切片仍不建立默认 wiki-first、低风险项目页自动发布、
+revision 自动生成/发布审批或 promotion，也不等同于本节的完整 Phase 1 进入方式。
 
 Phase 1 不做：
 

@@ -1,5 +1,29 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 显式可信 Wiki 修订发布审计（P6 窄切片）
+
+验证 `wiki::record_project_wiki_revision_published(publication, store, log, as_of)`：要求
+publication 为 Project Published/Published 且通过 `WikiPage::validate`；要求 store 当前
+project/page 快照与 publication 完全相等，拒绝缺失、旧版本、不同内容、领先/歧义快照和
+`as_of < page.updated_at`；按 scoped-writer/capacity/snapshot 模式追加 metadata-only
+`wiki_revision_published`，deterministic project/page/revision event ID；精确重放须与 canonical
+expected envelope 的确定性字段一致（仅忽略 sequence_no/recorded_at 与合法 occurred_at），既有
+occurred_at 必须合法且不早于 page.updated_at；额外 scope、producer/redaction 差异或早时间按冲突
+fail-closed，重复/冲突事件 fail-closed。payload 仅含 project/page/revision/object_version/
+parent revision/evidence_pack_ids/source_refs，无 page/claim/source 正文；不修改 store、不生成/
+发布 revision、不消费审批、不建立默认 wiki-first 或低风险自动发布。
+
+测试覆盖：有效 store+audit+replay、缺失/不同/旧/领先 store 拒绝、无效/draft/早时间拒绝、
+冲突/重复事件拒绝、非 canonical replay（goal/task_run/producer/redaction/early occurred_at）
+拒绝、no body/claim/source leakage、store 不变、无 authorization/source 读取及无自动发布/
+authorization/source 变更；既有 store/query/revocation/controller 测试保持通过。
+
+验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`wiki_contracts` 41 passed；lib 484 passed/
+1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
+
+边界：默认 wiki-first、低风险自动发布、revision 自动生成、发布审批和完整 publication 生命周期
+仍未完成；store append 与 EventLog audit 是独立操作，不承诺跨 store 原子事务。
+
 ## 2026-12-29 受信 Wiki 发布快照存储与只读 host 适配（P6 窄切片）
 
 验证 `wiki::WikiPublicationStore`：`open` 只预检查叶路径；append/read/current 获取锁并使用安全
@@ -19,8 +43,9 @@ EventLog 发布审计事件。
 验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`wiki_contracts` 36 passed；lib 484 passed/
 1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
 
-边界：默认 wiki-first、低风险自动发布、revision 自动生成/发布审批、EventLog 发布审计和完整
-publication 生命周期仍未完成；append 物理损坏尾部按读取错误 fail-closed，不自动修复。
+边界：该 store/read-host 切片本身不建立默认 wiki-first、低风险自动发布、revision 自动生成/
+发布审批或 EventLog 发布审计；2026-12-29 后续显式 host publication audit 切片已补当前快照的
+`wiki_revision_published` 审计，见顶部。append 物理损坏尾部按读取错误 fail-closed，不自动修复。
 
 ## 2026-12-29 项目记忆 local_recipe observed-only 效果（P6 窄切片）
 
