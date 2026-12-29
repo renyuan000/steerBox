@@ -389,12 +389,52 @@ mod query {
     use steerbox::recovery_input::{RecoveryInputPaths, RecoveryVerdict};
     use steerbox::tool_registry::PROJECT_WIKI_RETRIEVAL_TOOL;
     use steerbox::wiki::{
-        query_project_wiki, record_project_wiki_revision_published, revoke_project_wiki_page,
-        WikiPublication, WikiPublicationStore, WikiPublicationStoreHost, WikiPublishError,
-        WikiReadHost, WikiSourceState, WikiStoreError,
+        generate_project_wiki_revision, query_project_wiki, record_project_wiki_revision_published,
+        revoke_project_wiki_page, WikiPageCandidate, WikiPublication, WikiPublicationStore,
+        WikiPublicationStoreHost, WikiPublishError, WikiReadHost, WikiRevisionGenerationError,
+        WikiSourceState, WikiStoreError,
     };
 
     const TOPIC: &str = "build-check";
+
+    fn source_candidate() -> WikiPageCandidate {
+        let (page, revision, packs) = published();
+        let pack = packs[0].clone();
+        WikiPageCandidate {
+            schema_version: 1,
+            candidate_id: "candidate-1".into(),
+            candidate_state: "new",
+            topic_key: "candidate-topic".into(),
+            risk_class: "high",
+            validation_plan: "source_readback_v1",
+            freshness_status: "verified_at_creation",
+            conflict_refs: Vec::new(),
+            proposed_scope: MemoryRecordScope::Project,
+            project_id: page.project_id.clone(),
+            proposed_title: "Candidate title".into(),
+            proposed_claims: vec![revision.structured_claims[0].clone()],
+            evidence_pack_ids: vec![pack.evidence_pack_id.clone()],
+            source_refs: vec!["event:build".into()],
+            evidence_pack: pack,
+            created_at: "2026-12-18T10:02:00Z".into(),
+        }
+    }
+
+    fn append_candidate_event(log: &mut EventLog, candidate: &WikiPageCandidate) {
+        let mut event = EventEnvelope::new(
+            "wiki_candidate",
+            format!("wiki:{}:created", candidate.candidate_id),
+            "wiki_page_candidate_created",
+            candidate.candidate_id.clone(),
+            candidate.candidate_id.clone(),
+            serde_json::to_value(candidate).unwrap(),
+        )
+        .unwrap();
+        event.project_id = Some(candidate.project_id.clone());
+        event.occurred_at = candidate.created_at.clone();
+        event.recorded_at = candidate.created_at.clone();
+        log.append(event).unwrap();
+    }
 
     fn next_revision(previous: &WikiPublication) -> WikiPublication {
         let mut next = previous.clone();
@@ -1607,5 +1647,372 @@ mod query {
             );
             assert_eq!(log.read_all().unwrap().len(), before, "{label}");
         }
+    }
+
+    #[test]
+    fn wiki_revision_generation_records_draft_and_replays() {
+        let (dir, mut log, host) = fixture();
+        let candidate = source_candidate();
+        append_candidate_event(&mut log, &candidate);
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let generated = generate_project_wiki_revision(&candidate, &mut log, as_of).unwrap();
+        assert_eq!(generated.event_sequence, 2);
+        assert_eq!(
+            generated.publication.page.lifecycle_state,
+            WikiLifecycle::Draft
+        );
+        assert_eq!(generated.publication.page.object_version, 1);
+        assert_eq!(
+            generated.publication.revision.verification_status,
+            WikiVerification::Pending
+        );
+        assert_eq!(
+            generated.publication.revision.publish_decision,
+            WikiDecision::Pending
+        );
+        assert_eq!(generated.publication.revision.parent_revision_id, None);
+        assert!(generated
+            .publication
+            .page
+            .wiki_page_id
+            .starts_with("wiki-page-"));
+        assert!(generated
+            .publication
+            .revision
+            .revision_id
+            .starts_with("wiki-revision-"));
+        generated
+            .publication
+            .page
+            .validate(
+                &generated.publication.revision,
+                &generated.publication.packs,
+            )
+            .unwrap();
+        assert_eq!(
+            generated.publication.revision.structured_claims,
+            candidate.proposed_claims
+        );
+        assert_eq!(
+            generated.publication.revision.evidence_pack_ids,
+            candidate.evidence_pack_ids
+        );
+        assert_eq!(
+            generated.publication.revision.source_refs,
+            candidate.source_refs
+        );
+        assert_eq!(
+            generated.publication.revision.generated_by,
+            "steerbox-host-wiki-generator"
+        );
+        assert_eq!(
+            generated.publication.revision.generator_prompt_version,
+            "source-readback-v1"
+        );
+
+        let events = log.read_all().unwrap();
+        assert_eq!(events.len(), 2);
+        let event = &events[1];
+        assert_eq!(event.event_type, "wiki_revision_generated");
+        assert_eq!(event.project_id.as_deref(), Some("project-a"));
+        assert_eq!(event.aggregate_type, "wiki_page");
+        assert_eq!(event.aggregate_id, generated.publication.page.wiki_page_id);
+        assert_eq!(event.payload["candidate_id"], "candidate-1");
+        assert_eq!(event.payload["project_id"], "project-a");
+        assert_eq!(
+            event.payload["wiki_page_id"],
+            generated.publication.page.wiki_page_id
+        );
+        assert_eq!(
+            event.payload["revision_id"],
+            generated.publication.revision.revision_id
+        );
+        assert_eq!(event.payload["object_version"], 1);
+        assert_eq!(event.payload["parent_revision_id"], serde_json::Value::Null);
+        assert_eq!(
+            event.payload["evidence_pack_ids"],
+            serde_json::json!(candidate.evidence_pack_ids)
+        );
+        assert_eq!(
+            event.payload["source_refs"],
+            serde_json::json!(candidate.source_refs)
+        );
+        assert_eq!(event.payload["risk_class"], "high");
+        let event_json = serde_json::to_string(event).unwrap();
+        assert!(!event_json.contains("Candidate title"));
+        assert!(!event_json.contains("Build passed"));
+        assert!(!event_json.contains(candidate.evidence_pack.sources[0].excerpt_hash.as_str()));
+
+        let store = WikiPublicationStore::open(dir.path().join("store.jsonl")).unwrap();
+        assert!(store.current_publications().unwrap().is_empty());
+        let store_host = WikiPublicationStoreHost::new(&store, &host).unwrap();
+        assert!(query_project_wiki(&store_host, &mut log, "candidate-topic")
+            .unwrap()
+            .is_none());
+        let replay = generate_project_wiki_revision(
+            &candidate,
+            &mut log,
+            as_of + chrono::Duration::hours(1),
+        )
+        .unwrap();
+        assert_eq!(replay, generated);
+        assert_eq!(log.read_all().unwrap().len(), 2);
+        assert!(!log
+            .read_all()
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "wiki_revision_published"));
+    }
+
+    #[test]
+    fn wiki_revision_generation_requires_unique_exact_candidate_event() {
+        let (_dir, mut log, _host) = fixture();
+        let candidate = source_candidate();
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+
+        assert!(matches!(
+            generate_project_wiki_revision(&candidate, &mut log, as_of),
+            Err(WikiRevisionGenerationError::Invalid(_))
+        ));
+        assert!(log
+            .read_all()
+            .unwrap()
+            .iter()
+            .all(|event| { event.event_type != "wiki_revision_generated" }));
+
+        let mut tampered = candidate.clone();
+        tampered.proposed_title = "Tampered candidate".into();
+        append_candidate_event(&mut log, &tampered);
+        assert!(matches!(
+            generate_project_wiki_revision(&candidate, &mut log, as_of),
+            Err(WikiRevisionGenerationError::Invalid(_))
+        ));
+        assert!(log
+            .read_all()
+            .unwrap()
+            .iter()
+            .all(|event| { event.event_type != "wiki_revision_generated" }));
+
+        let (_dir, mut duplicate_log, _host) = fixture();
+        append_candidate_event(&mut duplicate_log, &candidate);
+        let mut duplicate_event = EventEnvelope::new(
+            "wiki_candidate",
+            "wiki:candidate-1:created:duplicate",
+            "wiki_page_candidate_created",
+            candidate.candidate_id.clone(),
+            candidate.candidate_id.clone(),
+            serde_json::to_value(&candidate).unwrap(),
+        )
+        .unwrap();
+        duplicate_event.project_id = Some(candidate.project_id.clone());
+        duplicate_event.occurred_at = candidate.created_at.clone();
+        duplicate_event.recorded_at = candidate.created_at.clone();
+        duplicate_log.append(duplicate_event).unwrap();
+        assert!(matches!(
+            generate_project_wiki_revision(&candidate, &mut duplicate_log, as_of),
+            Err(WikiRevisionGenerationError::Conflict)
+        ));
+        assert!(duplicate_log
+            .read_all()
+            .unwrap()
+            .iter()
+            .all(|event| { event.event_type != "wiki_revision_generated" }));
+
+        let (_dir, mut wrong_project_log, _host) = fixture();
+        let mut wrong_project = candidate.clone();
+        wrong_project.project_id = "project-b".into();
+        append_candidate_event(&mut wrong_project_log, &wrong_project);
+        assert!(matches!(
+            generate_project_wiki_revision(&candidate, &mut wrong_project_log, as_of),
+            Err(WikiRevisionGenerationError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn wiki_revision_generation_rejects_invalid_evidence_claims_and_early_time() {
+        let (_dir, mut log, _host) = fixture();
+        let candidate = source_candidate();
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        append_candidate_event(&mut log, &candidate);
+        let early = "2026-12-18T10:01:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        assert!(matches!(
+            generate_project_wiki_revision(&candidate, &mut log, early),
+            Err(WikiRevisionGenerationError::Invalid(_))
+        ));
+        assert!(log
+            .read_all()
+            .unwrap()
+            .iter()
+            .all(|event| event.event_type != "wiki_revision_generated"));
+
+        let (_dir, mut invalid_claim_log, _host) = fixture();
+        let mut invalid_claim = candidate.clone();
+        invalid_claim.proposed_claims[0].source_refs = vec!["artifact:other".into()];
+        append_candidate_event(&mut invalid_claim_log, &invalid_claim);
+        assert!(matches!(
+            generate_project_wiki_revision(&invalid_claim, &mut invalid_claim_log, as_of),
+            Err(WikiRevisionGenerationError::Invalid(_))
+        ));
+        assert!(invalid_claim_log
+            .read_all()
+            .unwrap()
+            .iter()
+            .all(|event| event.event_type != "wiki_revision_generated"));
+
+        let (_dir, mut invalid_pack_log, _host) = fixture();
+        let mut invalid_pack = candidate.clone();
+        invalid_pack.evidence_pack.sources.clear();
+        append_candidate_event(&mut invalid_pack_log, &invalid_pack);
+        assert!(matches!(
+            generate_project_wiki_revision(&invalid_pack, &mut invalid_pack_log, as_of),
+            Err(WikiRevisionGenerationError::Invalid(_))
+        ));
+        assert!(invalid_pack_log
+            .read_all()
+            .unwrap()
+            .iter()
+            .all(|event| event.event_type != "wiki_revision_generated"));
+
+        let (_dir, mut invalid_marker_log, _host) = fixture();
+        let mut invalid_marker = candidate.clone();
+        invalid_marker.risk_class = "medium";
+        append_candidate_event(&mut invalid_marker_log, &invalid_marker);
+        assert!(matches!(
+            generate_project_wiki_revision(&invalid_marker, &mut invalid_marker_log, as_of),
+            Err(WikiRevisionGenerationError::Invalid(_))
+        ));
+        assert!(invalid_marker_log
+            .read_all()
+            .unwrap()
+            .iter()
+            .all(|event| event.event_type != "wiki_revision_generated"));
+    }
+
+    #[test]
+    fn wiki_revision_generation_rejects_revoked_source_and_conflicts() {
+        let (_dir, mut log, _host) = fixture();
+        let candidate = source_candidate();
+        const AS_OF: &str = "2026-12-18T10:03:00Z";
+        let as_of = AS_OF.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        append_candidate_event(&mut log, &candidate);
+        let mut revoked = EventEnvelope::new(
+            "source",
+            "source-revoked",
+            "verification_revoked",
+            "build",
+            "build",
+            serde_json::json!({"source_event_id": "build"}),
+        )
+        .unwrap();
+        revoked.project_id = Some(candidate.project_id.clone());
+        log.append(revoked).unwrap();
+        assert!(matches!(
+            generate_project_wiki_revision(&candidate, &mut log, as_of),
+            Err(WikiRevisionGenerationError::Invalid(_))
+        ));
+        assert!(log
+            .read_all()
+            .unwrap()
+            .iter()
+            .all(|event| event.event_type != "wiki_revision_generated"));
+
+        let (_dir, mut conflict_log, _host) = fixture();
+        append_candidate_event(&mut conflict_log, &candidate);
+        let first = generate_project_wiki_revision(&candidate, &mut conflict_log, as_of).unwrap();
+        let mut conflicting = EventEnvelope::new(
+            "wiki_page",
+            "conflicting-generated-event",
+            "wiki_revision_generated",
+            &first.publication.page.wiki_page_id,
+            &first.publication.page.wiki_page_id,
+            serde_json::json!({
+                "candidate_id": candidate.candidate_id,
+                "project_id": candidate.project_id,
+                "wiki_page_id": first.publication.page.wiki_page_id,
+                "revision_id": first.publication.revision.revision_id,
+                "object_version": 1,
+                "parent_revision_id": null,
+                "evidence_pack_ids": candidate.evidence_pack_ids,
+                "source_refs": candidate.source_refs,
+                "risk_class": "high",
+            }),
+        )
+        .unwrap();
+        conflicting.project_id = Some(candidate.project_id.clone());
+        conflict_log.append(conflicting).unwrap();
+        let before = conflict_log.read_all().unwrap().len();
+        assert!(matches!(
+            generate_project_wiki_revision(&candidate, &mut conflict_log, as_of),
+            Err(WikiRevisionGenerationError::Conflict)
+        ));
+        assert_eq!(conflict_log.read_all().unwrap().len(), before);
+    }
+
+    #[test]
+    fn wiki_revision_generation_rejects_candidate_event_before_candidate_created() {
+        let (_dir, mut log, _host) = fixture();
+        let candidate = source_candidate();
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let mut event = EventEnvelope::new(
+            "wiki_candidate",
+            format!("wiki:{}:created", candidate.candidate_id),
+            "wiki_page_candidate_created",
+            candidate.candidate_id.clone(),
+            candidate.candidate_id.clone(),
+            serde_json::to_value(&candidate).unwrap(),
+        )
+        .unwrap();
+        event.project_id = Some(candidate.project_id.clone());
+        event.occurred_at = "2026-12-18T10:01:00Z".into();
+        event.recorded_at = "2026-12-18T10:01:00Z".into();
+        log.append(event).unwrap();
+        assert!(matches!(
+            generate_project_wiki_revision(&candidate, &mut log, as_of),
+            Err(WikiRevisionGenerationError::Invalid(_))
+        ));
+        assert!(log
+            .read_all()
+            .unwrap()
+            .iter()
+            .all(|event| event.event_type != "wiki_revision_generated"));
+    }
+
+    #[test]
+    fn wiki_revision_generation_rejects_generated_event_before_candidate_event() {
+        let (_dir, mut source_log, _host) = fixture();
+        let candidate = source_candidate();
+        let as_of = "2026-12-18T10:03:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        append_candidate_event(&mut source_log, &candidate);
+        let generated = generate_project_wiki_revision(&candidate, &mut source_log, as_of).unwrap();
+        let canonical = source_log
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_type == "wiki_revision_generated")
+            .unwrap();
+
+        let (_dir, mut log, _host) = fixture();
+        log.append(canonical).unwrap();
+        append_candidate_event(&mut log, &candidate);
+        let before = log.read_all().unwrap().len();
+        assert!(matches!(
+            generate_project_wiki_revision(&candidate, &mut log, as_of),
+            Err(WikiRevisionGenerationError::Conflict)
+        ));
+        assert_eq!(log.read_all().unwrap().len(), before);
+        assert_eq!(before, 2);
+        assert!(generated.event_sequence > 1);
     }
 }

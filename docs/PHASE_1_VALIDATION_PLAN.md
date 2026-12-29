@@ -1,5 +1,29 @@
 # Phase 1 Validation Plan
 
+## 2026-12-29 Wiki Revision 草稿生成（P6 窄切片）
+
+验证 `wiki::generate_project_wiki_revision(candidate, log, as_of)`：要求唯一精确匹配的
+source-readback `wiki_page_candidate_created`，Project/单 EvidencePack/claims/source_refs 合法且
+来源未撤销；当前 marker 字段限定 `candidate_state="new"`、`validation_plan="source_readback_v1"`、
+`freshness_status="verified_at_creation"`、`risk_class="high"` 及合法 Wiki candidate_id；candidate
+event 的 `occurred_at` 必须合法且 `candidate.created_at <= occurred_at <= as_of`。确定性生成
+Draft/Pending v1 page/revision（parent None、固定 generator/prompt 标签）并通过 `WikiPage::validate`，
+追加 metadata-only `wiki_revision_generated`（无 page/claim/source 正文，确定性 ID/字段）。精确重放
+必须匹配 canonical envelope、既有 occurred_at 合法不早于候选时间，且既有事件 `sequence_no` 严格大于
+candidate event；冲突/重复、缺失/篡改/撤销、错误 marker/project、早时间或生成事件早于候选事件均
+fail-closed；写入不确定 fail-closed。仅草稿生成与生成审计：不写发布 store、不产生
+`wiki_revision_published`、不消费审批、不自动发布、不建立默认 wiki-first；多 EvidencePack/策略驱动
+生成、`wiki_revision_rejected`、发布审批、published/rejected 生命周期和低风险自动发布仍开放。
+candidate marker 字段是可信宿主候选元数据声明，不是授权/审批/来源真实性证明。
+
+测试覆盖：草稿 roundtrip/replay、无 body/claim/excerpt 泄露、缺失/篡改/重复 candidate、无效
+证据/claims、错误 project/marker、早 as_of、candidate event 早于 candidate.created_at、revoked
+source、generated event 早于 candidate event、冲突/重复生成事件，以及 draft-only 无 store/query/
+发布事件；既有 store/query/revocation/controller 测试保持通过。
+
+验证（`unshare -m` 挂载 tmpfs `/temp` 运行）：`wiki_contracts` 47 passed；lib 486 passed/
+1 ignored；bin 206 passed；changed targets 严格 Clippy、rustfmt 通过；未调用付费模型。
+
 ## 2026-12-29 同根两 cycle 独立校验硬化（P1-P4）
 
 在既有 `verify_source_in_task_cycles` 上补齐 proposal 阶段事件基数/配对：lifecycle 事件各一次、model call 与 quality/model step 使用计数、tool request/completed/consumed 计数；proposal `policy_decision` 与 `tool_call_requested` 精确配对（step/tool、aggregate、allow、request 之前）并拒绝额外 policy。验证 continuation budget 与 Attempt 4 前 TaskRun budget 一致、最终 root evidence 引用 final feedback model completion，并覆盖两 cycle 修改不同 target path 的 before-version 重建。仍不重算 continuation 完整授权摘要，动态 evidence/quality 不做固定逐条配对。

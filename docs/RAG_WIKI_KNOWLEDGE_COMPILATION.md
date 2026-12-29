@@ -257,8 +257,16 @@ Published 项目快照，校验 revision 链、重复/覆盖、换行终止/空�
 匹配的 Published/Published 项目快照追加 metadata-only `wiki_revision_published` EventLog 事件，
 deterministic ID、canonical envelope 精确重放、既有 occurred_at 合法且不早于 updated_at、冲突
 fail-closed；不修改 store、不生成/发布 revision、不消费审批、
-不建立默认 wiki-first 或低风险自动发布。这些切片仍不建立默认 wiki-first、低风险项目页自动发布、
-revision 自动生成/发布审批或 promotion，也不等同于本节的完整 Phase 1 进入方式。
+不建立默认 wiki-first 或低风险自动发布。2026-12-29 后续加入
+`generate_project_wiki_revision(candidate, log, as_of)`：从唯一、payload 精确匹配的 source-readback
+`WikiPageCandidate` 确定性生成 Draft/Pending v1 page/revision 并追加 metadata-only
+`wiki_revision_generated` 事件；校验 Project/当前 marker（`candidate_state=new`、
+`validation_plan=source_readback_v1`、`freshness_status=verified_at_creation`、`risk_class=high`、
+合法 candidate_id）/单 EvidencePack/claims/source_refs、来源未撤销，candidate event 时间须满足
+`candidate.created_at <= occurred_at <= as_of`；精确重放须 canonical 且既有事件序号严格晚于 candidate
+event；不写入发布 store、不自动发布、不消费审批、不产生 `wiki_revision_published`。
+这些切片仍不建立默认 wiki-first、低风险项目页自动发布、`wiki_revision_rejected`、发布审批或 promotion，
+也不等同于本节的完整 Phase 1 进入方式。
 
 Phase 1 不做：
 

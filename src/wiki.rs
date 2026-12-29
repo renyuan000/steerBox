@@ -15,11 +15,13 @@ mod candidate;
 mod evidence;
 mod publish;
 mod query;
+mod revision;
 mod store;
 pub use candidate::{record_source_wiki_candidate, WikiPageCandidate};
 pub use evidence::*;
 pub use publish::*;
 pub use query::*;
+pub use revision::*;
 pub use store::*;
 
 const MAX_ITEMS: usize = 256;

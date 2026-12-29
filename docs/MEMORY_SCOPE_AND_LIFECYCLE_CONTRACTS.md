@@ -398,6 +398,30 @@ fail-closed。重放返回既有序列且不追加；重复/冲突事件、日�
 自动发布；store append 与 EventLog audit 是独立操作，宿主应先使 store 成为当前快照再调用审计，
 审计失败可安全重试，不承诺跨 store 原子事务。
 
+### 从 source-readback candidate 生成 Draft/Pending WikiRevision（2026-12-29）
+
+`wiki::generate_project_wiki_revision(candidate, log, as_of)` 是 host-only 草稿生成入口：
+要求日志中存在唯一且完全匹配的 `wiki_page_candidate_created` 事件（同一 project/candidate，
+payload 与 canonical candidate 完全相等）；candidate 必须为 Project 范围，且只支持当前
+source-readback marker：`candidate_state="new"`、`validation_plan="source_readback_v1"`、
+`freshness_status="verified_at_creation"`、`risk_class="high"`、合法 Wiki `candidate_id`，以及
+单个有效 `EvidencePack` 及其 claims/source refs。candidate event 的 `occurred_at` 必须合法且
+`candidate.created_at <= occurred_at <= as_of`；`as_of` 还必须不早于 `candidate.created_at`。
+依赖来源存在 `verification_revoked`/`memory_source_revoked` 引用时 fail-closed。生成结果使用确定性
+page/revision ID，创建 `object_version=1`、`parent_revision_id=None` 的 Draft 页面与 Pending
+revision，复制 claims/evidence pack IDs/digests/source refs，使用固定
+`generated_by="steerbox-host-wiki-generator"`、`generator_prompt_version="source-readback-v1"`，
+并通过 `WikiPage::validate`。随后以 scoped-writer/capacity/snapshot 模式追加 metadata-only
+`wiki_revision_generated` 事件：确定性 project/candidate/revision event ID；payload 只含
+candidate/project/page/revision IDs、object_version、parent、evidence pack IDs、source refs 与
+risk class；不含 title/claim/excerpt/body。精确重放返回既有 Draft/sequence；既有事件的
+`occurred_at` 必须合法且不早于 candidate.created_at/candidate event，且其 `sequence_no` 必须严格
+大于 candidate event 的 `sequence_no`；canonical envelope 的全部其他确定性字段必须一致，冲突/
+重复/事件顺序错误 fail-closed。该入口不写 `WikiPublicationStore`、不写 `wiki_revision_published`、
+不消费审批、不建立默认 wiki-first 或低风险自动发布、不发布 candidate。candidate marker 字段是
+可信宿主提供的候选元数据声明，不是授权、审批或来源真实性证明；多 pack/RAG 生成、来源自动检测、
+发布审批、published/rejected 生命周期和默认/自动发布仍未实现。
+
 ## 六、Promotion Gate
 
 ### Run -> Project
