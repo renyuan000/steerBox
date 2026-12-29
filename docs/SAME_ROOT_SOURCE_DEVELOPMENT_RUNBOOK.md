@@ -248,6 +248,7 @@ feedback 事件基数拒绝 proposal/apply/feedback loop 与 root 作用域中�
 - 每个 apply 只能使用一次性审批；`review-source-set-in-task` 和 `verify-source-in-task` 不应消费审批。
 - 不要将 `STEERBOX_TEST_API_KEY` 写入命令、日志、仓库或证据文件；只在环境中提供。
 - source-proposal/source-feedback 的 provider 调用使用 120s 单次超时（慢中转可能超过默认 30s）；超时不会自动重试，失败后必须检查 model-call failures/事件前缀。
+- 本轮 big-model 延迟/失败观测与质量度量边界见 [PROVIDER_RELAY_TIMEOUT_ANALYSIS_2026_12_29.md](PROVIDER_RELAY_TIMEOUT_ANALYSIS_2026_12_29.md)。
 - 当前源码反馈是 metadata-only，不替代对当前字节的人工/工具复核；`verify-source-in-task` 在
   root 已 feedback 完成时同时复核 apply 链、当前字节及 feedback 的 claim/model-call/evidence 事件边界；
   它不重放真实 provider 响应、不重新计算 prompt_hash，也不证明真实模型身份/计费。
