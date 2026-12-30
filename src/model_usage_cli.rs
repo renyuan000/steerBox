@@ -8,7 +8,8 @@ use steerbox::model_contracts::{ModelCallFailureRecord, ModelCallRecord};
 use steerbox::model_economics::{
     usage_by_task, usage_with_call_prices, ModelIdentity, ModelPrice, UsageTotals,
 };
-use steerbox::runtime_config::RuntimeConfig;
+use steerbox::provider_adapter::MAX_TIMEOUT_MS;
+use steerbox::runtime_config::{ModelProfileConfig, RuntimeConfig};
 
 mod deliveries;
 
@@ -432,6 +433,84 @@ pub(super) fn reliability(mut args: impl Iterator<Item = String>) -> Result<(), 
     Ok(())
 }
 
+#[derive(Serialize)]
+struct TimeoutRecommendation {
+    #[serde(flatten)]
+    group: ReliabilityGroup,
+    configured_timeout_ms: Option<u64>,
+    latency_samples: usize,
+    p95_ms: Option<u64>,
+    p99_ms: Option<u64>,
+    recommended_timeout_ms: Option<u64>,
+    reason: &'static str,
+}
+
+const MIN_TIMEOUT_RECOMMENDATION_SAMPLES: usize = 30;
+
+fn timeout_recommendations(
+    calls: &[ModelCallRecord],
+    failures: &[ModelCallFailureRecord],
+    profiles: &[ModelProfileConfig],
+    private: &BTreeSet<&str>,
+) -> Result<Vec<TimeoutRecommendation>, &'static str> {
+    let rows = reliability_report(calls, failures, private)?;
+    let mut recommendations = Vec::with_capacity(rows.len());
+    for row in rows {
+        let profile = profiles
+            .iter()
+            .find(|profile| profile.model_id == row.group.model_id);
+        let (configured, recommended, reason) = match profile {
+            None => (None, None, "profile_not_found"),
+            Some(profile) => match profile.timeout_ms {
+                None => (None, None, "fixed_timeout_not_configured"),
+                Some(fixed) if row.latency_samples < MIN_TIMEOUT_RECOMMENDATION_SAMPLES => {
+                    (Some(fixed), None, "insufficient_samples")
+                }
+                Some(fixed) => {
+                    let p95 = row.p95_ms.ok_or("missing latency samples")?;
+                    let desired = p95.saturating_mul(3) / 2;
+                    if desired <= fixed {
+                        (Some(fixed), None, "no_increase")
+                    } else if desired > MAX_TIMEOUT_MS {
+                        (Some(fixed), Some(MAX_TIMEOUT_MS), "capped")
+                    } else {
+                        (Some(fixed), Some(desired), "increase")
+                    }
+                }
+            },
+        };
+        recommendations.push(TimeoutRecommendation {
+            group: row.group,
+            configured_timeout_ms: configured,
+            latency_samples: row.latency_samples,
+            p95_ms: row.p95_ms,
+            p99_ms: row.p99_ms,
+            recommended_timeout_ms: recommended,
+            reason,
+        });
+    }
+    Ok(recommendations)
+}
+
+pub(super) fn timeout(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let path = args.next().ok_or("missing config path")?;
+    if args.next().as_deref() != Some("--by-task") || args.next().is_some() {
+        return Err("expected model-call timeout <config.json> --by-task".into());
+    }
+    let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
+    let ModelHistory {
+        calls, failures, ..
+    } = read_history(&config, false)?;
+    let report = timeout_recommendations(
+        &calls,
+        &failures,
+        &config.model_profiles,
+        &private_fields(&config),
+    )?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let path = args.next().ok_or("missing config path")?;
     let mut prices = BTreeMap::new();
@@ -692,6 +771,51 @@ mod tests {
             "created_at": "2026-01-01T00:00:00Z"
         }))
         .unwrap()
+    }
+
+    fn profile_with_timeout(timeout_ms: Option<u64>) -> ModelProfileConfig {
+        let mut value = json!({
+            "model_id": "model",
+            "provider": "relay",
+            "endpoint": "https://relay.example.invalid/v1",
+            "endpoint_protocol": "openai-compatible-chat",
+            "capabilities": ["text"]
+        });
+        if let Some(timeout_ms) = timeout_ms {
+            value["timeout_ms"] = timeout_ms.into();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn timeout_recommendations_require_samples_and_never_lower_the_fixed_value() {
+        let profiles = vec![profile_with_timeout(Some(120_000))];
+        let slow = (0..30)
+            .map(|index| call(&format!("slow-{index}"), "a", "relay", Some(200_000)))
+            .collect::<Vec<_>>();
+        let report = timeout_recommendations(&slow, &[], &profiles, &BTreeSet::new()).unwrap();
+        assert_eq!(report[0].configured_timeout_ms, Some(120_000));
+        assert_eq!(report[0].recommended_timeout_ms, Some(300_000));
+        assert_eq!(report[0].reason, "increase");
+
+        let fast = (0..30)
+            .map(|index| call(&format!("fast-{index}"), "a", "relay", Some(50_000)))
+            .collect::<Vec<_>>();
+        let report = timeout_recommendations(&fast, &[], &profiles, &BTreeSet::new()).unwrap();
+        assert_eq!(report[0].recommended_timeout_ms, None);
+        assert_eq!(report[0].reason, "no_increase");
+
+        let few = (0..29)
+            .map(|index| call(&format!("few-{index}"), "a", "relay", Some(200_000)))
+            .collect::<Vec<_>>();
+        let report = timeout_recommendations(&few, &[], &profiles, &BTreeSet::new()).unwrap();
+        assert_eq!(report[0].recommended_timeout_ms, None);
+        assert_eq!(report[0].reason, "insufficient_samples");
+
+        let unconfigured = vec![profile_with_timeout(None)];
+        let report = timeout_recommendations(&fast, &[], &unconfigured, &BTreeSet::new()).unwrap();
+        assert_eq!(report[0].recommended_timeout_ms, None);
+        assert_eq!(report[0].reason, "fixed_timeout_not_configured");
     }
 
     #[test]

@@ -677,6 +677,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         (Some("model-call"), Some("usage")) => model_usage_cli::run(args)?,
         (Some("model-call"), Some("failures")) => model_usage_cli::failures(args)?,
         (Some("model-call"), Some("reliability")) => model_usage_cli::reliability(args)?,
+        (Some("model-call"), Some("timeout")) => model_usage_cli::timeout(args)?,
         (Some("model-call"), Some("coverage")) => model_coverage_cli::run(args)?,
         (Some("model-call"), Some("page")) => {
             let path = args.next().ok_or("missing config path")?;
@@ -2510,6 +2511,7 @@ fn print_usage() {
     eprintln!("  steerbox model-call page <config.json> <offset> <limit>");
     eprintln!("  steerbox model-call failures <config.json> --by-task");
     eprintln!("  steerbox model-call reliability <config.json> --by-task");
+    eprintln!("  steerbox model-call timeout <config.json> --by-task");
     eprintln!("  steerbox model-call coverage <config.json> [--by-task]");
     eprintln!(
         "  steerbox model-call usage <config.json> [--by-task [--reconcile [--bills <call-bills.jsonl>] [--deliveries <deliveries.jsonl>]]] [--prices <call-prices.jsonl>]"
