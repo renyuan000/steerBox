@@ -309,7 +309,7 @@ fn invalid_utf8_remains_an_io_error_without_appending() {
 }
 
 #[test]
-fn final_json_without_lf_is_readable_and_append_does_not_repair_the_tail() {
+fn final_json_without_lf_is_readable_but_new_append_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("inbox.jsonl");
     let mut bytes = history_bytes();
@@ -319,15 +319,13 @@ fn final_json_without_lf_is_readable_and_append_does_not_repair_the_tail() {
     let original = inbox.read_all().unwrap().pop().unwrap();
     assert_eq!(inbox.submit(command("existing")).unwrap(), original);
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    // Characterize the existing format contract: no separator is synthesized.
-    let appended = inbox.submit(command("new")).unwrap();
-    bytes.extend(serde_json::to_vec(&appended).unwrap());
-    bytes.push(b'\n');
-    assert_eq!(fs::read(&path).unwrap(), bytes);
+    // Keep the readable prefix intact instead of joining a new JSON record to it.
     assert!(matches!(
-        inbox.read_all(),
-        Err(UserCommandInboxError::InvalidJson { line: 1, .. })
+        inbox.submit(command("new")),
+        Err(UserCommandInboxError::PartialLineAtEof)
     ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(inbox.read_all().unwrap(), vec![original]);
 }
 
 #[test]

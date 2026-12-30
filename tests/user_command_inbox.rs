@@ -80,6 +80,29 @@ fn strict_inbox_inspection_uses_existing_line_limit_and_reports_limit() {
 }
 
 #[test]
+fn unsealed_valid_history_blocks_new_command_and_status_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    inbox
+        .submit(command("existing", serde_json::Value::Null))
+        .unwrap();
+    let mut unsealed = fs::read(&path).unwrap();
+    assert_eq!(unsealed.pop(), Some(b'\n'));
+    fs::write(&path, &unsealed).unwrap();
+    assert!(matches!(
+        inbox.submit(command("new", serde_json::Value::Null)),
+        Err(UserCommandInboxError::PartialLineAtEof)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), unsealed);
+    assert!(matches!(
+        inbox.update_status("existing", CommandStatus::Applied),
+        Err(UserCommandInboxError::PartialLineAtEof)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), unsealed);
+}
+
+#[test]
 fn strict_inbox_inspection_documents_permissive_writer_mismatch() {
     use steerbox::user_command_inbox::InboxInspectionError;
     let dir = tempfile::tempdir().unwrap();

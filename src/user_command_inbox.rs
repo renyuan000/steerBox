@@ -831,6 +831,24 @@ impl UserCommandInbox {
         record: &UserCommandEntry,
         io: &mut impl InboxIo,
     ) -> Result<(), UserCommandInboxError> {
+        use std::io::{Seek, SeekFrom};
+        let length = lock
+            .metadata()
+            .map_err(|error| inbox_io_error("read tail metadata", error))?
+            .len();
+        if length > 0 {
+            let mut reader = lock
+                .try_clone()
+                .map_err(|error| inbox_io_error("read tail", error))?;
+            let mut last = [0];
+            reader
+                .seek(SeekFrom::End(-1))
+                .and_then(|_| reader.read_exact(&mut last))
+                .map_err(|error| inbox_io_error("read tail", error))?;
+            if last[0] != b'\n' {
+                return Err(UserCommandInboxError::PartialLineAtEof);
+            }
+        }
         let mut encoded =
             serde_json::to_vec(record).map_err(|error| UserCommandInboxError::InvalidJson {
                 line: 0,
