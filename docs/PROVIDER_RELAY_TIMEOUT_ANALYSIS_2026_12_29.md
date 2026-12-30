@@ -39,6 +39,10 @@
 - 每个 `ModelCallRecord` 记录 provider/endpoint/model、latency_ms、input/output/reported/reasoning
   tokens、finish_reason、tool_call_count、verification_status、error_class、streaming，当前
   `estimated_cost` 为 null。
+- 已新增只读 `steerbox model-call reliability <config.json> --by-task`：按 task/provider/endpoint/model
+  汇总成功/失败调用、latency 样本/未测量数、nearest-rank p50/p90/p95/p99/max 和 failure stage/class
+  计数；只读现有日志，不联网、不重试、不修改。样本数较小时 p99 仅作描述，不作为稳定分位或官方
+  timeout。
 - `model_quality_assessed` 事件带 `QualityAssessment`（status/signal）和 `measurements`：
   model_call_id、latency、tokens、no_progress_steps、same_action_repetitions、truncation 等。
 - `steerbox model-call usage <config> --by-task`：按 task/model 汇总成功/失败调用、tokens、cache、

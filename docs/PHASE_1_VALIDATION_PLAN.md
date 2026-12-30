@@ -1,5 +1,14 @@
 # Phase 1 Validation Plan
 
+## 2026-12-30 provider 可靠性只读报告验证
+
+隔离 tmpfs `/temp` 下执行 `cargo test --locked --offline --bin steerbox -- --test-threads=1`：208 passed；
+针对新增聚合函数的 2 项单测通过，严格 Clippy、rustfmt、diff check 通过。手工只读运行
+`model-call reliability` 于最终两 cycle 项目，得到 6 成功/0 失败、p50=6778ms、p90=p95=p99=max=27981ms，
+并保留读数为 6 个延迟样本的边界。测试覆盖百分位、未测量延迟、失败 stage/class 计数、重复 ID
+及私密/不安全标识拒绝。未运行全量套件或真实付费模型；报告不是供应商官方 timeout，也不自动
+调整 timeout 或重试。
+
 ## 2026-12-30 per-profile provider timeout 配置验证
 
 隔离 tmpfs `/temp` 下运行 `config_provider_binding`（16 passed）、`source_patch_apply_cli`（91）、

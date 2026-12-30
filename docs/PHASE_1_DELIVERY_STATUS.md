@@ -1,5 +1,15 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-30 provider 可靠性只读报告（P1-P4）
+
+新增 `steerbox model-call reliability <config.json> --by-task`：只读现有 model-call 日志，按
+task/provider/endpoint/model 汇总 successful/failed calls、latency 样本与未测量数、nearest-rank
+p50/p90/p95/p99/max，以及 failure stage/class 计数。拒绝重复 model_call_id、私密/不安全标识；
+不联网、不调用模型、不重试、不改写日志。使用最终两 cycle live 项目验证输出：6 次成功、0 失败、
+p50=6778ms、p90/p95/p99/max=27981ms；样本数仅 6，不能当作稳定 p99 估计。per-profile 固定 timeout
+已由 `a1e1a96` 实现；自适应 resolver/全局 metadata store/HTTP status 采集仍未实现。测试：bin 208
+passed（隔离 `/temp`）、严格 Clippy/rustfmt/diff check 通过；未重跑全量套件。
+
 ## 2026-12-30 per-profile provider timeout 配置（P1-P4）
 
 `ModelProfileConfig` 新增可选 `timeout_ms`（1..=300000ms），在配置加载时校验并应用到 OpenAI/Anthropic 适配器：普通/路由/恢复路径默认 30s，source proposal/feedback 未配置时默认 120s；显式请求 deadline 仍可覆盖。它只配置单次请求 client deadline，不改变 `--total-timeout-ms` 共享总预算、路由、授权或自动重试。尚无 provider 可靠性分位报告、HTTP status 采集和自适应 resolver；Provider timeout/quality 任务只完成固定配置切片。测试：config_provider_binding 16、source_patch_apply_cli 91、source_proposal_preflight_cli 15、lib 486/1 ignored、bin 206，严格 Clippy/rustfmt/diff check 通过。
