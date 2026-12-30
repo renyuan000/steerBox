@@ -1,5 +1,14 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-30 持久 inbox 严格只读检查（P1-P4/P5 前置）
+
+`UserCommandInbox::inspect_history` 已合入：只读现有 inbox 文件，按首行 Pending/严格恢复一致性转移规则检查
+可见历史，拒绝缺失、未封口、重复/冲突命令身份、超总量（8 MiB）或超行（沿用 1 MiB 默认），并在锁不可用或
+元数据变化时返回 `Unavailable`。它不写文件、不消费命令、不授予派发/恢复权限；仍返回完整 host-only payload。
+现有 `update_status` 写入端宽松，可能产生严格检查拒绝的历史，已在 API/设计中明确。Codex 原补丁经审核修正了
+行超限错误类型并补充文档；测试 `user_command_inbox` 37 passed，严格 Clippy/rustfmt/diff check 通过；未跑全量
+套件、未调用模型。
+
 ## 2026-12-30 provider timeout 只读推荐预览（P1-P4）
 
 新增 `steerbox model-call timeout <config.json> --by-task`：以可靠性报告的 p95 和匹配 profile 的

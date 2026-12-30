@@ -1,5 +1,12 @@
 # Phase 1 Validation Plan
 
+## 2026-12-30 持久 inbox 严格只读检查验证
+
+隔离 tmpfs `/temp` 下执行 `cargo test --locked --offline --test user_command_inbox -- --test-threads=1`：
+37 passed；新增覆盖缺失/空/正常多行、重复与冲突身份、未封口、1 MiB 行上限返回 Limit、严格状态规则与
+宽松 writer 的已知差异。严格 Clippy、rustfmt、diff check 通过；未跑全量套件、未调用模型。该检查是
+只读诊断，不验证锁竞争/metadata 竞态（实现会 fail-closed 为 Unavailable），不授予恢复/派发授权。
+
 ## 2026-12-30 provider timeout 只读推荐预览验证
 
 隔离 tmpfs `/temp` 下执行 `cargo test --locked --offline --bin steerbox -- --test-threads=1`：209 passed；

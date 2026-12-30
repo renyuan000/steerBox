@@ -13,6 +13,87 @@ use steerbox::user_command_inbox::{
     UserCommand, UserCommandInbox, UserCommandInboxError,
 };
 
+#[test]
+fn strict_inbox_inspection_rejects_conflicts_and_unsealed_history_without_writes() {
+    use steerbox::user_command_inbox::InboxInspectionError;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    assert_eq!(inbox.inspect_history(), Err(InboxInspectionError::Missing));
+    assert!(!path.exists());
+    fs::write(&path, b"").unwrap();
+    assert!(inbox.inspect_history().unwrap().records.is_empty());
+    let first = inbox.submit(command("a", serde_json::Value::Null)).unwrap();
+    inbox.submit(command("b", serde_json::Value::Null)).unwrap();
+    inbox.update_status("a", CommandStatus::Applied).unwrap();
+    let snapshot = inbox.inspect_history().unwrap();
+    assert_eq!(snapshot.history_rows, 3);
+    assert_eq!(snapshot.records[0].command.command_id, "a");
+    assert_eq!(snapshot.records[0].status, CommandStatus::Applied);
+    assert_eq!(snapshot.records[1].command.command_id, "b");
+    let original = fs::read(&path).unwrap();
+    let mut changed = first.clone();
+    changed.command.loop_run_id = "other".into();
+    let mut invalid = original.clone();
+    invalid.extend(serde_json::to_vec(&changed).unwrap());
+    invalid.push(b'\n');
+    fs::write(&path, &invalid).unwrap();
+    assert!(matches!(
+        inbox.inspect_history(),
+        Err(InboxInspectionError::Invalid { .. })
+    ));
+    assert_eq!(fs::read(&path).unwrap(), invalid);
+    let mut conflicting_pending = first.clone();
+    conflicting_pending.command.loop_run_id = "other".into();
+    let mut invalid_identity = serde_json::to_vec(&first).unwrap();
+    invalid_identity.push(b'\n');
+    invalid_identity.extend(serde_json::to_vec(&conflicting_pending).unwrap());
+    invalid_identity.push(b'\n');
+    fs::write(&path, &invalid_identity).unwrap();
+    assert_eq!(
+        inbox.inspect_history(),
+        Err(InboxInspectionError::Invalid { line: 2 })
+    );
+    assert_eq!(fs::read(&path).unwrap(), invalid_identity);
+    let mut invalid = original.clone();
+    invalid.extend(serde_json::to_vec(&first).unwrap());
+    invalid.push(b'\n');
+    fs::write(&path, &invalid).unwrap();
+    assert!(matches!(
+        inbox.inspect_history(),
+        Err(InboxInspectionError::Invalid { .. })
+    ));
+    fs::write(&path, &original[..original.len() - 1]).unwrap();
+    assert_eq!(inbox.inspect_history(), Err(InboxInspectionError::Unsealed));
+}
+
+#[test]
+fn strict_inbox_inspection_uses_existing_line_limit_and_reports_limit() {
+    use steerbox::user_command_inbox::InboxInspectionError;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    let mut line = vec![b'x'; steerbox::user_command_inbox::DEFAULT_MAX_COMMAND_LINE_BYTES + 1];
+    line.push(b'\n');
+    fs::write(&path, line).unwrap();
+    assert_eq!(inbox.inspect_history(), Err(InboxInspectionError::Limit));
+}
+
+#[test]
+fn strict_inbox_inspection_documents_permissive_writer_mismatch() {
+    use steerbox::user_command_inbox::InboxInspectionError;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    inbox.submit(command("a", serde_json::Value::Null)).unwrap();
+    inbox.update_status("a", CommandStatus::Applied).unwrap();
+    inbox.update_status("a", CommandStatus::Rejected).unwrap();
+    assert!(matches!(
+        inbox.inspect_history(),
+        Err(InboxInspectionError::Invalid { line: 3 })
+    ));
+}
+
 fn command(command_id: &str, payload: serde_json::Value) -> UserCommand {
     UserCommand::new(
         command_id,

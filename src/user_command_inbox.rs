@@ -8,6 +8,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use thiserror::Error;
 
+mod inspection;
+pub use inspection::{InboxHistoryInspection, InboxInspectionError};
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandKind {
