@@ -714,7 +714,11 @@ impl BoundedReadOnlyProviderRun {
             .inner
             .profile
             .build_openai_adapter(transport)?
-            .with_timeout_ms(SOURCE_WORKFLOW_TIMEOUT_MS);
+            .with_timeout_ms(
+                self.inner
+                    .profile
+                    .effective_timeout_ms(SOURCE_WORKFLOW_TIMEOUT_MS),
+            );
         if self.proposal_versions.is_some() {
             adapter.require_single_assistant_reply();
         }
@@ -740,7 +744,11 @@ impl BoundedReadOnlyProviderRun {
         )
         .with_endpoint_mode(self.inner.profile.endpoint_mode)
         .with_model_id(&self.inner.request.model_id)
-        .with_timeout_ms(SOURCE_WORKFLOW_TIMEOUT_MS);
+        .with_timeout_ms(
+            self.inner
+                .profile
+                .effective_timeout_ms(SOURCE_WORKFLOW_TIMEOUT_MS),
+        );
         self.execute(adapter, events, model_calls, sink)
     }
 

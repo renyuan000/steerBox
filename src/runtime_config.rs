@@ -7,7 +7,7 @@ use crate::model_contracts::RouteDecision;
 use crate::model_registry::{contains_url_authentication_material, is_opaque_auth_ref};
 use crate::provider_adapter::{
     ModelEffectPolicy, OpenAiCompatibleAdapter, OpenAiWireProtocol, ProviderTransport,
-    ReasoningEffort,
+    ReasoningEffort, MAX_TIMEOUT_MS,
 };
 use crate::provider_model_adapter::{
     EffectBoundResolvedAdapter, EffectProfileBinding, ProviderModelAdapter, ResolvedModelAdapter,
@@ -65,6 +65,8 @@ pub enum ConfigError {
     UnsupportedEndpointProtocol { protocol: String },
     #[error("invalid model profile effect: {reason}")]
     InvalidModelEffect { reason: &'static str },
+    #[error("model profile timeout_ms must be between 1 and {max} ms")]
+    InvalidModelTimeout { max: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +113,10 @@ pub struct ModelProfileConfig {
     pub auth_ref: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Optional per-request client deadline. Missing values use the caller's
+    /// workflow default (30s broadly, 120s for source proposal/feedback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     /// Optional schema-v1 extension; older binaries reject this new field.
     /// Host declaration bound to this profile's exact wire model ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +204,8 @@ struct ModelProfileConfigWire {
     #[serde(default)]
     capabilities: Vec<String>,
     #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
     effect: Option<ModelEffectConfig>,
 }
 
@@ -226,6 +234,7 @@ impl<'de> Deserialize<'de> for ModelProfileConfig {
             endpoint_mode: wire.endpoint_mode,
             auth_ref: wire.auth_ref,
             capabilities: wire.capabilities,
+            timeout_ms: wire.timeout_ms,
             effect: wire.effect,
         })
     }
@@ -234,6 +243,10 @@ impl<'de> Deserialize<'de> for ModelProfileConfig {
 impl ModelProfileConfig {
     pub fn wire_model_name(&self) -> &str {
         self.wire_model.as_deref().unwrap_or(&self.model_id)
+    }
+
+    pub fn effective_timeout_ms(&self, default_ms: u64) -> u64 {
+        self.timeout_ms.unwrap_or(default_ms)
     }
 
     fn effect_policy(&self) -> Result<Option<(ModelEffectPolicy, EffectLevel)>, ConfigError> {
@@ -305,10 +318,9 @@ impl ModelProfileConfig {
         transport: T,
     ) -> Result<ProviderModelAdapter<T>, ConfigError> {
         let provider = self.build_openai_provider(transport)?;
-        Ok(
-            ProviderModelAdapter::new(provider, self.auth_ref.clone())
-                .with_model_id(&self.model_id),
-        )
+        Ok(ProviderModelAdapter::new(provider, self.auth_ref.clone())
+            .with_model_id(&self.model_id)
+            .with_timeout_ms(self.effective_timeout_ms(30_000)))
     }
 
     fn build_openai_provider<T: ProviderTransport>(
@@ -597,7 +609,8 @@ impl RuntimeConfig {
             profile.auth_ref.clone(),
         )
         .with_endpoint_mode(profile.endpoint_mode)
-        .with_model_id(model_id))
+        .with_model_id(model_id)
+        .with_timeout_ms(profile.effective_timeout_ms(30_000)))
     }
 
     pub fn build_http_anthropic_adapter<R: CredentialResolver>(
@@ -671,6 +684,14 @@ impl RuntimeConfig {
                 });
             }
             profile.validate_effect()?;
+            if profile
+                .timeout_ms
+                .is_some_and(|timeout| timeout == 0 || timeout > MAX_TIMEOUT_MS)
+            {
+                return Err(ConfigError::InvalidModelTimeout {
+                    max: MAX_TIMEOUT_MS,
+                });
+            }
             if let Some(auth_ref) = profile.auth_ref.as_deref() {
                 if auth_ref.is_empty() {
                     return Err(ConfigError::EmptyAuthRef);

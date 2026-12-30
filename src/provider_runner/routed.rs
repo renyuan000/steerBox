@@ -166,7 +166,8 @@ impl ForegroundRoutedProviderRun {
                         profile.auth_ref.clone(),
                     )
                     .with_endpoint_mode(profile.endpoint_mode)
-                    .with_model_id(&profile.model_id),
+                    .with_model_id(&profile.model_id)
+                    .with_timeout_ms(profile.effective_timeout_ms(30_000)),
                 ),
                 OPENAI_COMPATIBLE_CHAT_PROTOCOL | OPENAI_RESPONSES_PROTOCOL => Box::new(
                     profile.build_openai_adapter(DeadlineTransport {

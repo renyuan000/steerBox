@@ -869,7 +869,8 @@ impl ForegroundProviderRun {
             self.profile.auth_ref.clone(),
         )
         .with_endpoint_mode(self.profile.endpoint_mode)
-        .with_model_id(&self.request.model_id);
+        .with_model_id(&self.request.model_id)
+        .with_timeout_ms(self.profile.effective_timeout_ms(30_000));
         self.run_single_observation(adapter, events, model_calls, sink)
     }
 }
@@ -1562,7 +1563,8 @@ impl BoundedMarkdownProviderRun {
                     &profile.provider, &profile.endpoint,
                     recovery::DeadlineTransport { inner: anthropic.clone(), deadline },
                     profile.auth_ref.clone(),
-                ).with_endpoint_mode(profile.endpoint_mode).with_model_id(&profile.model_id))),
+                ).with_endpoint_mode(profile.endpoint_mode).with_model_id(&profile.model_id)
+                    .with_timeout_ms(profile.effective_timeout_ms(30_000)))),
                 OPENAI_COMPATIBLE_CHAT_PROTOCOL | OPENAI_RESPONSES_PROTOCOL =>
                     Ok(Box::new(profile.build_openai_adapter(recovery::DeadlineTransport { inner: openai.clone(), deadline })?)),
                 _ => Err(ProviderRunError::UnsupportedProtocol),
@@ -1701,7 +1703,8 @@ impl BoundedMarkdownProviderRun {
             self.inner.profile.auth_ref.clone(),
         )
         .with_endpoint_mode(self.inner.profile.endpoint_mode)
-        .with_model_id(&self.inner.request.model_id);
+        .with_model_id(&self.inner.request.model_id)
+        .with_timeout_ms(self.inner.profile.effective_timeout_ms(30_000));
         self.run_with_resolved_adapter(adapter, events, model_calls, sink)
     }
 

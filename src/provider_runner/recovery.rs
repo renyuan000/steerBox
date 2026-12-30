@@ -103,7 +103,8 @@ impl ForegroundRecoveryProviderRun {
                 profile.auth_ref.clone(),
             )
             .with_endpoint_mode(profile.endpoint_mode)
-            .with_model_id(&profile.model_id))
+            .with_model_id(&profile.model_id)
+            .with_timeout_ms(profile.effective_timeout_ms(30_000)))
         })
     }
 

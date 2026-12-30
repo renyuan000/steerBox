@@ -101,6 +101,37 @@ fn http_factory_rejects_mutated_duplicate_model_before_resolving_credentials() {
 }
 
 #[test]
+fn optional_profile_timeout_is_parsed_and_serialized() {
+    let mut encoded = serde_json::to_value(config()).unwrap();
+    assert!(encoded["model_profiles"][0].get("timeout_ms").is_none());
+    encoded["model_profiles"][0]["timeout_ms"] = 120_000.into();
+    let loaded = RuntimeConfig::from_json_str(&encoded.to_string()).unwrap();
+    assert_eq!(loaded.model_profiles[0].timeout_ms, Some(120_000));
+    assert_eq!(
+        loaded.model_profiles[0].effective_timeout_ms(30_000),
+        120_000
+    );
+    assert_eq!(
+        config().model_profiles[0].effective_timeout_ms(120_000),
+        120_000
+    );
+    let serialized = serde_json::to_value(&loaded).unwrap();
+    assert_eq!(serialized["model_profiles"][0]["timeout_ms"], 120_000);
+}
+
+#[test]
+fn invalid_profile_timeout_is_rejected_before_adapter_construction() {
+    for invalid in [0, 300_001] {
+        let mut encoded = serde_json::to_value(config()).unwrap();
+        encoded["model_profiles"][0]["timeout_ms"] = invalid.into();
+        assert!(matches!(
+            RuntimeConfig::from_json_str(&encoded.to_string()),
+            Err(ConfigError::InvalidModelTimeout { max }) if max == 300_000
+        ));
+    }
+}
+
+#[test]
 fn profile_config_contains_only_opaque_auth_reference_not_credential_material() {
     let encoded = serde_json::to_string(&config()).expect("config serializes");
     assert!(encoded.contains("env:FIXTURE_PROVIDER_KEY"));
