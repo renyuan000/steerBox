@@ -270,6 +270,168 @@ fn failure_counts<'a>(
         .collect())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct ReliabilityGroup {
+    task_run_id: String,
+    provider_id: String,
+    endpoint_id: String,
+    model_id: String,
+}
+
+#[derive(Default)]
+struct ReliabilityAccumulator {
+    successful_calls: usize,
+    failed_calls: usize,
+    latencies: Vec<u64>,
+    failures: BTreeMap<(String, String), usize>,
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+struct ReliabilityFailure {
+    failure_stage: String,
+    failure_class: String,
+    count: usize,
+}
+
+#[derive(Serialize)]
+struct ReliabilityRow {
+    #[serde(flatten)]
+    group: ReliabilityGroup,
+    successful_calls: usize,
+    failed_calls: usize,
+    latency_samples: usize,
+    latency_unmeasured_calls: usize,
+    p50_ms: Option<u64>,
+    p90_ms: Option<u64>,
+    p95_ms: Option<u64>,
+    p99_ms: Option<u64>,
+    max_ms: Option<u64>,
+    failures: Vec<ReliabilityFailure>,
+}
+
+fn percentile(sorted: &[u64], percent: usize) -> Option<u64> {
+    let len = sorted.len();
+    if len == 0 || percent == 0 || percent > 100 {
+        return None;
+    }
+    let rank = (len * percent).div_ceil(100).max(1);
+    sorted.get(rank - 1).copied()
+}
+
+fn reliability_report(
+    calls: &[ModelCallRecord],
+    failures: &[ModelCallFailureRecord],
+    private: &BTreeSet<&str>,
+) -> Result<Vec<ReliabilityRow>, &'static str> {
+    let mut ids = BTreeSet::new();
+    for id in calls
+        .iter()
+        .map(|call| &call.model_call_id)
+        .chain(failures.iter().map(|failure| &failure.model_call_id))
+    {
+        if !ids.insert(id) {
+            return Err("duplicate model call ID in history");
+        }
+    }
+    let mut groups: BTreeMap<ReliabilityGroup, ReliabilityAccumulator> = BTreeMap::new();
+    let group_of = |task: &str,
+                    provider: &str,
+                    endpoint: &str,
+                    model: &str|
+     -> Result<ReliabilityGroup, &'static str> {
+        if private.contains(task)
+            || !safe_id(task, false)
+            || !safe_model(provider, endpoint, model, private)
+        {
+            return Err("unsafe reliability metadata");
+        }
+        Ok(ReliabilityGroup {
+            task_run_id: task.to_owned(),
+            provider_id: provider.to_owned(),
+            endpoint_id: endpoint.to_owned(),
+            model_id: model.to_owned(),
+        })
+    };
+    for call in calls {
+        let group = group_of(
+            &call.task_run_id,
+            &call.provider_id,
+            &call.endpoint_id,
+            &call.model_id,
+        )?;
+        let acc = groups.entry(group).or_default();
+        acc.successful_calls += 1;
+        if let Some(latency_ms) = call.latency_ms {
+            acc.latencies.push(latency_ms);
+        }
+    }
+    for failure in failures {
+        let group = group_of(
+            &failure.task_run_id,
+            &failure.provider_id,
+            &failure.endpoint_id,
+            &failure.model_id,
+        )?;
+        if [
+            failure.failure_stage.as_str(),
+            failure.failure_class.as_str(),
+        ]
+        .into_iter()
+        .any(|id| private.contains(id) || !safe_id(id, false))
+        {
+            return Err("unsafe reliability metadata");
+        }
+        let acc = groups.entry(group).or_default();
+        acc.failed_calls += 1;
+        *acc.failures
+            .entry((failure.failure_stage.clone(), failure.failure_class.clone()))
+            .or_default() += 1;
+    }
+    let mut rows = Vec::with_capacity(groups.len());
+    for (group, mut acc) in groups {
+        acc.latencies.sort_unstable();
+        let latencies = &acc.latencies;
+        rows.push(ReliabilityRow {
+            group,
+            successful_calls: acc.successful_calls,
+            failed_calls: acc.failed_calls,
+            latency_samples: latencies.len(),
+            latency_unmeasured_calls: acc.successful_calls - latencies.len(),
+            p50_ms: percentile(latencies, 50),
+            p90_ms: percentile(latencies, 90),
+            p95_ms: percentile(latencies, 95),
+            p99_ms: percentile(latencies, 99),
+            max_ms: latencies.last().copied(),
+            failures: acc
+                .failures
+                .into_iter()
+                .map(
+                    |((failure_stage, failure_class), count)| ReliabilityFailure {
+                        failure_stage,
+                        failure_class,
+                        count,
+                    },
+                )
+                .collect(),
+        });
+    }
+    Ok(rows)
+}
+
+pub(super) fn reliability(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    let path = args.next().ok_or("missing config path")?;
+    if args.next().as_deref() != Some("--by-task") || args.next().is_some() {
+        return Err("expected model-call reliability <config.json> --by-task".into());
+    }
+    let config = RuntimeConfig::load(path).map_err(|_| "invalid configuration")?;
+    let ModelHistory {
+        calls, failures, ..
+    } = read_history(&config, false)?;
+    let report = reliability_report(&calls, &failures, &private_fields(&config))?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let path = args.next().ok_or("missing config path")?;
     let mut prices = BTreeMap::new();
@@ -497,6 +659,88 @@ mod tests {
                 expected("b", "first", 1)
             ])
         );
+    }
+
+    fn call(id: &str, task: &str, provider: &str, latency_ms: Option<u64>) -> ModelCallRecord {
+        serde_json::from_value(json!({
+            "model_call_id": id,
+            "task_id": "task",
+            "task_run_id": task,
+            "agent_role": "observer",
+            "provider_id": provider,
+            "endpoint_id": "foreground:model",
+            "model_id": "model",
+            "route_decision_id": "route",
+            "resolved_prompt_pack_id": "pack",
+            "input_context_hash": "hash",
+            "output_artifact_ref": "trace://output",
+            "latency_ms": latency_ms,
+            "input_tokens": null,
+            "output_tokens": null,
+            "reported_total_tokens": null,
+            "reasoning_tokens": null,
+            "cache_read_tokens": null,
+            "cache_write_tokens": null,
+            "estimated_cost": null,
+            "streaming": false,
+            "finish_reason": "stop",
+            "tool_call_count": 0,
+            "verification_status": "not_run",
+            "error_class": null,
+            "started_at": "2026-01-01T00:00:00Z",
+            "completed_at": null,
+            "created_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn reliability_reports_latency_percentiles_and_failure_counts() {
+        let calls = vec![
+            call("one", "a", "relay", Some(100)),
+            call("two", "a", "relay", Some(200)),
+            call("three", "a", "relay", None),
+            call("four", "b", "relay", Some(300)),
+        ];
+        let mut failures = vec![
+            failure("failed-a", "a", "relay"),
+            failure("failed-b", "b", "relay"),
+        ];
+        failures[0].failure_class = "transport".into();
+        let report = reliability_report(&calls, &failures, &BTreeSet::new()).unwrap();
+        assert_eq!(report.len(), 2);
+        let first = &report[0];
+        assert_eq!(first.group.task_run_id, "a");
+        assert_eq!(first.successful_calls, 3);
+        assert_eq!(first.failed_calls, 1);
+        assert_eq!(first.latency_samples, 2);
+        assert_eq!(first.latency_unmeasured_calls, 1);
+        assert_eq!(
+            (
+                first.p50_ms,
+                first.p90_ms,
+                first.p95_ms,
+                first.p99_ms,
+                first.max_ms
+            ),
+            (Some(100), Some(200), Some(200), Some(200), Some(200))
+        );
+        assert_eq!(first.failures.len(), 1);
+        assert_eq!(first.failures[0].failure_class, "transport");
+        assert_eq!(report[1].max_ms, Some(300));
+    }
+
+    #[test]
+    fn reliability_rejects_duplicate_ids_private_and_unsafe_labels() {
+        let calls = vec![call("one", "a", "relay", Some(100))];
+        let failures = vec![failure("one", "a", "relay")];
+        assert!(reliability_report(&calls, &failures, &BTreeSet::new()).is_err());
+        let calls = vec![call("one", "private", "relay", Some(100))];
+        assert!(reliability_report(&calls, &[], &BTreeSet::from(["private"])).is_err());
+        let calls = vec![call("one", "a", "relay", Some(100))];
+        let mut unsafe_failure = failure("different", "a", "relay");
+        unsafe_failure.failure_class = "env:SYNTHETIC".into();
+        assert!(reliability_report(&calls, &[unsafe_failure], &BTreeSet::new()).is_err());
     }
 
     #[test]
