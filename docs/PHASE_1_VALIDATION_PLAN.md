@@ -1,5 +1,14 @@
 # Phase 1 Validation Plan
 
+## 2026-12-30 per-profile provider timeout 配置验证
+
+隔离 tmpfs `/temp` 下运行 `config_provider_binding`（16 passed）、`source_patch_apply_cli`（91）、
+`source_proposal_preflight_cli`（15）、lib（486 passed/1 ignored，含工作树预先存在的
+approval_clock 测试）和 bin（206）；严格 Clippy、rustfmt、diff check 通过。验证可选
+`timeout_ms` 的解析/序列化、缺省有效值、0 与 300001ms 边界拒绝，以及既有 source/provider
+回归。未验证真实中转延迟、HTTP status、只读可靠性分位报告、自适应 resolver 或
+`--total-timeout-ms` 的跨入口统一；未调用真实付费模型。
+
 ## 2026-12-29 v2 记忆显式失效入口验证
 
 隔离 tmpfs `/temp` 下执行：`cargo test --locked --offline --test memory_store -- --test-threads=1`：

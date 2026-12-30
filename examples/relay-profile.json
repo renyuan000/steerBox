@@ -11,7 +11,8 @@
       "endpoint_protocol": "openai-compatible-chat",
       "endpoint_mode": "base_url",
       "auth_ref": "env:STEERBOX_EXAMPLE_RELAY_KEY",
-      "capabilities": ["text"]
+      "capabilities": ["text"],
+      "timeout_ms": 120000
     }
   ]
 }

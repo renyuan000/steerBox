@@ -1,5 +1,9 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-30 per-profile provider timeout 配置（P1-P4）
+
+`ModelProfileConfig` 新增可选 `timeout_ms`（1..=300000ms），在配置加载时校验并应用到 OpenAI/Anthropic 适配器：普通/路由/恢复路径默认 30s，source proposal/feedback 未配置时默认 120s；显式请求 deadline 仍可覆盖。它只配置单次请求 client deadline，不改变 `--total-timeout-ms` 共享总预算、路由、授权或自动重试。尚无 provider 可靠性分位报告、HTTP status 采集和自适应 resolver；Provider timeout/quality 任务只完成固定配置切片。测试：config_provider_binding 16、source_patch_apply_cli 91、source_proposal_preflight_cli 15、lib 486/1 ignored、bin 206，严格 Clippy/rustfmt/diff check 通过。
+
 ## 2026-12-29 v2 记忆显式失效入口（P6）
 
 `revoke_project_memory` / `expire_project_memory` 现按当前 active 版本工作：v2 写入

@@ -54,8 +54,8 @@
 1. 向中转站确认：网关/上游模型 timeout、最大请求时长、streaming/非 streaming 超时、并发/限流、
    429/5xx 与 Retry-After、异常断连的日志与 request-id。
 2. 客户端单次 timeout 设为大于中转/上游最大超时并留余量；当前 source workflow 已用 120s，
-   但应做成可配置的 profile/CLI 值，而不是固定常量。通用 provider 的
-   `--total-timeout-ms` 与 source workflow timeout 需要口径一致。
+   现已支持可选的 per-profile `timeout_ms`（1..=300000ms），source workflow 未配置时回退 120s，
+   普通 provider 路径未配置时回退 30s；`--total-timeout-ms` 仍是单独的共享总预算。
 3. 不自动重试收费调用；由宿主按 failure class/Retry-After 明确重试和预算；保留每次失败前缀。
 4. 增加 provider 可靠性报告：p50/p90/p95/p99 latency、timeout/transport/429/5xx 比率、输入/输出
    tokens、finish_reason、按 endpoint/model 分组；保存 HTTP status/request-id（不保存密钥/原文）。
@@ -69,7 +69,7 @@
 规范性 Phase 1 边界见 [ADAPTIVE_MODEL_ROUTING_AND_QUALITY_POLICY_2026_10_20.md](ADAPTIVE_MODEL_ROUTING_AND_QUALITY_POLICY_2026_10_20.md) 和
 [PHASE_1_CONTRACTS.md](PHASE_1_CONTRACTS.md) 的 provider client-deadline 章节；本文只是观测与论证，不单独构成合同例外。
 
-- Phase 1 默认：固定 per-profile/CLI `client_timeout_ms` + 只读可靠性报告；自适应 resolver 默认关闭，
+- Phase 1 默认：固定 per-profile `timeout_ms` + 待实现的只读可靠性报告；自适应 resolver 默认关闭，
   只有显式 opt-in 且通过审核后才可启用。当前 source workflow 的单次请求 floor 不应低于已知成功尾部
   （本轮为 28s，当前配置 120s），不能以 30s 作为默认 floor。
 - `client_timeout_ms` 是单次请求 deadline；`--total-timeout-ms` 是 fallback/recovery 的总预算，两者
