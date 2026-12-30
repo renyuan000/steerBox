@@ -1,5 +1,13 @@
 # Phase 1 Validation Plan
 
+## 2026-12-30 provider timeout 只读推荐预览验证
+
+隔离 tmpfs `/temp` 下执行 `cargo test --locked --offline --bin steerbox -- --test-threads=1`：209 passed；
+新增 `timeout_recommendations` 单测覆盖 30 个慢样本触发增加、快样本不增加、29 个样本不足、未配置
+固定 timeout 四类结果；严格 Clippy、rustfmt、diff check 通过。只读运行于最终两 cycle 项目返回
+6 样本、p95/p99=27981ms、`fixed_timeout_not_configured`。命令不修改运行超时、不重试、不联网、
+不调用模型；未实现运行时自适应 resolver 或全局 metadata store。
+
 ## 2026-12-30 provider 可靠性只读报告验证
 
 隔离 tmpfs `/temp` 下执行 `cargo test --locked --offline --bin steerbox -- --test-threads=1`：208 passed；

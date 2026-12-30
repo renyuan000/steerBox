@@ -43,6 +43,10 @@
   汇总成功/失败调用、latency 样本/未测量数、nearest-rank p50/p90/p95/p99/max 和 failure stage/class
   计数；只读现有日志，不联网、不重试、不修改。样本数较小时 p99 仅作描述，不作为稳定分位或官方
   timeout。
+- 另有只读 `steerbox model-call timeout <config.json> --by-task` 预览：仅当成功延迟样本 ≥30 时按
+  `p95*1.5` 给出增加建议，绝不降低 profile 固定值，并报告 insufficient/sample/profile 原因；它不是
+  运行时自适应，不自动应用或重试。
+
 - `model_quality_assessed` 事件带 `QualityAssessment`（status/signal）和 `measurements`：
   model_call_id、latency、tokens、no_progress_steps、same_action_repetitions、truncation 等。
 - `steerbox model-call usage <config> --by-task`：按 task/model 汇总成功/失败调用、tokens、cache、

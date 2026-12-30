@@ -1,5 +1,15 @@
 # Phase 1 交付状态与剩余验收包
 
+## 2026-12-30 provider timeout 只读推荐预览（P1-P4）
+
+新增 `steerbox model-call timeout <config.json> --by-task`：以可靠性报告的 p95 和匹配 profile 的
+`timeout_ms` 给出只读推荐。只有成功延迟样本达到 30 个才给出增加建议，候选为 `p95*1.5`，上限
+`MAX_TIMEOUT_MS`，绝不自动降低固定值；profile 未配置固定 timeout、样本不足或建议不增加时返回
+None 与原因。它不改变运行 timeout、不自动重试、不改变路由；自适应 resolver 的运行时接入、
+全局 metadata store 和 HTTP status 采集仍未实现。最终 live 项目现只有 6 个样本且 profile 未配置
+`timeout_ms`，命令返回 `fixed_timeout_not_configured`。测试：bin 209 passed（隔离 `/temp`），
+严格 Clippy/rustfmt/diff check 通过；未跑全量套件。
+
 ## 2026-12-30 provider 可靠性只读报告（P1-P4）
 
 新增 `steerbox model-call reliability <config.json> --by-task`：只读现有 model-call 日志，按
