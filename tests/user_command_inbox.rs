@@ -80,6 +80,27 @@ fn strict_inbox_inspection_uses_existing_line_limit_and_reports_limit() {
 }
 
 #[test]
+fn inbox_inspection_reports_busy_lock_without_mutating_history() {
+    use steerbox::user_command_inbox::InboxInspectionError;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.jsonl");
+    let inbox = UserCommandInbox::open(&path);
+    inbox
+        .submit(command("held", serde_json::Value::Null))
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+    let file = fs::File::open(&path).unwrap();
+    file.lock().unwrap();
+    assert_eq!(
+        inbox.inspect_history(),
+        Err(InboxInspectionError::Unavailable)
+    );
+    drop(file);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(inbox.inspect_history().unwrap().records.len(), 1);
+}
+
+#[test]
 fn strict_inbox_inspection_documents_permissive_writer_mismatch() {
     use steerbox::user_command_inbox::InboxInspectionError;
     let dir = tempfile::tempdir().unwrap();
