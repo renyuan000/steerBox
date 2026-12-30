@@ -15,7 +15,7 @@ causation/项目绑定、失效后默认检索隐藏、历史 v2 reconstructive 
 
 ## 2026-12-29 常驻控制宿主限定切片
 
-纯注入状态机测试入口：`cargo test --locked --offline -j 1 --test resident_control -- --test-threads=1`。测试覆盖边界前禁止派发、在途暂停/取消、取消与故障交错、操作失败/不确定、EOF/读取失败、终止请求、身份不匹配及用量回退结算；不启动 socket 或模型。测试成功只证明内存状态机，不验证 OS signal、持久命令消费、重启恢复、live worker、streaming 或 status 接线。全量套件含网络相关测试时不可作为本次无网络验收运行。
+纯注入状态机测试入口：`cargo test --locked --offline -j 1 --test resident_control -- --test-threads=1`，14 项通过。测试覆盖边界前禁止派发、在途暂停/取消、取消与故障交错、部分读取后的取消与失败、操作失败/不确定、EOF/读取失败、终止请求、身份不匹配及用量回退结算；不启动 socket 或模型。测试成功只证明内存状态机，不验证 OS signal、持久命令消费、重启恢复、live worker、streaming 或 status 接线。全量套件含网络相关测试时不可作为本次无网络验收运行。
 
 
 ## 2026-12-29 同根两 cycle 真实模型验收（P1-P4）

@@ -260,3 +260,25 @@ fn terminal_poll_does_not_read_or_record_later_commands() {
     assert!(!w.snapshot().cancel_requested);
     assert!(w.snapshot().failure);
 }
+
+#[test]
+fn partial_poll_preserves_decoded_cancel_and_source_failure() {
+    for inflight in [false, true] {
+        let mut w = worker();
+        if inflight {
+            poll(&mut w, vec![]);
+            w.begin_operation().unwrap();
+        }
+        w.poll(&mut source(SourcePoll::PartialFailure(vec![command(
+            CommandKind::Cancel,
+        )])));
+        assert!(w.snapshot().cancel_requested && w.snapshot().failure);
+        if inflight {
+            assert!(w.snapshot().in_flight);
+            w.finish_operation(OperationOutcome::Uncertain, Some(10))
+                .unwrap();
+        }
+        assert_eq!(w.snapshot().status, WorkerStatus::Failed);
+        assert!(w.begin_operation().is_err());
+    }
+}

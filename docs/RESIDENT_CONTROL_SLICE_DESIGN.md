@@ -27,6 +27,9 @@ including a valid cancellation after a bad command. Once a poll has returned wit
 terminal status, subsequent polls do not read the source: unread commands are not
 observed or retained by this state machine. During an in-flight operation, failure
 does not end the operation or prevent the host from polling a later cancellation.
+`PartialFailure` carries commands decoded before a later failure in the same poll;
+the state machine records both the decoded commands and the failure. It does not
+claim that an unread command after a corrupt tail was received or preserved.
 
 The host reports each returned operation as succeeded, failed, or uncertain.
 Failure and uncertainty both stop dispatch; the exact outcome remains visible.

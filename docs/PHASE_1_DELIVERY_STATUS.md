@@ -16,7 +16,7 @@ bin 206 passed，严格 Clippy/rustfmt/diff check 通过（lib 计数含工作�
 
 ## 2026-12-29 常驻控制宿主限定切片
 
-新增独立内存状态机与注入式命令源，建模 worker 身份、边界轮询、在途 pause/cancel、失败和累计用量；设计见 [RESIDENT_CONTROL_SLICE_DESIGN.md](RESIDENT_CONTROL_SLICE_DESIGN.md)。它尚未接入持久 inbox、controller、OS 信号、CLI 或 status，进程重启对账与实际后台 worker 均未实现。现有 streaming 仍非网络增量 streaming；不能以此切片声称 live 控制面或 P1-P4 完整验收。
+新增独立内存状态机与注入式命令源，建模 worker 身份、边界轮询、在途 pause/cancel、失败和累计用量；补充 `SourcePoll::PartialFailure` 边界，同一次读取中已解码的取消与随后读取失败都保留，且不把损坏尾部后未读命令声称为已接收；设计见 [RESIDENT_CONTROL_SLICE_DESIGN.md](RESIDENT_CONTROL_SLICE_DESIGN.md)。它尚未接入持久 inbox、controller、OS 信号、CLI 或 status，进程重启对账与实际后台 worker 均未实现。现有 streaming 仍非网络增量 streaming；不能以此切片声称 live 控制面或 P1-P4 完整验收。
 
 
 ## 2026-12-29 同根两 cycle 真实模型验收（P1-P4）

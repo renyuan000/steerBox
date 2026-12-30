@@ -43,6 +43,8 @@ pub struct WorkerSnapshot {
 /// The host must supply a complete bounded poll, including any read/parse error.
 pub enum SourcePoll {
     Commands(Vec<UserCommand>),
+    /// Commands decoded before a later read or parse failure in this poll.
+    PartialFailure(Vec<UserCommand>),
     Eof,
     Failed,
 }
@@ -100,12 +102,17 @@ impl ResidentControl {
             return;
         }
         self.polled_at_boundary = false;
-        match source.poll() {
-            SourcePoll::Commands(commands) => {
+        let poll_result = source.poll();
+        let partial_failure = matches!(&poll_result, SourcePoll::PartialFailure(_));
+        match poll_result {
+            SourcePoll::Commands(commands) | SourcePoll::PartialFailure(commands) => {
                 for command in commands {
                     if !self.apply_command(&command) {
                         self.fail();
                     }
+                }
+                if partial_failure {
+                    self.fail();
                 }
                 if !self.snapshot.in_flight
                     && self.snapshot.status == WorkerStatus::Running
